@@ -467,6 +467,10 @@ pub mod sql {
         /// recorded under `task_id` are moved to it.
         pub const V090_SCHEDULE_FIRES_LINK_THEIR_RUNS: &str =
             include_str!("sql/postgres/V090__schedule_fires_link_their_runs.sql");
+        /// V091 — a timer's attempts are not capped: a timer whose fire fails
+        /// is retried after a backoff until it fires.
+        pub const V091_TIMERS_RETRIED_UNTIL_THEY_FIRE: &str =
+            include_str!("sql/postgres/V091__timers_retried_until_they_fire.sql");
     }
 }
 
