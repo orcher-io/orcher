@@ -442,12 +442,9 @@ mod tests {
                 .unwrap(),
         );
         let timers = Arc::new(
-            orcher_storage::repositories::domains::coordination::TimerRepository::new(pool.clone()),
+            orcher_storage::repositories::domains::coordination::TimerRepository::new(pool),
         );
-        let processor = Arc::new(TimerProcessor::with_defaults(
-            TimerQueue::new(timers),
-            Arc::new(CoordinationRepository::new(pool)),
-        ));
+        let processor = Arc::new(TimerProcessor::with_defaults(TimerQueue::new(timers)));
         assert!(!processor.loops().started());
         processor
             .clone()
