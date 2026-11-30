@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.8](https://github.com/orcher-io/orcher/compare/v0.7.7...v0.7.8) (2026-11-29)
+
+
+### Bug Fixes
+
+* apply a schedule's overlap policy to the runs it started ([#103](https://github.com/orcher-io/orcher/issues/103)) ([2496b79](https://github.com/orcher-io/orcher/commit/2496b791e71f9bcf1d339b048f40a3cffe0b39dd)), closes [#46](https://github.com/orcher-io/orcher/issues/46)
+* **core:** retry a failed timer fire after a backoff until it fires ([#102](https://github.com/orcher-io/orcher/issues/102)) ([c15950f](https://github.com/orcher-io/orcher/commit/c15950fd8c776f4c3373585a42b439b9d5683642))
+* **orchestrator:** health reflects the database and the background loops ([#104](https://github.com/orcher-io/orcher/issues/104)) ([a8022f0](https://github.com/orcher-io/orcher/commit/a8022f0c54ce60194e40c56ccaf0ce2c74a964e8))
+
 ## [0.7.7](https://github.com/orcher-io/orcher/compare/v0.7.6...v0.7.7) (2026-11-28)
 
 
