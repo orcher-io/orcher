@@ -14,8 +14,9 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::actor::handler_directory::HandlerDirectory;
 use crate::actor::router::ActorRouter;
-use crate::actor::service_registry::{HandlerInfo, ServiceInfo, ServiceRegistry};
+use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
 use crate::actor::state_storage::ActorStateStorage;
 use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
 use orcher_common::types::time::Timestamptz;
@@ -36,8 +37,8 @@ pub struct ActorServiceImpl {
     /// Actor state storage for state operations
     storage: Arc<ActorStateStorage>,
 
-    /// Service registry for handler tracking
-    registry: Arc<ServiceRegistry>,
+    /// Where the workers' handler registrations are kept
+    registry: Arc<dyn HandlerDirectory>,
 }
 
 impl ActorServiceImpl {
@@ -45,7 +46,7 @@ impl ActorServiceImpl {
     pub fn new(
         router: Arc<ActorRouter>,
         storage: Arc<ActorStateStorage>,
-        registry: Arc<ServiceRegistry>,
+        registry: Arc<dyn HandlerDirectory>,
     ) -> Self {
         info!("Initializing ActorServiceImpl");
         Self {
@@ -76,7 +77,7 @@ impl ActorServiceImpl {
     }
 
     /// Get reference to registry
-    pub fn registry(&self) -> &Arc<ServiceRegistry> {
+    pub fn registry(&self) -> &Arc<dyn HandlerDirectory> {
         &self.registry
     }
 }
@@ -122,12 +123,17 @@ impl ActorService for ActorServiceImpl {
         // catalog would be handed an operation it cannot execute and reject it.
         // A worker that has not registered (unknown service_id) can handle
         // nothing and simply long-polls until its registration lands.
-        let service = self.registry.get_service(&req.service_id).await;
+        let operations: std::collections::HashSet<(String, String)> = self
+            .registry
+            .operations_of(caller, &req.service_id)
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!("Failed to read the worker's actor handlers: {e}"))
+            })?
+            .into_iter()
+            .collect();
         let can_handle = |actor_name: &str, operation: &str| {
-            service
-                .as_ref()
-                .map(|s| s.can_handle(actor_name, operation))
-                .unwrap_or(false)
+            operations.contains(&(actor_name.to_string(), operation.to_string()))
         };
 
         match self
@@ -531,22 +537,32 @@ impl ActorService for ActorServiceImpl {
             req.actor_name, req.key, req.operation, execution_id
         );
 
-        // Fast-fail if no worker has registered a handler for this operation.
-        // Otherwise the operation queues and — with capability-aware dispatch,
-        // no worker will ever poll it — is only failed by the router's
-        // completion timeout minutes later, even though we can tell right now
-        // that nothing will execute it.
+        // Fast-fail if no worker that would be handed this operation — one of
+        // the caller's organization, or one that names none — has registered a
+        // handler for it. Otherwise the operation queues and, with
+        // capability-aware dispatch, no worker will ever poll it: it is only
+        // failed by the router's completion timeout minutes later, even though
+        // we can tell right now that nothing will execute it.
         //
-        // A lingering registration from a since-dead worker still counts as
-        // registered (registrations are reaped separately), so this catches
-        // the common "operation never deployed / misspelled" case, not the
-        // dead-worker case — that one still relies on the completion timeout
-        // until the stale-service reaper is wired in.
-        if !self
+        // A registration counts until its worker has gone twice the heartbeat
+        // timeout without a heartbeat, so a worker that died moments ago still
+        // counts and its operations still wait out the completion timeout.
+        //
+        // The operation's mode comes from the same registrations (the
+        // operation's author declares read-only operations as shared) —
+        // callers cannot request a mode. Mixed fleets resolve to exclusive,
+        // the safe mode.
+        let mode = self
             .registry
-            .has_handler(&req.actor_name, &req.operation)
+            .operation_mode(caller, &req.actor_name, &req.operation)
             .await
-        {
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "Failed to read who handles {}.{}: {e}",
+                    req.actor_name, req.operation
+                ))
+            })?;
+        let Some(mode) = mode else {
             warn!(
                 "InvokeOperation rejected: no registered handler for {}.{}",
                 req.actor_name, req.operation
@@ -563,16 +579,7 @@ impl ActorService for ActorServiceImpl {
                 execution_id,
                 duration_ms,
             }));
-        }
-
-        // The operation's mode comes from worker handler registrations (the
-        // operation's author declares read-only operations as shared) —
-        // callers cannot request a mode. Unknown operations and mixed fleets
-        // resolve to exclusive, the safe mode.
-        let mode = self
-            .registry
-            .resolve_operation_mode(&req.actor_name, &req.operation)
-            .await;
+        };
 
         // Invoke operation (queues it for polling)
         match self
@@ -673,6 +680,9 @@ impl ActorService for ActorServiceImpl {
         &self,
         request: Request<RegisterHandlersRequest>,
     ) -> Result<Response<RegisterHandlersResponse>, Status> {
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        // The registration is the organization's: only its invokes count it.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
 
         info!(
@@ -693,8 +703,10 @@ impl ActorService for ActorServiceImpl {
             })
             .collect();
 
+        let handlers_registered = handlers.len() as u32;
         let service_info = ServiceInfo {
             service_id: req.service_id.clone(),
+            organization_id: caller,
             endpoint: String::new(), // Not needed in polling model
             handlers,
             status: WorkerStatus::Healthy as i32,
@@ -714,12 +726,7 @@ impl ActorService for ActorServiceImpl {
                 Ok(Response::new(RegisterHandlersResponse {
                     success: true,
                     registration_id,
-                    handlers_registered: self
-                        .registry
-                        .get_service(&req.service_id)
-                        .await
-                        .map(|s| s.handlers.len() as u32)
-                        .unwrap_or(0),
+                    handlers_registered,
                     error_message: String::new(),
                 }))
             }
@@ -746,6 +753,9 @@ impl ActorService for ActorServiceImpl {
         &self,
         request: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
+        // Before `into_inner()`: the registration is looked up within the
+        // caller's organization, where it was made.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
 
         debug!(
@@ -757,7 +767,7 @@ impl ActorService for ActorServiceImpl {
 
         match self
             .registry
-            .heartbeat(&req.service_id, status, req.metrics)
+            .heartbeat(caller, &req.service_id, status, req.metrics)
             .await
         {
             Ok(true) => {
@@ -805,6 +815,7 @@ impl ActorService for ActorServiceImpl {
 #[cfg(test)]
 mod tenancy {
     use super::*;
+    use crate::actor::ServiceRegistry;
     use orcher_proto::orcher::v1::ActorHandler;
     use std::time::Duration;
 
@@ -960,7 +971,9 @@ mod tenancy {
         let service = service();
         let absent = Uuid::new_v4();
         let present = Uuid::new_v4();
-        // Only `present` has a worker; `absent`'s operation can only wait.
+        // `absent`'s worker is registered but never polls, so its operation
+        // can only wait.
+        register(&service, "absent-worker", absent).await;
         register(&service, "present-worker", present).await;
 
         let invoke = |organization: Uuid, payload: &'static [u8]| {
@@ -1002,5 +1015,72 @@ mod tenancy {
         assert_eq!(answered.await.expect("invocation task").result, b"ok");
 
         waiting.abort();
+    }
+
+    /// An invoke counts only the workers that would be handed its operation.
+    /// Another organization's worker for the same operation is never handed
+    /// it, so it is refused at once rather than left to wait out the
+    /// completion timeout.
+    #[tokio::test]
+    async fn another_organizations_worker_does_not_count_as_a_handler() {
+        let service = service();
+        let theirs = Uuid::new_v4();
+        let caller = Uuid::new_v4();
+        register(&service, "their-worker", theirs).await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            service.invoke_operation(from(
+                InvokeOperationRequest {
+                    actor_name: ACTOR.to_string(),
+                    key: "account-1".to_string(),
+                    operation: OPERATION.to_string(),
+                    ..Default::default()
+                },
+                caller,
+            )),
+        )
+        .await
+        .expect("answered at once")
+        .expect("invoke")
+        .into_inner();
+        assert_eq!(response.error_code, "NO_HANDLER");
+    }
+
+    /// Two organizations' workers may share a service id; each keeps its own
+    /// registration and is handed its own organization's operations.
+    #[tokio::test]
+    async fn a_service_id_shared_by_two_organizations_is_two_workers() {
+        let service = service();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        register(&service, "worker", first).await;
+        register(&service, "worker", second).await;
+
+        let invoker = service.clone();
+        let invocation = tokio::spawn(async move {
+            invoker
+                .invoke_operation(from(
+                    InvokeOperationRequest {
+                        actor_name: ACTOR.to_string(),
+                        key: "account-1".to_string(),
+                        operation: OPERATION.to_string(),
+                        ..Default::default()
+                    },
+                    first,
+                ))
+                .await
+                .expect("invoke")
+                .into_inner()
+        });
+        let taken = poll(&service, "worker", first, 2_000).await;
+        assert_eq!(
+            taken.len(),
+            1,
+            "the first organization's worker is still registered"
+        );
+        let done = complete(&service, &taken[0].operation_id, first, b"ok").await;
+        assert!(done.success, "{}", done.error_message);
+        assert_eq!(invocation.await.expect("invocation task").result, b"ok");
     }
 }

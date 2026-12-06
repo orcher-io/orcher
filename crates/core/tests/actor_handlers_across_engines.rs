@@ -1,0 +1,423 @@
+//! Actor handler registrations are seen by every engine of a cluster.
+//!
+//! A worker's register, heartbeat and poll may each reach a different engine
+//! behind a balancer, and an invoke for its operations yet another. Each
+//! engine kept registrations in memory, so a worker that registered on one
+//! engine and polled another was handed nothing, its heartbeats there were
+//! answered "register again", and an invoke there was refused as having no
+//! handler (orcher-io/orcher#51). Here two actor services stand for two
+//! engines: each has its own router, and they share the database.
+//!
+//! Requires PostgreSQL. Run with:
+//!
+//! ```bash
+//! export TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/orcher_test"
+//! cargo test -p orcher-core --test actor_handlers_across_engines -- --ignored
+//! ```
+
+use jiff::SignedDuration;
+use orcher_core::actor::{ActorRouter, ActorStateStorage, DbHandlerDirectory, HandlerDirectory};
+use orcher_core::grpc::services::ActorServiceImpl;
+use orcher_proto::orcher::v1::actor_service_server::ActorService;
+use orcher_proto::orcher::v1::{
+    ActorHandler, ActorOperation, CompleteActorOperationRequest, ExecutionStatus, HeartbeatRequest,
+    InvokeOperationRequest, InvokeOperationResponse, OperationMode, PollActorOperationRequest,
+    RegisterHandlersRequest, WorkerStatus,
+};
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+use tonic::Request;
+use uuid::Uuid;
+
+const ACTOR: &str = "Ledger";
+const OPERATION: &str = "post";
+const HEARTBEAT_TIMEOUT: SignedDuration = SignedDuration::from_secs(30);
+
+async fn pool() -> PgPool {
+    let database_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+        "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+    });
+    let pool = PgPool::connect(&database_url)
+        .await
+        .expect("connect to the test database");
+    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    MIGRATED
+        .get_or_init(|| async {
+            orcher_storage::setup::run_migrations(&pool)
+                .await
+                .expect("apply migrations");
+        })
+        .await;
+    pool
+}
+
+/// One engine: its own router, the shared database's registrations.
+fn engine(pool: &PgPool) -> ActorServiceImpl {
+    ActorServiceImpl::new(
+        Arc::new(ActorRouter::new().with_completion_timeout(Duration::from_secs(10))),
+        Arc::new(ActorStateStorage::new(pool.clone())),
+        Arc::new(DbHandlerDirectory::with_heartbeat_timeout(
+            pool.clone(),
+            HEARTBEAT_TIMEOUT,
+        )),
+    )
+}
+
+/// The rows of one test's organization, removed when it ends.
+struct Tenant {
+    pool: PgPool,
+    organization: Uuid,
+}
+
+impl Tenant {
+    async fn new() -> Self {
+        Self {
+            pool: pool().await,
+            organization: Uuid::new_v4(),
+        }
+    }
+
+    fn request<T>(&self, message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        orcher_core::grpc::tenant::set_organization(&mut request, &self.organization);
+        request
+    }
+
+    async fn register(&self, engine: &ActorServiceImpl, service_id: &str, mode: OperationMode) {
+        self.register_operations(engine, service_id, &[(OPERATION, mode)])
+            .await;
+    }
+
+    async fn register_operations(
+        &self,
+        engine: &ActorServiceImpl,
+        service_id: &str,
+        operations: &[(&str, OperationMode)],
+    ) {
+        let registered = engine
+            .register_handlers(
+                self.request(RegisterHandlersRequest {
+                    service_id: service_id.to_string(),
+                    handlers: operations
+                        .iter()
+                        .map(|(operation, mode)| ActorHandler {
+                            actor_name: ACTOR.to_string(),
+                            operation: operation.to_string(),
+                            mode: *mode as i32,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("register handlers")
+            .into_inner();
+        assert!(registered.success, "{}", registered.error_message);
+    }
+
+    /// Invoke `operation` on `engine` in the background.
+    fn invoke(
+        &self,
+        engine: &ActorServiceImpl,
+        operation: &str,
+    ) -> tokio::task::JoinHandle<InvokeOperationResponse> {
+        let engine = engine.clone();
+        let request = self.request(InvokeOperationRequest {
+            actor_name: ACTOR.to_string(),
+            key: "account-1".to_string(),
+            operation: operation.to_string(),
+            payload: b"credit 10".to_vec(),
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            engine
+                .invoke_operation(request)
+                .await
+                .expect("invoke")
+                .into_inner()
+        })
+    }
+
+    async fn poll(&self, engine: &ActorServiceImpl, service_id: &str) -> Vec<ActorOperation> {
+        engine
+            .poll_actor_operation(self.request(PollActorOperationRequest {
+                service_id: service_id.to_string(),
+                max_operations: 10,
+                timeout_ms: 2_000,
+            }))
+            .await
+            .expect("poll")
+            .into_inner()
+            .operations
+    }
+
+    async fn complete(&self, engine: &ActorServiceImpl, operation_id: &str, result: &[u8]) {
+        let completed = engine
+            .complete_actor_operation(self.request(CompleteActorOperationRequest {
+                service_id: "worker".to_string(),
+                operation_id: operation_id.to_string(),
+                result: result.to_vec(),
+                status: ExecutionStatus::Success as i32,
+                ..Default::default()
+            }))
+            .await
+            .expect("complete")
+            .into_inner();
+        assert!(completed.success, "{}", completed.error_message);
+    }
+
+    /// Make every worker of this organization last heard from `ago`.
+    async fn last_heard(&self, ago: Duration) {
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE organization_id = $1",
+        )
+        .bind(self.organization)
+        .bind(ago.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .expect("age the registrations");
+    }
+
+    async fn cleanup(self) {
+        let _ = sqlx::query("DELETE FROM actor_services WHERE organization_id = $1")
+            .bind(self.organization)
+            .execute(&self.pool)
+            .await;
+    }
+}
+
+/// A worker that registered on one engine and polls another is handed what
+/// is invoked there, and its answer reaches the invoker.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_worker_registered_on_one_engine_is_served_by_another() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    tenant
+        .register(&b, "worker", OperationMode::Exclusive)
+        .await;
+
+    let invocation = tenant.invoke(&a, OPERATION);
+    let taken = tenant.poll(&a, "worker").await;
+    assert_eq!(
+        taken.len(),
+        1,
+        "the engine the worker did not register with hands it the operation"
+    );
+    tenant.complete(&a, &taken[0].operation_id, b"posted").await;
+
+    let response = invocation.await.expect("invocation task");
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    assert_eq!(response.result, b"posted");
+    tenant.cleanup().await;
+}
+
+/// A heartbeat reaching another engine than the registration did keeps the
+/// registration, rather than asking the worker to register again.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_heartbeat_on_another_engine_keeps_the_registration() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    tenant
+        .register(&b, "worker", OperationMode::Exclusive)
+        .await;
+    tenant.last_heard(Duration::from_secs(45)).await;
+
+    let answer = a
+        .heartbeat(tenant.request(HeartbeatRequest {
+            service_id: "worker".to_string(),
+            status: WorkerStatus::Healthy as i32,
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat")
+        .into_inner();
+    assert!(answer.success);
+    assert!(!answer.re_register, "the registration is known here");
+
+    // The heartbeat counted: a worker heard from 45 seconds ago would no
+    // longer vote on an operation's mode.
+    let directory =
+        DbHandlerDirectory::with_heartbeat_timeout(tenant.pool.clone(), HEARTBEAT_TIMEOUT);
+    tenant
+        .register(&a, "other-worker", OperationMode::Shared)
+        .await;
+    assert_eq!(
+        directory
+            .operation_mode(Some(tenant.organization), ACTOR, OPERATION)
+            .await
+            .expect("mode"),
+        Some(OperationMode::Exclusive),
+        "the worker that heartbeated still votes exclusive"
+    );
+
+    let unknown = a
+        .heartbeat(tenant.request(HeartbeatRequest {
+            service_id: "never-registered".to_string(),
+            status: WorkerStatus::Healthy as i32,
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat")
+        .into_inner();
+    assert!(
+        unknown.re_register,
+        "an unknown worker is asked to register"
+    );
+    tenant.cleanup().await;
+}
+
+/// An operation's mode is decided by every engine's registrations: one
+/// worker declaring it exclusive anywhere makes it exclusive.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn the_mode_is_decided_by_the_registrations_on_every_engine() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    tenant
+        .register(&a, "new-worker", OperationMode::Shared)
+        .await;
+    tenant
+        .register(&b, "old-worker", OperationMode::Exclusive)
+        .await;
+
+    let invocation = tenant.invoke(&a, OPERATION);
+    let taken = tenant.poll(&a, "new-worker").await;
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].mode,
+        OperationMode::Exclusive as i32,
+        "the other engine's exclusive declaration counts"
+    );
+    tenant.complete(&a, &taken[0].operation_id, b"ok").await;
+    invocation.await.expect("invocation task");
+
+    // Once the exclusive worker is gone, the shared declaration decides.
+    let directory =
+        DbHandlerDirectory::with_heartbeat_timeout(tenant.pool.clone(), HEARTBEAT_TIMEOUT);
+    sqlx::query(
+        "UPDATE actor_services SET last_heartbeat = NOW() - interval '45 seconds' \
+         WHERE organization_id = $1 AND service_id = 'old-worker'",
+    )
+    .bind(tenant.organization)
+    .execute(&tenant.pool)
+    .await
+    .expect("age the old worker");
+    assert_eq!(
+        directory
+            .operation_mode(Some(tenant.organization), ACTOR, OPERATION)
+            .await
+            .expect("mode"),
+        Some(OperationMode::Shared),
+        "a worker past the heartbeat timeout does not vote"
+    );
+    tenant.cleanup().await;
+}
+
+/// A worker gone twice the heartbeat timeout without a heartbeat no longer
+/// counts, on any engine, and is forgotten by the cleanup.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_worker_gone_silent_stops_counting_and_is_forgotten() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    tenant
+        .register(&b, "worker", OperationMode::Exclusive)
+        .await;
+    tenant.last_heard(Duration::from_secs(61)).await;
+
+    let response = tokio::time::timeout(Duration::from_secs(2), tenant.invoke(&a, OPERATION))
+        .await
+        .expect("answered at once")
+        .expect("invocation task");
+    assert_eq!(response.error_code, "NO_HANDLER");
+
+    let directory =
+        DbHandlerDirectory::with_heartbeat_timeout(tenant.pool.clone(), HEARTBEAT_TIMEOUT);
+    assert!(directory.forget_gone().await.expect("forget") >= 1);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM actor_service_handlers WHERE organization_id = $1",
+    )
+    .bind(tenant.organization)
+    .fetch_one(&tenant.pool)
+    .await
+    .expect("count");
+    assert_eq!(left, 0, "its operations are forgotten with it");
+    tenant.cleanup().await;
+}
+
+/// Registering again replaces the operations registered before, whichever
+/// engine each registration reached.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn registering_again_replaces_the_operations() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    tenant
+        .register_operations(&a, "worker", &[(OPERATION, OperationMode::Exclusive)])
+        .await;
+    tenant
+        .register_operations(&b, "worker", &[("refund", OperationMode::Exclusive)])
+        .await;
+
+    let directory =
+        DbHandlerDirectory::with_heartbeat_timeout(tenant.pool.clone(), HEARTBEAT_TIMEOUT);
+    let org = Some(tenant.organization);
+    assert_eq!(
+        directory
+            .operation_mode(org, ACTOR, OPERATION)
+            .await
+            .expect("mode"),
+        None,
+        "the operation dropped from the registration is not handled"
+    );
+    assert_eq!(
+        directory
+            .operations_of(org, "worker")
+            .await
+            .expect("operations"),
+        [(ACTOR.to_string(), "refund".to_string())]
+    );
+    tenant.cleanup().await;
+}
+
+/// Registrations are the organization's: another organization's worker, even
+/// under the same service id, neither counts for an invoke nor is replaced.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn registrations_belong_to_their_organization() {
+    let ours = Tenant::new().await;
+    let theirs = Tenant::new().await;
+    let (a, b) = (engine(&ours.pool), engine(&ours.pool));
+    theirs
+        .register(&b, "worker", OperationMode::Exclusive)
+        .await;
+
+    let refused = tokio::time::timeout(Duration::from_secs(2), ours.invoke(&a, OPERATION))
+        .await
+        .expect("answered at once")
+        .expect("invocation task");
+    assert_eq!(
+        refused.error_code, "NO_HANDLER",
+        "another organization's worker would never be handed it"
+    );
+
+    ours.register_operations(&a, "worker", &[("refund", OperationMode::Exclusive)])
+        .await;
+    let directory =
+        DbHandlerDirectory::with_heartbeat_timeout(ours.pool.clone(), HEARTBEAT_TIMEOUT);
+    assert_eq!(
+        directory
+            .operations_of(Some(theirs.organization), "worker")
+            .await
+            .expect("operations"),
+        [(ACTOR.to_string(), OPERATION.to_string())],
+        "their worker's registration is untouched by ours"
+    );
+    ours.cleanup().await;
+    theirs.cleanup().await;
+}
