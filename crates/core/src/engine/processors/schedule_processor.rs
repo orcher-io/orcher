@@ -118,6 +118,16 @@ impl ScheduleProcessor {
         *self.shutdown.lock().await = true;
     }
 
+    /// Say where runs are, once they are spread over several databases, so
+    /// a schedule's overlap check finds the runs its fires started. Set once,
+    /// at startup; a second call is ignored.
+    pub fn set_shard_resolver(
+        &self,
+        resolver: Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
+    ) {
+        self.schedule_queue.set_shard_resolver(resolver);
+    }
+
     /// The processor's loops, to ask whether they still run.
     pub fn loops(&self) -> &Loops {
         &self.loops

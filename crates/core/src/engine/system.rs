@@ -232,7 +232,9 @@ impl OrchestrationSystem {
         );
         let schedule_queue = crate::engine::queues::ScheduleQueue::new(schedule_repo);
         // Schedules are not sharded (cron-like, global) — a single schedule
-        // processor on the primary/coordination database.
+        // processor on the primary/coordination database. The runs a fire
+        // starts are, and its overlap check is told where they are with
+        // `ScheduleProcessor::set_shard_resolver`.
         let schedule_processor = Arc::new(ScheduleProcessor::new(
             schedule_queue,
             config.schedule_processor.clone(),

@@ -6,6 +6,11 @@
 //! runs (orcher-io/orcher#46). Each test here fires a schedule through the
 //! processor, leaves the run it started open, and fires again.
 //!
+//! With runs spread over several databases, the check looked for a fire's
+//! runs only on the database the schedule is on, so a run placed on another
+//! was never open and every tick fired. The tests at the end start their runs
+//! on a second database.
+//!
 //! Requires a live database:
 //!   DATABASE_URL=postgres://…/orcher cargo test -p orcher-core --test schedule_overlap -- --ignored --test-threads=1
 
@@ -14,6 +19,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use orcher_cluster::{MultiPoolRouter, ShardRouter};
 use orcher_common::types::time::Timestamptz;
 use orcher_common::OrcherResult;
 use orcher_core::engine::processors::schedule_processor::{
@@ -37,10 +43,49 @@ async fn pool() -> PgPool {
         .expect("live database required; set DATABASE_URL")
 }
 
+/// A second database beside the test database, created and migrated on
+/// first use.
+async fn second_database(pool: &PgPool) -> PgPool {
+    use sqlx::postgres::PgConnectOptions;
+    use std::str::FromStr;
+
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/orcher".to_string());
+    let options = PgConnectOptions::from_str(&url).expect("DATABASE_URL");
+    let name = format!(
+        "{}_overlap_shard",
+        options.get_database().unwrap_or("orcher")
+    );
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(&name)
+            .fetch_one(pool)
+            .await
+            .expect("look for the second database");
+    if !exists {
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(pool)
+            .await
+            .expect("create the second database");
+    }
+    let second = PgPool::connect_with(options.database(&name))
+        .await
+        .expect("connect to the second database");
+    orcher_storage::setup::run_migrations(&second)
+        .await
+        .expect("migrate the second database");
+    second
+}
+
 /// A schedule under test, the processor that fires it, and the runs its
 /// executor started.
 struct Harness {
     pool: PgPool,
+    /// Where the executor starts runs: the schedule's database, or a second
+    /// one when runs are spread over two.
+    run_db: PgPool,
+    /// Spreads runs over both databases, when there are two.
+    router: Option<Arc<MultiPoolRouter>>,
     repo: ScheduleRepository,
     processor: ScheduleProcessor,
     schedule: Schedule,
@@ -54,8 +99,29 @@ struct Harness {
 
 impl Harness {
     async fn new(policy: OverlapPolicy, max_instances: i32) -> Self {
+        Self::build(policy, max_instances, false).await
+    }
+
+    /// The same, with runs spread over two databases and every run the
+    /// executor starts placed on the one the schedule is not on.
+    async fn spread(policy: OverlapPolicy, max_instances: i32) -> Self {
+        Self::build(policy, max_instances, true).await
+    }
+
+    async fn build(policy: OverlapPolicy, max_instances: i32, spread: bool) -> Self {
         let pool = pool().await;
         let repo = ScheduleRepository::new(pool.clone());
+        let (run_db, router) = if spread {
+            let second = second_database(&pool).await;
+            let router = Arc::new(MultiPoolRouter::with_vshards(
+                vec![pool.clone(), second.clone()],
+                16,
+            ));
+            repo.set_shard_resolver(router.clone());
+            (second, Some(router))
+        } else {
+            (pool.clone(), None)
+        };
         let mut schedule = Schedule::new(
             format!("overlap-test-{}", Uuid::new_v4()),
             "0 0 0 * * *".to_string(),
@@ -77,6 +143,8 @@ impl Harness {
         );
         Self {
             pool,
+            run_db,
+            router,
             repo,
             processor,
             schedule,
@@ -89,13 +157,15 @@ impl Harness {
     /// An executor that starts a run the way a fire does, as a row the
     /// overlap check reads: open, under the schedule's own workflow id.
     fn executor(&self) -> Arc<Box<Executor>> {
-        let pool = self.pool.clone();
+        let pool = self.run_db.clone();
+        let router = self.router.clone();
         let fires = self.fires.clone();
         let runs = self.runs.clone();
         let fail_next = self.fail_next.clone();
         Arc::new(Box::new(
             move |schedule: Schedule, replacing: Vec<String>| {
                 let pool = pool.clone();
+                let id = run_id(router.as_deref(), 1);
                 let fires = fires.clone();
                 let runs = runs.clone();
                 let fail = std::mem::take(&mut *fail_next.lock().unwrap());
@@ -107,7 +177,7 @@ impl Harness {
                         ));
                     }
                     let n = runs.lock().unwrap().len();
-                    let run = seed_run(&pool, &format!("{}@{n}", schedule.id), "running").await;
+                    let run = seed_run(&pool, id, &format!("{}@{n}", schedule.id), "running").await;
                     runs.lock().unwrap().push(run.clone());
                     Ok(run.0)
                 }) as Fire
@@ -137,7 +207,7 @@ impl Harness {
     }
 
     async fn end_run(&self, i: usize) {
-        set_status(&self.pool, self.run(i).0, "completed").await;
+        set_status(&self.run_db, self.run(i).0, "completed").await;
     }
 
     async fn fire_statuses(&self) -> Vec<String> {
@@ -155,15 +225,31 @@ impl Harness {
             .bind(self.schedule.id.as_uuid())
             .execute(&self.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM workflow_executions WHERE workflow_id LIKE $1")
-            .bind(format!("{}@%", self.schedule.id))
-            .execute(&self.pool)
-            .await;
+        for db in [&self.pool, &self.run_db] {
+            let _ = sqlx::query("DELETE FROM workflow_executions WHERE workflow_id LIKE $1")
+                .bind(format!("{}@%", self.schedule.id))
+                .execute(db)
+                .await;
+        }
     }
 }
 
-async fn seed_run(pool: &PgPool, workflow_id: &str, status: &str) -> (Uuid, String) {
-    let id = Uuid::new_v4();
+/// A run id `router` puts on database `db`, or any id with one database.
+fn run_id(router: Option<&MultiPoolRouter>, db: usize) -> Uuid {
+    let Some(router) = router else {
+        return Uuid::new_v4();
+    };
+    std::iter::repeat_with(Uuid::new_v4)
+        .find(|id| {
+            std::ptr::eq(
+                ShardRouter::pool_for_workflow(router, &id.to_string()),
+                ShardRouter::all_pools(router)[db],
+            )
+        })
+        .expect("an id for each database")
+}
+
+async fn seed_run(pool: &PgPool, id: Uuid, workflow_id: &str, status: &str) -> (Uuid, String) {
     let execution_id = Uuid::new_v4().to_string();
     sqlx::query(
         r#"INSERT INTO workflow_executions
@@ -290,7 +376,7 @@ async fn a_run_carried_on_under_the_fires_workflow_id_keeps_it_open() {
     let workflow_id = format!("{}@0", h.schedule.id);
 
     set_status(&h.pool, first, "reset").await;
-    let (after_reset, _) = seed_run(&h.pool, &workflow_id, "running").await;
+    let (after_reset, _) = seed_run(&h.pool, Uuid::new_v4(), &workflow_id, "running").await;
     h.tick().await;
     assert_eq!(h.fire_count(), 1, "the reset's run is still open");
 
@@ -335,5 +421,89 @@ async fn a_failed_start_leaves_nothing_open() {
 
     h.tick().await;
     assert_eq!(h.fire_count(), 2, "and the next tick fires");
+    h.cleanup().await;
+}
+
+/// A fire whose run is on another database than the schedule's is open while
+/// the run is, and settled to how it ended.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_run_on_another_database_is_seen_open() {
+    let mut h = Harness::spread(OverlapPolicy::Skip, 1).await;
+
+    h.tick().await;
+    h.tick().await;
+    assert_eq!(
+        h.fire_count(),
+        1,
+        "a tick while the run on the other database is open is skipped"
+    );
+
+    h.end_run(0).await;
+    h.tick().await;
+    assert_eq!(h.fire_count(), 2, "once the run ends, the next tick fires");
+    assert_eq!(
+        h.fire_statuses().await,
+        ["completed", "running"],
+        "the first fire is settled to how its run ended"
+    );
+    h.cleanup().await;
+}
+
+/// A run carrying on a fire's workflow id keeps it open from whichever
+/// database it is on, and the fire is settled to the last run's end.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_run_carried_on_on_another_database_keeps_it_open() {
+    let mut h = Harness::spread(OverlapPolicy::Skip, 1).await;
+    h.tick().await;
+    let (first, _) = h.run(0);
+    let workflow_id = format!("{}@0", h.schedule.id);
+
+    // The fire's run is on the second database; the reset's run is placed on
+    // the schedule's.
+    set_status(&h.run_db, first, "reset").await;
+    let after_reset = run_id(h.router.as_deref(), 0);
+    seed_run(&h.pool, after_reset, &workflow_id, "running").await;
+    h.tick().await;
+    assert_eq!(h.fire_count(), 1, "the reset's run is still open");
+
+    set_status(&h.pool, after_reset, "cancelled").await;
+    h.tick().await;
+    assert_eq!(
+        h.fire_count(),
+        2,
+        "once every run has ended, the tick fires"
+    );
+    assert_eq!(
+        h.fire_statuses().await,
+        ["cancelled", "running"],
+        "settled to how its last run ended"
+    );
+    h.cleanup().await;
+}
+
+/// Replacing a fire whose run was carried on cancels the run still open, not
+/// the one that ended before it.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn replace_names_only_the_open_run_of_a_carried_on_fire() {
+    let mut h = Harness::spread(OverlapPolicy::Replace, 1).await;
+    h.tick().await;
+    let (first, _) = h.run(0);
+    set_status(&h.run_db, first, "reset").await;
+    let after_reset = run_id(h.router.as_deref(), 0);
+    let (_, open) = seed_run(
+        &h.pool,
+        after_reset,
+        &format!("{}@0", h.schedule.id),
+        "running",
+    )
+    .await;
+
+    h.tick().await;
+    let fires = h.fires.lock().unwrap().clone();
+    assert_eq!(fires.len(), 2, "a replace tick always fires");
+    assert_eq!(fires[1], [open], "only the open run is replaced");
     h.cleanup().await;
 }
