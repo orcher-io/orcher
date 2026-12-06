@@ -15,6 +15,16 @@ for every release between the one you run and the one you are moving to.
   the table, and validates its new check without blocking reads or writes.
   A timer that ended `failed` before the upgrade stays failed: to wake its
   workflow, set it back to `pending` with `fire_at = NOW()`.
+- With more than one database, a child can be started on another database
+  than its parent, and log lines and schedule fires for runs off the primary
+  database are kept (#47). Migration V092 drops the foreign keys from
+  `workflow_executions.parent_execution_id`,
+  `workflow_execution_logs.execution_id` and
+  `schedule_executions.workflow_execution_id` to `workflow_executions`, each
+  locking both tables for a moment. Deleting a run no longer deletes its
+  children, its log lines or its fires' link to it: retention deletes each by
+  its own age, and a child left running when its parent ended is no longer
+  deleted with it.
 
 ## 0.7.4
 

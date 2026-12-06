@@ -471,6 +471,11 @@ pub mod sql {
         /// is retried after a backoff until it fires.
         pub const V091_TIMERS_RETRIED_UNTIL_THEY_FIRE: &str =
             include_str!("sql/postgres/V091__timers_retried_until_they_fire.sql");
+        /// V092 — no foreign key ties a run's rows to another run's database:
+        /// a child's parent, a log line's run and a schedule fire's run are
+        /// referenced by id only.
+        pub const V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY: &str =
+            include_str!("sql/postgres/V092__runs_reference_runs_by_id_only.sql");
     }
 }
 

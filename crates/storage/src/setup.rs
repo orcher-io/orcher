@@ -89,6 +89,7 @@ use crate::migrations::sql::postgres::{
     V086_JOURNAL_HOLDER_PREFERENCE, V087_ACTIVATION_JOURNAL_POSITION,
     V088_TASK_SCHEDULED_THROUGH_ENTRY, V089_OUTBOX_ANALYZED_AFTER_A_THOUSAND_CHANGES,
     V090_SCHEDULE_FIRES_LINK_THEIR_RUNS, V091_TIMERS_RETRIED_UNTIL_THEY_FIRE,
+    V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -817,6 +818,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 91,
             description: "timers_retried_until_they_fire",
             sql: V091_TIMERS_RETRIED_UNTIL_THEY_FIRE,
+        },
+        MigrationDef {
+            version: 92,
+            description: "runs_reference_runs_by_id_only",
+            sql: V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY,
         },
     ]
 }

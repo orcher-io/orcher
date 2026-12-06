@@ -383,7 +383,7 @@ impl WorkflowCoordinator {
         // Write user-facing log
         let _ = self
             .write_execution_log(
-                &workflow_id.to_string(),
+                workflow_id,
                 "info",
                 format!("Workflow '{}' started", workflow_name),
                 None,
@@ -663,7 +663,7 @@ impl WorkflowCoordinator {
         // Write user-facing log
         let _ = self
             .write_execution_log(
-                &workflow_id.to_string(),
+                workflow_id,
                 "info",
                 format!("Step '{}' completed", step_name),
                 Some(step_name.clone()),
@@ -697,7 +697,7 @@ impl WorkflowCoordinator {
         // Write user-facing log
         let _ = self
             .write_execution_log(
-                &workflow_id.to_string(),
+                workflow_id,
                 "info",
                 "Workflow completed successfully".to_string(),
                 None,
@@ -731,7 +731,7 @@ impl WorkflowCoordinator {
         // Write user-facing log
         let _ = self
             .write_execution_log(
-                &workflow_id.to_string(),
+                workflow_id,
                 "error",
                 format!("Workflow failed: {}", error),
                 None,
@@ -1229,7 +1229,7 @@ impl WorkflowCoordinator {
         // waiting for another. The log line is best-effort either way.
         let _ = self
             .write_execution_log(
-                &workflow_id.to_string(),
+                workflow_id,
                 "info",
                 format!("Task '{}' scheduled", task_type),
                 Some(task_id.to_string()),
@@ -1447,7 +1447,7 @@ impl WorkflowCoordinator {
     /// This provides observability for end users streaming workflow progress.
     async fn write_execution_log(
         &self,
-        workflow_id: &str,
+        workflow_id: Uuid,
         level: &str,
         message: String,
         step: Option<String>,
@@ -1455,44 +1455,78 @@ impl WorkflowCoordinator {
         metadata: Option<Value>,
     ) -> OrcherResult<()> {
         let source = "WorkflowCoordinator";
-
-        // The coordinator identifies a workflow by its internal primary key
-        // (`workflow_executions.id`), but `workflow_execution_logs.execution_id`
-        // has a foreign key to the external `workflow_executions.execution_id`.
-        // Resolve the external id from the internal one so the insert satisfies
-        // the FK (previously the internal id was written as the execution_id,
-        // which failed the constraint and silently dropped every log line).
-        let result = sqlx::query(
-            r#"
-            INSERT INTO workflow_execution_logs
-                (execution_id, level, message, step, task_id, source, metadata)
-            SELECT execution_id, $2, $3, $4, $5, $6, $7
-            FROM workflow_executions
-            WHERE id = $1::uuid
-            "#,
-        )
-        .bind(workflow_id)
-        .bind(level)
-        .bind(&message)
-        .bind(step)
-        .bind(task_id)
-        .bind(source)
-        .bind(metadata.unwrap_or(serde_json::json!({})))
-        // NOTE: execution_log routing deferred — write_execution_log takes a &str
-        // workflow_id (must confirm it matches the Uuid string pool_for hashes) and
-        // execution_log co-location is a separate design question. Stays on `pool`.
-        .execute(&*self.pool)
-        .await
-        .map_err(|e| {
+        let metadata = metadata.unwrap_or(serde_json::json!({}));
+        let failed = |e: sqlx::Error| {
             warn!(
                 workflow_id = %workflow_id,
                 error = %e,
                 "Failed to write execution log"
             );
             OrcherError::internal(format!("Failed to write execution log: {}", e))
-        })?;
+        };
 
-        if result.rows_affected() == 0 {
+        // The coordinator names a run by its internal id
+        // (`workflow_executions.id`); a log line is keyed by the run's
+        // execution id, looked up on the database the run lives on. Log lines
+        // are kept on the coordinator's own (primary) database, which is the
+        // run's too unless runs are spread over several databases; then the
+        // lookup and the write are two statements on two databases.
+        let run_pool = self.pool_for(workflow_id);
+        let written = if std::ptr::eq(run_pool, &*self.pool) {
+            sqlx::query(
+                r#"
+                INSERT INTO workflow_execution_logs
+                    (execution_id, level, message, step, task_id, source, metadata)
+                SELECT execution_id, $2, $3, $4, $5, $6, $7
+                FROM workflow_executions
+                WHERE id = $1
+                "#,
+            )
+            .bind(workflow_id)
+            .bind(level)
+            .bind(&message)
+            .bind(step)
+            .bind(task_id)
+            .bind(source)
+            .bind(metadata)
+            .execute(&*self.pool)
+            .await
+            .map_err(failed)?
+            .rows_affected()
+                > 0
+        } else {
+            let execution_id: Option<String> =
+                sqlx::query_scalar("SELECT execution_id FROM workflow_executions WHERE id = $1")
+                    .bind(workflow_id)
+                    .fetch_optional(run_pool)
+                    .await
+                    .map_err(failed)?;
+            match execution_id {
+                Some(execution_id) => {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO workflow_execution_logs
+                            (execution_id, level, message, step, task_id, source, metadata)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7)
+                        "#,
+                    )
+                    .bind(execution_id)
+                    .bind(level)
+                    .bind(&message)
+                    .bind(step)
+                    .bind(task_id)
+                    .bind(source)
+                    .bind(metadata)
+                    .execute(&*self.pool)
+                    .await
+                    .map_err(failed)?;
+                    true
+                }
+                None => false,
+            }
+        };
+
+        if !written {
             debug!(
                 workflow_id = %workflow_id,
                 "Execution log skipped: no matching workflow_executions row"
