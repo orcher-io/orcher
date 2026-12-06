@@ -9,7 +9,10 @@ use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_common::{types::identifiers::ScheduleId, OrcherResult};
 use sqlx::PgPool;
+use std::sync::{Arc, OnceLock};
 use tracing::{debug, info, warn};
+
+use crate::sharding::pool_routing::ShardPoolResolver;
 
 use crate::{
     repositories::base::CrudOperations,
@@ -29,12 +32,33 @@ const SCHEDULE_COLUMNS: &str = r#"
 #[derive(Debug, Clone)]
 pub struct ScheduleRepository {
     pool: PgPool,
+    /// Where runs are, when they are spread over several databases. A
+    /// schedule and its fires stay on `pool`; the runs a fire started are
+    /// looked for through this.
+    shard_resolver: Arc<OnceLock<Arc<dyn ShardPoolResolver>>>,
 }
 
 impl ScheduleRepository {
     /// Create a new ScheduleRepository instance without caching
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            shard_resolver: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Say where runs are, once they are spread over several databases. Set
+    /// once, at startup; a second call is ignored.
+    pub fn set_shard_resolver(&self, resolver: Arc<dyn ShardPoolResolver>) {
+        let _ = self.shard_resolver.set(resolver);
+    }
+
+    /// Every database a run can be on.
+    fn run_pools(&self) -> Vec<&PgPool> {
+        match self.shard_resolver.get() {
+            Some(resolver) => resolver.all_pools(),
+            None => vec![&self.pool],
+        }
     }
 
     /// Get a reference to the connection pool
@@ -304,63 +328,154 @@ impl ScheduleRepository {
     /// all ended is settled here, to how the last of them ended, so the check
     /// only ever reads the fires still open rather than the schedule's whole
     /// history.
+    ///
+    /// The fires are kept beside the schedule, on this repository's database;
+    /// with runs spread over several databases each run is on the one its id
+    /// puts it on, so the runs are looked for on every one of them.
     pub async fn open_runs(&self, schedule_id: ScheduleId) -> OrcherResult<Vec<String>> {
         use crate::repositories::domains::workflow_execution::repository::STILL_LIVE;
-        // The runs of one fire: the one it started and every run since under
-        // the same workflow id, in its organization and namespace.
-        const SAME_WORKFLOW: &str = "(id = fired.run_id OR (workflow_id = fired.workflow_id \
-             AND namespace = fired.namespace \
-             AND organization_id IS NOT DISTINCT FROM fired.organization_id))";
+        use std::collections::HashMap;
+
+        let failed = |what: &str, e: sqlx::Error| {
+            orcher_common::error::OrcherError::internal(format!(
+                "Failed to read a schedule's open runs ({what}): {e}"
+            ))
+        };
+
+        // The fires still open, by the run each started.
+        let fires: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+            "SELECT id, workflow_execution_id FROM schedule_executions \
+             WHERE schedule_id = $1 AND status = 'running' AND workflow_execution_id IS NOT NULL",
+        )
+        .bind(schedule_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| failed("fires", e))?;
+        if fires.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // The workflow each fire's run is under, from the database it is on.
+        // A fire whose run is on none of them is neither open nor settled.
+        let run_ids: Vec<uuid::Uuid> = fires.iter().map(|(_, run)| *run).collect();
+        let mut identity: HashMap<uuid::Uuid, (Option<String>, String, Option<uuid::Uuid>)> =
+            HashMap::new();
+        for pool in self.run_pools() {
+            let found: Vec<(uuid::Uuid, Option<String>, String, Option<uuid::Uuid>)> =
+                sqlx::query_as(
+                    "SELECT id, workflow_id, namespace, organization_id \
+                     FROM workflow_executions WHERE id = ANY($1)",
+                )
+                .bind(&run_ids)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| failed("fired runs", e))?;
+            for (id, workflow_id, namespace, organization_id) in found {
+                identity.insert(id, (workflow_id, namespace, organization_id));
+            }
+        }
+        let fired: Vec<(uuid::Uuid, uuid::Uuid)> = fires
+            .into_iter()
+            .filter(|(_, run)| identity.contains_key(run))
+            .collect();
+        if fired.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Every run of each fire, on every database: the one it started and
+        // every run since under the same workflow id, in its organization and
+        // namespace.
+        let (mut fire_ids, mut runs, mut workflow_ids, mut namespaces, mut organizations) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (fire, run) in &fired {
+            let (workflow_id, namespace, organization_id) = &identity[run];
+            fire_ids.push(*fire);
+            runs.push(*run);
+            workflow_ids.push(workflow_id.clone());
+            namespaces.push(namespace.clone());
+            organizations.push(*organization_id);
+        }
         let sql = format!(
             r#"
-            WITH fired AS (
-                SELECT se.id, f.id AS run_id, f.workflow_id, f.namespace, f.organization_id
-                FROM schedule_executions se
-                JOIN workflow_executions f ON f.id = se.workflow_execution_id
-                WHERE se.schedule_id = $1 AND se.status = 'running'
-            ),
-            open AS (
-                SELECT fired.id AS fire_id, run.execution_id
-                FROM fired
-                JOIN LATERAL (
-                    SELECT execution_id FROM workflow_executions
-                    WHERE {SAME_WORKFLOW} AND {STILL_LIVE}
-                ) run ON TRUE
-            ),
-            settled AS (
-                UPDATE schedule_executions se
-                SET status = last.outcome, completed_at = last.ended_at
-                FROM fired
-                CROSS JOIN LATERAL (
-                    SELECT CASE status
-                               WHEN 'completed' THEN 'completed'
-                               WHEN 'cancelled' THEN 'cancelled'
-                               WHEN 'terminated' THEN 'cancelled'
-                               ELSE 'failed'
-                           END AS outcome,
-                           COALESCE(completed_at, NOW()) AS ended_at
-                    FROM workflow_executions
-                    WHERE {SAME_WORKFLOW}
-                    ORDER BY submitted_at DESC, id DESC
-                    LIMIT 1
-                ) last
-                WHERE se.id = fired.id
-                  AND NOT EXISTS (SELECT 1 FROM open WHERE open.fire_id = fired.id)
-                RETURNING se.id
-            )
-            SELECT DISTINCT execution_id FROM open
+            SELECT f.fire_id, r.id, r.execution_id, r.status::text, r.completed_at,
+                   r.submitted_at, {STILL_LIVE} AS live
+            FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::uuid[])
+                AS f(fire_id, run_id, fired_workflow_id, fired_namespace, fired_organization_id)
+            JOIN workflow_executions r
+              ON r.id = f.run_id
+              OR (r.workflow_id = f.fired_workflow_id
+                  AND r.namespace = f.fired_namespace
+                  AND r.organization_id IS NOT DISTINCT FROM f.fired_organization_id)
             "#
         );
-        sqlx::query_scalar::<_, String>(&sql)
-            .bind(schedule_id.as_uuid())
-            .fetch_all(&self.pool)
+        type Run = (
+            uuid::Uuid,
+            uuid::Uuid,
+            String,
+            String,
+            Option<Timestamptz>,
+            Timestamptz,
+            bool,
+        );
+        let mut of_fire: HashMap<uuid::Uuid, Vec<Run>> = HashMap::new();
+        for pool in self.run_pools() {
+            let found: Vec<Run> = sqlx::query_as(&sql)
+                .bind(&fire_ids)
+                .bind(&runs)
+                .bind(&workflow_ids)
+                .bind(&namespaces)
+                .bind(&organizations)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| failed("runs", e))?;
+            for run in found {
+                of_fire.entry(run.0).or_default().push(run);
+            }
+        }
+
+        // The open runs, and how each fire whose runs have all ended ended:
+        // as the last of them, by when it was submitted.
+        let mut open: Vec<String> = Vec::new();
+        let (mut settled, mut outcomes, mut ended_at) = (Vec::new(), Vec::new(), Vec::new());
+        for (fire, _) in &fired {
+            let fire_runs = of_fire.remove(fire).unwrap_or_default();
+            if fire_runs.iter().any(|run| run.6) {
+                open.extend(fire_runs.into_iter().filter(|run| run.6).map(|run| run.2));
+                continue;
+            }
+            let Some(last) = fire_runs.into_iter().max_by_key(|run| (run.5, run.1)) else {
+                continue;
+            };
+            let outcome = match last.3.as_str() {
+                "completed" => "completed",
+                "cancelled" | "terminated" => "cancelled",
+                _ => "failed",
+            };
+            settled.push(*fire);
+            outcomes.push(outcome.to_string());
+            ended_at.push(last.4);
+        }
+        if !settled.is_empty() {
+            sqlx::query(
+                r#"
+                UPDATE schedule_executions se
+                SET status = s.outcome, completed_at = COALESCE(s.ended_at, NOW())
+                FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])
+                    AS s(id, outcome, ended_at)
+                WHERE se.id = s.id AND se.status = 'running'
+                "#,
+            )
+            .bind(&settled)
+            .bind(&outcomes)
+            .bind(&ended_at)
+            .execute(&self.pool)
             .await
-            .map_err(|e| {
-                orcher_common::error::OrcherError::internal(format!(
-                    "Failed to read a schedule's open runs: {}",
-                    e
-                ))
-            })
+            .map_err(|e| failed("settling ended fires", e))?;
+        }
+
+        open.sort();
+        open.dedup();
+        Ok(open)
     }
 
     /// Record a fire: the run it started, by its row id
