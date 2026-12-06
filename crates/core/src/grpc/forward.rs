@@ -62,6 +62,7 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardMap, ShardOwnership};
 use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
 use orcher_proto::orcher::v1::{
+    CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
     CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse,
     ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse,
 };
@@ -97,6 +98,7 @@ const RELAYED_METADATA: &[&str] = &[
 
 const RPC_COMPLETE_WORKFLOW_EXECUTION: &str = "CompleteWorkflowExecution";
 const RPC_RELEASE_WORKFLOW_EXECUTION: &str = "ReleaseWorkflowExecution";
+const RPC_CHECKPOINT_WORKFLOW_EXECUTION: &str = "CheckpointWorkflowExecution";
 
 /// Attempts at opening a connection to the owner before handling the request
 /// here instead. The second covers a connection refused while the owner was
@@ -422,6 +424,29 @@ impl OwnerForwarder {
             body,
             received_at,
             |mut client, request| async move { client.release_workflow_execution(request).await },
+        )
+        .await
+    }
+
+    /// Relay a `CheckpointWorkflowExecution` carrying the checkpoints of the
+    /// workflows `owner` owns to `owner` at `address`: a renewal goes through
+    /// the activation fence, which the owner holds, as a release does.
+    pub async fn checkpoint_workflow_execution(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: CheckpointWorkflowExecutionRequest,
+        received_at: Instant,
+    ) -> Relayed<CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse> {
+        self.relay(
+            RPC_CHECKPOINT_WORKFLOW_EXECUTION,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            |mut client, request| async move { client.checkpoint_workflow_execution(request).await },
         )
         .await
     }

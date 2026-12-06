@@ -90,6 +90,7 @@ use crate::migrations::sql::postgres::{
     V088_TASK_SCHEDULED_THROUGH_ENTRY, V089_OUTBOX_ANALYZED_AFTER_A_THOUSAND_CHANGES,
     V090_SCHEDULE_FIRES_LINK_THEIR_RUNS, V091_TIMERS_RETRIED_UNTIL_THEY_FIRE,
     V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY, V093_ACTOR_HANDLER_REGISTRATIONS,
+    V094_ACTIVATION_CLAIM_RENEWAL,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -828,6 +829,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 93,
             description: "actor_handler_registrations",
             sql: V093_ACTOR_HANDLER_REGISTRATIONS,
+        },
+        MigrationDef {
+            version: 94,
+            description: "activation_claim_renewal",
+            sql: V094_ACTIVATION_CLAIM_RENEWAL,
         },
     ]
 }

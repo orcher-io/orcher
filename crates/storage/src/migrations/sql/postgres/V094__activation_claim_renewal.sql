@@ -1,0 +1,12 @@
+-- V094: when a running activation's claim was last renewed
+--
+-- A worker running a long activation renews its claim
+-- (CheckpointWorkflowExecution), which moves claim_timeout_at on and records
+-- the renewal here. A wake-up that finds the activation in flight keeps the
+-- claim only while the activation is recent; renewed, it counts as recent
+-- from its last renewal rather than from when it was claimed, so a wake-up
+-- does not hand a run to a second worker while the first still renews it.
+--
+-- Every claim and every release clears it. NULL: never renewed, as for every
+-- row before this column, and the activation counts from its claim.
+ALTER TABLE workflow_executions ADD COLUMN IF NOT EXISTS claim_renewed_at TIMESTAMPTZ;

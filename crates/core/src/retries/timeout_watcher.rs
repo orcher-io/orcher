@@ -800,6 +800,7 @@ impl TimeoutWatcher {
                     claimed_by         = NULL,
                     claimed_at         = NULL,
                     claim_timeout_at   = NULL,
+                    claim_renewed_at   = NULL,
                     claimed_on_node    = NULL,
                     next_retry_at      = $5,
                     retries_settled_at = CASE WHEN $5::timestamptz IS NULL THEN $1 END,

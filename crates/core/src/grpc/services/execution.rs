@@ -18,6 +18,10 @@ use orcher_proto::orcher::v1::{
     RespondUpdateTaskRequest, RespondUpdateTaskResponse, ShutdownWorkerRequest,
     ShutdownWorkerResponse, TaskHeartbeatAnswer,
 };
+use orcher_proto::orcher::v1::{
+    ActivationCheckpointAnswer, CheckpointWorkflowExecutionRequest,
+    CheckpointWorkflowExecutionResponse,
+};
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
 };
@@ -75,6 +79,14 @@ const DEFAULT_POLL_TIMEOUT_SECS: i64 = 5;
 /// running more sends them in several.
 const MAX_HEARTBEATS_PER_CALL: usize = 1000;
 
+/// The most activations one CheckpointWorkflowExecution call renews: a
+/// worker holding more sends them in several.
+const MAX_CHECKPOINTS_PER_CALL: usize = 1000;
+
+/// How long one activation may run, renewing its claim, before renewals are
+/// refused, by default: a day. See [`ExecutionService::with_claim_renewal`].
+pub const DEFAULT_MAX_ACTIVATION_SECS: i64 = 24 * 60 * 60;
+
 /// The most items one poll hands out, however many the worker has room for,
 /// so that one worker cannot drain a queue other workers poll.
 const MAX_ITEMS_PER_POLL: u32 = 16;
@@ -84,7 +96,8 @@ const MAX_ITEMS_PER_POLL: u32 = 16;
 fn items_per_poll(max_items: u32) -> usize {
     max_items.clamp(1, MAX_ITEMS_PER_POLL) as usize
 }
-#[allow(dead_code)]
+/// The engine's claim timeout unless [`ExecutionService::with_claim_renewal`]
+/// says otherwise.
 const DEFAULT_CLAIM_TIMEOUT_SECS: i64 = 300; // 5 minutes
 
 /// ExecutionService gRPC implementation
@@ -194,6 +207,15 @@ pub struct ExecutionService {
     /// it on completion, and what a poll hands a worker to what that worker
     /// can receive.
     payload_limits: PayloadLimits,
+
+    /// The term a renewed claim is given when its run has no task timeout of
+    /// its own: the engine's claim timeout, as a first claim is given.
+    renewal_claim_timeout_secs: i64,
+
+    /// How long after it was claimed an activation's renewals are refused,
+    /// so a workflow handler that never returns does not hold its run for
+    /// good. See [`ExecutionService::with_claim_renewal`].
+    max_activation_secs: i64,
 }
 
 /// The heartbeat timeout given by default to an attempt of a task that sets
@@ -356,6 +378,21 @@ struct Completer<'a> {
 /// The answer for an execution the caller may not see, whether it does not
 /// exist or belongs to someone else: the same either way, so it says nothing
 /// about which.
+/// The term of an activation's claim, for its poll response: from when it
+/// was claimed to when the claim runs out unrenewed, which the claim set from
+/// the run's task timeout or the engine's claim timeout. `None` for an
+/// activation sent no token (numbered 0), which cannot be renewed, and for a
+/// term that is not positive.
+fn claim_term(
+    activation_seq: i64,
+    claimed_at: Timestamptz,
+    claim_timeout_at: Timestamptz,
+) -> Option<orcher_proto::prost_types::Duration> {
+    let seconds = claim_timeout_at.timestamp() - claimed_at.timestamp();
+    (activation_seq > 0 && seconds > 0)
+        .then_some(orcher_proto::prost_types::Duration { seconds, nanos: 0 })
+}
+
 fn execution_not_found(execution_id: &str) -> Status {
     Status::not_found(format!("workflow execution {execution_id} not found"))
 }
@@ -601,6 +638,8 @@ impl ExecutionService {
             worker_liveness: Arc::new(crate::worker::WorkerLiveness::new()),
             default_heartbeat_timeout_secs: Some(DEFAULT_HEARTBEAT_TIMEOUT_SECS),
             payload_limits: PayloadLimits::default(),
+            renewal_claim_timeout_secs: DEFAULT_CLAIM_TIMEOUT_SECS,
+            max_activation_secs: DEFAULT_MAX_ACTIVATION_SECS,
         };
 
         info!(
@@ -1015,6 +1054,24 @@ impl ExecutionService {
         self
     }
 
+    /// How claims are renewed (`CheckpointWorkflowExecution`).
+    ///
+    /// `claim_timeout_secs` is the engine's claim timeout, the term a renewed
+    /// claim is given when its run sets no task timeout, as its first claim
+    /// was. `max_activation` caps how long one activation may keep renewing,
+    /// counted from when it was claimed: past it, renewals are refused and
+    /// the claim runs out with its term, so a workflow handler that never
+    /// returns is handed on as it was before renewals.
+    pub fn with_claim_renewal(
+        mut self,
+        claim_timeout_secs: i64,
+        max_activation: std::time::Duration,
+    ) -> Self {
+        self.renewal_claim_timeout_secs = claim_timeout_secs.max(1);
+        self.max_activation_secs = max_activation.as_secs().clamp(1, i64::MAX as u64) as i64;
+        self
+    }
+
     /// Decide whether a workflow completion is to be applied, and hold the
     /// execution's other completions off while it is.
     ///
@@ -1357,6 +1414,114 @@ impl ExecutionService {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Renew the claim of the activation numbered `activation`, which its
+    /// worker says it is still running; see `ActivationFence::renewed`.
+    ///
+    /// Behind the same fence as a completion, so it cannot interleave with
+    /// one of the same execution, and subject to the same tenant check: an
+    /// execution that does not exist, or that is outside the caller's
+    /// organization or namespace, is refused as NOT_FOUND either way.
+    /// Answers when the renewed claim runs out and whether the run has been
+    /// asked to cancel, or the code and message to refuse it with.
+    async fn renew_activation(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        activation: i64,
+        completer: Completer<'_>,
+    ) -> Result<(Timestamptz, bool), (tonic::Code, String)> {
+        use orcher_storage::repositories::domains::workflow_execution::Renewal;
+
+        let fence = self
+            .workflow_execution_repository
+            .enter_activation(workflow_id, execution_id)
+            .await
+            .map_err(|e| match e {
+                OrcherError::InvalidInput { message, .. } => {
+                    (tonic::Code::InvalidArgument, message)
+                }
+                other => (
+                    tonic::Code::Unavailable,
+                    format!("Failed to fence the activation: {other}"),
+                ),
+            })?;
+        let not_found = || {
+            (
+                tonic::Code::NotFound,
+                format!("workflow execution {execution_id} not found"),
+            )
+        };
+        let Some(fence) = fence else {
+            return Err(not_found());
+        };
+        if !crate::grpc::tenant::may_act_on(fence.organization_id(), completer.organization_id)
+            || fence.namespace() != completer.namespace
+        {
+            warn!(
+                workflow_id = %workflow_id,
+                execution_id = %execution_id,
+                "Refusing a checkpoint of a workflow execution outside the caller's \
+                 organization or namespace"
+            );
+            return Err(not_found());
+        }
+        let cancel_requested = fence.cancel_requested_at().is_some();
+        match fence
+            .renewed(
+                activation,
+                self.renewal_claim_timeout_secs,
+                self.max_activation_secs,
+            )
+            .await
+        {
+            Ok(Renewal::Renewed { claim_expires_at }) => {
+                debug!(
+                    execution_id = %execution_id,
+                    activation,
+                    identity = %completer.identity,
+                    "Renewed the claim of a running activation"
+                );
+                Ok((claim_expires_at, cancel_requested))
+            }
+            Ok(Renewal::Stale) => {
+                info!(
+                    execution_id = %execution_id,
+                    activation,
+                    identity = %completer.identity,
+                    "Checkpoint for an activation that no longer holds its run's claim; not renewed"
+                );
+                Err((
+                    tonic::Code::FailedPrecondition,
+                    "the activation no longer holds the run's claim: it was completed or \
+                     released, or its claim ran out and the run was handed out again"
+                        .to_string(),
+                ))
+            }
+            Ok(Renewal::OverCap) => {
+                warn!(
+                    execution_id = %execution_id,
+                    activation,
+                    identity = %completer.identity,
+                    max_activation_secs = self.max_activation_secs,
+                    "Activation has run longer than one may; its claim is not renewed and runs \
+                     out with its term"
+                );
+                Err((
+                    tonic::Code::DeadlineExceeded,
+                    format!(
+                        "the activation has run longer than {}s, the most one may; its claim is \
+                         not renewed",
+                        self.max_activation_secs
+                    ),
+                ))
+            }
+            Err(e) => Err((
+                tonic::Code::Unavailable,
+                format!("Failed to renew the claim: {e}"),
+            )),
         }
     }
 
@@ -3116,6 +3281,15 @@ impl ExecutionServiceTrait for ExecutionService {
             .or_else(|| poll_response.stream_entry_id.clone())
             .unwrap_or_default();
 
+        // The claim's term, which the worker renews within while the
+        // activation runs (CheckpointWorkflowExecution). Sent only with an
+        // activation token, which a renewal must carry.
+        let claim_term = claim_term(
+            poll_response.activation_seq,
+            poll_response.claimed_at,
+            poll_response.claim_timeout_at,
+        );
+
         let response = PollWorkflowExecutionResponse {
             stream_entry_id: activation_token,
             workflow_id: poll_response.workflow_id.clone(),
@@ -3148,6 +3322,7 @@ impl ExecutionServiceTrait for ExecutionService {
             history_lineage: poll_response.history_lineage.clone(),
             history_after_entry_id: poll_response.history_after_entry_id,
             client_workflow_id: poll_response.client_workflow_id.clone(),
+            claim_term,
         };
 
         info!(
@@ -5325,6 +5500,231 @@ impl ExecutionServiceTrait for ExecutionService {
         )
         .await?;
         Ok(Response::new(ReleaseWorkflowExecutionResponse {}))
+    }
+
+    /// Renew the claims of the activations a worker is still running.
+    ///
+    /// Each checkpoint is checked as a completion is — it must carry the
+    /// activation token its poll returned, for the execution it names, and
+    /// no commands yet — relayed to its workflow's owner as a release is, and
+    /// renewed there behind the activation fence; see
+    /// [`ExecutionService::renew_activation`]. Each is answered on its own,
+    /// and one refused refuses none of the others. A renewal is counted as a
+    /// sighting of the worker process, as an open poll is, so a worker whose
+    /// every slot is running an activation is not taken for dead.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        identity = %request.get_ref().identity,
+        checkpoints = request.get_ref().checkpoints.len()
+    ))]
+    async fn checkpoint_workflow_execution(
+        &self,
+        request: Request<CheckpointWorkflowExecutionRequest>,
+    ) -> Result<Response<CheckpointWorkflowExecutionResponse>, Status> {
+        authorize_op(
+            &request,
+            ServiceOperation::CompleteWorkflowStep,
+            &request.get_ref().namespace,
+        )?;
+
+        let received_at = std::time::Instant::now();
+        let metadata = self
+            .owner_forwarder
+            .as_ref()
+            .map(|_| request.metadata().clone());
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+
+        if req.namespace.is_empty() {
+            return Err(Status::invalid_argument("namespace is required"));
+        }
+        if req.checkpoints.len() > MAX_CHECKPOINTS_PER_CALL {
+            return Err(Status::invalid_argument(format!(
+                "at most {MAX_CHECKPOINTS_PER_CALL} checkpoints per call, not {}",
+                req.checkpoints.len()
+            )));
+        }
+
+        let mut answers: Vec<ActivationCheckpointAnswer> = req
+            .checkpoints
+            .iter()
+            .map(|checkpoint| ActivationCheckpointAnswer {
+                workflow_id: checkpoint.workflow_id.clone(),
+                execution_id: checkpoint.execution_id.clone(),
+                stream_entry_id: checkpoint.stream_entry_id.clone(),
+                ..Default::default()
+            })
+            .collect();
+        fn refuse(answer: &mut ActivationCheckpointAnswer, code: tonic::Code, message: &str) {
+            answer.refused_code = code as i32;
+            answer.refused_message = message.to_string();
+        }
+
+        // The checkpoints that name an activation, with where their answer goes.
+        let mut valid: Vec<(usize, i64)> = Vec::with_capacity(req.checkpoints.len());
+        for (index, checkpoint) in req.checkpoints.iter().enumerate() {
+            if checkpoint.workflow_id.is_empty() || checkpoint.execution_id.is_empty() {
+                refuse(
+                    &mut answers[index],
+                    tonic::Code::InvalidArgument,
+                    "workflow_id and execution_id are required",
+                );
+                continue;
+            }
+            // Reserved for results recorded before the activation ends; none
+            // are recorded yet, so none may be sent, rather than dropped.
+            if !checkpoint.commands.is_empty() {
+                refuse(
+                    &mut answers[index],
+                    tonic::Code::InvalidArgument,
+                    "a checkpoint may not carry commands",
+                );
+                continue;
+            }
+            match crate::grpc::activation_token::decode(checkpoint.stream_entry_id.as_bytes()) {
+                None => refuse(
+                    &mut answers[index],
+                    tonic::Code::InvalidArgument,
+                    "a checkpoint must carry the activation token its poll returned, in \
+                     stream_entry_id",
+                ),
+                Some(Err(status)) => refuse(&mut answers[index], status.code(), status.message()),
+                Some(Ok(token)) if token.execution_id != checkpoint.execution_id => refuse(
+                    &mut answers[index],
+                    tonic::Code::InvalidArgument,
+                    &format!(
+                        "activation token is for execution {}, not {}",
+                        token.execution_id, checkpoint.execution_id
+                    ),
+                ),
+                Some(Ok(token)) => valid.push((index, token.activation_seq)),
+            }
+        }
+
+        // Each renewal goes through its workflow's fence, which the workflow's
+        // owner holds: the checkpoints of workflows other nodes own are relayed
+        // to them, one call per owner. `true` beside a checkpoint renewed here
+        // means this node must confirm it owns the workflow first.
+        let mut here: Vec<(usize, i64, bool)> = Vec::with_capacity(valid.len());
+        if let Some((forwarder, metadata)) = self.owner_forwarder.as_ref().zip(metadata.as_ref()) {
+            use crate::grpc::forward::{Relayed, Route};
+            let mut owners: std::collections::HashMap<
+                String,
+                (orcher_cluster::types::NodeId, Vec<(usize, i64)>),
+            > = std::collections::HashMap::new();
+            for (index, activation) in valid {
+                match forwarder.route(&req.checkpoints[index].workflow_id, metadata) {
+                    Route::Owner { node, address } => owners
+                        .entry(address)
+                        .or_insert_with(|| (node, Vec::new()))
+                        .1
+                        .push((index, activation)),
+                    Route::Local => here.push((index, activation, true)),
+                }
+            }
+            for (address, (node, group)) in owners {
+                let body = CheckpointWorkflowExecutionRequest {
+                    namespace: req.namespace.clone(),
+                    identity: req.identity.clone(),
+                    worker_instance_id: req.worker_instance_id.clone(),
+                    checkpoints: group
+                        .iter()
+                        .map(|(index, _)| req.checkpoints[*index].clone())
+                        .collect(),
+                };
+                match forwarder
+                    .checkpoint_workflow_execution(&node, &address, metadata, body, received_at)
+                    .await
+                {
+                    Relayed::Answered(Ok(response)) => {
+                        let relayed = response.into_inner().answers;
+                        if relayed.len() == group.len() {
+                            for ((index, _), answer) in group.iter().zip(relayed) {
+                                answers[*index] = answer;
+                            }
+                        } else {
+                            for (index, _) in &group {
+                                refuse(
+                                    &mut answers[*index],
+                                    tonic::Code::Unavailable,
+                                    "the workflow's owner answered another number of checkpoints",
+                                );
+                            }
+                        }
+                    }
+                    Relayed::Answered(Err(status)) => {
+                        for (index, _) in &group {
+                            refuse(&mut answers[*index], status.code(), status.message());
+                        }
+                    }
+                    // Nothing reached the owner: renewed here if this node
+                    // may write the workflow.
+                    Relayed::NotSent(_) => {
+                        here.extend(group.into_iter().map(|(i, a)| (i, a, true)));
+                    }
+                    // An owner on a version without this RPC. Renewed here, as
+                    // a release is: one conditional write under the
+                    // execution's activation lock, which the owner's
+                    // completions take too.
+                    Relayed::Unsupported(_) => {
+                        here.extend(group.into_iter().map(|(i, a)| (i, a, false)));
+                    }
+                }
+            }
+        } else {
+            here.extend(valid.into_iter().map(|(i, a)| (i, a, false)));
+        }
+
+        for (index, activation, check_ownership) in here {
+            let checkpoint = &req.checkpoints[index];
+            if check_ownership {
+                if let Some(forwarder) = &self.owner_forwarder {
+                    if let Err(status) = forwarder.ensure_owned_here(&checkpoint.workflow_id).await
+                    {
+                        refuse(&mut answers[index], status.code(), status.message());
+                        continue;
+                    }
+                }
+            }
+            match self
+                .renew_activation(
+                    &checkpoint.workflow_id,
+                    &checkpoint.execution_id,
+                    activation,
+                    Completer {
+                        identity: &req.identity,
+                        organization_id: caller,
+                        namespace: &req.namespace,
+                    },
+                )
+                .await
+            {
+                Ok((claim_expires_at, cancel_requested)) => {
+                    answers[index].claim_expires_at = Some(orcher_proto::prost_types::Timestamp {
+                        seconds: claim_expires_at.timestamp(),
+                        nanos: claim_expires_at.timestamp_subsec_nanos() as i32,
+                    });
+                    answers[index].cancel_requested = cancel_requested;
+                }
+                Err((code, message)) => refuse(&mut answers[index], code, &message),
+            }
+        }
+
+        // The worker is there: it just renewed. Counted whether the renewal
+        // was made here or relayed, so the engine it talks to sees it either way.
+        if answers.iter().any(|answer| answer.refused_code == 0) {
+            self.worker_liveness.sighted(
+                caller,
+                &req.namespace,
+                &req.worker_instance_id,
+                &req.identity,
+            );
+        }
+
+        Ok(Response::new(CheckpointWorkflowExecutionResponse {
+            answers,
+        }))
     }
 
     /// Record that a worker is shutting down.
