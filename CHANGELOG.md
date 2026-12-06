@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.9](https://github.com/orcher-io/orcher/compare/v0.7.8...v0.7.9) (2026-12-06)
+
+
+### Features
+
+* **image:** bundle dashboard 0.4.0 ([#106](https://github.com/orcher-io/orcher/issues/106)) ([4b817b0](https://github.com/orcher-io/orcher/commit/4b817b0c3535237ca66f2ad4091379f2801b7af8))
+
+
+### Bug Fixes
+
+* **storage:** rows that name a run on another database are written ([#108](https://github.com/orcher-io/orcher/issues/108)) ([ffa80be](https://github.com/orcher-io/orcher/commit/ffa80becb07ce7bfa7d4e7b48b6b82752a5ebe65))
+
 ## [0.7.8](https://github.com/orcher-io/orcher/compare/v0.7.7...v0.7.8) (2026-11-29)
 
 
