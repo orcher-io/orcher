@@ -160,6 +160,7 @@ GUARDS=(
   "Releases — a prefetched run is handed only to a poll of the release it was bound to|--test prefetch_by_release -- --ignored --test-threads=1"
   "Step ids — a run binds a step-id scheme and a history lineage at its first activation, goes only to workers supporting the scheme, and keeps both across a reset|--test step_id_binding -- --ignored --test-threads=1"
   "Sharding — a superseded owner's write is refused: it cannot complete, fail or move a run, and a lost shard refuses rather than falling back|--test write_fence_refuses_stale_owner -- --ignored --test-threads=1"
+  "Sharding — a child starts on another database than its parent, and a log line or schedule fire for a run on another database is kept|--test cross_database_references -- --ignored --test-threads=1"
 )
 
 CREATED_DB=""
@@ -167,7 +168,8 @@ drop_created_database() {
   [ -n "$CREATED_DB" ] || return 0
   for db in "$CREATED_DB" "${CREATED_DB}_fence_data" "${CREATED_DB}_undispatched_shard" \
     "${CREATED_DB}_misrouted_shard" "${CREATED_DB}_deadclaims_shard" "${CREATED_DB}_behind_shard" \
-    "${CREATED_DB}_heartbeat_shard" "${CREATED_DB}_sentevent_shard" "${CREATED_DB}_lapsed_shard"; do
+    "${CREATED_DB}_heartbeat_shard" "${CREATED_DB}_sentevent_shard" "${CREATED_DB}_lapsed_shard" \
+    "${CREATED_DB}_crossref_shard"; do
     psql "$ADMIN_URL" -qtAc "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" >/dev/null 2>&1 || true
   done
 }
