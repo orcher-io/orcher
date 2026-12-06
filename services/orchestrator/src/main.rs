@@ -1312,6 +1312,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         )
     };
 
+    // A schedule's fires are kept beside it on the primary database; the runs
+    // they started are looked for wherever the router put them.
+    if let Some(resolver) = &shard_resolver {
+        orchestration_system
+            .schedule_processor()
+            .set_shard_resolver(resolver.clone());
+    }
+
     // Enable shard-ownership fencing on the coordinator's write path when clustering
     // is on (the ShardOwnership built above). Off → writes are unguarded.
     // Before any write path can acquire a shard: ownership is attached below.

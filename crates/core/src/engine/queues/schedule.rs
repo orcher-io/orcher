@@ -25,6 +25,15 @@ impl ScheduleQueue {
         Self { repository }
     }
 
+    /// Say where runs are, once they are spread over several databases, so a
+    /// schedule's overlap check finds the runs its fires started.
+    pub fn set_shard_resolver(
+        &self,
+        resolver: Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
+    ) {
+        self.repository.set_shard_resolver(resolver);
+    }
+
     /// Claim due schedules for processing using FOR UPDATE SKIP LOCKED.
     ///
     /// Returns schedules whose `next_run_at` has passed and are active + enabled.
