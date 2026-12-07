@@ -1,4 +1,4 @@
-//! Relaying a request to the node that owns its workflow.
+//! Relaying a request to the node that owns it.
 //!
 //! With clustering on, each workflow belongs to one node: its id hashes to a
 //! shard, the live members split the shards into contiguous ranges, and only
@@ -16,6 +16,10 @@
 //! where it belongs. If another live node owns the workflow and can be dialed,
 //! the whole request is relayed there and the owner's answer is returned
 //! unchanged; otherwise it is handled here.
+//!
+//! An actor operation's completion is relayed the same way, to the node that
+//! admitted the operation: its invoker waits there, and its operation id names
+//! that node.
 //!
 //! # No trust between nodes
 //!
@@ -60,9 +64,11 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardMap, ShardOwnership};
+use orcher_proto::orcher::v1::actor_service_client::ActorServiceClient;
 use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
 use orcher_proto::orcher::v1::{
     CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
+    CompleteActorOperationRequest, CompleteActorOperationResponse,
     CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse,
     ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse,
 };
@@ -99,6 +105,7 @@ const RELAYED_METADATA: &[&str] = &[
 const RPC_COMPLETE_WORKFLOW_EXECUTION: &str = "CompleteWorkflowExecution";
 const RPC_RELEASE_WORKFLOW_EXECUTION: &str = "ReleaseWorkflowExecution";
 const RPC_CHECKPOINT_WORKFLOW_EXECUTION: &str = "CheckpointWorkflowExecution";
+const RPC_COMPLETE_ACTOR_OPERATION: &str = "CompleteActorOperation";
 
 /// Attempts at opening a connection to the owner before handling the request
 /// here instead. The second covers a connection refused while the owner was
@@ -118,13 +125,16 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const PRUNE_EVERY: Duration = Duration::from_secs(5);
 
 /// The cluster view a forwarding decision reads: who this node is, who owns a
-/// workflow, and where that owner can be dialed. `DbCluster` is one.
+/// key, and where that owner can be dialed. `DbCluster` is one.
+///
+/// A key is whatever names the thing a request acts on — a workflow id, or an
+/// actor instance — and hashes to a shard like any other.
 pub trait OwnerDirectory: Send + Sync {
     /// This node.
     fn this_node(&self) -> &NodeId;
-    /// The node whose range covers `workflow_id`'s shard; `None` when no
-    /// member is known.
-    fn owner_of_workflow(&self, workflow_id: &str) -> Option<NodeId>;
+    /// The node whose range covers `key`'s shard; `None` when no member is
+    /// known.
+    fn owner_of_key(&self, key: &str) -> Option<NodeId>;
     /// Every node in the live set.
     fn live_nodes(&self) -> Vec<NodeId>;
     /// Where `node` can be dialed; `None` when it cannot be.
@@ -135,8 +145,8 @@ impl<T: Membership + ShardMap + PeerDirectory> OwnerDirectory for T {
     fn this_node(&self) -> &NodeId {
         Membership::this_node(self)
     }
-    fn owner_of_workflow(&self, workflow_id: &str) -> Option<NodeId> {
-        self.owner_of(self.shard_of(workflow_id))
+    fn owner_of_key(&self, key: &str) -> Option<NodeId> {
+        self.owner_of(self.shard_of(key))
     }
     fn live_nodes(&self) -> Vec<NodeId> {
         Membership::live_nodes(self)
@@ -208,7 +218,7 @@ pub enum Route {
     Local,
     /// On the owner.
     Owner {
-        /// The node owning the workflow.
+        /// The node owning the key.
         node: NodeId,
         /// Where it is dialed.
         address: String,
@@ -312,6 +322,11 @@ impl OwnerForwarder {
         }
     }
 
+    /// How long a relay may take when the caller set no deadline.
+    pub fn default_timeout(&self) -> Duration {
+        self.config.default_timeout
+    }
+
     /// The peer view this forwarder dials from, including the peers it found
     /// unreachable — what range-strict ownership must decide by, so that the
     /// two agree on which owners a request can be relayed to.
@@ -332,21 +347,30 @@ impl OwnerForwarder {
     /// workflow, when no node does (the live set is unknown), and when the
     /// owner has no address that can be dialed. Otherwise on the owner.
     pub fn route(&self, workflow_id: &str, metadata: &MetadataMap) -> Route {
+        self.route_key(&canonical_workflow_id(workflow_id), metadata)
+    }
+
+    /// Where the request acting on `key`, carrying `metadata`, is handled, by
+    /// the same rules as [`route`](Self::route). `key` is hashed as given.
+    pub fn route_key(&self, key: &str, metadata: &MetadataMap) -> Route {
         if metadata.contains_key(FORWARDED_BY_HEADER) {
             return Route::Local;
         }
-        let workflow_id = canonical_workflow_id(workflow_id);
-        let Some(owner) = self.directory.owner_of_workflow(&workflow_id) else {
-            return Route::Local;
-        };
-        if &owner == self.directory.this_node() {
+        match self.directory.owner_of_key(key) {
+            Some(owner) => self.route_to_node(owner, metadata),
+            None => Route::Local,
+        }
+    }
+
+    /// Where the request that only `node` can answer, carrying `metadata`, is
+    /// handled: on `node`, unless it was already relayed once, `node` is this
+    /// one, or it has no address that can be dialed.
+    pub fn route_to_node(&self, node: NodeId, metadata: &MetadataMap) -> Route {
+        if metadata.contains_key(FORWARDED_BY_HEADER) || &node == self.directory.this_node() {
             return Route::Local;
         }
-        match self.peers.address_of(&owner) {
-            Some(address) => Route::Owner {
-                node: owner,
-                address,
-            },
+        match self.peers.address_of(&node) {
+            Some(address) => Route::Owner { node, address },
             None => Route::Local,
         }
     }
@@ -399,7 +423,12 @@ impl OwnerForwarder {
             metadata,
             body,
             received_at,
-            |mut client, request| async move { client.complete_workflow_execution(request).await },
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .complete_workflow_execution(request)
+                    .await
+            },
         )
         .await
     }
@@ -423,7 +452,12 @@ impl OwnerForwarder {
             metadata,
             body,
             received_at,
-            |mut client, request| async move { client.release_workflow_execution(request).await },
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .release_workflow_execution(request)
+                    .await
+            },
         )
         .await
     }
@@ -446,13 +480,47 @@ impl OwnerForwarder {
             metadata,
             body,
             received_at,
-            |mut client, request| async move { client.checkpoint_workflow_execution(request).await },
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .checkpoint_workflow_execution(request)
+                    .await
+            },
         )
         .await
     }
 
-    /// Relay one request to `owner` at `address` by `call`, and say whether
-    /// the owner answered or the request is to be handled here.
+    /// Relay a `CompleteActorOperation` to `owner` at `address`: the node
+    /// that admitted the operation, and alone holds its waiting invoker.
+    pub async fn complete_actor_operation(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: CompleteActorOperationRequest,
+        received_at: Instant,
+    ) -> Relayed<CompleteActorOperationRequest, CompleteActorOperationResponse> {
+        self.relay(
+            RPC_COMPLETE_ACTOR_OPERATION,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                actor_client(channel, limit)
+                    .complete_actor_operation(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay one request to `owner` at `address` by `call`, taking at most
+    /// `relay_timeout`, and say whether the owner answered or the request is
+    /// to be handled here. `call` is handed the channel and the largest
+    /// message either way.
     #[allow(clippy::too_many_arguments)]
     async fn relay<Req, Resp, Call, Answer>(
         &self,
@@ -462,11 +530,12 @@ impl OwnerForwarder {
         metadata: &MetadataMap,
         body: Req,
         received_at: Instant,
+        relay_timeout: Duration,
         call: Call,
     ) -> Relayed<Req, Resp>
     where
         Req: Clone,
-        Call: FnOnce(ExecutionServiceClient<Channel>, tonic::Request<Req>) -> Answer,
+        Call: FnOnce(Channel, usize, tonic::Request<Req>) -> Answer,
         Answer: std::future::Future<Output = Result<tonic::Response<Resp>, Status>>,
     {
         use orcher_monitoring::metrics::sharding::record_forwarded_request as record;
@@ -478,7 +547,7 @@ impl OwnerForwarder {
                 warn!(
                     peer = %address,
                     error = %failure.message,
-                    "the workflow's owner refused the connection; handling the request here"
+                    "the owner refused the connection; handling the request here"
                 );
                 return Relayed::NotSent(body);
             }
@@ -489,10 +558,10 @@ impl OwnerForwarder {
                 warn!(
                     peer = %address,
                     error = %failure.message,
-                    "could not connect to the workflow's owner"
+                    "could not connect to the owner"
                 );
                 return Relayed::Answered(Err(Status::unavailable(format!(
-                    "the node owning this workflow could not be reached: {}",
+                    "the node owning this request could not be reached: {}",
                     failure.message
                 ))));
             }
@@ -501,7 +570,7 @@ impl OwnerForwarder {
         let Some(timeout) = relay_budget(
             incoming_timeout(metadata),
             received_at.elapsed(),
-            self.config.default_timeout,
+            relay_timeout,
         ) else {
             record(rpc, "timeout");
             return Relayed::Answered(Err(Status::deadline_exceeded(
@@ -513,19 +582,21 @@ impl OwnerForwarder {
         // a peer that has since died only says so when a call is made on it.
         let fallback = body.clone();
         let request = relay_request(body, metadata, self.directory.this_node(), timeout);
-        let client = ExecutionServiceClient::new(channel)
-            .max_decoding_message_size(self.config.max_message_bytes)
-            .max_encoding_message_size(self.config.max_message_bytes);
-        let answer = match tokio::time::timeout(timeout, call(client, request)).await {
+        let answer = match tokio::time::timeout(
+            timeout,
+            call(channel, self.config.max_message_bytes, request),
+        )
+        .await
+        {
             Ok(answer) => answer,
             Err(_) => {
                 // A hung owner: drop the channel so the next relay reconnects
                 // rather than queueing on the same connection.
                 self.channels.remove(address);
                 record(rpc, "timeout");
-                warn!(peer = %address, ?timeout, "the workflow's owner did not answer in time");
+                warn!(peer = %address, ?timeout, "the owner did not answer in time");
                 return Relayed::Answered(Err(Status::unavailable(format!(
-                    "the node owning this workflow did not answer within {timeout:?}"
+                    "the node owning this request did not answer within {timeout:?}"
                 ))));
             }
         };
@@ -541,7 +612,7 @@ impl OwnerForwarder {
                 record(rpc, "unreachable");
                 warn!(
                     peer = %address,
-                    "the workflow's owner refused the connection; handling the request here"
+                    "the owner refused the connection; handling the request here"
                 );
                 Relayed::NotSent(fallback)
             }
@@ -550,9 +621,9 @@ impl OwnerForwarder {
                 // it is unknown, so it is not repeated here; the caller retries.
                 self.channels.remove(address);
                 record(rpc, "failed");
-                warn!(peer = %address, error = %status, "relay to the workflow's owner failed");
+                warn!(peer = %address, error = %status, "relay to the owner failed");
                 Relayed::Answered(Err(Status::unavailable(format!(
-                    "the node owning this workflow could not be reached: {}",
+                    "the node owning this request could not be reached: {}",
                     status.message()
                 ))))
             }
@@ -564,7 +635,7 @@ impl OwnerForwarder {
                 warn!(
                     peer = %address,
                     rpc,
-                    "the workflow's owner does not know this request; handing it back"
+                    "the owner does not know this request; handing it back"
                 );
                 Relayed::Unsupported(fallback)
             }
@@ -672,6 +743,20 @@ impl OwnerForwarder {
         }
         Ok(endpoint)
     }
+}
+
+/// An `ExecutionService` client on `channel`, passing messages up to `limit`.
+fn execution_client(channel: Channel, limit: usize) -> ExecutionServiceClient<Channel> {
+    ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit)
+}
+
+/// An `ActorService` client on `channel`, passing messages up to `limit`.
+fn actor_client(channel: Channel, limit: usize) -> ActorServiceClient<Channel> {
+    ActorServiceClient::new(channel)
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit)
 }
 
 /// Open a connection to `endpoint`: TCP, then TLS if configured, then HTTP/2,
@@ -873,7 +958,7 @@ mod tests {
     fn workflow_owned_by(f: &OwnerForwarder, owner: &str) -> String {
         (0..10_000)
             .map(|_| uuid::Uuid::new_v4().to_string())
-            .find(|wf| f.directory.owner_of_workflow(wf) == Some(NodeId::new(owner)))
+            .find(|wf| f.directory.owner_of_key(wf) == Some(NodeId::new(owner)))
             .expect("some workflow hashes into the owner's range")
     }
 

@@ -45,6 +45,14 @@ for every release between the one you run and the one you are moving to.
   rewriting the table. `[polling] max_activation_secs`
   (`ORCHER_MAX_ACTIVATION_SECS`, default 86400) caps how long one activation
   may keep renewing; past it the claim runs out with its term, as before.
+- With clustering and owner forwarding on, an admitted actor operation waits
+  for a worker in the database rather than in the memory of the engine that
+  admitted it, so a worker polling any engine is handed it, and its completion
+  is relayed to the engine whose invoker waits for it (#51). Migration V095
+  creates `actor_ready_operations`. Operation ids handed to workers now name
+  the admitting engine, `<node>.<uuid>`; workers treat them as opaque. An
+  operation no worker took before its completion timeout is taken back on
+  every engine, rather than staying on offer to a worker that comes later.
 
 ## 0.7.4
 

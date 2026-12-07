@@ -122,6 +122,7 @@ GUARDS=(
   "Tenancy — a worker is handed only its own organization's workflows and tasks|--test claim_tenancy -- --ignored --test-threads=1"
   "Tenancy — actor state belongs to the organization that wrote it|--test actor_state_tenancy -- --ignored --test-threads=1"
   "Cluster — an actor worker registered on one engine is known to every engine; registrations belong to their organization|--test actor_handlers_across_engines -- --ignored --test-threads=1"
+  "Cluster — an actor operation invoked on one engine is run by a worker polling another, and its result reaches the invoker|--test actor_operations_across_engines -- --ignored --test-threads=1"
   "Liveness — an eager task is not run twice, a lost wake-up is recovered, matching rows do not pile up|--test liveness_sweeps -- --ignored --test-threads=1"
   "Liveness — a task whose worker stopped answering is retried after the default heartbeat timeout, an old worker's long task is not|--test auto_heartbeat -- --ignored --test-threads=1"
   "Startup — a shard database behind this build refuses the start|--lib a_shard_behind_this_build_refuses_the_start -- --ignored"

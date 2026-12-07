@@ -485,6 +485,10 @@ pub mod sql {
         /// handing its run to a second worker.
         pub const V094_ACTIVATION_CLAIM_RENEWAL: &str =
             include_str!("sql/postgres/V094__activation_claim_renewal.sql");
+        /// V095 — actor operations waiting for a worker, kept where every
+        /// engine can see them, for clustering.
+        pub const V095_ACTOR_READY_OPERATIONS: &str =
+            include_str!("sql/postgres/V095__actor_ready_operations.sql");
     }
 }
 

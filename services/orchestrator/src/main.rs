@@ -483,6 +483,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Relays a workflow completion to the node owning the workflow. Set only
     // when clustering and forwarding are both on.
     let mut owner_forwarder: Option<Arc<orcher_core::grpc::forward::OwnerForwarder>> = None;
+    // This node's view of who is in the cluster. Set only with clustering on.
+    let mut cluster_view: Option<Arc<dyn orcher_cluster::Membership>> = None;
     if std::env::var("ORCHER_CLUSTER_ENABLED")
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false)
@@ -747,6 +749,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
         owner_forwarder =
             forwarder.map(|forwarder| Arc::new(forwarder.with_ownership(ownership.clone())));
+        cluster_view = Some(cluster.clone());
         shard_ownership = Some(ownership);
     }
 
@@ -1492,7 +1495,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         config.polling.claim_timeout_secs as i64,
         std::time::Duration::from_secs(config.polling.max_activation_secs),
     );
-    let execution_service = match owner_forwarder {
+    let execution_service = match owner_forwarder.clone() {
         Some(forwarder) => execution_service.with_owner_forwarder(forwarder),
         None => execution_service,
     };
@@ -1939,14 +1942,46 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         Arc::new(ServiceRegistry::new())
     };
 
+    // Where admitted actor operations wait for a worker. A worker polls
+    // whichever engine of a cluster it reaches, so with clustering on they
+    // wait in the database, where a poll on any engine claims them, and a
+    // completion is relayed to the engine whose invoker waits for it. That
+    // relay needs owner forwarding; without it, as on one engine alone, they
+    // wait in memory.
+    let actor_ready = match (cluster_view.clone(), owner_forwarder.clone()) {
+        (Some(view), Some(_)) => {
+            let ready = orcher_core::actor::DbReadyOperations::start(pool.clone(), view)
+                .await
+                .map_err(|e| anyhow::anyhow!("start the shared actor operation queue: {e}"))?;
+            info!("Actor operations wait in the database, for a worker on any engine");
+            Some(ready)
+        }
+        (Some(_), None) => {
+            warn!(
+                "Actor operations wait in this engine's memory: with owner forwarding off, a \
+                 worker must poll the engine its operations were invoked on"
+            );
+            None
+        }
+        _ => None,
+    };
+
     // Initialize actor router (fair readers–writer scheduling per actor key:
     // exclusive ops serialize, shared ops run concurrently between barriers)
-    let actor_router = Arc::new(ActorRouter::new());
+    let actor_router = match &actor_ready {
+        Some(ready) => ActorRouter::new().with_ready_operations(ready.clone()),
+        None => ActorRouter::new(),
+    };
+    let actor_router = Arc::new(actor_router);
     info!("ActorRouter initialized with fair readers-writer per-key scheduling");
 
     // Create ActorServiceImpl (clone the registry Arc so the stale-service
     // reaper below shares the same registration state)
     let actor_service = ActorServiceImpl::new(actor_router, actor_storage, actor_registry.clone());
+    let actor_service = match owner_forwarder.clone() {
+        Some(forwarder) => actor_service.with_owner_forwarder(forwarder),
+        None => actor_service,
+    };
 
     info!(
         service = "grpc",
@@ -2031,6 +2066,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // service after 2× its heartbeat timeout (60s by default) of silence.
     {
         let registry = actor_registry.clone();
+        let ready = actor_ready.clone();
         let mut cleanup_shutdown = shutdown.subscribe();
         engine_loops.spawn("stale actor service cleanup", async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -2044,6 +2080,21 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                                 info!(removed = removed, "Stale actor service cleanup completed");
                             }
                             Err(e) => warn!(error = %e, "Stale actor service cleanup failed"),
+                        }
+                        // Operations offered by engines that have left: no
+                        // one waits for them.
+                        if let Some(ready) = &ready {
+                            match ready.forget_gone_owners().await {
+                                Ok(0) => {}
+                                Ok(removed) => info!(
+                                    removed,
+                                    "Forgot actor operations of engines that left the cluster"
+                                ),
+                                Err(e) => warn!(
+                                    error = %e,
+                                    "Forgetting gone engines' actor operations failed"
+                                ),
+                            }
                         }
                     }
                     _ = cleanup_shutdown.recv() => {
