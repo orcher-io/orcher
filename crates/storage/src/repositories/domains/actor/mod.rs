@@ -34,6 +34,8 @@
 //! let stats = repo.get_instance_stats("ShoppingCart", "user-123").await?;
 //! ```
 
+pub mod handlers;
 pub mod repository;
 
+pub use handlers::{ActorHandlerRepository, Declaration, HandlerRow};
 pub use repository::ActorStateRepository;

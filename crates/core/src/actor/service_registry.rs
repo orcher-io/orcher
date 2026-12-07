@@ -1,4 +1,8 @@
 //! Service registration and handler tracking for actors.
+//!
+//! This is the in-memory registry, which one engine serves alone. With
+//! clustering on, registrations are kept in the database instead, behind the
+//! same [`HandlerDirectory`](super::handler_directory::HandlerDirectory).
 
 use dashmap::DashMap;
 use jiff::SignedDuration;
@@ -35,6 +39,11 @@ pub struct HandlerInfo {
 pub struct ServiceInfo {
     /// Unique service identifier (e.g., "order-service-1", "cart-service-prod-2")
     pub service_id: String,
+
+    /// The organization the service registered for, if it named one. Two
+    /// organizations' services may share a service id; they are different
+    /// services.
+    pub organization_id: Option<Uuid>,
 
     /// Service endpoint for RPC calls
     pub endpoint: String,
@@ -98,6 +107,20 @@ impl ServiceInfo {
     }
 }
 
+/// Whether a service registered for `registered` takes the operations a
+/// caller of `caller` invokes.
+///
+/// The router hands an operation only to a worker that may act on it: one of
+/// the invoker's organization, or one that names none. So those are the
+/// services that count as handling the operation, and the only ones whose
+/// declared mode does.
+pub(crate) fn takes_operations_of(registered: Option<Uuid>, caller: Option<Uuid>) -> bool {
+    registered.is_none() || registered == caller
+}
+
+/// A service: its organization, if it named one, and its service id.
+type ServiceKey = (Option<Uuid>, String);
+
 /// Service registry for tracking active services and their handlers
 ///
 /// In Orcher terminology:
@@ -106,14 +129,14 @@ impl ServiceInfo {
 /// - "Registration" = Service announcing its capabilities
 #[derive(Debug, Clone)]
 pub struct ServiceRegistry {
-    /// Map of service_id → ServiceInfo
-    services: Arc<DashMap<String, ServiceInfo>>,
+    /// Map of service → ServiceInfo
+    services: Arc<DashMap<ServiceKey, ServiceInfo>>,
 
-    /// Map of (actor_name, operation) → Vec<service_id>
-    handlers: Arc<DashMap<(String, String), Vec<String>>>,
+    /// Map of (actor_name, operation) → the services handling it
+    handlers: Arc<DashMap<(String, String), Vec<ServiceKey>>>,
 
-    /// Map of registration_id → service_id
-    registrations: Arc<DashMap<String, String>>,
+    /// Map of registration_id → service
+    registrations: Arc<DashMap<String, ServiceKey>>,
 
     /// Heartbeat timeout duration (default: 30 seconds)
     heartbeat_timeout: SignedDuration,
@@ -126,13 +149,7 @@ pub struct ServiceRegistry {
 impl ServiceRegistry {
     /// Create a new service registry
     pub fn new() -> Self {
-        Self {
-            services: Arc::new(DashMap::new()),
-            handlers: Arc::new(DashMap::new()),
-            registrations: Arc::new(DashMap::new()),
-            heartbeat_timeout: SignedDuration::from_secs(30),
-            round_robin_counter: Arc::new(AtomicUsize::new(0)),
-        }
+        Self::new_with_timeout(SignedDuration::from_secs(30))
     }
 
     /// Create a new service registry with custom heartbeat timeout
@@ -146,101 +163,132 @@ impl ServiceRegistry {
         }
     }
 
-    /// Register a service and its handlers
+    /// How long a service may go without a heartbeat and still count as
+    /// healthy.
+    pub fn heartbeat_timeout(&self) -> SignedDuration {
+        self.heartbeat_timeout
+    }
+
+    /// Register a service and its handlers, replacing what the same service
+    /// registered before.
     ///
     /// Returns a unique registration ID
     pub async fn register(&self, service_info: ServiceInfo) -> OrcherResult<String> {
-        let service_id = service_info.service_id.clone();
+        let key: ServiceKey = (
+            service_info.organization_id,
+            service_info.service_id.clone(),
+        );
         let registration_id = Uuid::new_v4().to_string();
 
         info!(
             "Registering service: id={}, endpoint={}, handlers={}",
-            service_id,
+            key.1,
             service_info.endpoint,
             service_info.handlers.len()
         );
 
+        // Registering again replaces the operations registered before: an
+        // operation the service no longer lists must stop counting as handled.
+        self.unregister_for(key.0, &key.1).await?;
+
         // Register each handler
         for handler in &service_info.handlers {
-            let key = (handler.actor_name.clone(), handler.operation.clone());
-            self.handlers
-                .entry(key.clone())
-                .or_insert_with(Vec::new)
-                .push(service_id.clone());
+            let index = (handler.actor_name.clone(), handler.operation.clone());
+            let mut services = self.handlers.entry(index).or_default();
+            if !services.contains(&key) {
+                services.push(key.clone());
+            }
 
             debug!(
                 "Registered handler: actor={}, operation={}, service={}",
-                handler.actor_name, handler.operation, service_id
+                handler.actor_name, handler.operation, key.1
             );
         }
 
         // Store service info
-        self.services.insert(service_id.clone(), service_info);
+        self.services.insert(key.clone(), service_info);
 
         // Store registration mapping
         self.registrations
-            .insert(registration_id.clone(), service_id.clone());
+            .insert(registration_id.clone(), key.clone());
 
         info!(
             "Service registered successfully: id={}, registration_id={}",
-            service_id, registration_id
+            key.1, registration_id
         );
 
         Ok(registration_id)
     }
 
-    /// Unregister a service
+    /// Unregister a service that named no organization
     pub async fn unregister(&self, service_id: &str) -> OrcherResult<bool> {
-        info!("Unregistering service: id={}", service_id);
+        self.unregister_for(None, service_id).await
+    }
+
+    /// Unregister the service `service_id` of `organization_id`
+    pub async fn unregister_for(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+    ) -> OrcherResult<bool> {
+        let key: ServiceKey = (organization_id, service_id.to_string());
 
         // Remove service info
-        let service_info = match self.services.remove(service_id) {
+        let service_info = match self.services.remove(&key) {
             Some((_, info)) => info,
-            None => {
-                warn!("Service not found for unregistration: id={}", service_id);
-                return Ok(false);
-            }
+            None => return Ok(false),
         };
+        info!("Unregistering service: id={}", service_id);
 
         // Remove handler mappings
         for handler in &service_info.handlers {
-            let key = (handler.actor_name.clone(), handler.operation.clone());
-            if let Some(mut services) = self.handlers.get_mut(&key) {
-                services.retain(|s| s != service_id);
+            let index = (handler.actor_name.clone(), handler.operation.clone());
+            if let Some(mut services) = self.handlers.get_mut(&index) {
+                services.retain(|s| s != &key);
                 if services.is_empty() {
                     drop(services);
-                    self.handlers.remove(&key);
+                    self.handlers
+                        .remove_if(&index, |_, services| services.is_empty());
                 }
             }
         }
 
         // Remove registration mappings
-        self.registrations.retain(|_, v| v != service_id);
+        self.registrations.retain(|_, v| v != &key);
 
         info!("Service unregistered successfully: id={}", service_id);
 
         Ok(true)
     }
 
-    /// Get service information
+    /// Get a service that named no organization
     pub async fn get_service(&self, service_id: &str) -> Option<ServiceInfo> {
+        self.get_service_for(None, service_id).await
+    }
+
+    /// Get the service `service_id` of `organization_id`
+    pub async fn get_service_for(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+    ) -> Option<ServiceInfo> {
         self.services
-            .get(service_id)
+            .get(&(organization_id, service_id.to_string()))
             .map(|entry| entry.value().clone())
     }
 
     /// Get service by registration ID
     pub async fn get_service_by_registration(&self, registration_id: &str) -> Option<ServiceInfo> {
-        let service_id = self.registrations.get(registration_id)?.value().clone();
-        self.get_service(&service_id).await
+        let key = self.registrations.get(registration_id)?.value().clone();
+        self.services.get(&key).map(|entry| entry.value().clone())
     }
 
     /// Find services that can handle a specific operation
     pub async fn find_services(&self, actor_name: &str, operation: &str) -> Vec<ServiceInfo> {
         let key = (actor_name.to_string(), operation.to_string());
 
-        let service_ids = match self.handlers.get(&key) {
-            Some(ids) => ids.value().clone(),
+        let service_keys = match self.handlers.get(&key) {
+            Some(keys) => keys.value().clone(),
             None => {
                 debug!(
                     "No services found for handler: actor={}, operation={}",
@@ -251,12 +299,12 @@ impl ServiceRegistry {
         };
 
         let mut services = Vec::new();
-        for service_id in service_ids {
-            if let Some(service_info) = self.services.get(&service_id) {
+        for service_key in service_keys {
+            if let Some(service_info) = self.services.get(&service_key) {
                 if service_info.is_healthy(self.heartbeat_timeout) {
                     services.push(service_info.value().clone());
                 } else {
-                    debug!("Skipping unhealthy service: id={}", service_id);
+                    debug!("Skipping unhealthy service: id={}", service_key.1);
                 }
             }
         }
@@ -313,14 +361,28 @@ impl ServiceRegistry {
         tied.into_iter().nth(idx)
     }
 
-    /// Update service heartbeat
+    /// Update the heartbeat of a service that named no organization
     pub async fn heartbeat(
         &self,
         service_id: &str,
         status: i32,
         metrics: Option<WorkerMetrics>,
     ) -> OrcherResult<bool> {
-        let mut service = match self.services.get_mut(service_id) {
+        self.heartbeat_for(None, service_id, status, metrics).await
+    }
+
+    /// Update the heartbeat of the service `service_id` of `organization_id`
+    pub async fn heartbeat_for(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        status: i32,
+        metrics: Option<WorkerMetrics>,
+    ) -> OrcherResult<bool> {
+        let mut service = match self
+            .services
+            .get_mut(&(organization_id, service_id.to_string()))
+        {
             Some(s) => s,
             None => {
                 warn!(
@@ -377,7 +439,7 @@ impl ServiceRegistry {
         let now = Timestamptz::now();
         let mut removed = 0;
 
-        let stale_services: Vec<String> = self
+        let stale_services: Vec<ServiceKey> = self
             .services
             .iter()
             .filter(|entry| {
@@ -387,9 +449,13 @@ impl ServiceRegistry {
             .map(|entry| entry.key().clone())
             .collect();
 
-        for service_id in stale_services {
+        for (organization_id, service_id) in stale_services {
             info!("Removing stale service: id={}", service_id);
-            if self.unregister(&service_id).await.unwrap_or(false) {
+            if self
+                .unregister_for(organization_id, &service_id)
+                .await
+                .unwrap_or(false)
+            {
                 removed += 1;
             }
         }
@@ -409,14 +475,38 @@ impl ServiceRegistry {
             .collect()
     }
 
-    /// Check if a handler is registered
+    /// Check if a handler is registered by a service that takes the
+    /// operations of a caller with no organization
     pub async fn has_handler(&self, actor_name: &str, operation: &str) -> bool {
+        self.has_handler_for(None, actor_name, operation).await
+    }
+
+    /// Check if a handler is registered by a service that takes the
+    /// operations a caller of `organization_id` invokes
+    pub async fn has_handler_for(
+        &self,
+        organization_id: Option<Uuid>,
+        actor_name: &str,
+        operation: &str,
+    ) -> bool {
         let key = (actor_name.to_string(), operation.to_string());
-        self.handlers.contains_key(&key)
+        self.handlers.get(&key).is_some_and(|services| {
+            services
+                .iter()
+                .any(|(registered, _)| takes_operations_of(*registered, organization_id))
+        })
+    }
+
+    /// [`resolve_operation_mode_for`](Self::resolve_operation_mode_for) a
+    /// caller with no organization.
+    pub async fn resolve_operation_mode(&self, actor_name: &str, operation: &str) -> OperationMode {
+        self.resolve_operation_mode_for(None, actor_name, operation)
+            .await
     }
 
     /// Resolve the effective operation mode for `(actor_name, operation)`
-    /// across all registered workers.
+    /// across the registered workers that take the operations a caller of
+    /// `organization_id` invokes.
     ///
     /// The handler's declared mode (from `#[operation(shared)]`,
     /// `@operation(mode=SHARED)`, `@Operation({mode: 'shared'})`) is the
@@ -427,38 +517,52 @@ impl ServiceRegistry {
     /// the same operation): if ANY registered handler declares the operation
     /// exclusive — or the operation is unknown — it runs exclusive. Only a
     /// unanimous `Shared` declaration yields `Shared`.
-    pub async fn resolve_operation_mode(&self, actor_name: &str, operation: &str) -> OperationMode {
+    pub async fn resolve_operation_mode_for(
+        &self,
+        organization_id: Option<Uuid>,
+        actor_name: &str,
+        operation: &str,
+    ) -> OperationMode {
         let key = (actor_name.to_string(), operation.to_string());
 
-        let service_ids = match self.handlers.get(&key) {
-            Some(ids) => ids.value().clone(),
+        let service_keys = match self.handlers.get(&key) {
+            Some(keys) => keys.value().clone(),
             None => return OperationMode::Exclusive,
         };
 
-        let mut saw_shared = false;
-        for service_id in service_ids {
-            if let Some(service) = self.services.get(&service_id) {
+        let declarations = service_keys
+            .iter()
+            .filter(|(registered, _)| takes_operations_of(*registered, organization_id))
+            .filter_map(|service_key| {
+                let service = self.services.get(service_key)?;
                 // Only the CURRENT fleet votes: dead workers' registrations
                 // linger until reaped, and a stale exclusive declaration must
                 // not pin an operation exclusive forever.
                 if !service.is_healthy(self.heartbeat_timeout) {
-                    continue;
+                    return None;
                 }
-                match service.get_operation_mode(actor_name, operation) {
-                    Some(OperationMode::Shared) => saw_shared = true,
-                    // Any exclusive (or unspecified) declaration wins:
-                    // concurrent execution must be unanimously opted into.
-                    Some(_) => return OperationMode::Exclusive,
-                    None => {}
-                }
-            }
-        }
+                service.get_operation_mode(actor_name, operation)
+            });
+        resolve_mode(declarations)
+    }
+}
 
-        if saw_shared {
-            OperationMode::Shared
-        } else {
-            OperationMode::Exclusive
+/// The mode an operation runs in, given the modes the current fleet declared
+/// it with: shared only when every declaration is shared, exclusive otherwise
+/// — concurrent execution must be unanimously opted into.
+pub(crate) fn resolve_mode(declarations: impl IntoIterator<Item = OperationMode>) -> OperationMode {
+    let mut saw_shared = false;
+    for mode in declarations {
+        match mode {
+            OperationMode::Shared => saw_shared = true,
+            // Any exclusive (or unspecified) declaration wins.
+            _ => return OperationMode::Exclusive,
         }
+    }
+    if saw_shared {
+        OperationMode::Shared
+    } else {
+        OperationMode::Exclusive
     }
 }
 
@@ -475,6 +579,7 @@ mod tests {
     fn create_test_service(service_id: &str) -> ServiceInfo {
         ServiceInfo {
             service_id: service_id.to_string(),
+            organization_id: None,
             endpoint: format!("http://{}.local:8080", service_id),
             handlers: vec![HandlerInfo {
                 actor_name: "TestActor".to_string(),
@@ -543,6 +648,32 @@ mod tests {
         registry.unregister("order-service-1").await.unwrap();
         // The handler index entry is dropped when its last service leaves.
         assert!(!registry.has_handler("TestActor", "test_operation").await);
+    }
+
+    #[tokio::test]
+    async fn registering_again_replaces_the_operations() {
+        let registry = ServiceRegistry::new();
+        registry
+            .register(create_test_service("order-service-1"))
+            .await
+            .unwrap();
+        let mut renamed = create_test_service("order-service-1");
+        renamed.handlers[0].operation = "renamed_operation".to_string();
+        registry.register(renamed).await.unwrap();
+
+        assert!(registry.has_handler("TestActor", "renamed_operation").await);
+        assert!(
+            !registry.has_handler("TestActor", "test_operation").await,
+            "an operation the service no longer lists is not handled"
+        );
+        assert_eq!(
+            registry
+                .handler_stats()
+                .await
+                .get(&("TestActor".to_string(), "renamed_operation".to_string())),
+            Some(&1),
+            "the service is listed once"
+        );
     }
 
     #[tokio::test]

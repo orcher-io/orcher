@@ -25,6 +25,16 @@ for every release between the one you run and the one you are moving to.
   children, its log lines or its fires' link to it: retention deletes each by
   its own age, and a child left running when its parent ended is no longer
   deleted with it.
+- With clustering on, actor workers' handler registrations are kept in the
+  database, so a worker whose register, heartbeat and poll reach different
+  engines is known to all of them (#51). Migration V093 creates
+  `actor_services` and `actor_service_handlers`; one engine alone still keeps
+  registrations in memory. On every engine, a registration is now the
+  organization's: an invoke counts only the workers of the caller's
+  organization and those that name none, so an invoke whose only workers
+  belong to another organization is answered `NO_HANDLER` at once instead of
+  waiting out the completion timeout. Registering again replaces the
+  operations a worker registered before.
 
 ## 0.7.4
 

@@ -476,6 +476,10 @@ pub mod sql {
         /// referenced by id only.
         pub const V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY: &str =
             include_str!("sql/postgres/V092__runs_reference_runs_by_id_only.sql");
+        /// V093 — actor handler registrations kept where every engine can
+        /// see them, for clustering.
+        pub const V093_ACTOR_HANDLER_REGISTRATIONS: &str =
+            include_str!("sql/postgres/V093__actor_handler_registrations.sql");
     }
 }
 

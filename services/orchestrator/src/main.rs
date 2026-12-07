@@ -1920,9 +1920,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let actor_storage = Arc::new(ActorStateStorage::new(pool.clone()));
     info!("ActorStateStorage initialized");
 
-    // Initialize actor service registry
-    let actor_registry = Arc::new(ServiceRegistry::new());
-    info!("Actor ServiceRegistry initialized");
+    // Where actor workers' handler registrations are kept. A worker's
+    // register, heartbeat and poll may each reach a different engine of a
+    // cluster, and an invoke yet another, so with clustering on they are kept
+    // in the database every engine reads; one engine alone keeps them in
+    // memory.
+    let actor_registry: Arc<dyn orcher_core::actor::HandlerDirectory> = if cluster_node.is_some() {
+        info!("Actor handler registrations kept in the database, shared by the cluster");
+        Arc::new(orcher_core::actor::DbHandlerDirectory::new(pool.clone()))
+    } else {
+        Arc::new(ServiceRegistry::new())
+    };
 
     // Initialize actor router (fair readers–writer scheduling per actor key:
     // exclusive ops serialize, shared ops run concurrently between barriers)
@@ -2023,9 +2031,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let removed = registry.cleanup_stale_services().await;
-                        if removed > 0 {
-                            info!(removed = removed, "Stale actor service cleanup completed");
+                        match registry.forget_gone().await {
+                            Ok(0) => {}
+                            Ok(removed) => {
+                                info!(removed = removed, "Stale actor service cleanup completed");
+                            }
+                            Err(e) => warn!(error = %e, "Stale actor service cleanup failed"),
                         }
                     }
                     _ = cleanup_shutdown.recv() => {
