@@ -113,6 +113,7 @@ GUARDS=(
   "Tasks — a cancelled task wakes its workflow and replays as a Cancelled failure, however it ended; a scheduled task can be cancelled|--test cancelled_task_steps -- --ignored --test-threads=1"
   "Replicas — a heartbeat reaches a replica the worker did not register with|--lib a_heartbeat_reaches_a_replica_the_worker_did_not_register_with -- --ignored"
   "Completions — applied once, and only for the activation they answer|--test activation_fence -- --ignored --test-threads=1"
+  "Claims — a worker renews the claim of an activation it is still running: the reclaimer, a wake-up and the lapsed-worker sweep leave it while renewals come, a stale or over-long activation is not renewed, and the claim runs out once they stop|--test activation_claim_renewal -- --ignored --test-threads=1"
   "Completions — many at once finish on a small connection pool|--test completions_under_pool_pressure -- --ignored --test-threads=1"
   "Tasks — a scheduled task is dispatched once, even when its engine stopped first|--test undispatched_task -- --ignored --test-threads=1"
   "Cluster — a dead engine's outstanding claims are released by its survivors, once|--test dead_node_claims -- --ignored --test-threads=1"

@@ -123,6 +123,38 @@ impl WorkerLiveness {
         })
     }
 
+    /// Count `worker_instance_id` as seen now, without a poll: it renewed the
+    /// claim of an activation it is running (`CheckpointWorkflowExecution`).
+    /// A worker whose every slot is busy running activations has no poll
+    /// open, and without this would be taken for dead after a lapse and have
+    /// the activations it is running released under it. Ignored for a process
+    /// this engine does not track, as a poll naming it would be.
+    pub fn sighted(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+        identity: &str,
+    ) {
+        let Some(instance) = tracked_instance(worker_instance_id) else {
+            return;
+        };
+        let key = Key {
+            organization_id: organization_id.unwrap_or_else(Uuid::nil),
+            namespace: namespace.to_string(),
+            instance: instance.to_string(),
+        };
+        let mut sighting = self.seen.entry(key).or_insert_with(|| Sighting {
+            open: 0,
+            last: Instant::now(),
+            identity: String::new(),
+        });
+        sighting.last = Instant::now();
+        if sighting.identity != identity {
+            sighting.identity = identity.to_string();
+        }
+    }
+
     /// The processes seen since `since`: with a poll open now, or with one
     /// that began or ended since. A process seen only before `since` was
     /// reported by the call that took it then, and is forgotten here.
@@ -197,6 +229,23 @@ mod tests {
         assert!(liveness.polling(None, "default", "", "w").is_none());
         let long = "x".repeat(MAX_INSTANCE_ID_BYTES + 1);
         assert!(liveness.polling(None, "default", &long, "w").is_none());
+        assert!(liveness.is_empty());
+    }
+
+    #[test]
+    fn a_renewal_counts_as_a_sighting_with_no_poll_open() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        let before = Instant::now();
+        liveness.sighted(None, "default", "process-a", "worker-a");
+        let seen = liveness.take_seen(before);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].worker_instance_id, "process-a");
+        assert_eq!(seen[0].identity, "worker-a");
+        // Not open: once the window passes the sighting, it is forgotten.
+        let after = Instant::now() + std::time::Duration::from_millis(1);
+        assert!(liveness.take_seen(after).is_empty());
+        // And one naming no process is not tracked.
+        liveness.sighted(None, "default", "", "w");
         assert!(liveness.is_empty());
     }
 }

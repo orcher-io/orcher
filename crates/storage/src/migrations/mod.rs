@@ -480,6 +480,11 @@ pub mod sql {
         /// see them, for clustering.
         pub const V093_ACTOR_HANDLER_REGISTRATIONS: &str =
             include_str!("sql/postgres/V093__actor_handler_registrations.sql");
+        /// V094 — `claim_renewed_at`: when a running activation's claim was
+        /// last renewed, so a wake-up keeps a renewed claim rather than
+        /// handing its run to a second worker.
+        pub const V094_ACTIVATION_CLAIM_RENEWAL: &str =
+            include_str!("sql/postgres/V094__activation_claim_renewal.sql");
     }
 }
 

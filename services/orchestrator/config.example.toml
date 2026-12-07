@@ -43,6 +43,15 @@ liveness_enabled = true
 # Default: 300 (5 minutes)
 claim_timeout_secs = 300
 
+# How long one workflow activation may run, renewing its claim, before its
+# renewals are refused (seconds). A worker renews the claim of an activation it
+# is still running about every third of the claim's term (the run's task
+# timeout, or claim_timeout_secs), so a long activation keeps its run. Past
+# this, counted from when the activation was claimed, the claim runs out with
+# its term and the run is handed on: the cap on a handler that never returns.
+# Default: 86400 (1 day). ORCHER_MAX_ACTIVATION_SECS overrides it.
+# max_activation_secs = 86400
+
 # How long to wait for the claim query to execute (milliseconds)
 # This is the timeout for the PostgreSQL claim query, NOT the claim lease duration.
 # Raised from 200ms so the claim query survives PostgreSQL latency under load

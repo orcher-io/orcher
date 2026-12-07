@@ -35,6 +35,16 @@ for every release between the one you run and the one you are moving to.
   belong to another organization is answered `NO_HANDLER` at once instead of
   waiting out the completion timeout. Registering again replaces the
   operations a worker registered before.
+- A worker renews the claim of a workflow activation it is still running
+  (`CheckpointWorkflowExecution`), so an activation longer than its claim's
+  term (the run's task timeout, or `claim_timeout_secs`) is no longer handed
+  to another worker while it runs. A poll now carries the claim's term
+  (`claim_term`), and a worker only renews when it gets one; workers from
+  before keep today's behaviour. Migration V094 adds
+  `workflow_executions.claim_renewed_at`, a nullable column, without
+  rewriting the table. `[polling] max_activation_secs`
+  (`ORCHER_MAX_ACTIVATION_SECS`, default 86400) caps how long one activation
+  may keep renewing; past it the claim runs out with its term, as before.
 
 ## 0.7.4
 

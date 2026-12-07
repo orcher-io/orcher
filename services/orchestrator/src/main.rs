@@ -1484,7 +1484,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .unwrap_or(false),
     )
     .with_default_heartbeat_timeout(default_heartbeat_timeout(&config))
-    .with_payload_limits(config.limits.payload_limits());
+    .with_payload_limits(config.limits.payload_limits())
+    // A worker renews the claim of an activation it is still running, for
+    // the run's task timeout or this claim timeout at a time, until the
+    // activation has run for max_activation_secs.
+    .with_claim_renewal(
+        config.polling.claim_timeout_secs as i64,
+        std::time::Duration::from_secs(config.polling.max_activation_secs),
+    );
     let execution_service = match owner_forwarder {
         Some(forwarder) => execution_service.with_owner_forwarder(forwarder),
         None => execution_service,

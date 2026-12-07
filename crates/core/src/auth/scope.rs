@@ -178,7 +178,7 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
     })
 }
 
-const EXECUTION_METHODS: [&str; 15] = [
+const EXECUTION_METHODS: [&str; 16] = [
     "PollWorkflowExecution",
     "PollTaskExecution",
     "PollWorkflowExecutions",
@@ -193,6 +193,7 @@ const EXECUTION_METHODS: [&str; 15] = [
     "RespondQueryTask",
     "RespondUpdateTask",
     "ReleaseWorkflowExecution",
+    "CheckpointWorkflowExecution",
     "ShutdownWorker",
 ];
 

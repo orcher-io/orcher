@@ -395,6 +395,16 @@ pub struct PollingConfig {
     #[serde(default = "default_journal_holder_hold_ms")]
     pub journal_holder_hold_ms: u64,
 
+    /// How long one workflow activation may run, renewing its claim, before
+    /// its renewals are refused, in seconds. A worker running an activation
+    /// renews its claim about every third of the claim's term, so a long
+    /// activation keeps its run; past this, counted from when the activation
+    /// was claimed, the claim is not renewed and runs out with its term, so a
+    /// workflow handler that never returns is handed on. Default: 86400 (a
+    /// day), or `ORCHER_MAX_ACTIVATION_SECS`.
+    #[serde(default = "default_max_activation_secs")]
+    pub max_activation_secs: u64,
+
     /// Enable worker affinity for cache locality (sync-match)
     /// Routes consecutive tasks from the same workflow to the same worker.
     /// Default: true
@@ -480,6 +490,14 @@ fn default_use_sync_match() -> bool {
 
 fn default_max_waiters_per_queue() -> usize {
     10_000
+}
+
+fn default_max_activation_secs() -> u64 {
+    std::env::var("ORCHER_MAX_ACTIVATION_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(24 * 60 * 60)
 }
 
 fn default_journal_holder_hold_ms() -> u64 {
@@ -889,6 +907,7 @@ impl Default for PollingConfig {
             use_sync_match: default_use_sync_match(),
             max_waiters_per_queue: default_max_waiters_per_queue(),
             journal_holder_hold_ms: default_journal_holder_hold_ms(),
+            max_activation_secs: default_max_activation_secs(),
             affinity_enabled: default_affinity_enabled(),
             affinity_lease_secs: default_affinity_lease_secs(),
             affinity_max_lease_secs: default_affinity_max_lease_secs(),

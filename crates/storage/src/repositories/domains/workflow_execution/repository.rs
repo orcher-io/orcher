@@ -604,6 +604,13 @@ const WAKING_OUTCOMES: &[&str] = &[
 /// exactly `in_flight_secs`, as configured. And a claim whose term has run out
 /// (`claim_timeout_at`) is not in flight, whatever the bound: its activation
 /// is the reclaimer's.
+///
+/// A claim its worker has renewed ([`ActivationFence::renewed`]) counts from
+/// its last renewal (`claim_renewed_at`, V094) rather than from when it was
+/// claimed: the worker has said within the claim's term that it is still
+/// running the activation, so the activation is not lost, however long ago it
+/// was handed out. It keeps the claim, and the wake-up is deferred to it, for
+/// as long as the renewals keep coming.
 pub async fn release_claim_to_resume_on(
     pool: &PgPool,
     key_predicate: &str,
@@ -614,7 +621,7 @@ pub async fn release_claim_to_resume_on(
     let in_flight = "(claimed_by IS NOT NULL \
                      AND activation_seq > COALESCE(completed_activation, 0) \
                      AND COALESCE(claim_timeout_at > NOW(), TRUE) \
-                     AND claimed_at > NOW() - make_interval(secs => \
+                     AND GREATEST(claimed_at, claim_renewed_at) > NOW() - make_interval(secs => \
                          GREATEST($2, COALESCE(task_timeout_secs, 0) / 2.0)))";
     let sql = format!(
         r#"
@@ -624,6 +631,7 @@ pub async fn release_claim_to_resume_on(
             claimed_by = CASE WHEN {in_flight} THEN claimed_by ELSE NULL END,
             claimed_at = CASE WHEN {in_flight} THEN claimed_at ELSE NULL END,
             claim_timeout_at = CASE WHEN {in_flight} THEN claim_timeout_at ELSE NULL END,
+            claim_renewed_at = CASE WHEN {in_flight} THEN claim_renewed_at ELSE NULL END,
             claimed_on_node = CASE WHEN {in_flight} THEN claimed_on_node ELSE NULL END,
             -- Released, it is held a moment for the process that had its
             -- last activation and keeps its journal (claimed_by_instance is
@@ -674,6 +682,22 @@ pub struct ActivationFence {
     namespace: String,
     cancel_requested_at: Option<Timestamptz>,
     _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// What renewing an activation's claim did; see [`ActivationFence::renewed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewal {
+    /// The claim was renewed and now runs out at this time.
+    Renewed {
+        /// When the renewed claim runs out unless renewed again.
+        claim_expires_at: Timestamptz,
+    },
+    /// The activation is no longer the claim's: it was completed or released,
+    /// its claim ran out and was taken back, or the run was handed out again.
+    Stale,
+    /// The activation still holds the claim but has run longer than one
+    /// activation may; the claim was not renewed and runs out with its term.
+    OverCap,
 }
 
 /// What recording an applied activation found waiting for it.
@@ -805,6 +829,7 @@ impl ActivationFence {
             SET claimed_by = NULL,
                 claimed_at = NULL,
                 claim_timeout_at = NULL,
+                claim_renewed_at = NULL,
                 claimed_on_node = NULL,
                 pending_requeue = FALSE,
                 pending_requeue_at = NULL,
@@ -834,6 +859,84 @@ impl ActivationFence {
                 namespace,
             })
         }))
+    }
+
+    /// Renew the claim of `activation`, which its worker says it is still
+    /// running, and let the next completion of this execution in.
+    ///
+    /// The claim's term starts again now: the run's own task timeout if it
+    /// has one, `claim_timeout_secs` otherwise, as a claim's first term is
+    /// set. And the renewal is recorded (`claim_renewed_at`), so a wake-up
+    /// that finds the activation in flight counts it from now and keeps the
+    /// claim (see [`release_claim_to_resume_on`]).
+    ///
+    /// Only the activation that holds the claim is renewed: claimed, numbered
+    /// `activation`, and not completed. Nothing is recorded as applied, so
+    /// the completion that follows is admitted as it would have been. A
+    /// renewal for any other activation renews nothing and is
+    /// [`Renewal::Stale`]: its claim was given up or taken back, and it may
+    /// already be with another worker, which a renewal must not keep from it.
+    ///
+    /// Nor is an activation claimed more than `max_activation_secs` ago
+    /// renewed ([`Renewal::OverCap`]): a workflow handler that never returns
+    /// would otherwise hold its run for good. Its claim runs out with the
+    /// term it has, and the reclaimer, or the sweep for lapsed workers, hands
+    /// the run on as it always did.
+    pub async fn renewed(
+        mut self,
+        activation: i64,
+        claim_timeout_secs: i64,
+        max_activation_secs: i64,
+    ) -> OrcherResult<Renewal> {
+        let renewed: Option<Timestamptz> = sqlx::query_scalar(
+            r#"
+            UPDATE workflow_executions
+            SET claim_timeout_at =
+                    NOW() + make_interval(secs => COALESCE(task_timeout_secs, $3)),
+                claim_renewed_at = NOW()
+            WHERE execution_id = $1
+              AND activation_seq = $2
+              AND claimed_by IS NOT NULL
+              AND activation_seq > COALESCE(completed_activation, 0)
+              AND claimed_at > NOW() - make_interval(secs => $4)
+            RETURNING claim_timeout_at
+            "#,
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .bind(claim_timeout_secs as f64)
+        .bind(max_activation_secs as f64)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to renew the claim: {e}")))?;
+
+        let renewal = match renewed {
+            Some(claim_expires_at) => Renewal::Renewed { claim_expires_at },
+            None => {
+                // Still the claim's, so only the cap refused it.
+                let held: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_executions \
+                     WHERE execution_id = $1 AND activation_seq = $2 \
+                       AND claimed_by IS NOT NULL \
+                       AND activation_seq > COALESCE(completed_activation, 0))",
+                )
+                .bind(&self.execution_id)
+                .bind(activation)
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(|e| OrcherError::internal(format!("Failed to renew the claim: {e}")))?;
+                if held {
+                    Renewal::OverCap
+                } else {
+                    Renewal::Stale
+                }
+            }
+        };
+        self.tx
+            .commit()
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to renew the claim: {e}")))?;
+        Ok(renewal)
     }
 
     /// Record that the completion of `activation` has been applied, and let
@@ -874,6 +977,8 @@ impl ActivationFence {
                 claimed_at = CASE WHEN before.pending_requeue THEN NULL ELSE we.claimed_at END,
                 claim_timeout_at =
                     CASE WHEN before.pending_requeue THEN NULL ELSE we.claim_timeout_at END,
+                claim_renewed_at =
+                    CASE WHEN before.pending_requeue THEN NULL ELSE we.claim_renewed_at END,
                 claimed_on_node =
                     CASE WHEN before.pending_requeue THEN NULL ELSE we.claimed_on_node END,
                 pending_requeue = FALSE,
@@ -4210,6 +4315,8 @@ impl WorkflowExecutionRepository {
                 -- (V065); otherwise the engine's claim timeout.
                 claim_timeout_at = COALESCE(
                     NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                -- A new claim, not yet renewed.
+                claim_renewed_at = NULL,
                 -- The engine handing the activation out, so that if it dies
                 -- with the reply undelivered its survivors can release it.
                 claimed_on_node = $10,
@@ -4379,6 +4486,7 @@ impl WorkflowExecutionRepository {
             SET claimed_by = NULL,
                 claimed_at = NULL,
                 claim_timeout_at = NULL,
+                claim_renewed_at = NULL,
                 claimed_on_node = NULL,
                 updated_at = NOW()
             WHERE execution_id = $1
@@ -4456,6 +4564,7 @@ impl WorkflowExecutionRepository {
                 SET claimed_by = NULL,
                     claimed_at = NULL,
                     claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
                     claimed_on_node = NULL,
                     updated_at = NOW()
                 WHERE claimed_at IS NOT NULL
@@ -4694,6 +4803,7 @@ impl WorkflowExecutionRepository {
             "UPDATE workflow_executions \
              SET claimed_by = $3, claimed_at = NOW(), \
                  claim_timeout_at = NOW() + make_interval(secs => COALESCE(task_timeout_secs, $4)), \
+                 claim_renewed_at = NULL, \
                  claimed_on_node = $5, claimed_by_instance = $7 \
              WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by IS NOT NULL \
                AND claim_timeout_at > NOW() \
@@ -4819,6 +4929,7 @@ impl WorkflowExecutionRepository {
                         SET claimed_by = NULL,
                             claimed_at = NULL,
                             claim_timeout_at = NULL,
+                            claim_renewed_at = NULL,
                             claimed_on_node = NULL,
                             pending_requeue = FALSE,
                             pending_requeue_at = NULL,
@@ -5258,6 +5369,8 @@ impl WorkflowExecutionRepository {
                 -- out (hand_to).
                 claim_timeout_at = COALESCE(
                     NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                -- A new claim, not yet renewed.
+                claim_renewed_at = NULL,
                 -- A batch sits in this engine's prefetch buffer until a poll
                 -- takes it: if the engine dies first, nobody else knows the
                 -- claims are there, and only this says whose they were.
@@ -5485,6 +5598,8 @@ impl WorkflowExecutionRepository {
                 -- The run's own task timeout, as every claim takes it.
                 claim_timeout_at = COALESCE(
                     NOW() + make_interval(secs => task_timeout_secs), $2),
+                -- A new claim, not yet renewed.
+                claim_renewed_at = NULL,
                 claimed_on_node = $5,
                 claimed_by_instance = $7,
                 preferred_until = NULL,
@@ -5697,6 +5812,7 @@ impl WorkflowExecutionRepository {
                 SET claimed_by = NULL,
                     claimed_at = NULL,
                     claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
                     claimed_on_node = NULL,
                     updated_at = NOW()
                 WHERE claimed_at IS NOT NULL
@@ -5793,6 +5909,7 @@ impl WorkflowExecutionRepository {
                 SET claimed_by = NULL,
                     claimed_at = NULL,
                     claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
                     claimed_on_node = NULL,
                     -- The activation handed out next replays everything, so
                     -- a wake-up deferred to the lost one is answered by it.
@@ -5918,6 +6035,7 @@ impl WorkflowExecutionRepository {
                 SET claimed_by = NULL,
                     claimed_at = NULL,
                     claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
                     claimed_on_node = NULL,
                     claimed_by_instance = NULL,
                     -- Voids the activation the process held: a completion of
@@ -6143,7 +6261,7 @@ impl WorkflowExecutionRepository {
         for pool in self.scan_pools() {
             let released: Option<(String, String, String)> = sqlx::query_as(
                 "UPDATE workflow_executions \
-                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, \
+                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
                      claimed_on_node = NULL, claimed_by_instance = NULL, \
                      pending_requeue = FALSE, pending_requeue_at = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
@@ -6189,7 +6307,7 @@ impl WorkflowExecutionRepository {
         for pool in self.scan_pools() {
             let released = sqlx::query(
                 "UPDATE workflow_executions \
-                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, \
+                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
                      claimed_on_node = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
                    AND claimed_on_node = $4",
