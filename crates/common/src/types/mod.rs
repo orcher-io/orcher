@@ -22,8 +22,6 @@ pub use identifiers::{Identifier, IdentifierError, IdentifierPrefix, IdentifierV
 
 // Re-export dispatch types for convenience
 pub use dispatch::{
-    // Routing types
-    AffinityConfig,
     // Capacity types
     CapacityProvider,
     // Polling types

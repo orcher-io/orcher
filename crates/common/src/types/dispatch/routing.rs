@@ -1,4 +1,4 @@
-//! Configuration types for sync-match routing, worker affinity, and sharding.
+//! Configuration types for sync-match routing and sharding.
 
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +8,6 @@ pub struct RoutingConfig {
     pub enabled: bool,
     pub max_waiters_per_queue: usize,
     pub claim_timeout_secs: i64,
-    pub affinity: AffinityConfig,
     pub cleanup_interval_secs: u64,
     pub sharding: ShardingConfig,
 }
@@ -19,27 +18,8 @@ impl Default for RoutingConfig {
             enabled: true,
             max_waiters_per_queue: 1000,
             claim_timeout_secs: 300,
-            affinity: AffinityConfig::default(),
             cleanup_interval_secs: 60,
             sharding: ShardingConfig::default(),
-        }
-    }
-}
-
-/// Worker affinity (sticky routing) configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AffinityConfig {
-    pub enabled: bool,
-    pub default_lease_secs: i64,
-    pub max_lease_secs: i64,
-}
-
-impl Default for AffinityConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            default_lease_secs: 60,
-            max_lease_secs: 300,
         }
     }
 }
@@ -116,16 +96,7 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.max_waiters_per_queue, 1000);
         assert_eq!(config.claim_timeout_secs, 300);
-        assert!(config.affinity.enabled);
         assert_eq!(config.cleanup_interval_secs, 60);
-    }
-
-    #[test]
-    fn test_affinity_config_defaults() {
-        let config = AffinityConfig::default();
-        assert!(config.enabled);
-        assert_eq!(config.default_lease_secs, 60);
-        assert_eq!(config.max_lease_secs, 300);
     }
 
     #[test]

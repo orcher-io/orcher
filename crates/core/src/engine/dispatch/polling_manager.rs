@@ -21,7 +21,6 @@ use orcher_common::types::dispatch::polling::{
 use orcher_dispatch::polling::claimer::Claimer;
 use orcher_dispatch::polling::notifier::Notifier;
 use orcher_dispatch::polling::reclaimer::Reclaimer;
-use orcher_dispatch::routing::{WorkerAffinityConfig, WorkerAffinityManager};
 use orcher_storage::repositories::domains::matching::MatchingStore;
 
 // Redis queue integration for fast workflow matching
@@ -97,10 +96,6 @@ pub struct PollingManager {
     /// Set once the matching layer is wired, which is after the reclaimer
     /// starts. Unset ⇒ there are none.
     matching_store: Arc<std::sync::OnceLock<Arc<dyn MatchingStore>>>,
-
-    /// Worker affinity manager for routing consecutive workflow tasks to the same worker.
-    /// Improves cache locality on HighPerfCache and reduces state reconstruction overhead.
-    affinity_manager: Option<Arc<WorkerAffinityManager>>,
 
     /// The workers that have said they are shutting down, whose polls are
     /// answered with nothing. Unset ⇒ no poll is refused.
@@ -256,7 +251,6 @@ impl PollingManager {
             task_execution_repo: None,
             continuation_queue: Arc::new(dashmap::DashMap::new()),
             matching_store: Arc::new(std::sync::OnceLock::new()),
-            affinity_manager: None,
             worker_shutdowns: std::sync::OnceLock::new(),
             claim_scans: std::sync::atomic::AtomicU64::new(0),
             retry_interval: DEFAULT_RETRY_INTERVAL,
@@ -332,25 +326,6 @@ impl PollingManager {
         let converter = Converter::with_cache(journal_repo, state_cache.clone());
         let waiters_registry = Arc::new(WaitersRegistry::new(routing_config.max_waiters_per_queue));
 
-        let affinity_manager = if routing_config.affinity.enabled {
-            let config = WorkerAffinityConfig {
-                enabled: true,
-                default_lease: Duration::from_secs(
-                    routing_config.affinity.default_lease_secs as u64,
-                ),
-                max_lease: Duration::from_secs(routing_config.affinity.max_lease_secs as u64),
-                cleanup_interval: Duration::from_secs(30),
-            };
-            info!(
-                default_lease_secs = routing_config.affinity.default_lease_secs,
-                max_lease_secs = routing_config.affinity.max_lease_secs,
-                "Worker affinity enabled"
-            );
-            Some(Arc::new(WorkerAffinityManager::new(config)))
-        } else {
-            None
-        };
-
         Self {
             claimer,
             notifier,
@@ -367,7 +342,6 @@ impl PollingManager {
             task_execution_repo: None,
             continuation_queue: Arc::new(dashmap::DashMap::new()),
             matching_store: Arc::new(std::sync::OnceLock::new()),
-            affinity_manager,
             worker_shutdowns: std::sync::OnceLock::new(),
             claim_scans: std::sync::atomic::AtomicU64::new(0),
             retry_interval: DEFAULT_RETRY_INTERVAL,
@@ -445,9 +419,6 @@ impl PollingManager {
         let mut reclaimer = Reclaimer::new(Arc::clone(&self.execution_repo), self.notifier.clone());
         if let Some(ref task_repo) = self.task_execution_repo {
             reclaimer = reclaimer.with_task_repo(Arc::clone(task_repo));
-        }
-        if let Some(ref affinity) = self.affinity_manager {
-            reclaimer = reclaimer.with_affinity(Arc::clone(affinity));
         }
         let queue = Arc::clone(&self.continuation_queue);
         reclaimer = reclaimer
@@ -806,7 +777,6 @@ impl PollingManager {
                             workflow_name = %execution.workflow_name,
                             "⚡ poll_with_postgres: continuation claimed (skipped scan query)"
                         );
-                        self.renew_affinity(&execution.execution_id, &request.identity);
                         let response = self.deliver(&execution, request).await?;
                         return Ok(Some(response));
                     }
@@ -888,7 +858,6 @@ impl PollingManager {
                         claim_ms = claim_start.elapsed().as_millis(),
                         "poll_with_postgres: claimed execution"
                     );
-                    self.record_affinity(&execution.execution_id, &request.identity);
                     let response = self.deliver(&execution, request).await?;
                     return Ok(Some(response));
                 }
@@ -1429,41 +1398,6 @@ impl PollingManager {
     /// Get state cache for fast-path optimization
     pub fn state_cache(&self) -> Option<Arc<HighPerfCache>> {
         self.state_cache.clone()
-    }
-
-    /// Get worker affinity manager
-    pub fn affinity_manager(&self) -> Option<&Arc<WorkerAffinityManager>> {
-        self.affinity_manager.as_ref()
-    }
-
-    /// Record a new affinity lease when a worker claims a workflow for the first time
-    /// or claims it via a non-continuation path (Redis, scan query).
-    fn record_affinity(&self, workflow_id: &str, worker_identity: &str) {
-        if let Some(ref affinity) = self.affinity_manager {
-            if let Ok(wf_uuid) = uuid::Uuid::parse_str(workflow_id) {
-                affinity.set_preferred_worker(wf_uuid, worker_identity.to_string(), None);
-            }
-        }
-    }
-
-    /// Renew an existing affinity lease when the same worker reclaims via continuation.
-    /// Unlike `record_affinity`, this preserves the original `created_at` and increments
-    /// `task_count`, giving a more accurate picture of lease age.
-    fn renew_affinity(&self, workflow_id: &str, worker_identity: &str) {
-        if let Some(ref affinity) = self.affinity_manager {
-            if let Ok(wf_uuid) = uuid::Uuid::parse_str(workflow_id) {
-                affinity.renew_lease(&wf_uuid, worker_identity);
-            }
-        }
-    }
-
-    /// Clear an affinity lease when a workflow completes or fails.
-    pub fn clear_affinity(&self, workflow_id: &str) {
-        if let Some(ref affinity) = self.affinity_manager {
-            if let Ok(wf_uuid) = uuid::Uuid::parse_str(workflow_id) {
-                affinity.clear_lease(&wf_uuid);
-            }
-        }
     }
 
     /// The worker process this engine last sent `execution_id`'s journal to,

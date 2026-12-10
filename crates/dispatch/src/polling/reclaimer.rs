@@ -11,7 +11,6 @@ use tokio::sync::Notify;
 use tracing::{debug, error, info};
 
 use super::notifier::Notifier;
-use crate::routing::WorkerAffinityManager;
 
 pub struct Reclaimer {
     execution_repo: Arc<WorkflowExecutionRepository>,
@@ -19,8 +18,6 @@ pub struct Reclaimer {
     shutdown: Arc<Notify>,
     /// Optional task execution repository for eager-claim TTL reclamation.
     task_execution_repo: Option<Arc<TaskExecutionRepository>>,
-    /// Optional affinity manager for periodic expired-lease cleanup.
-    affinity_manager: Option<Arc<WorkerAffinityManager>>,
     /// The wake-up sweep, when enabled; see [`Reclaimer::with_wake_sweep`].
     wake_sweep: Option<WakeSweep>,
     /// The matching partitions, once the engine has them. Set after the
@@ -65,7 +62,6 @@ impl Reclaimer {
             notifier,
             shutdown: Arc::new(Notify::new()),
             task_execution_repo: None,
-            affinity_manager: None,
             wake_sweep: None,
             matching: None,
         }
@@ -105,12 +101,6 @@ impl Reclaimer {
     /// Attach a task execution repository so the reclaimer also resets expired eager claims.
     pub fn with_task_repo(mut self, repo: Arc<TaskExecutionRepository>) -> Self {
         self.task_execution_repo = Some(repo);
-        self
-    }
-
-    /// Attach a worker affinity manager so the reclaimer periodically cleans up expired leases.
-    pub fn with_affinity(mut self, manager: Arc<WorkerAffinityManager>) -> Self {
-        self.affinity_manager = Some(manager);
         self
     }
 
@@ -228,17 +218,6 @@ impl Reclaimer {
                 Err(e) => {
                     error!(error = %e, "Failed to reclaim expired matching leases (non-fatal)")
                 }
-            }
-        }
-
-        // Cleanup expired worker affinity leases
-        if let Some(ref affinity) = self.affinity_manager {
-            let expired = affinity.cleanup_expired();
-            if expired > 0 {
-                debug!(
-                    expired_leases = expired,
-                    "Cleaned up expired affinity leases"
-                );
             }
         }
 

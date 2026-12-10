@@ -1,7 +1,7 @@
 //! Configuration management for orchestrator service
 
 use anyhow::{Context, Result};
-use orcher_common::types::dispatch::{AffinityConfig, RoutingConfig};
+use orcher_common::types::dispatch::RoutingConfig;
 use orcher_core::grpc::auth_layer::AuthMode;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -405,25 +405,24 @@ pub struct PollingConfig {
     #[serde(default = "default_max_activation_secs")]
     pub max_activation_secs: u64,
 
-    /// Enable worker affinity for cache locality (sync-match)
-    /// Routes consecutive tasks from the same workflow to the same worker.
-    /// Default: true
-    #[serde(default = "default_affinity_enabled")]
-    pub affinity_enabled: bool,
+    /// Ignored. Worker affinity, which this turned on, was replaced by holding
+    /// a resumed run for the worker process that keeps its journal
+    /// (`journal_holder_hold_ms`). Still read, so that a file setting it
+    /// loads, with a warning; it will be removed in a later release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_enabled: Option<bool>,
 
-    /// Default affinity lease duration in seconds (sync-match)
-    /// How long an affinity mapping remains valid after the last task.
-    /// Default: 30 seconds
-    #[serde(default = "default_affinity_lease_secs")]
-    pub affinity_lease_secs: u64,
+    /// Ignored, like `affinity_enabled`: the worker affinity lease it set is
+    /// gone. It will be removed in a later release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_lease_secs: Option<u64>,
 
-    /// Maximum affinity lease duration in seconds (sync-match)
-    /// Prevents permanent affinity which could cause load imbalance.
-    /// Default: 300 seconds (5 minutes)
-    #[serde(default = "default_affinity_max_lease_secs")]
-    pub affinity_max_lease_secs: u64,
+    /// Ignored, like `affinity_enabled`: the worker affinity lease it capped
+    /// is gone. It will be removed in a later release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_max_lease_secs: Option<u64>,
 
-    /// Cleanup interval for expired waiters and leases in seconds (sync-match)
+    /// Cleanup interval for expired waiters in seconds (sync-match)
     /// How often the background cleanup task runs.
     /// Default: 30 seconds
     #[serde(default = "default_routing_cleanup_interval_secs")]
@@ -508,18 +507,6 @@ fn default_journal_holder_hold_ms() -> u64 {
             orcher_storage::repositories::domains::workflow_execution::DEFAULT_JOURNAL_HOLD
                 .as_millis() as u64,
         )
-}
-
-fn default_affinity_enabled() -> bool {
-    true
-}
-
-fn default_affinity_lease_secs() -> u64 {
-    30
-}
-
-fn default_affinity_max_lease_secs() -> u64 {
-    300 // 5 minutes
 }
 
 fn default_routing_cleanup_interval_secs() -> u64 {
@@ -908,9 +895,9 @@ impl Default for PollingConfig {
             max_waiters_per_queue: default_max_waiters_per_queue(),
             journal_holder_hold_ms: default_journal_holder_hold_ms(),
             max_activation_secs: default_max_activation_secs(),
-            affinity_enabled: default_affinity_enabled(),
-            affinity_lease_secs: default_affinity_lease_secs(),
-            affinity_max_lease_secs: default_affinity_max_lease_secs(),
+            affinity_enabled: None,
+            affinity_lease_secs: None,
+            affinity_max_lease_secs: None,
             routing_cleanup_interval_secs: default_routing_cleanup_interval_secs(),
             batch_claim_size: default_batch_claim_size(),
         }
@@ -927,14 +914,25 @@ impl PollingConfig {
             enabled: self.use_sync_match,
             claim_timeout_secs: self.claim_timeout_secs as i64,
             max_waiters_per_queue: self.max_waiters_per_queue,
-            affinity: AffinityConfig {
-                enabled: self.affinity_enabled,
-                default_lease_secs: self.affinity_lease_secs as i64,
-                max_lease_secs: self.affinity_max_lease_secs as i64,
-            },
             cleanup_interval_secs: self.routing_cleanup_interval_secs,
             sharding: Default::default(),
         }
+    }
+
+    /// The worker affinity settings this configuration sets, which do
+    /// nothing: the engine names them in a warning at startup.
+    pub fn ignored_affinity_settings(&self) -> Vec<&'static str> {
+        [
+            ("affinity_enabled", self.affinity_enabled.is_some()),
+            ("affinity_lease_secs", self.affinity_lease_secs.is_some()),
+            (
+                "affinity_max_lease_secs",
+                self.affinity_max_lease_secs.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect()
     }
 
     /// Check if sync-match dispatch is enabled
@@ -1146,14 +1144,6 @@ impl OrchestratorConfig {
             anyhow::ensure!(
                 self.polling.max_waiters_per_queue > 0,
                 "max_waiters_per_queue must be greater than 0"
-            );
-            anyhow::ensure!(
-                self.polling.affinity_lease_secs > 0,
-                "affinity_lease_secs must be greater than 0"
-            );
-            anyhow::ensure!(
-                self.polling.affinity_max_lease_secs >= self.polling.affinity_lease_secs,
-                "affinity_max_lease_secs must be >= affinity_lease_secs"
             );
             anyhow::ensure!(
                 self.polling.routing_cleanup_interval_secs > 0,
@@ -1490,9 +1480,6 @@ mod tests {
         // Sync-match defaults (disabled by default unless env var set)
         assert!(!config.use_sync_match || std::env::var("ORCHER_USE_SYNC_MATCH").is_ok());
         assert_eq!(config.max_waiters_per_queue, 10_000);
-        assert!(config.affinity_enabled);
-        assert_eq!(config.affinity_lease_secs, 30);
-        assert_eq!(config.affinity_max_lease_secs, 300);
         assert_eq!(config.routing_cleanup_interval_secs, 30);
     }
 
@@ -1501,9 +1488,6 @@ mod tests {
         let polling = PollingConfig {
             use_sync_match: true,
             max_waiters_per_queue: 5000,
-            affinity_enabled: true,
-            affinity_lease_secs: 60,
-            affinity_max_lease_secs: 600,
             routing_cleanup_interval_secs: 45,
             ..Default::default()
         };
@@ -1512,9 +1496,6 @@ mod tests {
 
         assert!(routing.enabled);
         assert_eq!(routing.max_waiters_per_queue, 5000);
-        assert!(routing.affinity.enabled);
-        assert_eq!(routing.affinity.default_lease_secs, 60);
-        assert_eq!(routing.affinity.max_lease_secs, 600);
         assert_eq!(routing.cleanup_interval_secs, 45);
     }
 
@@ -1540,35 +1521,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("max_waiters_per_queue must be greater than 0"));
-    }
-
-    #[test]
-    fn test_validate_sync_match_affinity_lease() {
-        let mut config = OrchestratorConfig::default();
-        config.polling.use_sync_match = true;
-        config.polling.affinity_lease_secs = 0;
-
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("affinity_lease_secs must be greater than 0"));
-    }
-
-    #[test]
-    fn test_validate_sync_match_max_lease_less_than_default() {
-        let mut config = OrchestratorConfig::default();
-        config.polling.use_sync_match = true;
-        config.polling.affinity_lease_secs = 100;
-        config.polling.affinity_max_lease_secs = 50;
-
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("affinity_max_lease_secs must be >= affinity_lease_secs"));
     }
 
     #[test]
@@ -1693,6 +1645,49 @@ mod section_defaults {
             default_config.storage.database_url
         );
         assert!(config.validate().is_ok());
+    }
+
+    /// Files written while worker affinity existed set its three keys. The
+    /// journal holder replaced it and they do nothing, but such a file still
+    /// loads, whatever they say, and the engine names them in a warning.
+    #[test]
+    fn a_file_setting_the_worker_affinity_keys_parses_and_names_them() {
+        let toml = r#"
+            [polling]
+            use_sync_match = true
+            max_waiters_per_queue = 10000
+            affinity_enabled = true
+            affinity_lease_secs = 0
+            affinity_max_lease_secs = 600
+            routing_cleanup_interval_secs = 30
+        "#;
+        let config: OrchestratorConfig =
+            toml::from_str(toml).expect("file with the affinity keys parses");
+        assert_eq!(
+            config.polling.ignored_affinity_settings(),
+            [
+                "affinity_enabled",
+                "affinity_lease_secs",
+                "affinity_max_lease_secs"
+            ]
+        );
+        assert!(config.validate().is_ok(), "{:?}", config.validate());
+    }
+
+    #[test]
+    fn a_file_without_the_worker_affinity_keys_names_none() {
+        let toml = r#"
+            [polling]
+            use_sync_match = true
+            max_waiters_per_queue = 10000
+        "#;
+        let config: OrchestratorConfig =
+            toml::from_str(toml).expect("file without the affinity keys parses");
+        assert!(config.polling.ignored_affinity_settings().is_empty());
+        assert!(OrchestratorConfig::default()
+            .polling
+            .ignored_affinity_settings()
+            .is_empty());
     }
 
     #[test]

@@ -1584,7 +1584,6 @@ impl ExecutionService {
                     // No preference for the worker that gave it back: it is
                     // most likely shutting down, and a continuation that
                     // prefers it is left for it by every other poller.
-                    self.polling_manager.clear_affinity(execution_id);
                     self.polling_manager.push_continuation(
                         &resume.task_queue,
                         &resume.namespace,
@@ -2827,11 +2826,6 @@ impl ExecutionService {
             self.answer_result_waiters(&req.execution_id).await;
         }
 
-        // Clear worker affinity lease — workflow is done, no more tasks to route
-        if has_complete_command || has_fail_command || has_cancel_command {
-            self.polling_manager.clear_affinity(&req.execution_id);
-        }
-
         // Labelled from the execution row, the same values the start path
         // recorded. The executing gauge that used to be decremented here is
         // counted from the database at scrape time instead.
@@ -3746,9 +3740,6 @@ impl ExecutionServiceTrait for ExecutionService {
                 // Non-fatal: reclaimer will eventually clean up
             })
             .ok();
-
-        // 5b. Clear worker affinity lease — workflow failed, no more tasks to route
-        self.polling_manager.clear_affinity(&req.execution_id);
 
         // 6. Load execution once for retry scheduling, the capacity permit, and
         //    the parent wake-up.
@@ -6717,8 +6708,8 @@ impl ExecutionService {
 
         // Fast path: push to in-memory continuation queue for direct dispatch
         // This skips Redis round-trip and the expensive claim scan query.
-        // Annotate with the preferred worker (affinity hint) so the same worker
-        // picks up the continuation, improving cache hit rate on HighPerfCache.
+        // Hold it for the worker process that keeps this run's journal (the
+        // journal holder), whose polls take it first.
         let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
         self.polling_manager.push_continuation(
             task_queue,

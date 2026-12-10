@@ -20,7 +20,6 @@ pub mod prelude {
     pub use crate::eager::{EagerTaskDispatcher, WorkflowPredictor};
     pub use crate::polling::{Claimer, Notifier, Reclaimer};
     pub use crate::queue::{PartitionConfig, PartitionedTaskQueue};
-    pub use crate::routing::{WorkerAffinityConfig, WorkerAffinityManager};
 }
 
 pub use buffer::{BufferPool, BufferPoolConfig, BufferPoolStats, PooledBuffer};
@@ -32,7 +31,6 @@ pub use eager::{
 };
 pub use polling::{Claimer, Notifier, Reclaimer};
 pub use queue::{PartitionConfig, PartitionStats, PartitionedTaskQueue};
-pub use routing::{WorkerAffinityConfig, WorkerAffinityManager};
 pub use sharding::{
     HorizontalShardRouter, HorizontalShardingConfig, ShardConfig, ShardConfigRegistry,
     ShardCoordinator, ShardRouter, WorkerShardAssignment,
