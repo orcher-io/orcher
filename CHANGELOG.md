@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.9](https://github.com/orcher-io/orcher/compare/v0.7.8...v0.7.9) (2026-12-10)
+
+
+### Features
+
+* **image:** bundle dashboard 0.4.0 ([#106](https://github.com/orcher-io/orcher/issues/106)) ([4b817b0](https://github.com/orcher-io/orcher/commit/4b817b0c3535237ca66f2ad4091379f2801b7af8))
+
+
+### Bug Fixes
+
+* **core:** a schedule's overlap check finds runs on any database ([#109](https://github.com/orcher-io/orcher/issues/109)) ([519fbb7](https://github.com/orcher-io/orcher/commit/519fbb7cb9a82a8b45d3118f878a4cca6aa5560c))
+* **core:** actor handler registrations are seen by every engine ([#111](https://github.com/orcher-io/orcher/issues/111)) ([bcc807c](https://github.com/orcher-io/orcher/commit/bcc807cb81dc84f5b00ed052d72606961b59ac31))
+* **core:** an actor operation is run by a worker polling any engine ([#113](https://github.com/orcher-io/orcher/issues/113)) ([5e9fb78](https://github.com/orcher-io/orcher/commit/5e9fb781f190862fb03a93847e827897488a341a))
+* **core:** renew a workflow claim while its activation runs ([#112](https://github.com/orcher-io/orcher/issues/112)) ([c5e6f98](https://github.com/orcher-io/orcher/commit/c5e6f986fb0e1387adec391daa273e879a73e157))
+* **storage:** rows that name a run on another database are written ([#108](https://github.com/orcher-io/orcher/issues/108)) ([ffa80be](https://github.com/orcher-io/orcher/commit/ffa80becb07ce7bfa7d4e7b48b6b82752a5ebe65))
+
 ## [0.7.8](https://github.com/orcher-io/orcher/compare/v0.7.7...v0.7.8) (2026-11-29)
 
 
