@@ -21,6 +21,11 @@
 //! admitted the operation: its invoker waits there, and its operation id names
 //! that node.
 //!
+//! Actor instances are placed like workflows: an instance's operations queue
+//! one after another, and its state may not be written while shared operations
+//! run, and both are decided in one node's memory. So an invoke, and a state
+//! write, are relayed to the node whose range covers the instance.
+//!
 //! # No trust between nodes
 //!
 //! The relay carries the caller's own credentials — `authorization` and the
@@ -69,8 +74,10 @@ use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
 use orcher_proto::orcher::v1::{
     CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
     CompleteActorOperationRequest, CompleteActorOperationResponse,
-    CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse,
-    ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse,
+    CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse, DeleteStateRequest,
+    DeleteStateResponse, InvokeOperationRequest, InvokeOperationResponse,
+    ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse, SetStateRequest,
+    SetStateResponse,
 };
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -106,6 +113,9 @@ const RPC_COMPLETE_WORKFLOW_EXECUTION: &str = "CompleteWorkflowExecution";
 const RPC_RELEASE_WORKFLOW_EXECUTION: &str = "ReleaseWorkflowExecution";
 const RPC_CHECKPOINT_WORKFLOW_EXECUTION: &str = "CheckpointWorkflowExecution";
 const RPC_COMPLETE_ACTOR_OPERATION: &str = "CompleteActorOperation";
+const RPC_INVOKE_OPERATION: &str = "InvokeOperation";
+const RPC_SET_STATE: &str = "SetState";
+const RPC_DELETE_STATE: &str = "DeleteState";
 
 /// Attempts at opening a connection to the owner before handling the request
 /// here instead. The second covers a connection refused while the owner was
@@ -485,6 +495,88 @@ impl OwnerForwarder {
                 execution_client(channel, limit)
                     .checkpoint_workflow_execution(request)
                     .await
+            },
+        )
+        .await
+    }
+
+    /// Relay an `InvokeOperation` to the owner of its actor instance, where
+    /// the instance's operations are queued one after another.
+    ///
+    /// The owner answers only once a worker has run the operation, so the
+    /// relay may take `relay_timeout` — the owner's wait for a worker and its
+    /// completion — rather than the default; the caller's own deadline still
+    /// bounds it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_operation(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: InvokeOperationRequest,
+        received_at: Instant,
+        relay_timeout: Duration,
+    ) -> Relayed<InvokeOperationRequest, InvokeOperationResponse> {
+        self.relay(
+            RPC_INVOKE_OPERATION,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            relay_timeout,
+            |channel, limit, request| async move {
+                actor_client(channel, limit).invoke_operation(request).await
+            },
+        )
+        .await
+    }
+
+    /// Relay a `SetState` to the owner of its actor instance, which alone
+    /// knows whether shared operations are running on the instance.
+    pub async fn set_state(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: SetStateRequest,
+        received_at: Instant,
+    ) -> Relayed<SetStateRequest, SetStateResponse> {
+        self.relay(
+            RPC_SET_STATE,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                actor_client(channel, limit).set_state(request).await
+            },
+        )
+        .await
+    }
+
+    /// Relay a `DeleteState` to the owner of its actor instance, as
+    /// [`set_state`](Self::set_state) does a write.
+    pub async fn delete_state(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: DeleteStateRequest,
+        received_at: Instant,
+    ) -> Relayed<DeleteStateRequest, DeleteStateResponse> {
+        self.relay(
+            RPC_DELETE_STATE,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                actor_client(channel, limit).delete_state(request).await
             },
         )
         .await

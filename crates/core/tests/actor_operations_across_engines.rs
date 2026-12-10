@@ -1,12 +1,17 @@
-//! An actor operation invoked on one engine of a cluster is run by a worker
-//! polling any engine, and its result reaches the invoker.
+//! An actor operation invoked on any engine of a cluster is run by a worker
+//! polling any engine, one instance's operations still run one after another,
+//! and the result reaches the invoker.
 //!
-//! The engine an invoke reaches admits the operation and waits for its
-//! result. Admitted operations waited in that engine's memory, so a worker
-//! polling another engine behind the same balancer was never handed them, and
-//! a completion reaching another engine was answered "not found"
-//! (orcher-io/orcher#51). Here two engines share one database, each serving
-//! its actor service over gRPC on a local port, as two pods do.
+//! The engine an invoke reached admitted the operation and waited for its
+//! result, and kept the instance's queue and its shared window in memory. So
+//! a worker polling another engine behind the same balancer was never handed
+//! the operation, a completion reaching another engine was answered "not
+//! found", two invokes of one instance reaching two engines ran at once, and a
+//! state write reaching another engine did not know a shared operation was
+//! running (orcher-io/orcher#51). Now an invoke and a state write are made on
+//! the engine owning the instance, and admitted operations wait in the
+//! database. Here two engines share one database, each serving its actor
+//! service over gRPC on a local port, as two pods do.
 //!
 //! Requires PostgreSQL. Run with:
 //!
@@ -27,8 +32,8 @@ use orcher_core::grpc::services::ActorServiceImpl;
 use orcher_proto::orcher::v1::actor_service_server::ActorService;
 use orcher_proto::orcher::v1::{
     ActorHandler, ActorOperation, CompleteActorOperationRequest, CompleteActorOperationResponse,
-    ExecutionStatus, InvokeOperationRequest, InvokeOperationResponse, OperationMode,
-    PollActorOperationRequest, RegisterHandlersRequest,
+    DeleteStateRequest, ExecutionStatus, InvokeOperationRequest, InvokeOperationResponse,
+    OperationMode, PollActorOperationRequest, RegisterHandlersRequest, SetStateRequest,
 };
 use orcher_storage::repositories::domains::actor::{
     ActorReadyOperationRepository, ReadyOperationRow,
@@ -38,6 +43,9 @@ use tonic::Request;
 use uuid::Uuid;
 
 const OPERATION: &str = "post";
+/// A read-only operation: several may run on one instance at once, and the
+/// instance's state may not be written while they do.
+const SHARED_OPERATION: &str = "read";
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn pool() -> PgPool {
@@ -95,6 +103,7 @@ impl PeerDirectory for View {
 /// One engine of the pair.
 struct Engine {
     node: NodeId,
+    view: Arc<View>,
     service: ActorServiceImpl,
     ready: Arc<DbReadyOperations>,
 }
@@ -153,7 +162,7 @@ impl Pair {
                 Arc::new(DbHandlerDirectory::new(pool.clone())),
             )
             .with_owner_forwarder(Arc::new(OwnerForwarder::new(
-                view,
+                view.clone(),
                 ForwardConfig::default(),
             )));
             let incoming =
@@ -169,6 +178,7 @@ impl Pair {
             });
             engines.push(Engine {
                 node: name.clone(),
+                view,
                 service,
                 ready,
             });
@@ -206,12 +216,20 @@ impl Pair {
                 organization,
                 RegisterHandlersRequest {
                     service_id: service_id.to_string(),
-                    handlers: vec![ActorHandler {
-                        actor_name: self.actor.clone(),
-                        operation: OPERATION.to_string(),
-                        mode: OperationMode::Exclusive as i32,
-                        ..Default::default()
-                    }],
+                    handlers: vec![
+                        ActorHandler {
+                            actor_name: self.actor.clone(),
+                            operation: OPERATION.to_string(),
+                            mode: OperationMode::Exclusive as i32,
+                            ..Default::default()
+                        },
+                        ActorHandler {
+                            actor_name: self.actor.clone(),
+                            operation: SHARED_OPERATION.to_string(),
+                            mode: OperationMode::Shared as i32,
+                            ..Default::default()
+                        },
+                    ],
                     ..Default::default()
                 },
             ))
@@ -221,17 +239,39 @@ impl Pair {
         assert!(registered.success, "{}", registered.error_message);
     }
 
+    /// A key of this test's actor whose instance `engine` owns.
+    fn key_owned_by(&self, engine: &Engine) -> String {
+        (0..10_000)
+            .map(|i| format!("account-{i}"))
+            .find(|key| {
+                let instance = ActorRouter::instance_key(Some(self.organization), &self.actor, key);
+                let view = &engine.view;
+                view.owner_of(view.shard_of(&instance)).as_ref() == Some(&engine.node)
+            })
+            .expect("some key hashes into the engine's range")
+    }
+
     /// Invoke the operation on `engine` in the background.
     fn invoke(
         &self,
         engine: &Engine,
         key: &str,
     ) -> tokio::task::JoinHandle<InvokeOperationResponse> {
+        self.invoke_operation(engine, key, OPERATION)
+    }
+
+    /// Invoke `operation` on `engine` in the background.
+    fn invoke_operation(
+        &self,
+        engine: &Engine,
+        key: &str,
+        operation: &str,
+    ) -> tokio::task::JoinHandle<InvokeOperationResponse> {
         let service = engine.service.clone();
         let request = self.request(InvokeOperationRequest {
             actor_name: self.actor.clone(),
             key: key.to_string(),
-            operation: OPERATION.to_string(),
+            operation: operation.to_string(),
             payload: b"credit 10".to_vec(),
             ..Default::default()
         });
@@ -299,7 +339,42 @@ impl Pair {
             .expect("count waiting operations")
     }
 
+    /// Write a value into the instance's state through `engine`.
+    async fn set_state(&self, engine: &Engine, key: &str) -> Result<(), tonic::Code> {
+        engine
+            .service
+            .set_state(self.request(SetStateRequest {
+                actor_name: self.actor.clone(),
+                key: key.to_string(),
+                state_key: "balance".to_string(),
+                value: b"10".to_vec(),
+                ..Default::default()
+            }))
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code())
+    }
+
+    /// Delete the value through `engine`.
+    async fn delete_state(&self, engine: &Engine, key: &str) -> Result<(), tonic::Code> {
+        engine
+            .service
+            .delete_state(self.request(DeleteStateRequest {
+                actor_name: self.actor.clone(),
+                key: key.to_string(),
+                state_key: "balance".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code())
+    }
+
     async fn cleanup(&self) {
+        let _ = sqlx::query("DELETE FROM actor_state WHERE actor_name = $1")
+            .bind(&self.actor)
+            .execute(&self.pool)
+            .await;
         let _ = sqlx::query("DELETE FROM actor_ready_operations WHERE actor_name = $1")
             .bind(&self.actor)
             .execute(&self.pool)
@@ -333,9 +408,10 @@ async fn poll_until_handed(pair: &Pair, engine: &Engine, service_id: &str) -> Ve
 #[ignore] // Requires PostgreSQL
 async fn an_operation_invoked_on_one_engine_is_run_by_a_worker_polling_another() {
     let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
     pair.register(&pair.b, "worker-on-b").await;
 
-    let invoked = pair.invoke(&pair.a, "account-1");
+    let invoked = pair.invoke(&pair.a, &key);
     let operations = poll_until_handed(&pair, &pair.b, "worker-on-b").await;
     assert_eq!(
         operations.len(),
@@ -380,10 +456,11 @@ async fn an_operation_invoked_on_one_engine_is_run_by_a_worker_polling_another()
 #[ignore] // Requires PostgreSQL
 async fn an_operation_is_handed_to_one_worker_only() {
     let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
     pair.register(&pair.a, "worker-1").await;
     pair.register(&pair.b, "worker-2").await;
 
-    let invoked = pair.invoke(&pair.a, "account-1");
+    let invoked = pair.invoke(&pair.a, &key);
     let wait = Duration::from_secs(2);
     let (on_a, on_b) = tokio::join!(
         pair.poll(&pair.a, "worker-1", wait),
@@ -408,18 +485,19 @@ async fn an_operation_is_handed_to_one_worker_only() {
 }
 
 /// Each instance's operations are still admitted one after another by the
-/// engine they were invoked on: the second waits for the first's completion,
-/// wherever that completion is sent.
+/// engine owning it: the second waits for the first's completion, wherever
+/// that completion is sent.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn an_exclusive_operation_waits_for_the_one_before_it() {
     let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
     pair.register(&pair.b, "worker-on-b").await;
 
-    let first = pair.invoke(&pair.a, "account-1");
+    let first = pair.invoke(&pair.a, &key);
     let handed = poll_until_handed(&pair, &pair.b, "worker-on-b").await;
     assert_eq!(handed.len(), 1);
-    let second = pair.invoke(&pair.a, "account-1");
+    let second = pair.invoke(&pair.a, &key);
     assert!(
         pair.poll(&pair.b, "worker-on-b", Duration::from_millis(700))
             .await
@@ -451,12 +529,10 @@ async fn an_exclusive_operation_waits_for_the_one_before_it() {
 #[ignore] // Requires PostgreSQL
 async fn an_operation_nobody_took_is_withdrawn_when_its_invoker_gives_up() {
     let pair = Pair::with_completion_timeout(Duration::from_millis(500)).await;
+    let key = pair.key_owned_by(&pair.a);
     pair.register(&pair.b, "worker-on-b").await;
 
-    let answer = pair
-        .invoke(&pair.a, "account-1")
-        .await
-        .expect("invoke task");
+    let answer = pair.invoke(&pair.a, &key).await.expect("invoke task");
     assert_eq!(answer.status, ExecutionStatus::Error as i32, "{answer:?}");
     assert_eq!(
         pair.waiting_rows().await,
@@ -477,11 +553,12 @@ async fn an_operation_nobody_took_is_withdrawn_when_its_invoker_gives_up() {
 #[ignore] // Requires PostgreSQL
 async fn another_organizations_worker_is_not_handed_the_operation() {
     let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
     let other = Uuid::new_v4();
     pair.register_as(other, &pair.b, "other-worker").await;
     pair.register(&pair.b, "own-worker").await;
 
-    let invoked = pair.invoke(&pair.a, "account-1");
+    let invoked = pair.invoke(&pair.a, &key);
     // Give the invoke time to be admitted.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -573,6 +650,191 @@ async fn an_engine_forgets_its_own_operations_when_it_starts() {
         .await
         .expect("restart");
     assert_eq!(pair.waiting_rows().await, 0);
+
+    pair.cleanup().await;
+}
+
+/// An invoke reaching an engine that does not own the instance is made on the
+/// one that does, and its result comes back to the caller.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_invoke_reaching_another_engine_is_queued_on_the_instance_owner() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.b);
+    pair.register(&pair.a, "worker-on-a").await;
+
+    let invoked = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.a, "worker-on-a").await;
+    assert_eq!(handed.len(), 1);
+    assert!(
+        handed[0]
+            .operation_id
+            .starts_with(&format!("{}.", pair.b.node.as_str())),
+        "the instance's owner admits the operation: {}",
+        handed[0].operation_id
+    );
+    assert!(
+        pair.complete(&pair.a, &handed[0].operation_id, b"balance 10")
+            .await
+            .success
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(5), invoked)
+        .await
+        .expect("the invoke must be answered")
+        .expect("invoke task");
+    assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
+    assert_eq!(answer.result, b"balance 10");
+
+    pair.cleanup().await;
+}
+
+/// Two invokes of one instance reaching two engines still run one after
+/// another: both are queued on the engine owning the instance.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn invokes_of_one_instance_reaching_two_engines_run_one_after_another() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.b);
+    pair.register(&pair.a, "worker-on-a").await;
+
+    let first = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.a, "worker-on-a").await;
+    assert_eq!(handed.len(), 1);
+    let second = pair.invoke(&pair.b, &key);
+    assert!(
+        pair.poll(&pair.a, "worker-on-a", Duration::from_millis(700))
+            .await
+            .is_empty(),
+        "the second operation on the instance must wait for the first, whichever engine it reached"
+    );
+
+    assert!(
+        pair.complete(&pair.a, &handed[0].operation_id, b"1")
+            .await
+            .success
+    );
+    first.await.expect("first invoke");
+    let handed = poll_until_handed(&pair, &pair.a, "worker-on-a").await;
+    assert_eq!(handed.len(), 1, "then the second is handed out");
+    assert!(
+        pair.complete(&pair.a, &handed[0].operation_id, b"2")
+            .await
+            .success
+    );
+    second.await.expect("second invoke");
+
+    pair.cleanup().await;
+}
+
+/// While a shared operation runs on an instance, its state may not be
+/// written through any engine, and may again once it is done.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_state_write_during_a_shared_operation_is_refused_on_every_engine() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.b);
+    pair.register(&pair.a, "worker-on-a").await;
+
+    let invoked = pair.invoke_operation(&pair.b, &key, SHARED_OPERATION);
+    let handed = poll_until_handed(&pair, &pair.a, "worker-on-a").await;
+    assert_eq!(handed.len(), 1);
+    for engine in [&pair.a, &pair.b] {
+        let write = pair.set_state(engine, &key).await;
+        assert_eq!(
+            write,
+            Err(tonic::Code::FailedPrecondition),
+            "a write through {} during a shared operation must be refused: {write:?}",
+            engine.node.as_str()
+        );
+        let deletion = pair.delete_state(engine, &key).await;
+        assert_eq!(
+            deletion,
+            Err(tonic::Code::FailedPrecondition),
+            "a deletion through {} during a shared operation must be refused: {deletion:?}",
+            engine.node.as_str()
+        );
+    }
+
+    assert!(
+        pair.complete(&pair.a, &handed[0].operation_id, b"10")
+            .await
+            .success
+    );
+    invoked.await.expect("invoke task");
+    pair.set_state(&pair.a, &key)
+        .await
+        .expect("once the shared operation is done, the state may be written");
+    pair.delete_state(&pair.a, &key).await.expect("and deleted");
+
+    pair.cleanup().await;
+}
+
+/// When the instance's owner cannot be reached — nothing listens where it
+/// was — nothing it admitted is still queued, so the invoke is made on the
+/// engine it reached rather than failing.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_invoke_is_made_where_it_arrived_when_the_instance_owner_is_gone() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.b);
+    // An address nothing listens at: bound, then let go.
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port")
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let view = Arc::new(View {
+        cluster: StaticCluster::new(
+            pair.a.node.clone(),
+            vec![pair.a.node.clone(), pair.b.node.clone()],
+            orcher_cluster::DEFAULT_VSHARDS,
+        ),
+        addresses: vec![(pair.b.node.clone(), gone)],
+    });
+    let ready = DbReadyOperations::start(pair.pool.clone(), view.clone())
+        .await
+        .expect("start the shared queue");
+    let cut_off = Engine {
+        node: pair.a.node.clone(),
+        view: view.clone(),
+        service: ActorServiceImpl::new(
+            Arc::new(
+                ActorRouter::new()
+                    .with_completion_timeout(COMPLETION_TIMEOUT)
+                    .with_ready_operations(ready.clone()),
+            ),
+            Arc::new(ActorStateStorage::new(pair.pool.clone())),
+            Arc::new(DbHandlerDirectory::new(pair.pool.clone())),
+        )
+        .with_owner_forwarder(Arc::new(OwnerForwarder::new(
+            view,
+            ForwardConfig::default(),
+        ))),
+        ready,
+    };
+    pair.register(&cut_off, "worker-on-a").await;
+
+    let invoked = pair.invoke(&cut_off, &key);
+    let handed = poll_until_handed(&pair, &cut_off, "worker-on-a").await;
+    assert_eq!(handed.len(), 1, "the invoke must be admitted here");
+    assert!(
+        handed[0]
+            .operation_id
+            .starts_with(&format!("{}.", pair.a.node.as_str())),
+        "the engine the invoke reached admits it: {}",
+        handed[0].operation_id
+    );
+    assert!(
+        pair.complete(&cut_off, &handed[0].operation_id, b"ok")
+            .await
+            .success
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(5), invoked)
+        .await
+        .expect("the invoke must be answered")
+        .expect("invoke task");
+    assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
 
     pair.cleanup().await;
 }

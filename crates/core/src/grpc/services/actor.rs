@@ -21,6 +21,7 @@ use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
 use crate::actor::state_storage::ActorStateStorage;
 use crate::grpc::forward::{OwnerForwarder, Relayed, Route};
 use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
+use orcher_cluster::NodeId;
 use orcher_common::types::time::Timestamptz;
 
 /// Actor service gRPC implementation
@@ -63,14 +64,37 @@ impl ActorServiceImpl {
         }
     }
 
-    /// Relay an operation's completion to the node that admitted it.
+    /// Relay requests to the node they belong to: an invoke and a state
+    /// write to the node owning their actor instance, and an operation's
+    /// completion to the node that admitted it.
     ///
-    /// With operations offered through the database, a worker may take one
-    /// on any node and answer it on any node, while its invoker waits on the
-    /// node that admitted it.
+    /// An instance's operations are queued one after another, and its state
+    /// refuses writes while shared operations run, in the memory of the node
+    /// that admitted them. Behind a balancer, two invokes of one instance
+    /// reached two nodes and ran at once, and a write reached a node that did
+    /// not know a shared operation was running. With operations offered
+    /// through the database, a worker may take one on any node and answer it
+    /// on any node, while its invoker waits on the node that admitted it.
     pub fn with_owner_forwarder(mut self, forwarder: Arc<OwnerForwarder>) -> Self {
         self.owner_forwarder = Some(forwarder);
         self
+    }
+
+    /// The node owning the actor instance, when that is another node a
+    /// request can be relayed to.
+    fn owner_elsewhere(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        caller: Option<Uuid>,
+        actor_name: &str,
+        key: &str,
+    ) -> Option<(&Arc<OwnerForwarder>, NodeId, String)> {
+        let forwarder = self.owner_forwarder.as_ref()?;
+        let instance = ActorRouter::instance_key(caller, actor_name, key);
+        match forwarder.route_key(&instance, metadata) {
+            Route::Owner { node, address } => Some((forwarder, node, address)),
+            Route::Local => None,
+        }
     }
 
     /// Create a gRPC server for this service
@@ -337,8 +361,24 @@ impl ActorService for ActorServiceImpl {
         request: Request<SetStateRequest>,
     ) -> Result<Response<SetStateResponse>, Status> {
         // The shared window being checked is the caller's own actor instance.
+        let received_at = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
+
+        // Whether shared operations are running is known where they were
+        // admitted: on the instance's owner.
+        if let Some((forwarder, node, address)) =
+            self.owner_elsewhere(&metadata, caller, &req.actor_name, &req.key)
+        {
+            match forwarder
+                .set_state(&node, &address, &metadata, req, received_at)
+                .await
+            {
+                Relayed::Answered(answer) => return answer,
+                // The owner is gone, and with it what it admitted.
+                Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+            }
+        }
 
         debug!(
             "SetState: actor={}, key={}, state_key={}, size={} bytes, execution_id={}",
@@ -440,8 +480,22 @@ impl ActorService for ActorServiceImpl {
         request: Request<DeleteStateRequest>,
     ) -> Result<Response<DeleteStateResponse>, Status> {
         // The shared window being checked is the caller's own actor instance.
+        let received_at = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
+
+        // A deletion is a write, decided on the owner as `set_state` is.
+        if let Some((forwarder, node, address)) =
+            self.owner_elsewhere(&metadata, caller, &req.actor_name, &req.key)
+        {
+            match forwarder
+                .delete_state(&node, &address, &metadata, req, received_at)
+                .await
+            {
+                Relayed::Answered(answer) => return answer,
+                Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+            }
+        }
 
         debug!(
             "DeleteState: actor={}, key={}, state_key={}, execution_id={}",
@@ -566,11 +620,37 @@ impl ActorService for ActorServiceImpl {
     ) -> Result<Response<InvokeOperationResponse>, Status> {
         // The invoking organization owns the operation: only its workers are
         // handed it, and only they may answer it.
+        let start_time = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
+
+        // The instance's operations are queued one after another on the node
+        // owning it, so the invoke is made there. The owner answers once a
+        // worker has run the operation, so the relay waits as long as the
+        // owner would: its completion timeout, and the default relay timeout
+        // again for the time queued behind earlier operations.
+        if let Some((forwarder, node, address)) =
+            self.owner_elsewhere(&metadata, caller, &req.actor_name, &req.key)
+        {
+            debug!(
+                actor = %req.actor_name,
+                key = %req.key,
+                owner = %node.as_str(),
+                "Relaying actor invoke to the instance's owner"
+            );
+            let relay_timeout = self.router.completion_timeout() + forwarder.default_timeout();
+            match forwarder
+                .invoke_operation(&node, &address, &metadata, req, start_time, relay_timeout)
+                .await
+            {
+                Relayed::Answered(answer) => return answer,
+                // The owner is gone, so nothing it admitted is still queued:
+                // the operation is queued here instead.
+                Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+            }
+        }
 
         let execution_id = Uuid::new_v4().to_string();
-        let start_time = std::time::Instant::now();
 
         info!(
             "InvokeOperation: actor={}, key={}, operation={}, execution_id={}",

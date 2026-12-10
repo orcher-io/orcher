@@ -53,6 +53,14 @@ for every release between the one you run and the one you are moving to.
   the admitting engine, `<node>.<uuid>`; workers treat them as opaque. An
   operation no worker took before its completion timeout is taken back on
   every engine, rather than staying on offer to a worker that comes later.
+- With clustering and owner forwarding on, `InvokeOperation`, `SetState` and
+  `DeleteState` are relayed to the engine owning the actor instance, placed
+  by its organization, actor name and key as a workflow is by its id (#51).
+  So one instance's exclusive operations run one after another, and its state
+  refuses writes while shared operations run, whichever engines the calls
+  reach. A relayed invoke waits up to the completion timeout plus the relay
+  timeout (`ORCHER_FORWARD_TIMEOUT_MS`, default 30s); when the owner is gone,
+  the call is handled where it arrived.
 
 ## 0.7.4
 
