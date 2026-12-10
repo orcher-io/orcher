@@ -1649,7 +1649,8 @@ mod section_defaults {
 
     /// Files written while worker affinity existed set its three keys. The
     /// journal holder replaced it and they do nothing, but such a file still
-    /// loads, whatever they say, and the engine names them in a warning.
+    /// loads, even with values the old validation refused, and the engine
+    /// names them in a warning.
     #[test]
     fn a_file_setting_the_worker_affinity_keys_parses_and_names_them() {
         let toml = r#"

@@ -128,6 +128,21 @@ async fn main() -> Result<()> {
 
     // Load configuration
     let config = load_configuration(&cli)?;
+
+    // The worker affinity settings, which the journal holder replaced. A file
+    // that still sets them loads; say they do nothing rather than stay silent.
+    // Only here, not in `load_configuration`: an `api-key` command prints its
+    // key on stdout, where the log goes too.
+    let ignored = config.polling.ignored_affinity_settings();
+    if !ignored.is_empty() {
+        warn!(
+            settings = ?ignored,
+            "These [polling] settings are ignored and can be removed; a later release will \
+             refuse them. Worker affinity was replaced by holding a resumed run for the worker \
+             process that keeps its journal"
+        );
+    }
+
     refuse_unauthenticated_exposure(&config, cli.insecure)?;
     info!(
         grpc_addr = %config.server.grpc_addr,
@@ -284,18 +299,6 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
                 "This setting has no effect: the orchestrator uses only PostgreSQL"
             );
         }
-    }
-
-    // The worker affinity settings, which the journal holder replaced. A file
-    // that still sets them loads; say they do nothing rather than stay silent.
-    let ignored = config.polling.ignored_affinity_settings();
-    if !ignored.is_empty() {
-        warn!(
-            settings = ?ignored,
-            "These [polling] settings are ignored and can be removed; a later release will \
-             refuse them. Worker affinity was replaced by holding a resumed run for the worker \
-             process that keeps its journal"
-        );
     }
 
     // Validate configuration
