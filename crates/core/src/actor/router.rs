@@ -26,7 +26,9 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+use super::ready_operations::{Handlers, InMemoryReadyOperations, ReadyOperations};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -82,37 +84,6 @@ struct PendingOperation {
 
     /// Channel to send result back to client
     response_tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
-}
-
-/// Operation ready for worker polling
-#[derive(Debug, Clone)]
-struct ReadyOperation {
-    /// Unique operation ID
-    operation_id: String,
-
-    /// Actor type name
-    actor_name: String,
-
-    /// Actor instance key
-    key: String,
-
-    /// Operation name
-    operation: String,
-
-    /// Serialized payload
-    payload: Vec<u8>,
-
-    /// Operation mode
-    mode: OperationMode,
-
-    /// Execution ID for tracing
-    execution_id: String,
-
-    /// Request metadata
-    metadata: HashMap<String, String>,
-
-    /// The organization that invoked the operation, if the caller declared one
-    organization_id: Option<Uuid>,
 }
 
 /// Completed operation result
@@ -173,11 +144,8 @@ pub struct ActorRouter {
     /// Per-key queues
     key_queues: Arc<DashMap<String, KeyQueue>>,
 
-    /// Global work queue for worker polling
-    work_queue: Arc<Mutex<Vec<ReadyOperation>>>,
-
-    /// Notify for new work availability
-    work_notify: Arc<Notify>,
+    /// Where admitted operations wait for a worker
+    ready: Arc<dyn ReadyOperations>,
 
     /// Dispatched-but-not-completed operations (operation_id -> entry)
     pending_results: Arc<DashMap<String, PendingEntry>>,
@@ -199,13 +167,19 @@ impl ActorRouter {
     pub fn new() -> Self {
         Self {
             key_queues: Arc::new(DashMap::new()),
-            work_queue: Arc::new(Mutex::new(Vec::new())),
-            work_notify: Arc::new(Notify::new()),
+            ready: Arc::new(InMemoryReadyOperations::new()),
             pending_results: Arc::new(DashMap::new()),
             shared_in_flight: Arc::new(DashMap::new()),
             queue_seq: Arc::new(AtomicU64::new(0)),
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
         }
+    }
+
+    /// Offer admitted operations to workers through `ready` rather than this
+    /// engine's memory.
+    pub fn with_ready_operations(mut self, ready: Arc<dyn ReadyOperations>) -> Self {
+        self.ready = ready;
+        self
     }
 
     /// Override the completion timeout (primarily for tests).
@@ -278,7 +252,7 @@ impl ActorRouter {
             actor_name, key, operation, mode, execution_id
         );
 
-        let operation_id = Uuid::new_v4().to_string();
+        let operation_id = self.ready.new_operation_id();
         let (response_tx, response_rx) = oneshot::channel();
 
         let pending_op = PendingOperation {
@@ -355,21 +329,21 @@ impl ActorRouter {
     ///
     /// This is a long-poll that blocks until work is available or timeout.
     ///
-    /// `can_handle(actor_name, operation)` filters the work queue to operations
-    /// this worker actually registered a handler for — dispatch is otherwise a
-    /// single global queue, so without the filter a worker would be handed an
-    /// operation for an actor it does not implement and reject it. Operations
-    /// no polling worker can handle stay queued (and are failed by the
-    /// dispatcher's completion timeout if no capable worker ever appears)
-    /// rather than being misrouted. Matching preserves FIFO order.
+    /// A worker is handed only operations it registered a handler for,
+    /// `handlers`: dispatch is otherwise a single queue, so without the filter
+    /// a worker would be handed an operation for an actor it does not
+    /// implement and reject it. Operations no polling worker can handle stay
+    /// queued (and are failed by the dispatcher's completion timeout if no
+    /// capable worker ever appears) rather than being misrouted. Matching
+    /// preserves FIFO order.
     pub async fn poll_operations(
         &self,
         service_id: &str,
         max_operations: usize,
         timeout: Duration,
-        can_handle: impl Fn(&str, &str) -> bool,
+        handlers: &Handlers,
     ) -> OrcherResult<Vec<ActorOperation>> {
-        self.poll_operations_for(None, service_id, max_operations, timeout, can_handle)
+        self.poll_operations_for(None, service_id, max_operations, timeout, handlers)
             .await
     }
 
@@ -384,82 +358,26 @@ impl ActorRouter {
         service_id: &str,
         max_operations: usize,
         timeout: Duration,
-        can_handle: impl Fn(&str, &str) -> bool,
+        handlers: &Handlers,
     ) -> OrcherResult<Vec<ActorOperation>> {
         debug!(
             "Worker polling for operations: service_id={}, max_operations={}, timeout={:?}",
             service_id, max_operations, timeout
         );
-
-        let deadline = tokio::time::Instant::now() + timeout;
-
-        loop {
-            // Check for available work this worker is capable of executing.
-            {
-                let mut queue = self.work_queue.lock().await;
-                if !queue.is_empty() {
-                    // Take up to `max_operations` operations this worker can
-                    // handle, preserving queue order; leave the rest for a
-                    // capable worker to poll.
-                    let mut operations: Vec<ReadyOperation> = Vec::new();
-                    let mut i = 0;
-                    while i < queue.len() && operations.len() < max_operations {
-                        if crate::grpc::tenant::may_act_on(
-                            queue[i].organization_id,
-                            organization_id,
-                        ) && can_handle(&queue[i].actor_name, &queue[i].operation)
-                        {
-                            operations.push(queue.remove(i));
-                        } else {
-                            i += 1;
-                        }
-                    }
-
-                    if !operations.is_empty() {
-                        debug!(
-                            "Dispatching operations to worker: service_id={}, count={}",
-                            service_id,
-                            operations.len()
-                        );
-
-                        let actor_operations: Vec<ActorOperation> = operations
-                            .into_iter()
-                            .map(|op| ActorOperation {
-                                operation_id: op.operation_id,
-                                actor_name: op.actor_name,
-                                key: op.key,
-                                operation: op.operation,
-                                payload: op.payload,
-                                mode: op.mode as i32,
-                                execution_id: op.execution_id,
-                                metadata: op.metadata,
-                            })
-                            .collect();
-
-                        return Ok(actor_operations);
-                    }
-                    // Work exists but none of it is for this worker: fall
-                    // through and long-poll for work we can handle.
-                }
-            }
-
-            // Check timeout
-            if tokio::time::Instant::now() >= deadline {
-                debug!("Poll timeout: service_id={}", service_id);
-                return Ok(Vec::new());
-            }
-
-            // Wait for notification or timeout
-            tokio::select! {
-                _ = self.work_notify.notified() => {
-                    continue;
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    debug!("Poll timeout: service_id={}", service_id);
-                    return Ok(Vec::new());
-                }
-            }
+        let operations = self
+            .ready
+            .take(organization_id, handlers, max_operations, timeout)
+            .await?;
+        if operations.is_empty() {
+            debug!("Poll timeout: service_id={}", service_id);
+        } else {
+            debug!(
+                "Dispatching operations to worker: service_id={}, count={}",
+                service_id,
+                operations.len()
+            );
         }
+        Ok(operations)
     }
 
     /// Complete an operation (called by worker via CompleteActorOperation RPC)
@@ -781,21 +699,33 @@ impl ActorRouter {
                 .or_insert(0) += 1;
         }
 
-        {
-            let mut queue = self.work_queue.lock().await;
-            queue.push(ReadyOperation {
-                operation_id: operation_id.clone(),
-                actor_name,
-                key,
-                operation,
-                payload,
-                mode,
-                execution_id,
-                metadata,
+        let offered = self
+            .ready
+            .offer(
                 organization_id,
-            });
+                ActorOperation {
+                    operation_id: operation_id.clone(),
+                    actor_name,
+                    key,
+                    operation,
+                    payload,
+                    mode: mode as i32,
+                    execution_id,
+                    metadata,
+                },
+            )
+            .await;
+        if let Err(e) = offered {
+            // No worker can be handed it. Failing the invoker drops the
+            // entry's completion signal, so the key moves on at once.
+            error!(
+                "Failed to offer operation to workers: operation_id={}, actor_key={}, error={}",
+                operation_id, actor_key, e
+            );
+            if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
+                let _ = entry.response_tx.send(Err(e));
+            }
         }
-        self.work_notify.notify_one();
 
         debug!(
             "Operation dispatched to work queue: operation_id={}, actor_key={}, mode={:?}",
@@ -803,6 +733,7 @@ impl ActorRouter {
         );
 
         let pending_results = self.pending_results.clone();
+        let ready = self.ready.clone();
         let shared_in_flight = self.shared_in_flight.clone();
         let completion_timeout = self.completion_timeout;
         let actor_key = actor_key.to_string();
@@ -816,6 +747,8 @@ impl ActorRouter {
             {
                 // The worker never completed the operation (e.g. it died
                 // after polling). Fail the client and unblock the key.
+                // A worker may not have taken it at all; none is to now.
+                ready.withdraw(&operation_id).await;
                 if let Some((_, entry)) = pending_results.remove(&operation_id) {
                     warn!(
                         "Operation timed out awaiting completion: operation_id={}, actor_key={}, timeout={:?}",
@@ -838,12 +771,6 @@ impl ActorRouter {
                 shared_in_flight.remove_if(&actor_key, |_, count| *count == 0);
             }
         }
-    }
-
-    /// Get current work queue size (for monitoring)
-    pub async fn work_queue_size(&self) -> usize {
-        let queue = self.work_queue.lock().await;
-        queue.len()
     }
 
     /// Get number of active key queues (for monitoring)
@@ -904,6 +831,25 @@ mod tests {
     const KEY: &str = "user-123";
     const ACTOR: &str = "TestActor";
 
+    /// A worker handling the given operations.
+    fn handlers(pairs: &[(&str, &str)]) -> Handlers {
+        pairs
+            .iter()
+            .map(|(actor, operation)| (actor.to_string(), operation.to_string()))
+            .collect()
+    }
+
+    /// A worker handling every operation these tests invoke.
+    fn test_handlers() -> Handlers {
+        let operations = [
+            "op", "op1", "op2", "read", "read0", "read1", "read2", "read3", "write",
+        ];
+        operations
+            .iter()
+            .map(|operation| (ACTOR.to_string(), operation.to_string()))
+            .collect()
+    }
+
     async fn invoke(
         router: &ActorRouter,
         operation: &str,
@@ -935,7 +881,12 @@ mod tests {
                 collected.len()
             );
             let ops = router
-                .poll_operations("test-worker", 16, Duration::from_millis(200), |_, _| true)
+                .poll_operations(
+                    "test-worker",
+                    16,
+                    Duration::from_millis(200),
+                    &test_handlers(),
+                )
                 .await
                 .unwrap();
             collected.extend(ops);
@@ -946,7 +897,12 @@ mod tests {
     /// A short poll asserting NO work is available.
     async fn assert_no_work(router: &ActorRouter) {
         let ops = router
-            .poll_operations("test-worker", 16, Duration::from_millis(150), |_, _| true)
+            .poll_operations(
+                "test-worker",
+                16,
+                Duration::from_millis(150),
+                &test_handlers(),
+            )
             .await
             .unwrap();
         assert!(
@@ -1204,9 +1160,12 @@ mod tests {
                 "cart op never dispatched"
             );
             cart_ops = router
-                .poll_operations("cart-worker", 16, Duration::from_millis(200), |actor, _| {
-                    actor == "CartActor"
-                })
+                .poll_operations(
+                    "cart-worker",
+                    16,
+                    Duration::from_millis(200),
+                    &handlers(&[("CartActor", "add_item")]),
+                )
                 .await
                 .unwrap();
         }
@@ -1220,7 +1179,7 @@ mod tests {
                 "order-worker",
                 16,
                 Duration::from_millis(200),
-                |actor, _| actor == "OrderActor",
+                &handlers(&[("OrderActor", "place")]),
             )
             .await
             .unwrap();

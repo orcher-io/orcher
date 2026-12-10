@@ -35,7 +35,9 @@
 //! ```
 
 pub mod handlers;
+pub mod ready;
 pub mod repository;
 
 pub use handlers::{ActorHandlerRepository, Declaration, HandlerRow};
+pub use ready::{ActorReadyOperationRepository, ReadyOperationRow, ACTOR_READY_CHANNEL};
 pub use repository::ActorStateRepository;

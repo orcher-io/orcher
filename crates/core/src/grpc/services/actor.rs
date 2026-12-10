@@ -15,9 +15,11 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::actor::handler_directory::HandlerDirectory;
+use crate::actor::ready_operations::owner_of_operation;
 use crate::actor::router::ActorRouter;
 use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
 use crate::actor::state_storage::ActorStateStorage;
+use crate::grpc::forward::{OwnerForwarder, Relayed, Route};
 use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
 use orcher_common::types::time::Timestamptz;
 
@@ -39,6 +41,10 @@ pub struct ActorServiceImpl {
 
     /// Where the workers' handler registrations are kept
     registry: Arc<dyn HandlerDirectory>,
+
+    /// Relays a request to the node it belongs to. Set only when clustering
+    /// and forwarding are both on.
+    owner_forwarder: Option<Arc<OwnerForwarder>>,
 }
 
 impl ActorServiceImpl {
@@ -53,7 +59,18 @@ impl ActorServiceImpl {
             router,
             storage,
             registry,
+            owner_forwarder: None,
         }
+    }
+
+    /// Relay an operation's completion to the node that admitted it.
+    ///
+    /// With operations offered through the database, a worker may take one
+    /// on any node and answer it on any node, while its invoker waits on the
+    /// node that admitted it.
+    pub fn with_owner_forwarder(mut self, forwarder: Arc<OwnerForwarder>) -> Self {
+        self.owner_forwarder = Some(forwarder);
+        self
     }
 
     /// Create a gRPC server for this service
@@ -123,7 +140,7 @@ impl ActorService for ActorServiceImpl {
         // catalog would be handed an operation it cannot execute and reject it.
         // A worker that has not registered (unknown service_id) can handle
         // nothing and simply long-polls until its registration lands.
-        let operations: std::collections::HashSet<(String, String)> = self
+        let handlers: crate::actor::ready_operations::Handlers = self
             .registry
             .operations_of(caller, &req.service_id)
             .await
@@ -132,13 +149,10 @@ impl ActorService for ActorServiceImpl {
             })?
             .into_iter()
             .collect();
-        let can_handle = |actor_name: &str, operation: &str| {
-            operations.contains(&(actor_name.to_string(), operation.to_string()))
-        };
 
         match self
             .router
-            .poll_operations_for(caller, &req.service_id, max_operations, timeout, can_handle)
+            .poll_operations_for(caller, &req.service_id, max_operations, timeout, &handlers)
             .await
         {
             Ok(operations) => {
@@ -176,8 +190,34 @@ impl ActorService for ActorServiceImpl {
         // An operation id is all it takes to name an operation, so without the
         // caller's organization anyone could answer another tenant's
         // invocation with a result of their choosing.
+        let received_at = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
+
+        // The invoker waits on the node that admitted the operation, which
+        // its id names. That node checks the caller as if it had been sent
+        // the completion directly. Where it cannot be reached, the operation
+        // is answered here, as unknown: its invoker is gone with it.
+        let owner = self
+            .owner_forwarder
+            .as_ref()
+            .zip(owner_of_operation(&req.operation_id));
+        if let Some((forwarder, owner)) = owner {
+            if let Route::Owner { node, address } = forwarder.route_to_node(owner, &metadata) {
+                debug!(
+                    operation_id = %req.operation_id,
+                    owner = %node.as_str(),
+                    "Relaying actor completion to the node that admitted the operation"
+                );
+                match forwarder
+                    .complete_actor_operation(&node, &address, &metadata, req, received_at)
+                    .await
+                {
+                    Relayed::Answered(answer) => return answer,
+                    Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+                }
+            }
+        }
 
         debug!(
             "CompleteActorOperation: service_id={}, operation_id={}, status={:?}",
