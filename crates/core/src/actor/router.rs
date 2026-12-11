@@ -188,6 +188,17 @@ impl ActorRouter {
         self
     }
 
+    /// How long a dispatched operation may wait for its completion.
+    pub fn completion_timeout(&self) -> Duration {
+        self.completion_timeout
+    }
+
+    /// The name of an actor instance of one organization: what its queue is
+    /// kept under, and what places it on a node of a cluster.
+    pub fn instance_key(organization_id: Option<Uuid>, actor_name: &str, key: &str) -> String {
+        Self::build_tenant_actor_key(organization_id, actor_name, key)
+    }
+
     /// The queue key for an actor instance of one organization.
     ///
     /// Two organizations may use the same actor name and key; they are
