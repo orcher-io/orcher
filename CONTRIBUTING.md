@@ -12,6 +12,10 @@ tools they used.
   included, but you must understand what you propose, have run it yourself,
   and reply to review comments yourself. A pull request that nobody is
   following up on is closed without review.
+- **Agent attribution is not accepted.** A commit or pull request description
+  that credits a coding agent, through a co-author trailer, an agent's bot
+  account as author or committer, or a "Generated with" footer, fails the
+  `agent-attribution` check.
 - **Say you are taking an issue.** Comment on it before you start, so that two
   people do not do the same work.
 - **One change per pull request**, with a test that fails without it. If this
