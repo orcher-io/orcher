@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.10](https://github.com/orcher-io/orcher/compare/v0.7.9...v0.7.10) (2026-12-12)
+
+
+### Bug Fixes
+
+* **core:** an actor instance's invokes and state writes are decided on its owner ([#114](https://github.com/orcher-io/orcher/issues/114)) ([04fbd36](https://github.com/orcher-io/orcher/commit/04fbd36a4083856907c8ca2b01f9f7ea461e7a68))
+
 ## [0.7.9](https://github.com/orcher-io/orcher/compare/v0.7.8...v0.7.9) (2026-12-10)
 
 
