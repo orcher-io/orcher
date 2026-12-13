@@ -22,7 +22,7 @@ ORCHER runs workflows written as ordinary async code in Rust, Python or
 TypeScript, and journals every step in PostgreSQL. When a worker crashes or is
 redeployed, the run resumes from its last completed step on another worker.
 
-- <img height="14" src="https://octicons-col.vercel.app/sync/38BDF0"> **Durable execution**: a completed step is recorded once and never repeated when a run resumes
+- <img height="14" src="https://octicons-col.vercel.app/sync/38BDF0"> **Durable execution**: a completed step is recorded once and not repeated when a run resumes; a step cut off by a crash runs again, so give side effects an idempotency key ([guarantees](https://docs.orcher.io/guides/core/guarantees))
 - <img height="14" src="https://octicons-col.vercel.app/code/38BDF0"> **Three SDKs**: [Rust](https://github.com/orcher-io/sdk-rust), [Python](https://github.com/orcher-io/sdk-py) and [TypeScript](https://github.com/orcher-io/sdk-ts), sharing one core
 - <img height="14" src="https://octicons-col.vercel.app/database/38BDF0"> **PostgreSQL only**: one engine process and one database; no other service to run
 - <img height="14" src="https://octicons-col.vercel.app/clock/38BDF0"> **Timers and schedules**: durable timers, cron schedules and delayed starts that outlive the worker
@@ -60,7 +60,7 @@ image, its settings and its licences: [docker/engine/README.md](docker/engine/RE
 > unless you set it.
 
 The [ORCHER CLI](https://github.com/orcher-io/cli) does the same in one command,
-`orcher dev start --engine-version 0.7.0`, and drives a running engine from a
+`orcher dev start`, and drives a running engine from a
 terminal.
 
 <br />
@@ -130,7 +130,7 @@ orcher/
 │   └── server/         # REST API and its middleware, served by the engine
 ├── services/
 │   └── orchestrator/   # The engine: gRPC API, REST API, background work
-└── examples/           # SDK examples (Rust, Python, TypeScript)
+└── examples/           # SDK examples (Python, TypeScript)
 ```
 
 <br />
@@ -148,7 +148,7 @@ same authentication as its gRPC API:
 | `GET /api/v1/executions/:id/status` | Get execution status |
 | `GET /api/v1/executions/:id/journal` | Get execution journal |
 | `POST /api/v1/executions/:id/cancel` | Cancel execution |
-| `POST /api/v1/executions/:id/reset` | Reset an execution to a journal entry (after 0.7.0) |
+| `POST /api/v1/executions/:id/reset` | Reset an execution to a journal entry (0.7.1 and later) |
 | `GET /api/v1/namespaces` | List namespaces |
 | `POST /api/v1/namespaces` | Create namespace |
 | `GET /api/v1/schedules` | List schedules |
