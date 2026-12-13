@@ -328,20 +328,13 @@ fn is_production_environment() -> bool {
         .or_else(|_| std::env::var("ORCHER_ENV"))
         .unwrap_or_default();
 
-    if env.eq_ignore_ascii_case("production") || env.eq_ignore_ascii_case("prod") {
-        return true;
-    }
+    // A release build counts as production whatever the variables say.
+    names_production(&env) || cfg!(not(debug_assertions))
+}
 
-    // Check if this is a release build
-    #[cfg(not(debug_assertions))]
-    {
-        true
-    }
-
-    #[cfg(debug_assertions)]
-    {
-        false
-    }
+/// Whether an `ENVIRONMENT` / `ORCHER_ENV` value names production.
+fn names_production(env: &str) -> bool {
+    env.eq_ignore_ascii_case("production") || env.eq_ignore_ascii_case("prod")
 }
 
 #[cfg(test)]
@@ -379,11 +372,20 @@ mod tests {
     }
 
     #[test]
-    fn test_is_production_environment() {
-        // This test depends on environment, so we can't make strong assertions
-        let is_prod = is_production_environment();
-        // Just verify it returns a boolean without panicking
-        assert!(is_prod || !is_prod);
+    fn production_is_named_by_prod_or_production_in_any_case() {
+        for env in ["production", "prod", "PRODUCTION", "Prod"] {
+            assert!(names_production(env), "{env:?} names production");
+        }
+        for env in [
+            "",
+            "staging",
+            "dev",
+            "development",
+            "preprod",
+            "production-eu",
+        ] {
+            assert!(!names_production(env), "{env:?} does not name production");
+        }
     }
 
     #[test]

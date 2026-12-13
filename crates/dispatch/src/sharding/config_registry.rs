@@ -119,14 +119,20 @@ pub struct OrchestratorShardConfig {
 impl OrchestratorShardConfig {
     /// Create from environment variables
     pub fn from_env() -> Self {
-        let sharding_enabled = std::env::var("ORCHER_SHARDING_ENABLED")
+        Self::from_values(
+            std::env::var("ORCHER_SHARDING_ENABLED").ok().as_deref(),
+            std::env::var("ORCHER_SHARD_COUNT").ok().as_deref(),
+        )
+    }
+
+    /// The configuration that `ORCHER_SHARDING_ENABLED` and
+    /// `ORCHER_SHARD_COUNT` describe, given their values (`None` when unset).
+    fn from_values(sharding_enabled: Option<&str>, shard_count: Option<&str>) -> Self {
+        let sharding_enabled = sharding_enabled
             .map(|v| v.to_lowercase() == "true" || v == "1")
             .unwrap_or(false);
 
-        let shard_count: u32 = std::env::var("ORCHER_SHARD_COUNT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+        let shard_count: u32 = shard_count.and_then(|s| s.parse().ok()).unwrap_or(1);
 
         Self {
             sharding_enabled,
@@ -445,11 +451,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_orchestrator_config_from_env() {
-        // This tests default behavior when env vars aren't set
-        let config = OrchestratorShardConfig::from_env();
-        // Default should be sharding disabled
-        assert!(!config.sharding_enabled || config.sharding_enabled); // Just verify it doesn't panic
+    fn sharding_is_off_with_one_shard_unless_the_variables_say_otherwise() {
+        let unset = OrchestratorShardConfig::from_values(None, None);
+        assert!(!unset.sharding_enabled);
+        assert_eq!(unset.shard_count, 1);
+
+        for on in ["true", "TRUE", "True", "1"] {
+            assert!(
+                OrchestratorShardConfig::from_values(Some(on), None).sharding_enabled,
+                "{on:?} turns sharding on"
+            );
+        }
+        for off in ["false", "0", "yes", ""] {
+            assert!(
+                !OrchestratorShardConfig::from_values(Some(off), None).sharding_enabled,
+                "{off:?} leaves sharding off"
+            );
+        }
+
+        assert_eq!(
+            OrchestratorShardConfig::from_values(None, Some("8")).shard_count,
+            8
+        );
+        for bad in ["", "eight", "-1"] {
+            assert_eq!(
+                OrchestratorShardConfig::from_values(None, Some(bad)).shard_count,
+                1,
+                "{bad:?} falls back to one shard"
+            );
+        }
     }
 
     #[test]
