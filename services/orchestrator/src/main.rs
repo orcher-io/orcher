@@ -2321,6 +2321,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         "Orchestrator service initialized successfully - all components ready"
     );
 
+    // Subscribed before the signal handler starts, so a signal that arrives at
+    // once is not sent before anyone listens for it.
+    let mut shutdown_rx = shutdown.subscribe();
+
     // Spawn signal handler
     let shutdown_clone = shutdown.clone();
     let stopping_health = health.clone();
@@ -2330,16 +2334,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         shutdown_clone.trigger();
     });
 
-    // Wait for shutdown signal
-    let mut shutdown_rx = shutdown.subscribe();
-    // Or for either server to stop on its own. An engine whose gRPC server has
-    // died still runs its background work and still reports ready, but no
-    // worker can reach it; exiting with an error lets the supervisor restart it.
-    let server_failure = tokio::select! {
-        _ = shutdown_rx.recv() => None,
-        exit = &mut grpc_handle => Some(server_exit_error("gRPC", exit)),
-        exit = &mut http_handle => Some(server_exit_error("HTTP", exit)),
-    };
+    // Wait for shutdown signal, or for either server to stop on its own
+    let server_failure = wait_for_stop(&mut shutdown_rx, &mut grpc_handle, &mut http_handle).await;
     if let Some(ref error) = server_failure {
         tracing::error!(error = %format!("{error:#}"), "A server stopped unexpectedly; shutting down");
         health.set_stopping();
@@ -2490,6 +2486,30 @@ fn advertise_address(
     }
 }
 
+/// Waits until the engine is asked to stop, or until a server stops first,
+/// and returns why in the second case.
+///
+/// An engine whose gRPC server has died still runs its background work and
+/// still reports ready, but no worker can reach it; exiting with an error lets
+/// the supervisor restart it.
+///
+/// A shutdown wins whenever it has been asked for: the servers stop as soon as
+/// they hear it, so by the time this looks, a server that stopped because of
+/// it may be finished too. Taken at random between the two, that ordinary stop
+/// was reported as a server failure and the engine exited with an error.
+async fn wait_for_stop(
+    shutdown: &mut tokio::sync::broadcast::Receiver<()>,
+    grpc: &mut tokio::task::JoinHandle<Result<()>>,
+    http: &mut tokio::task::JoinHandle<Result<()>>,
+) -> Option<anyhow::Error> {
+    tokio::select! {
+        biased;
+        _ = shutdown.recv() => None,
+        exit = grpc => Some(server_exit_error("gRPC", exit)),
+        exit = http => Some(server_exit_error("HTTP", exit)),
+    }
+}
+
 /// Why a server task ended before the engine asked it to.
 fn server_exit_error(
     server: &str,
@@ -2631,6 +2651,52 @@ async fn warn_of_unscoped_keys(pool: &sqlx::PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server task that stops cleanly as soon as it hears the shutdown, as
+    /// the gRPC and HTTP servers do.
+    fn server(
+        mut shutdown: tokio::sync::broadcast::Receiver<()>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        tokio::spawn(async move {
+            let _ = shutdown.recv().await;
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_is_not_taken_for_a_server_failure() {
+        // Each round has a 1 in 2 chance of going wrong when the order is
+        // left to chance, so 200 rounds miss it with odds of 2^-200.
+        for round in 0..200 {
+            let shutdown = shutdown::ShutdownCoordinator::new();
+            let mut grpc = server(shutdown.subscribe());
+            let mut http = server(shutdown.subscribe());
+            let mut waiting = shutdown.subscribe();
+            shutdown.trigger();
+            // Let both servers hear it and finish before the engine looks.
+            while !grpc.is_finished() || !http.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            if let Some(error) = wait_for_stop(&mut waiting, &mut grpc, &mut http).await {
+                panic!("round {round}: a shutdown was reported as {error:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_on_its_own_is_a_failure() {
+        let shutdown = shutdown::ShutdownCoordinator::new();
+        let mut waiting = shutdown.subscribe();
+        let mut grpc = tokio::spawn(async { anyhow::bail!("listener closed") });
+        let mut http = server(shutdown.subscribe());
+        let error = wait_for_stop(&mut waiting, &mut grpc, &mut http)
+            .await
+            .expect("a server failure");
+        assert!(
+            format!("{error:#}").contains("gRPC server stopped"),
+            "{error:#}"
+        );
+    }
 
     /// A pool that is never connected: the OIDC branch of the guard decides
     /// before it reads anything.
