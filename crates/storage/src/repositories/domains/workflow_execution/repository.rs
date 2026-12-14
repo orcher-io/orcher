@@ -418,6 +418,24 @@ pub struct RunRef<'a> {
     pub execution_id: &'a str,
 }
 
+/// The condition for [`ListExecutionsFilters::search`], bound to `$index`
+fn search_clause(index: usize) -> String {
+    format!(
+        " AND (workflow_name ILIKE ${index} ESCAPE '\\' \
+         OR workflow_id ILIKE ${index} ESCAPE '\\' \
+         OR execution_id ILIKE ${index} ESCAPE '\\')"
+    )
+}
+
+/// `text` as an ILIKE pattern matching any value that contains it
+fn search_pattern(text: &str) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 /// Filters for listing workflow executions
 #[derive(Debug, Default, Clone)]
 pub struct ListExecutionsFilters {
@@ -439,6 +457,9 @@ pub struct ListExecutionsFilters {
     pub parent_execution_id: Option<String>,
     /// Filter by labels (JSONB containment query)
     pub labels: Option<serde_json::Value>,
+    /// Keep runs whose workflow name, workflow id or execution id contains
+    /// this text, ignoring case; `%` and `_` are matched as themselves
+    pub search: Option<String>,
     /// Maximum number of results to return
     pub limit: i64,
     /// Number of results to skip (ignored when cursor fields are set)
@@ -3468,6 +3489,10 @@ impl WorkflowExecutionRepository {
             query.push_str(&format!(" AND labels @> ${}", bind_index));
             bind_index += 1;
         }
+        if filters.search.is_some() {
+            query.push_str(&search_clause(bind_index));
+            bind_index += 1;
+        }
         if filters.submitted_after.is_some() {
             query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
             bind_index += 1;
@@ -3532,6 +3557,9 @@ impl WorkflowExecutionRepository {
             }
             if let Some(ref attrs) = filters.labels {
                 q = q.bind(attrs);
+            }
+            if let Some(ref search) = filters.search {
+                q = q.bind(search_pattern(search));
             }
             if let Some(submitted_after) = filters.submitted_after {
                 q = q.bind(submitted_after);
@@ -3608,6 +3636,10 @@ impl WorkflowExecutionRepository {
         }
         if filters.labels.is_some() {
             query.push_str(&format!(" AND labels @> ${}", bind_index));
+            bind_index += 1;
+        }
+        if filters.search.is_some() {
+            query.push_str(&search_clause(bind_index));
         }
 
         // Summed over every pool; the query is rebuilt per pool because a
@@ -3642,6 +3674,9 @@ impl WorkflowExecutionRepository {
             }
             if let Some(ref attrs) = filters.labels {
                 q = q.bind(attrs);
+            }
+            if let Some(ref search) = filters.search {
+                q = q.bind(search_pattern(search));
             }
 
             count += q.fetch_one(pool).await.map_err(|e| {
@@ -7090,6 +7125,95 @@ mod tests {
         assert_eq!(ids, [ours]);
 
         for id in [ours, theirs] {
+            let _ = sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+    }
+
+    /// A search keeps the runs whose workflow name, workflow id or execution
+    /// id contains the text, ignoring case, in the page and in the count; `%`
+    /// and `_` are matched as themselves, not as wildcards.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn a_search_matches_part_of_a_name_or_id_as_written() {
+        let pool = create_test_pool().await;
+        let repo = WorkflowExecutionRepository::new(pool.clone());
+        let organization = seed_organization(&pool).await;
+        let suffix = Uuid::new_v4();
+        let order = seed_run(&pool, organization, &format!("Order-ABC-{suffix}")).await;
+        let invoice = seed_run(&pool, organization, &format!("invoice-{suffix}")).await;
+        let discount = seed_run(&pool, organization, &format!("50%_off-{suffix}")).await;
+        sqlx::query(
+            "UPDATE workflow_executions SET workflow_name = 'ShippingWorkflow' WHERE id = $1",
+        )
+        .bind(invoice)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // The runs a search finds, after checking the count agrees with them
+        async fn found(
+            repo: &WorkflowExecutionRepository,
+            organization: Uuid,
+            text: &str,
+        ) -> Vec<Uuid> {
+            let filters = ListExecutionsFilters {
+                organization_id: Some(organization),
+                search: Some(text.to_string()),
+                limit: 100,
+                ..Default::default()
+            };
+            let listed = repo.list(filters.clone()).await.unwrap();
+            let counted = repo.count(filters).await.unwrap();
+            let mut ids: Vec<Uuid> = listed.iter().map(|run| run.id.as_uuid()).collect();
+            ids.sort();
+            assert_eq!(
+                counted,
+                ids.len() as i64,
+                "the count for {text:?} disagrees with the page"
+            );
+            ids
+        }
+        let mut both = vec![order, discount];
+        both.sort();
+
+        assert_eq!(
+            found(&repo, organization, "order-abc").await,
+            [order],
+            "workflow id, any case"
+        );
+        assert_eq!(
+            found(&repo, organization, "shippingwork").await,
+            [invoice],
+            "workflow name"
+        );
+        assert_eq!(
+            found(&repo, organization, &discount.to_string()[9..23]).await,
+            [discount],
+            "execution id"
+        );
+        assert_eq!(
+            found(&repo, organization, "%").await,
+            [discount],
+            "% is not a wildcard"
+        );
+        assert_eq!(
+            found(&repo, organization, "_").await,
+            [discount],
+            "_ is not a wildcard"
+        );
+        assert_eq!(
+            found(&repo, organization, "tenancy").await,
+            both,
+            "every run whose name contains it"
+        );
+        assert!(found(&repo, organization, "nothing-like-this")
+            .await
+            .is_empty());
+
+        for id in [order, invoice, discount] {
             let _ = sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
                 .bind(id)
                 .execute(&pool)

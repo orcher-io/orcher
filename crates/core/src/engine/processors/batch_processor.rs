@@ -419,6 +419,7 @@ impl BatchProcessor {
             organization_id: job.organization_id,
             parent_execution_id: None,
             labels: None,
+            search: None,
             submitted_after: None,
             limit: self.config.page_size,
             offset,

@@ -38,6 +38,10 @@ pub struct ListExecutionsQuery {
     /// Filter by namespace
     pub namespace: Option<String>,
 
+    /// Only runs whose workflow name, workflow id or execution id contains
+    /// this text, ignoring case
+    pub search: Option<String>,
+
     /// Number of results per page
     #[serde(default = "default_limit")]
     pub limit: u32,
@@ -434,6 +438,7 @@ pub async fn list_executions(
             query.workflow_name,
             status,
             query.namespace,
+            query.search.filter(|text| !text.is_empty()),
             HashMap::new(),
             query.limit,
             query.offset,

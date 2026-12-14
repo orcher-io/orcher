@@ -517,6 +517,7 @@ impl WorkflowService {
     ///
     /// * `workflow_name` - Optional filter by workflow name
     /// * `status` - Optional filter by execution status
+    /// * `search` - Optional text the workflow name, workflow id or execution id contains
     /// * `tags` - Optional filter by tags
     /// * `limit` - Maximum number of results per page
     /// * `offset` - Offset for pagination
@@ -530,6 +531,7 @@ impl WorkflowService {
         workflow_name: Option<String>,
         status: Option<ExecutionStatus>,
         namespace: Option<String>,
+        search: Option<String>,
         tags: HashMap<String, String>,
         limit: u32,
         offset: u32,
@@ -567,6 +569,7 @@ impl WorkflowService {
             organization_id: orcher_core::grpc::tenant::current_organization(),
             parent_execution_id: None,
             labels: None,
+            search,
             submitted_after,
             limit: i64::from(limit),
             offset: i64::from(offset),
