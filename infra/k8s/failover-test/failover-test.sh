@@ -24,6 +24,19 @@
 #               tick (ORCHER_CLUSTER_HEARTBEAT_SECS, default 5).
 #               Exercises: handoff-between-live-owners.
 #
+# WORKLOADS (WORKLOAD=..., with any scenario):
+#
+#   workflows (default) — workflows, each running one task.
+#
+#   actors              — exclusive actor operations over 50 instances, invoked
+#               through the Service so they land on every pod. An instance's
+#               invokes and state writes are relayed to the pod owning it, and
+#               its operations wait for a worker in the database, so every
+#               disruption above moves instances between pods mid-flight. A
+#               duplicate (an operation run more often than it was invoked) is a
+#               hard failure; two operations of one instance overlapping while
+#               it moves is reported, not failed (orcher-io/orcher#121).
+#
 # Correctness vs liveness: a duplicate execution is a HARD failure (exactly-once
 # violated). The completion rate is reported and checked against a floor
 # (MIN_COMPLETION_PCT, default 90) rather than a strict 100%, because the load
@@ -36,6 +49,7 @@
 #   ./failover-test.sh                 # build images if missing, run once (graceful kill)
 #   SCENARIO=scale-up ./failover-test.sh    # add a pod mid-flight instead of killing one
 #   SCENARIO=seize ./failover-test.sh       # supersede a LIVE node's shards (fencing)
+#   WORKLOAD=actors ./failover-test.sh      # actor operations instead of workflows
 #   KILL_MODE=force ./failover-test.sh # SIGKILL crash instead of graceful drain
 #   RUNS=5 ./failover-test.sh          # repeat the scenario 5 times
 #   COUNT=500 MIN_COMPLETION_PCT=100 ./failover-test.sh   # on a bigger runner
@@ -45,7 +59,9 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../../.." && pwd)"                 # the orcher repo root
-SDK_RUST="$(cd "$HERE/../../../../sdk-rust" 2>/dev/null && pwd || true)"  # sibling sdk-rust repo
+# The sdk-rust checkout the load harness image is built from: the sibling repo,
+# or SDK_RUST_DIR.
+SDK_RUST="$(cd "${SDK_RUST_DIR:-$HERE/../../../../sdk-rust}" 2>/dev/null && pwd || true)"
 
 CLUSTER=${CLUSTER:-orcher-ha}
 NS=orcher
@@ -60,7 +76,12 @@ STRESS_IMAGE=orcher/stress:local
 # The seize scenario needs the workload to outlast the disruption: a node only
 # takes a shard on its first guarded write, so with a short run the batch can
 # drain before any node owns anything to seize. Default it higher.
-if [ "${SCENARIO:-kill}" = "seize" ]; then COUNT=${COUNT:-400}; else COUNT=${COUNT:-100}; fi
+# Actor operations are lighter than workflows; enough of them to outlast the
+# disruption.
+WORKLOAD=${WORKLOAD:-workflows}      # workflows | actors
+case "$WORKLOAD" in workflows|actors) ;; *) echo "unknown WORKLOAD '$WORKLOAD' (expected: workflows | actors)" >&2; exit 1 ;; esac
+if [ "$WORKLOAD" = "actors" ]; then COUNT=${COUNT:-60000}
+elif [ "${SCENARIO:-kill}" = "seize" ]; then COUNT=${COUNT:-400}; else COUNT=${COUNT:-100}; fi
 REPLICAS=${REPLICAS:-3}
 SCENARIO=${SCENARIO:-kill}           # kill | scale-up
 KILL_MODE=${KILL_MODE:-graceful}     # graceful | force  (kill scenario only)
@@ -88,7 +109,7 @@ REBUILD=false; [ "${1:-}" = "--rebuild" ] && REBUILD=true
 # ---- prerequisites -----------------------------------------------------------
 for bin in docker k3d kubectl; do command -v "$bin" >/dev/null || die "missing '$bin' on PATH"; done
 docker info >/dev/null 2>&1 || die "docker daemon not reachable — start the runtime (e.g. 'colima start')"
-[ -n "$SDK_RUST" ] || die "sibling sdk-rust repo not found at $HERE/../../../../sdk-rust (needed to build the load harness image)"
+[ -n "$SDK_RUST" ] || die "sdk-rust repo not found at ${SDK_RUST_DIR:-$HERE/../../../../sdk-rust} (needed to build the load harness image; set SDK_RUST_DIR)"
 
 # ---- images ------------------------------------------------------------------
 # Build only when missing (or --rebuild). Neither image needs a token: every
@@ -272,10 +293,18 @@ run_scenario(){
   kc scale deploy/orchestrator --replicas="$REPLICAS" >/dev/null 2>&1
   kc rollout status deploy/orchestrator --timeout=240s >/dev/null 2>&1
   kc wait --for=condition=ready pod -l app=orchestrator --timeout=120s >/dev/null 2>&1
-  kc exec "$PGPOD" -- psql -U orcher -d orcher -tAc "TRUNCATE workflow_executions, workflow_execution_journal, outbox_queue, task_executions, execution_log, workflow_execution_logs, matching_partitions CASCADE;" >/dev/null 2>&1
+  kc exec "$PGPOD" -- psql -U orcher -d orcher -tAc "TRUNCATE workflow_executions, workflow_execution_journal, outbox_queue, task_executions, execution_log, workflow_execution_logs, matching_partitions, actor_ready_operations CASCADE;" >/dev/null 2>&1
   kc delete job stress --ignore-not-found >/dev/null 2>&1
-  sed "s/__COUNT__/$COUNT/; s/__DEADLINE__/$DEADLINE/" "$HERE/manifests/40-stress-job.yaml" | kubectl --context "$KUBECTX" apply -f - >/dev/null 2>&1
+  # The job's arguments end the manifest. For actors, the count is of
+  # operations, and an overlap while an instance moves is reported, not failed.
+  { if [ "$WORKLOAD" = "actors" ]; then
+      sed 's/"--count"/"--actors"/' "$HERE/manifests/40-stress-job.yaml"
+      echo '            - "--allow-overlap"'
+    else
+      cat "$HERE/manifests/40-stress-job.yaml"
+    fi; } | sed "s/__COUNT__/$COUNT/; s/__DEADLINE__/$DEADLINE/" | kubectl --context "$KUBECTX" apply -f - >/dev/null 2>&1
   sleep "$DISRUPT_DELAY"
+  local disrupt_at; disrupt_at=$(date -u +%s)
   disrupt & local disrupt_pid=$!
   local i ph
   for i in $(seq 1 $((DEADLINE / 5 + 15))); do
@@ -286,6 +315,21 @@ run_scenario(){
   # Let the disruption finish before measuring, or the numbers below describe a
   # run that was never disrupted.
   wait "$disrupt_pid" 2>/dev/null || true
+  # A load that finished before the disruption tested nothing: 5000 actor
+  # operations once passed, finishing at 05:25:35 against a kill at 05:25:37.
+  # The pod's phase lags its container, so compare the container's own finish
+  # time with when the disruption began.
+  local finished finished_at
+  finished=$(kc get pod -l app=stress \
+    -o jsonpath='{.items[0].status.containerStatuses[0].state.terminated.finishedAt}' 2>/dev/null)
+  if [ -n "$finished" ]; then
+    finished_at=$(date -u -d "$finished" +%s 2>/dev/null \
+      || date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$finished" +%s 2>/dev/null)
+    if [ -n "$finished_at" ] && [ "$finished_at" -le "$disrupt_at" ]; then
+      echo "not_disrupted=1"
+      return
+    fi
+  fi
   # Did the run actually reach the shard-ownership machinery? A scenario that
   # passes without ever acquiring a shard has not tested ownership at all — it
   # has tested the SKIP LOCKED claim path, which is a different mechanism.
@@ -297,7 +341,8 @@ run_scenario(){
   local shards
   shards=$(kc exec "$PGPOD" -- psql -U orcher -d orcher -tAc \
     "SELECT count(*) FROM cluster_shards;" 2>/dev/null | tr -d '[:space:]')
-  log "  shards acquired during run: ${shards:-?} (0 = ownership path not exercised)"
+  # Actor operations write no workflow status, so they take no shard.
+  [ "$WORKLOAD" = "workflows" ] && log "  shards acquired during run: ${shards:-?} (0 = ownership path not exercised)"
 
   # For the seize scenario, the number that matters is whether the superseded
   # node was actually STOPPED. dup=0 alone cannot distinguish "the fence refused
@@ -324,6 +369,17 @@ run_scenario(){
 
   local logs dup comp str
   logs=$(kc logs job/stress 2>&1)
+  if [ "$WORKLOAD" = "actors" ]; then
+    # An operation re-run after its invoke was retried is not a duplicate: the
+    # first answer was lost with the pod that held it.
+    local rerun overlap
+    dup=$(echo "$logs" | grep -oE "duplicate runs +: [0-9]+" | grep -oE "[0-9]+$"); dup=${dup:-0}
+    comp=$(echo "$logs" | grep -oE "operations answered +: [0-9]+/[0-9]+" | grep -oE "[0-9]+/[0-9]+" | head -1)
+    rerun=$(echo "$logs" | grep -oE "re-run after a retry : [0-9]+" | grep -oE "[0-9]+$")
+    overlap=$(echo "$logs" | grep -oE "overlapping runs +: [0-9]+" | grep -oE "[0-9]+$")
+    echo "dup=$dup completed=$comp rerun_after_retry=${rerun:-?} overlapping=${overlap:-?}"
+    return
+  fi
   dup=$(echo "$logs" | grep -oE "duplicate executions : [0-9]+" | grep -oE "[0-9]+$"); dup=${dup:-0}
   comp=$(echo "$logs" | grep -oE "completed : [0-9]+/[0-9]+" | grep -oE "[0-9]+/[0-9]+" | head -1)
   str=$(echo "$logs" | grep -oE "stranded \(never ran\) : [0-9]+" | grep -oE "[0-9]+$"); str=${str:-0}
@@ -363,8 +419,12 @@ for r in $(seq 1 "$RUNS"); do
     scale-up) what="scale $REPLICAS->$((REPLICAS + 1))" ;;
     seize)    what="shard seizure from a live node" ;;
   esac
-  log "[$SCENARIO] run $r/$RUNS — $COUNT workflows, $what at T+${DISRUPT_DELAY}s"
+  log "[$SCENARIO] run $r/$RUNS — $COUNT $( [ "$WORKLOAD" = actors ] && echo "actor operations" || echo workflows), $what at T+${DISRUPT_DELAY}s"
   res=$(run_scenario); echo "  → $res"
+  if echo "$res" | grep -q "not_disrupted=1"; then
+    echo "  ❌ the load finished before the disruption at T+${DISRUPT_DELAY}s — nothing was tested; raise COUNT"
+    overall=1; break
+  fi
   dup=$(echo "$res" | grep -oE "dup=[0-9]+" | cut -d= -f2); dup=${dup:-0}
   comp=$(echo "$res" | grep -oE "completed=[0-9]+/[0-9]+" | cut -d= -f2)
   done_n=${comp%/*}; total_n=${comp#*/}
@@ -384,6 +444,7 @@ log "VERDICT"
 case "$SCENARIO" in
   kill)     survived="$RUNS $KILL_MODE pod kill(s)" ;;
   scale-up) survived="$RUNS scale-up rebalance(s)" ;;
+  seize)    survived="$RUNS shard seizure(s)" ;;
 esac
 if [ "$overall" = 0 ]; then echo "✅ [$SCENARIO] PASS — exactly-once survived $survived on Kubernetes"
 else echo "❌ [$SCENARIO] FAIL — kubectl -n $NS logs job/stress"; fi

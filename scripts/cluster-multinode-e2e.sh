@@ -34,6 +34,12 @@
 #     --fault kill kills engine 0 --kill-after seconds into the run. Reports the
 #     stress result, fence refusals from the engine logs, and relay counts from
 #     each engine's /metrics.
+#   Actors behind the balancer (--actors N): as --stress, but the stress binary
+#     drives N exclusive actor operations over 50 instances instead of
+#     workflows, so invokes, polls and completions land on every engine. It
+#     asserts each operation ran once and every invoke was answered, and that
+#     no two operations of one instance overlapped — reported rather than failed
+#     with --fault kill, where instances move to the survivor mid-flight.
 #
 # Nothing here depends on the cluster crate yet — it exercises the ENGINE, so it
 # is the substrate the fencing wiring will be validated against.
@@ -47,6 +53,7 @@
 #   scripts/cluster-multinode-e2e.sh --stress --workflows 1000
 #   scripts/cluster-multinode-e2e.sh --stress --workflows 1000 --forwarding off
 #   scripts/cluster-multinode-e2e.sh --stress --workflows 1000 --fault kill
+#   scripts/cluster-multinode-e2e.sh --actors 1000 --fault kill
 #
 # Prereqs (built once):
 #   cargo build --release --bin orchestrator --bin orcher-migrate
@@ -81,6 +88,7 @@ NAMESPACE="examples"
 TASK_QUEUE="durable-execution-queue"
 WORKFLOW_TIMEOUT=90        # seconds to wait for all workflows to reach terminal
 STRESS=false               # --stress: engines behind the per-request proxy, stress binary
+ACTORS=0                   # --actors N: as --stress, driving N actor operations
 FORWARDING=on              # --forwarding on|off: ORCHER_CLUSTER_FORWARDING on clustered engines
 KILL_AFTER=15              # --kill-after N: with --stress --fault kill, seconds into the run
 STRESS_DEADLINE=180        # --deadline N: the stress binary's --deadline-secs
@@ -104,6 +112,7 @@ while [ $# -gt 0 ]; do
         --shard-dbs)  SHARD_DBS="$2"; shift 2 ;;
         --keep-db)    KEEP_DB=true; shift ;;
         --stress)     STRESS=true; CLUSTER=true; shift ;;
+        --actors)     ACTORS="$2"; STRESS=true; CLUSTER=true; shift 2 ;;
         --forwarding) FORWARDING="$2"; shift 2 ;;
         --kill-after) KILL_AFTER="$2"; shift 2 ;;
         --deadline)   STRESS_DEADLINE="$2"; shift 2 ;;
@@ -304,11 +313,20 @@ if [ "$STRESS" = true ]; then
         done
     }
 
-    log "stress: $WORKFLOWS workflows, deadline ${STRESS_DEADLINE}s, forwarding=$FORWARDING fault=$FAULT"
+    workload=(--count "$WORKFLOWS")
+    if [ "$ACTORS" -gt 0 ]; then
+        workload=(--actors "$ACTORS")
+        # A killed engine's instances move to the survivor while operations it
+        # admitted may still run: the window orcher-io/orcher#121 tracks.
+        [ "$FAULT" = "kill" ] && workload+=(--allow-overlap)
+        log "stress: $ACTORS actor operations, deadline ${STRESS_DEADLINE}s, forwarding=$FORWARDING fault=$FAULT"
+    else
+        log "stress: $WORKFLOWS workflows, deadline ${STRESS_DEADLINE}s, forwarding=$FORWARDING fault=$FAULT"
+    fi
     RUST_LOG="${STRESS_RUST_LOG:-warn}" "$STRESS_BIN" \
         --server-url "http://127.0.0.1:${PROXY_PORT}" \
         --namespace "$NAMESPACE" --task-queue dispatch-stress \
-        --count "$WORKFLOWS" --deadline-secs "$STRESS_DEADLINE" > "$LOG_DIR/stress.log" 2>&1 &
+        "${workload[@]}" --deadline-secs "$STRESS_DEADLINE" > "$LOG_DIR/stress.log" 2>&1 &
     stress_pid=$!
     if [ "$FAULT" = "kill" ] && [ "$NODES" -ge 2 ]; then
         sleep "$KILL_AFTER"
@@ -331,7 +349,7 @@ if [ "$STRESS" = true ]; then
 
     echo
     log "── stress (exit $stress_rc) ──"
-    grep -E 'workflows completed|distinct tasks|total task executions|duplicate executions|stranded|wall clock|DISPATCH STRESS' \
+    grep -E 'workflows completed|distinct tasks|total task executions|duplicate executions|stranded|wall clock|DISPATCH STRESS|operations answered|operations ran|duplicate runs|re-run after|overlapping runs|FAIL:|NOTE:|ACTOR STRESS' \
         "$LOG_DIR/stress.log" | sed 's/^/  /'
     log "── fence refusals (engine logs) ──"
     for i in $(seq 0 $((NODES-1))); do
@@ -390,6 +408,17 @@ fi
 # Clients may fail their own wait if their node was killed; the DB is the truth.
 for pid in "${CLIENT_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
 log "all client submissions returned"
+fi
+
+# Actor operations leave no workflow rows: the stress binary's own ledger is
+# the verdict.
+if [ "$ACTORS" -gt 0 ]; then
+    if [ "$stress_rc" = 0 ]; then
+        ok "ACTOR OPERATIONS EXACTLY-ONCE across $NODES-node cluster (fault=$FAULT)"
+    else
+        fail "actor stress failed (exit $stress_rc); logs in $LOG_DIR"
+    fi
+    exit "$stress_rc"
 fi
 
 # ── Poll the ledger until every workflow reaches a terminal state ────────────

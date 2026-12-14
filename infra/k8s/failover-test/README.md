@@ -30,6 +30,7 @@ RUNS=5 ./failover-test.sh          # repeat the kill scenario 5 times
 SCENARIO=scale-up ./failover-test.sh    # add a pod mid-flight (handoff between live owners)
 SCENARIO=seize ./failover-test.sh       # churn shard ownership under a live cluster
 COUNT=500 DEADLINE=300 ./failover-test.sh
+WORKLOAD=actors ./failover-test.sh # actor operations instead of workflows
 ./failover-test.sh --rebuild       # force-rebuild the images first
 ./failover-test.sh --cleanup       # delete the cluster and exit
 ```
@@ -41,6 +42,27 @@ COUNT=500 DEADLINE=300 ./failover-test.sh
 | `kill` (default) | delete a pod mid-flight | exactly-once survives losing a node |
 | `scale-up` | add a pod mid-flight | shards hand off between *live* owners without duplicates |
 | `seize` | reassign a live node's shards and bump their generation, repeatedly | exactly-once survives continuous ownership churn |
+
+### Workloads
+
+`WORKLOAD` picks what the load harness drives, under any scenario:
+
+| `WORKLOAD` | load | what a green run means |
+|---|---|---|
+| `workflows` (default) | workflows, each running one task | each task ran exactly once |
+| `actors` | exclusive actor operations over 50 instances (60,000 by default) | each operation ran once per invoke, and every invoke was answered |
+
+Each disruption moves actor instances between pods mid-flight: an instance's
+invokes and state writes go to the pod owning it, and its operations wait for
+a worker in the database. An operation that ran more often than it was
+invoked fails the run. One re-run after its invoke was retried does not (the
+first answer was lost with the pod that held it), and neither do two
+operations of one instance overlapping while it moves, which is reported
+until orcher-io/orcher#121 closes that window. `SDK_RUST_DIR` points the
+image build at an sdk-rust checkout other than the sibling one.
+
+A run whose load finished before the disruption fails rather than passing:
+it tested nothing. Raise `COUNT` if a runner is fast enough to hit that.
 
 ### What `seize` does not cover
 
