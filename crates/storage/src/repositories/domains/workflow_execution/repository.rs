@@ -3640,6 +3640,10 @@ impl WorkflowExecutionRepository {
         }
         if filters.search.is_some() {
             query.push_str(&search_clause(bind_index));
+            bind_index += 1;
+        }
+        if filters.submitted_after.is_some() {
+            query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
         }
 
         // Summed over every pool; the query is rebuilt per pool because a
@@ -3677,6 +3681,9 @@ impl WorkflowExecutionRepository {
             }
             if let Some(ref search) = filters.search {
                 q = q.bind(search_pattern(search));
+            }
+            if let Some(submitted_after) = filters.submitted_after {
+                q = q.bind(submitted_after);
             }
 
             count += q.fetch_one(pool).await.map_err(|e| {
@@ -7125,6 +7132,40 @@ mod tests {
         assert_eq!(ids, [ours]);
 
         for id in [ours, theirs] {
+            let _ = sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+    }
+
+    /// A count with `submitted_after` counts the runs the listing returns: the
+    /// newer ones only, not every run of the organization.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn a_count_since_a_time_counts_only_the_runs_listed() {
+        let pool = create_test_pool().await;
+        let repo = WorkflowExecutionRepository::new(pool.clone());
+        let organization = seed_organization(&pool).await;
+        let old = seed_named_run(&pool, organization, "default", None, 2 * 3600).await;
+        let new = seed_named_run(&pool, organization, "default", None, 60).await;
+
+        let filters = ListExecutionsFilters {
+            organization_id: Some(organization),
+            submitted_after: Some(Timestamptz::now() - SignedDuration::from_secs(3600)),
+            limit: 100,
+            ..Default::default()
+        };
+        let listed = repo.list(filters.clone()).await.unwrap();
+        let ids: Vec<Uuid> = listed.iter().map(|run| run.id.as_uuid()).collect();
+        assert_eq!(ids, [new]);
+        assert_eq!(
+            repo.count(filters).await.unwrap(),
+            1,
+            "the count includes the older run"
+        );
+
+        for id in [old, new] {
             let _ = sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
