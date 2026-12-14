@@ -33,27 +33,54 @@ impl Default for ShutdownCoordinator {
     }
 }
 
-/// Wait for shutdown signal (SIGTERM, SIGINT, or Ctrl+C)
-pub async fn wait_for_signal() {
+/// The signals that ask the engine to stop (SIGTERM, SIGINT, or Ctrl+C).
+///
+/// Listening starts when this is made, not when it is first awaited: a signal
+/// that arrives in between is kept for `recv`. Until it is made, a SIGTERM
+/// kills the process outright.
+pub struct StopSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
 
-        let mut sigterm = signal(SignalKind::terminate()).expect("Failed to setup SIGTERM handler");
-        let mut sigint = signal(SignalKind::interrupt()).expect("Failed to setup SIGINT handler");
+impl StopSignals {
+    /// Start listening for the stop signals
+    pub fn listen() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
 
-        tokio::select! {
-            _ = sigterm.recv() => info!("Received SIGTERM"),
-            _ = sigint.recv() => info!("Received SIGINT"),
+            Ok(Self {
+                sigterm: signal(SignalKind::terminate())?,
+                sigint: signal(SignalKind::interrupt())?,
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
         }
     }
 
-    #[cfg(not(unix))]
-    {
-        use tokio::signal;
+    /// Wait until one of the signals arrives, or return at once if one already has
+    pub async fn recv(mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigterm.recv() => info!("Received SIGTERM"),
+                _ = self.sigint.recv() => info!("Received SIGINT"),
+            }
+        }
 
-        signal::ctrl_c().await.expect("Failed to listen for Ctrl+C");
-        info!("Received Ctrl+C");
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c()
+                .await
+                .expect("Failed to listen for Ctrl+C");
+            info!("Received Ctrl+C");
+        }
     }
 }
 
@@ -91,6 +118,24 @@ mod tests {
         // Both subscribers should receive the signal
         assert!(rx1.recv().await.is_ok());
         assert!(rx2.recv().await.is_ok());
+    }
+
+    /// A SIGTERM sent after `listen` and before anything awaits it is kept,
+    /// not left to kill the process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_signal_sent_before_anyone_waits_is_kept() {
+        let signals = StopSignals::listen().expect("listen for stop signals");
+
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(sent.success());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), signals.recv())
+            .await
+            .expect("the SIGTERM was not kept for recv");
     }
 
     #[test]

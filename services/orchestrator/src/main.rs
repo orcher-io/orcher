@@ -2248,6 +2248,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         Some(incoming) => grpc_manager.with_loopback(incoming),
         None => grpc_manager,
     };
+    // From here on the servers answer, so a stop signal must be caught, not
+    // left to kill the process: listen before they start.
+    let stop_signals = shutdown::StopSignals::listen()?;
     let mut grpc_handle = grpc_manager.start(shutdown.subscribe()).await?;
     info!(
         protocol = "grpc",
@@ -2329,7 +2332,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let shutdown_clone = shutdown.clone();
     let stopping_health = health.clone();
     tokio::spawn(async move {
-        shutdown::wait_for_signal().await;
+        stop_signals.recv().await;
         stopping_health.set_stopping();
         shutdown_clone.trigger();
     });
