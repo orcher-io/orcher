@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.7.10](https://github.com/orcher-io/orcher/compare/v0.7.9...v0.7.10) (2026-12-14)
+
+
+### Features
+
+* **image:** bundle dashboard 0.4.1 ([#124](https://github.com/orcher-io/orcher/issues/124)) ([bed0383](https://github.com/orcher-io/orcher/commit/bed0383de7ad08b5622f1925997f47ce2839762e))
+* **server:** count executions per status ([#133](https://github.com/orcher-io/orcher/issues/133)) ([491b1d9](https://github.com/orcher-io/orcher/commit/491b1d91da1b8360bcd99c6e0782ac884606163d))
+* **server:** search the execution list by name or id ([#131](https://github.com/orcher-io/orcher/issues/131)) ([e85e7d3](https://github.com/orcher-io/orcher/commit/e85e7d3b6b95a7ff46ed051f848c225d388ee366))
+
+
+### Bug Fixes
+
+* **core:** an actor instance's invokes and state writes are decided on its owner ([#114](https://github.com/orcher-io/orcher/issues/114)) ([04fbd36](https://github.com/orcher-io/orcher/commit/04fbd36a4083856907c8ca2b01f9f7ea461e7a68))
+* **orchestrator:** exit cleanly when asked to stop ([#127](https://github.com/orcher-io/orcher/issues/127)) ([2e73817](https://github.com/orcher-io/orcher/commit/2e7381723c70cd81753a17fadf8c309f60a1f659))
+* **orchestrator:** listen for stop signals before the servers start ([#128](https://github.com/orcher-io/orcher/issues/128)) ([0108f82](https://github.com/orcher-io/orcher/commit/0108f8202a78905a0ba2ddd8ca8b185c96828c67))
+* **storage:** count only the runs since the time asked for ([#132](https://github.com/orcher-io/orcher/issues/132)) ([e9bdc26](https://github.com/orcher-io/orcher/commit/e9bdc265aa71df7c284dfda5ca15c66186aae207))
+
+
+### Documentation
+
+* fix stale versions, the examples tree and the delivery claim in the README ([#126](https://github.com/orcher-io/orcher/issues/126)) ([cac62ab](https://github.com/orcher-io/orcher/commit/cac62ab88b5f73c5f7adf30f2bef91d977a43eac))
+
 ## [0.7.9](https://github.com/orcher-io/orcher/compare/v0.7.8...v0.7.9) (2026-12-10)
 
 
