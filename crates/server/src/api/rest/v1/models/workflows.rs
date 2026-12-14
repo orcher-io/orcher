@@ -217,6 +217,18 @@ pub struct CancelExecutionResponse {
     pub cancelled_at: Timestamptz,
 }
 
+/// How many executions match the filters, per status
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionCountsResponse {
+    /// All matching executions
+    pub total: u64,
+
+    /// Matching executions per status, keyed as an execution's `status` is in
+    /// the list (`RUNNING`, `COMPLETED`, ...); a status with none is left out
+    pub by_status: std::collections::BTreeMap<String, u64>,
+}
+
 /// Response containing list of executions
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

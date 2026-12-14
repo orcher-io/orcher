@@ -166,6 +166,7 @@ GUARDS=(
   "Sharding — a child starts on another database than its parent, and a log line or schedule fire for a run on another database is kept|--test cross_database_references -- --ignored --test-threads=1"
   "Listing — a search finds runs by part of their workflow name, workflow id or execution id, ignoring case, with % and _ taken as written, in the page and the count|--lib a_search_matches_part_of_a_name_or_id_as_written -- --ignored"
   "Listing — a count since a time counts only the runs listed since then|--lib a_count_since_a_time_counts_only_the_runs_listed -- --ignored"
+  "Listing — a count by status splits the count by status, under the same filters|--lib a_count_by_status_splits_the_count_by_status -- --ignored"
 )
 
 CREATED_DB=""

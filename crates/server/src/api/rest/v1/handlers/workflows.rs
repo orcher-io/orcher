@@ -5,8 +5,8 @@
 
 use crate::api::rest::v1::models::workflows::{
     CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse,
-    ExecutionResultResponse, ExecutionStatusResponse, ListExecutionsResponse, LogEntry,
-    ResetExecutionRequest, ResetExecutionResponse,
+    ExecutionCountsResponse, ExecutionResultResponse, ExecutionStatusResponse,
+    ListExecutionsResponse, LogEntry, ResetExecutionRequest, ResetExecutionResponse,
 };
 use crate::error::Result;
 use crate::state::AppState;
@@ -56,6 +56,25 @@ pub struct ListExecutionsQuery {
 
 fn default_limit() -> u32 {
     1000
+}
+
+/// Query parameters for counting executions: the list's filters, less status
+/// and paging
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CountExecutionsQuery {
+    /// Filter by workflow name
+    pub workflow_name: Option<String>,
+
+    /// Filter by namespace
+    pub namespace: Option<String>,
+
+    /// Only runs whose workflow name, workflow id or execution id contains
+    /// this text, ignoring case
+    pub search: Option<String>,
+
+    /// Only executions submitted at or after this ISO 8601 timestamp
+    pub since: Option<String>,
 }
 
 /// Query parameters for cancellation
@@ -446,6 +465,39 @@ pub async fn list_executions(
         )
         .await?;
 
+    Ok(Json(response))
+}
+
+/// Count workflow executions per status
+///
+/// # Request
+///
+/// GET /api/v1/executions/counts?namespace=default&search=order&since=2024-01-15T00:00:00Z
+///
+/// # Response
+///
+/// ```json
+/// { "total": 120, "byStatus": { "COMPLETED": 100, "FAILED": 12, "RUNNING": 8 } }
+/// ```
+///
+/// A status no matching execution has is left out of `byStatus`.
+pub async fn count_executions(
+    State(state): State<AppState>,
+    Query(query): Query<CountExecutionsQuery>,
+) -> Result<Json<ExecutionCountsResponse>> {
+    let submitted_after = query
+        .since
+        .as_ref()
+        .and_then(|s| orcher_common::types::time::Timestamptz::parse_rfc3339(s).ok());
+    let response = state
+        .workflow_service()
+        .count_executions(
+            query.workflow_name,
+            query.namespace,
+            query.search.filter(|text| !text.is_empty()),
+            submitted_after,
+        )
+        .await?;
     Ok(Json(response))
 }
 

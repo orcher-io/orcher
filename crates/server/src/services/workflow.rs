@@ -19,10 +19,10 @@
 //! - Manages workflow execution lifecycle with database persistence
 
 use crate::api::rest::v1::models::workflows::{
-    CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse, ExecutionProgress,
-    ExecutionResultResponse, ExecutionStatistics, ExecutionStatus, ExecutionStatusResponse,
-    ExecutionSummary, ListExecutionsResponse, LogEntry, LogLevel, ResetExecutionRequest,
-    ResetExecutionResponse,
+    CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse,
+    ExecutionCountsResponse, ExecutionProgress, ExecutionResultResponse, ExecutionStatistics,
+    ExecutionStatus, ExecutionStatusResponse, ExecutionSummary, ListExecutionsResponse, LogEntry,
+    LogLevel, ResetExecutionRequest, ResetExecutionResponse,
 };
 use crate::error::{Result, ServerError};
 use crate::grpc::clients::workflow::WorkflowServiceClient;
@@ -631,6 +631,53 @@ impl WorkflowService {
         })
     }
 
+    /// How many executions match the filters, per status
+    ///
+    /// The same filters as [`Self::list_executions`], less status and paging,
+    /// scoped to the caller's organization the same way. Stored statuses are
+    /// folded into the list's (`claimed` and `retrying` count as running).
+    pub async fn count_executions(
+        &self,
+        workflow_name: Option<String>,
+        namespace: Option<String>,
+        search: Option<String>,
+        submitted_after: Option<Timestamptz>,
+    ) -> Result<ExecutionCountsResponse> {
+        let filters = ListExecutionsFilters {
+            workflow_name,
+            namespace,
+            search,
+            submitted_after,
+            organization_id: orcher_core::grpc::tenant::current_organization(),
+            ..Default::default()
+        };
+        let stored = self
+            .execution_repository
+            .count_by_status(filters)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to count executions by status");
+                ServerError::internal(format!("Failed to count executions: {e}"))
+            })?;
+        Ok(Self::fold_status_counts(stored))
+    }
+
+    /// Stored-status counts as the list names statuses, with their total
+    fn fold_status_counts(stored: Vec<(String, i64)>) -> ExecutionCountsResponse {
+        let mut by_status = std::collections::BTreeMap::new();
+        let mut total = 0;
+        for (status, n) in stored {
+            let n = n.max(0) as u64;
+            let key = serde_json::to_value(Self::parse_status(&status))
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or(status);
+            *by_status.entry(key).or_insert(0) += n;
+            total += n;
+        }
+        ExecutionCountsResponse { total, by_status }
+    }
+
     /// Get execution logs
     ///
     /// Retrieves all logs for a workflow execution.
@@ -1075,6 +1122,29 @@ fn reset_error(status: &tonic::Status) -> ServerError {
 
 #[cfg(test)]
 mod tests {
+    /// Stored statuses are counted under the name the list gives them, so the
+    /// counts add up to what the list shows: `claimed` and `retrying` runs are
+    /// running, and the total covers every run.
+    #[test]
+    fn status_counts_use_the_names_the_list_uses() {
+        let counts = super::WorkflowService::fold_status_counts(vec![
+            ("claimed".to_string(), 2),
+            ("completed".to_string(), 5),
+            ("failed".to_string(), 1),
+            ("retrying".to_string(), 3),
+            ("running".to_string(), 4),
+        ]);
+        assert_eq!(counts.total, 15);
+        assert_eq!(
+            counts.by_status.into_iter().collect::<Vec<_>>(),
+            [
+                ("COMPLETED".to_string(), 5),
+                ("FAILED".to_string(), 1),
+                ("RUNNING".to_string(), 9)
+            ]
+        );
+    }
+
     #[test]
     fn a_refused_reset_keeps_its_meaning() {
         use axum::http::StatusCode;

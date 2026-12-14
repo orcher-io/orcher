@@ -123,6 +123,10 @@ pub fn workflow_routes() -> Router<AppState> {
         // Execution listing, logs, and journal
         .route("/executions", get(handlers::workflows::list_executions))
         .route(
+            "/executions/counts",
+            get(handlers::workflows::count_executions),
+        )
+        .route(
             "/executions/:id/logs",
             get(handlers::workflows::get_execution_logs),
         )

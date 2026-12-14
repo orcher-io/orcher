@@ -418,6 +418,101 @@ pub struct RunRef<'a> {
     pub execution_id: &'a str,
 }
 
+/// Binds what [`count_conditions`] asks for, in its order
+macro_rules! bind_count_filters {
+    ($q:ident, $filters:expr) => {{
+        if let Some(ref name) = $filters.workflow_name {
+            $q = $q.bind(name);
+        }
+        if let Some(ref version) = $filters.workflow_version {
+            $q = $q.bind(version);
+        }
+        if let Some(ref namespace) = $filters.namespace {
+            $q = $q.bind(namespace);
+        }
+        if let Some(ref task_queue) = $filters.task_queue {
+            $q = $q.bind(task_queue);
+        }
+        if let Some(ref status) = $filters.status {
+            $q = $q.bind(status);
+        }
+        if let Some(user_id) = $filters.user_id {
+            $q = $q.bind(user_id);
+        }
+        if let Some(org_id) = $filters.organization_id {
+            $q = $q.bind(org_id);
+        }
+        if let Some(ref parent_id) = $filters.parent_execution_id {
+            $q = $q.bind(parent_id);
+        }
+        if let Some(ref attrs) = $filters.labels {
+            $q = $q.bind(attrs);
+        }
+        if let Some(ref search) = $filters.search {
+            $q = $q.bind(search_pattern(search));
+        }
+        if let Some(submitted_after) = $filters.submitted_after {
+            $q = $q.bind(submitted_after);
+        }
+        $q
+    }};
+}
+
+/// The conditions [`WorkflowExecutionRepository::count`] and
+/// [`WorkflowExecutionRepository::count_by_status`] apply, each starting with
+/// ` AND`, numbered from `$1` in the order `bind_count_filters!` binds them
+#[allow(unused_assignments)]
+fn count_conditions(filters: &ListExecutionsFilters) -> String {
+    let mut bind_index = 1;
+    let mut query = String::new();
+
+    if filters.workflow_name.is_some() {
+        query.push_str(&format!(" AND workflow_type = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.workflow_version.is_some() {
+        query.push_str(&format!(" AND workflow_version = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.namespace.is_some() {
+        query.push_str(&format!(" AND namespace = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.task_queue.is_some() {
+        query.push_str(&format!(" AND task_queue = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.status.is_some() {
+        query.push_str(&format!(" AND status = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.user_id.is_some() {
+        query.push_str(&format!(" AND user_id = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.organization_id.is_some() {
+        query.push_str(&format!(" AND organization_id = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.parent_execution_id.is_some() {
+        query.push_str(&format!(" AND parent_execution_id = ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.labels.is_some() {
+        query.push_str(&format!(" AND labels @> ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.search.is_some() {
+        query.push_str(&search_clause(bind_index));
+        bind_index += 1;
+    }
+    if filters.submitted_after.is_some() {
+        query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
+    }
+
+    query
+}
+
 /// The condition for [`ListExecutionsFilters::search`], bound to `$index`
 fn search_clause(index: usize) -> String {
     format!(
@@ -3599,99 +3694,54 @@ impl WorkflowExecutionRepository {
     pub async fn count(&self, filters: ListExecutionsFilters) -> OrcherResult<i64> {
         debug!(?filters, "Counting workflow executions");
 
-        let mut query = String::from("SELECT COUNT(*) FROM workflow_executions WHERE 1=1");
-        let mut bind_index = 1;
-
-        if filters.workflow_name.is_some() {
-            query.push_str(&format!(" AND workflow_type = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.workflow_version.is_some() {
-            query.push_str(&format!(" AND workflow_version = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.namespace.is_some() {
-            query.push_str(&format!(" AND namespace = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.task_queue.is_some() {
-            query.push_str(&format!(" AND task_queue = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.status.is_some() {
-            query.push_str(&format!(" AND status = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.user_id.is_some() {
-            query.push_str(&format!(" AND user_id = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.organization_id.is_some() {
-            query.push_str(&format!(" AND organization_id = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.parent_execution_id.is_some() {
-            query.push_str(&format!(" AND parent_execution_id = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.labels.is_some() {
-            query.push_str(&format!(" AND labels @> ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.search.is_some() {
-            query.push_str(&search_clause(bind_index));
-            bind_index += 1;
-        }
-        if filters.submitted_after.is_some() {
-            query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
-        }
+        let query = format!(
+            "SELECT COUNT(*) FROM workflow_executions WHERE 1=1{}",
+            count_conditions(&filters)
+        );
 
         // Summed over every pool; the query is rebuilt per pool because a
         // bound query is consumed by running it.
         let mut count = 0;
         for pool in self.scan_pools() {
             let mut q = sqlx::query_scalar::<_, i64>(&query);
-
-            if let Some(ref name) = filters.workflow_name {
-                q = q.bind(name);
-            }
-            if let Some(ref version) = filters.workflow_version {
-                q = q.bind(version);
-            }
-            if let Some(ref namespace) = filters.namespace {
-                q = q.bind(namespace);
-            }
-            if let Some(ref task_queue) = filters.task_queue {
-                q = q.bind(task_queue);
-            }
-            if let Some(ref status) = filters.status {
-                q = q.bind(status);
-            }
-            if let Some(user_id) = filters.user_id {
-                q = q.bind(user_id);
-            }
-            if let Some(org_id) = filters.organization_id {
-                q = q.bind(org_id);
-            }
-            if let Some(ref parent_id) = filters.parent_execution_id {
-                q = q.bind(parent_id);
-            }
-            if let Some(ref attrs) = filters.labels {
-                q = q.bind(attrs);
-            }
-            if let Some(ref search) = filters.search {
-                q = q.bind(search_pattern(search));
-            }
-            if let Some(submitted_after) = filters.submitted_after {
-                q = q.bind(submitted_after);
-            }
-
+            q = bind_count_filters!(q, filters);
             count += q.fetch_one(pool).await.map_err(|e| {
                 OrcherError::internal(format!("Failed to count workflow executions: {}", e))
             })?;
         }
 
         Ok(count)
+    }
+
+    /// How many executions match the filters, per stored status, summed over
+    /// every pool. A status no matching run has is left out.
+    pub async fn count_by_status(
+        &self,
+        filters: ListExecutionsFilters,
+    ) -> OrcherResult<Vec<(String, i64)>> {
+        debug!(?filters, "Counting workflow executions by status");
+
+        let query = format!(
+            "SELECT status, COUNT(*) FROM workflow_executions WHERE 1=1{} GROUP BY status",
+            count_conditions(&filters)
+        );
+
+        let mut counts: std::collections::BTreeMap<String, i64> = Default::default();
+        for pool in self.scan_pools() {
+            let mut q = sqlx::query_as::<_, (String, i64)>(&query);
+            q = bind_count_filters!(q, filters);
+            let rows = q.fetch_all(pool).await.map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count workflow executions by status: {}",
+                    e
+                ))
+            })?;
+            for (status, n) in rows {
+                *counts.entry(status).or_default() += n;
+            }
+        }
+
+        Ok(counts.into_iter().collect())
     }
 
     /// Live runs a batch cancellation has not reached yet, up to `limit`: those
@@ -7132,6 +7182,65 @@ mod tests {
         assert_eq!(ids, [ours]);
 
         for id in [ours, theirs] {
+            let _ = sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+    }
+
+    /// A count by status counts each stored status once per run, applies the
+    /// same filters as the count, and agrees with it in total.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn a_count_by_status_splits_the_count_by_status() {
+        let pool = create_test_pool().await;
+        let repo = WorkflowExecutionRepository::new(pool.clone());
+        let organization = seed_organization(&pool).await;
+        let suffix = Uuid::new_v4();
+        let mut runs = Vec::new();
+        for (name, status) in [
+            ("a", "completed"),
+            ("b", "completed"),
+            ("c", "failed"),
+            ("d", "running"),
+            ("other-e", "completed"),
+        ] {
+            let id = seed_run(&pool, organization, &format!("{name}-{suffix}")).await;
+            sqlx::query("UPDATE workflow_executions SET status = $2 WHERE id = $1")
+                .bind(id)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+            runs.push(id);
+        }
+
+        let filters = |search: Option<&str>| ListExecutionsFilters {
+            organization_id: Some(organization),
+            search: search.map(str::to_string),
+            ..Default::default()
+        };
+        let all = repo.count_by_status(filters(None)).await.unwrap();
+        assert_eq!(
+            all,
+            [
+                ("completed".to_string(), 3),
+                ("failed".to_string(), 1),
+                ("running".to_string(), 1)
+            ]
+        );
+        let total: i64 = all.iter().map(|(_, n)| n).sum();
+        assert_eq!(total, repo.count(filters(None)).await.unwrap());
+
+        let searched = repo.count_by_status(filters(Some("other-"))).await.unwrap();
+        assert_eq!(
+            searched,
+            [("completed".to_string(), 1)],
+            "the search applies"
+        );
+
+        for id in runs {
             let _ = sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
