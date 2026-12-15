@@ -116,14 +116,7 @@ use_sync_match = true
 # At 10,000 waiters, this uses ~2MB memory per queue.
 max_waiters_per_queue = 10000
 
-# Worker affinity for cache locality
-affinity_enabled = true
-
-# Affinity lease durations (extended for benchmark)
-affinity_lease_secs = 60         # Default lease: 60 seconds
-affinity_max_lease_secs = 600    # Max lease: 10 minutes
-
-# Cleanup interval for expired waiters/leases
+# Cleanup interval for expired waiters
 routing_cleanup_interval_secs = 60
 
 # ============================================================================

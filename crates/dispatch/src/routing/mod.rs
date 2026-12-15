@@ -1,8 +1,5 @@
-//! Task routing and worker affinity.
+//! Task routing configuration.
 
-pub mod affinity;
 pub mod config;
 
-pub use orcher_common::types::dispatch::routing::{AffinityConfig, RoutingConfig, ShardingConfig};
-
-pub use affinity::{AffinityLease, AffinityMetrics, WorkerAffinityConfig, WorkerAffinityManager};
+pub use orcher_common::types::dispatch::routing::{RoutingConfig, ShardingConfig};

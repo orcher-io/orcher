@@ -93,22 +93,7 @@ use_sync_match = false
 # Default: 10000
 max_waiters_per_queue = 10000
 
-# Enable worker affinity for cache locality
-# Routes consecutive tasks from the same workflow to the same worker.
-# Default: true
-affinity_enabled = true
-
-# Default affinity lease duration in seconds
-# How long an affinity mapping remains valid after the last task.
-# Default: 30
-affinity_lease_secs = 30
-
-# Maximum affinity lease duration in seconds
-# Prevents permanent affinity which could cause load imbalance.
-# Default: 300 (5 minutes)
-affinity_max_lease_secs = 300
-
-# Cleanup interval for expired waiters and leases in seconds
+# Cleanup interval for expired waiters in seconds
 # Default: 30
 routing_cleanup_interval_secs = 30
 

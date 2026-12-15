@@ -61,6 +61,11 @@ for every release between the one you run and the one you are moving to.
   reach. A relayed invoke waits up to the completion timeout plus the relay
   timeout (`ORCHER_FORWARD_TIMEOUT_MS`, default 30s); when the owner is gone,
   the call is handled where it arrived.
+- `[polling] affinity_enabled`, `affinity_lease_secs` and
+  `affinity_max_lease_secs` no longer do anything: a resumed run is held for
+  the worker process that keeps its journal (`journal_holder_hold_ms`)
+  instead (#27). A file that sets them still loads, and the engine names them
+  in a warning at startup; a later release will refuse them. Remove them.
 
 ## 0.7.4
 

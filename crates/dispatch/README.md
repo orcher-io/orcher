@@ -1,6 +1,6 @@
 # orcher-dispatch
 
-How work reaches workers: long polls, claims, prefetching, capacity and worker affinity. It depends on traits rather than on `orcher-core`'s concrete types.
+How work reaches workers: long polls, claims, prefetching and capacity. It depends on traits rather than on `orcher-core`'s concrete types.
 
 Part of the Orcher engine workspace; it is built into the `orchestrator` binary and is not published on its own.
 
@@ -9,7 +9,7 @@ Part of the Orcher engine workspace; it is built into the `orchestrator` binary 
 - `polling`: long polls, claiming work and waking polls when work arrives
 - `eager`: returning a workflow's next tasks in its completion response, sparing a poll
 - `capacity`: permit-based worker capacity
-- `routing`: task routing and worker affinity
+- `routing`: sync-match routing configuration
 - `queue`: partitioned task queues
 - `sharding`: spreading work across engine instances
 

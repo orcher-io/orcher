@@ -128,6 +128,21 @@ async fn main() -> Result<()> {
 
     // Load configuration
     let config = load_configuration(&cli)?;
+
+    // The worker affinity settings, which the journal holder replaced. A file
+    // that still sets them loads; say they do nothing rather than stay silent.
+    // Only here, not in `load_configuration`: an `api-key` command prints its
+    // key on stdout, where the log goes too.
+    let ignored = config.polling.ignored_affinity_settings();
+    if !ignored.is_empty() {
+        warn!(
+            settings = ?ignored,
+            "These [polling] settings are ignored and can be removed; a later release will \
+             refuse them. Worker affinity was replaced by holding a resumed run for the worker \
+             process that keeps its journal"
+        );
+    }
+
     refuse_unauthenticated_exposure(&config, cli.insecure)?;
     info!(
         grpc_addr = %config.server.grpc_addr,
@@ -913,14 +928,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 "║  Max waiters/queue: {:>6}                                        ║",
                 routing_config.max_waiters_per_queue
             );
-            info!(
-                "║  Affinity enabled: {:>5}                                          ║",
-                routing_config.affinity.enabled
-            );
-            info!(
-                "║  Affinity lease: {:>3}s (max {:>3}s)                                ║",
-                routing_config.affinity.default_lease_secs, routing_config.affinity.max_lease_secs
-            );
             if prefetch_enabled {
                 info!(
                     "║  Prefetch batch size: {:>3}                                        ║",
@@ -971,7 +978,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         }
     };
 
-    // Start sync-match cleanup task for expired waiters and affinity leases
+    // Start sync-match cleanup task for expired waiters
     let _sync_match_cleanup_handle: Option<tokio::task::JoinHandle<()>> =
         if config.polling.use_sync_match && polling_manager.is_sync_match_enabled() {
             let pm = polling_manager.clone();
@@ -1003,7 +1010,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             });
             info!(
                 cleanup_interval_secs = interval_secs,
-                "Sync-match cleanup task started for expired waiters and affinity leases"
+                "Sync-match cleanup task started for expired waiters"
             );
             Some(handle)
         } else {
