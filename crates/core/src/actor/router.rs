@@ -121,6 +121,28 @@ struct PendingEntry {
     /// The organization that invoked the operation. Only a caller from it may
     /// answer the operation.
     organization_id: Option<Uuid>,
+
+    /// The actor instance the operation runs on, as
+    /// [`ActorRouter::instance_key`] names it.
+    actor_key: String,
+
+    /// Whether the operation is shared, and so may not write state.
+    shared: bool,
+}
+
+/// Why a state write to an actor instance is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateWriteRefusal {
+    /// Shared operations are running on the instance, and the write names no
+    /// operation.
+    SharedWindow,
+    /// The write names a shared operation, which only reads.
+    SharedOperation,
+    /// The write names an operation this engine is not running on the
+    /// instance: one admitted by another engine (one that owned the instance
+    /// before it moved here), one that has finished, or one of another
+    /// instance.
+    NotAdmitted,
 }
 
 /// Per-key queue handle
@@ -463,15 +485,45 @@ impl ActorRouter {
         Ok(())
     }
 
+    /// Whether a state write to an actor instance is refused, and why.
+    ///
+    /// A write naming the operation making it (`operation_id`) is accepted
+    /// only from an exclusive operation this router admitted on the instance
+    /// and has not seen finish. So when the instance has moved to this engine
+    /// while an operation the previous owner admitted is still running, that
+    /// operation's writes are refused here rather than racing the operation
+    /// this engine admitted next. A write naming no operation (one made
+    /// outside an operation, or by an SDK that predates the field) is refused
+    /// only during a shared window, as
+    /// [`state_writes_blocked_for`](Self::state_writes_blocked_for) reports.
+    pub fn state_write_refusal_for(
+        &self,
+        organization_id: Option<Uuid>,
+        actor_name: &str,
+        key: &str,
+        operation_id: &str,
+    ) -> Option<StateWriteRefusal> {
+        if operation_id.is_empty() {
+            return self
+                .state_writes_blocked_for(organization_id, actor_name, key)
+                .then_some(StateWriteRefusal::SharedWindow);
+        }
+        let actor_key = Self::build_tenant_actor_key(organization_id, actor_name, key);
+        match self.pending_results.get(operation_id) {
+            Some(entry) if entry.actor_key == actor_key => {
+                entry.shared.then_some(StateWriteRefusal::SharedOperation)
+            }
+            _ => Some(StateWriteRefusal::NotAdmitted),
+        }
+    }
+
     /// Whether state writes are currently rejected for this actor instance.
     ///
     /// True while shared (read-only) operations are in flight for the key: a
     /// write racing concurrent shared operations would break their isolation,
-    /// so `SetState`/`DeleteState` are refused during a shared window.
-    ///
-    /// Enforcement is per-key rather than per-operation because the state RPCs
-    /// carry no operation identity today; adding `operation_id` to the state
-    /// protos would allow airtight attribution (tracked follow-up).
+    /// so `SetState`/`DeleteState` are refused during a shared window. A write
+    /// that names its operation is decided by
+    /// [`state_write_refusal_for`](Self::state_write_refusal_for) instead.
     pub fn state_writes_blocked(&self, actor_name: &str, key: &str) -> bool {
         self.state_writes_blocked_for(None, actor_name, key)
     }
@@ -700,6 +752,8 @@ impl ActorRouter {
                 response_tx,
                 done_tx,
                 organization_id,
+                actor_key: actor_key.to_string(),
+                shared: is_shared,
             },
         );
 
@@ -1073,6 +1127,64 @@ mod tests {
         invoke(&router, "write", OperationMode::Exclusive).await;
         poll_n(&router, 1).await;
         assert!(!router.state_writes_blocked(ACTOR, KEY));
+    }
+
+    /// The refusal, if any, of a write to the test instance naming
+    /// `operation_id`.
+    fn refusal(router: &ActorRouter, operation_id: &str) -> Option<StateWriteRefusal> {
+        router.state_write_refusal_for(None, ACTOR, KEY, operation_id)
+    }
+
+    #[tokio::test]
+    async fn a_write_from_the_running_exclusive_operation_is_accepted() {
+        let router = ActorRouter::new();
+        invoke(&router, "write", OperationMode::Exclusive).await;
+        let ops = poll_n(&router, 1).await;
+        assert_eq!(refusal(&router, &ops[0].operation_id), None);
+    }
+
+    #[tokio::test]
+    async fn a_write_from_a_shared_operation_is_refused() {
+        let router = ActorRouter::new();
+        invoke(&router, "read", OperationMode::Shared).await;
+        let ops = poll_n(&router, 1).await;
+        assert_eq!(
+            refusal(&router, &ops[0].operation_id),
+            Some(StateWriteRefusal::SharedOperation)
+        );
+        assert_eq!(refusal(&router, ""), Some(StateWriteRefusal::SharedWindow));
+    }
+
+    #[tokio::test]
+    async fn a_write_from_an_operation_not_running_here_is_refused() {
+        let router = ActorRouter::new();
+        // Admitted elsewhere: this router never saw it.
+        assert_eq!(
+            refusal(&router, "another-engine.operation"),
+            Some(StateWriteRefusal::NotAdmitted)
+        );
+        // A write naming no operation is not attributed to one.
+        assert_eq!(refusal(&router, ""), None);
+
+        invoke(&router, "write", OperationMode::Exclusive).await;
+        let ops = poll_n(&router, 1).await;
+        let operation_id = &ops[0].operation_id;
+        // Running, but on another instance than the one written.
+        assert_eq!(
+            router.state_write_refusal_for(None, ACTOR, "another-key", operation_id),
+            Some(StateWriteRefusal::NotAdmitted)
+        );
+        // Of another organization.
+        assert_eq!(
+            router.state_write_refusal_for(Some(Uuid::new_v4()), ACTOR, KEY, operation_id),
+            Some(StateWriteRefusal::NotAdmitted)
+        );
+        // Finished.
+        complete_ok(&router, operation_id).await;
+        assert_eq!(
+            refusal(&router, operation_id),
+            Some(StateWriteRefusal::NotAdmitted)
+        );
     }
 
     #[tokio::test]
