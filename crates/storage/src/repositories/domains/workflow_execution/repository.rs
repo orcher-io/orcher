@@ -1070,14 +1070,39 @@ impl ActivationFence {
     /// once this commits the execution is claimable whatever happens to the
     /// caller afterwards, and the returned [`DeferredResume`] is only for
     /// queueing the continuation promptly.
+    ///
+    /// An outcome the activation did not read is taken the same way, deferred
+    /// or not. The claim reads where the activation's journal ends
+    /// (`claimed_through_entry`) from its statement's snapshot, but finds the
+    /// execution's row as it is once the row's lock is free. An outcome
+    /// committed in between — whose wake-up found the execution parked and
+    /// released it, the claim then taking it — was neither in the activation
+    /// nor deferred to it, and the workflow stayed parked on an outcome it had
+    /// never seen until its claim timed out. Read here, from a statement that
+    /// starts after the completion, it is seen. A task's outcome counts only
+    /// once the task has no attempt still open, as for the ordinary wake-up.
     pub async fn applied(mut self, activation: i64) -> OrcherResult<Option<DeferredResume>> {
         let deferred: Option<(bool, String, String)> = sqlx::query_as(
             r#"
             WITH before AS (
-                SELECT pending_requeue
-                FROM workflow_executions
-                WHERE execution_id = $1
-                FOR UPDATE
+                SELECT w.pending_requeue
+                    OR (w.activation_seq = $2
+                        AND w.claimed_through_entry IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM workflow_execution_journal j
+                            WHERE j.execution_id = w.execution_id
+                              AND j.event_id > w.claimed_through_entry
+                              AND j.event_type = ANY($3)
+                              AND (j.event_type NOT LIKE 'Task%'
+                                   OR NOT EXISTS (
+                                       SELECT 1 FROM task_executions t
+                                       WHERE t.workflow_id = w.id
+                                         AND t.task_id = j.payload->>'task_id'
+                                         AND t.status IN ('scheduled', 'started')))))
+                    AS pending_requeue
+                FROM workflow_executions w
+                WHERE w.execution_id = $1
+                FOR UPDATE OF w
             )
             UPDATE workflow_executions we
             SET completed_activation = GREATEST(COALESCE(we.completed_activation, 0), $2),
@@ -1106,6 +1131,7 @@ impl ActivationFence {
         )
         .bind(&self.execution_id)
         .bind(activation)
+        .bind(WAKING_OUTCOMES)
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record the activation: {e}")))?;
@@ -6221,8 +6247,9 @@ impl WorkflowExecutionRepository {
     /// through the journal's time index, rather than from every parked
     /// execution: a deployment can have hundreds of thousands parked, and only
     /// the few with a recent outcome can be waiting on a lost wake-up. An
-    /// outcome counts when it is newer than the execution's claim, since the
-    /// activation that parked it was handed out before the outcome existed;
+    /// outcome counts when the activation that parked the execution did not
+    /// read it: past where its journal ended (`observed_through_entry`), or,
+    /// where that is not recorded, newer than the execution's claim;
     /// one that arrived while an activation was out left its wake-up pending
     /// for that activation's completion, so a parked execution with such an
     /// outcome is one whose wake-up went missing. A task's outcome counts only
@@ -6273,7 +6300,17 @@ impl WorkflowExecutionRepository {
                       SELECT 1 FROM workflow_execution_journal j
                       WHERE j.execution_id = we.execution_id
                         AND j.event_type = ANY($3)
-                        AND j.timestamp > we.claimed_at
+                        -- Not read by the activation that parked it: past
+                        -- where that activation's journal ended, when that
+                        -- is known; recorded after its claim otherwise. An
+                        -- outcome's timestamp is its transaction's start, so
+                        -- one committed just after a claim can carry an
+                        -- earlier time than the claim and still be unread.
+                        AND CASE
+                            WHEN we.observed_through_entry IS NOT NULL
+                                THEN j.event_id > we.observed_through_entry
+                            ELSE j.timestamp > we.claimed_at
+                        END
                         AND j.timestamp < NOW() - make_interval(secs => $2)
                         AND (j.event_type NOT LIKE 'Task%'
                              OR NOT EXISTS (
