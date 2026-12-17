@@ -4460,10 +4460,13 @@ impl ExecutionServiceTrait for ExecutionService {
             }
         }
 
-        // Record task execution for predictor pattern learning (reuses pre-fetched workflow_info)
+        // Record task execution for predictor pattern learning (reuses pre-fetched workflow_info).
+        // The predictor learns sequences of task types: a task id is unique, so
+        // recording it minted new patterns on every completion and the
+        // predictor grew without bound.
         if let (false, Some(workflow)) = (repeat, workflow_info.as_ref()) {
             self.eager_dispatch
-                .record_task_execution(&workflow.workflow_name, task_id);
+                .record_task_execution(&workflow.workflow_name, &task_type_label);
         }
 
         // Eager tasks for task completion: not returned here.
