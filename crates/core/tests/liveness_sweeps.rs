@@ -662,3 +662,121 @@ async fn expired_matching_leases_are_returned_and_pruned() {
 
     cleanup(&pool, &[id]).await;
 }
+
+/// Hand out activation 2 of a parked workflow as a claim does, reading its
+/// journal through `through`, and leave it in flight.
+async fn in_flight_through(pool: &PgPool, id: Uuid, through: i64) {
+    sqlx::query(
+        "UPDATE workflow_executions SET activation_seq = 2, completed_activation = 1, \
+         claimed_at = NOW(), claimed_through_entry = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(through)
+    .execute(pool)
+    .await
+    .expect("hand out an activation");
+}
+
+async fn last_entry(pool: &PgPool, execution_id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(MAX(event_id), 0) FROM workflow_execution_journal WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(pool)
+    .await
+    .expect("read the journal")
+}
+
+/// A task's outcome committed after a claim read the activation's journal,
+/// but whose wake-up found the workflow parked before that claim took it,
+/// was in neither the activation nor deferred to it. The activation's
+/// completion now finds it and releases the workflow for the activation that
+/// carries it; left parked, the workflow waited out its claim timeout. One
+/// whose activation read everything stays parked.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_outcome_the_activation_did_not_read_wakes_its_workflow_on_completion() {
+    let pool = pool().await;
+    let repo = WorkflowExecutionRepository::new(pool.clone());
+    let task_queue = queue();
+
+    let (unread, unread_execution) = parked_workflow(&pool, &task_queue, 0).await;
+    journaled_without_wake_up(&pool, unread, &unread_execution, "TaskCompleted", "a_0", 0).await;
+    let through = last_entry(&pool, &unread_execution).await;
+    in_flight_through(&pool, unread, through).await;
+    journaled_without_wake_up(&pool, unread, &unread_execution, "TaskCompleted", "a_1", 0).await;
+
+    let (read, read_execution) = parked_workflow(&pool, &task_queue, 0).await;
+    journaled_without_wake_up(&pool, read, &read_execution, "TaskCompleted", "a_0", 0).await;
+    let through = last_entry(&pool, &read_execution).await;
+    in_flight_through(&pool, read, through).await;
+
+    let fence = repo
+        .enter_activation(&unread.to_string(), &unread_execution)
+        .await
+        .expect("enter the fence")
+        .expect("the execution exists");
+    let resumed = fence.applied(2).await.expect("record the activation");
+    assert!(
+        resumed.is_some(),
+        "the completion did not take the outcome its activation never read"
+    );
+    assert!(
+        !claimed(&pool, unread).await,
+        "the workflow is still parked on an outcome it never read"
+    );
+
+    let fence = repo
+        .enter_activation(&read.to_string(), &read_execution)
+        .await
+        .expect("enter the fence")
+        .expect("the execution exists");
+    assert!(fence.applied(2).await.expect("record").is_none());
+    assert!(
+        claimed(&pool, read).await,
+        "a workflow whose activation read every outcome was woken"
+    );
+
+    cleanup(&pool, &[unread, read]).await;
+}
+
+/// The sweep finds a parked workflow whose activation did not read an
+/// outcome by where the activation's journal ended, not by time: the
+/// outcome's timestamp is its transaction's start, which can come before the
+/// claim it was committed after.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn the_sweep_wakes_a_workflow_on_an_outcome_older_than_its_claim_but_unread() {
+    let pool = pool().await;
+    let task_queue = queue();
+    let (id, execution_id) = parked_workflow(&pool, &task_queue, 0).await;
+    let through = last_entry(&pool, &execution_id).await;
+    sqlx::query("UPDATE workflow_executions SET observed_through_entry = $2 WHERE id = $1")
+        .bind(id)
+        .bind(through)
+        .execute(&pool)
+        .await
+        .expect("record what the activation read");
+    // Timestamped before the claim, as a transaction begun before it is.
+    journaled_without_wake_up(&pool, id, &execution_id, "TaskCompleted", "a_0", 30).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_at = NOW() - INTERVAL '20 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("claim after the outcome's timestamp");
+
+    let (_, polling_manager) = engine(&pool, None).await;
+    let reclaimer = polling_manager.start().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while claimed(&pool, id).await && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    reclaimer.abort();
+    assert!(
+        !claimed(&pool, id).await,
+        "the workflow parked on an unread outcome was not woken"
+    );
+    cleanup(&pool, &[id]).await;
+}
