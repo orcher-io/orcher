@@ -30,6 +30,31 @@
 //! process of another tenant that sends the same instance id neither keeps it
 //! alive nor has its claims released.
 //!
+//! # A dropped connection
+//!
+//! Waiting a whole lapse is the cost of telling a dead process from a busy
+//! one by its polls alone. A killed process also drops its connections, and
+//! the engine sees them close (see [`WorkerLiveness`]). With
+//! [`release_on_disconnect`](LapsedWorkerClaims::release_on_disconnect), a
+//! process whose every connection to this engine has closed, that has not
+//! polled again within the grace and that no other engine has recorded since,
+//! has what it held released as above, at once:
+//!
+//! - its workflow claims, made no later than now;
+//! - its running task attempts that have not heartbeated since the
+//!   connection closed, whatever their heartbeat timeouts; see
+//!   `TimeoutWatcher::time_out_tasks_of_disconnected_workers`.
+//!
+//! A live process whose connection breaks opens another and polls on it,
+//! within moments, and the engine that sees it on a connection new to it
+//! records it at once rather than at its next refresh, so the engine it
+//! dropped off finds it alive in the database. One that cannot reach any
+//! engine for longer than the grace is treated as dead, as it would be after
+//! a lapse: its activations are handed out again, a completion from it after
+//! that is acknowledged without being applied, and a task attempt it is still
+//! running is retried while it runs. So the grace should be longer than a
+//! worker takes to reconnect.
+//!
 //! # Alongside the other recoveries
 //!
 //! Each of them clears a claim with a statement that only acts on a claim
@@ -76,6 +101,10 @@ pub const DEFAULT_REFRESH: Duration = Duration::from_secs(5);
 /// How many refreshes a process may go unseen before it has lapsed, by
 /// default: fifteen seconds, at the default refresh.
 pub const DEFAULT_MISSED_REFRESHES: u32 = 3;
+
+/// How long a process whose connections have all closed has to poll again
+/// before what it held is released, by default.
+pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 
 /// How worker processes are judged gone.
 #[derive(Debug, Clone, Copy)]
@@ -140,6 +169,7 @@ pub struct LapsedWorkerClaims {
     tasks: Option<TimeoutWatcher>,
     settings: LivenessSettings,
     releasing: bool,
+    disconnect_grace: Option<Duration>,
     recording: Mutex<Recording>,
 }
 
@@ -162,6 +192,7 @@ impl LapsedWorkerClaims {
             tasks: None,
             settings,
             releasing: true,
+            disconnect_grace: None,
             recording: Mutex::new(Recording {
                 since: Instant::now(),
                 watching_since: None,
@@ -180,6 +211,16 @@ impl LapsedWorkerClaims {
     /// records the processes it sees for the engines that do. On by default.
     pub fn releasing(mut self, releasing: bool) -> Self {
         self.releasing = releasing;
+        self
+    }
+
+    /// Also release what a process held once its every connection to this
+    /// engine has been closed for `grace` with nobody seeing it since, rather
+    /// than only once it has lapsed. The server must report its connections
+    /// closing to the [`WorkerLiveness`] this was given.
+    pub fn release_on_disconnect(mut self, grace: Duration) -> Self {
+        self.liveness.watch_connections();
+        self.disconnect_grace = Some(grace);
         self
     }
 
@@ -281,33 +322,169 @@ impl LapsedWorkerClaims {
         })
     }
 
+    /// Release what the processes disconnected from this engine for at least
+    /// the grace held, unless another engine has seen them since. Returns
+    /// what was released, and how long until the next process still within
+    /// its grace is due, if any is.
+    pub async fn release_disconnected(&self) -> OrcherResult<(LapsedSwept, Option<Duration>)> {
+        let Some(grace) = self.disconnect_grace else {
+            return Ok((LapsedSwept::default(), None));
+        };
+        let (due, waiting): (Vec<_>, Vec<_>) = self
+            .liveness
+            .disconnected(Duration::ZERO)
+            .into_iter()
+            .partition(|gone| gone.since >= grace);
+        let next = waiting.iter().map(|gone| grace - gone.since).min();
+        if due.is_empty() || !self.releasing {
+            return Ok((LapsedSwept::default(), next));
+        }
+
+        let candidates: Vec<(uuid::Uuid, String, String, f64)> = due
+            .iter()
+            .map(|gone| {
+                (
+                    gone.organization_id,
+                    gone.namespace.clone(),
+                    gone.worker_instance_id.clone(),
+                    gone.since.as_secs_f64(),
+                )
+            })
+            .collect();
+        let gone = self.instances.not_seen_since(&candidates).await?;
+        // Either released below or alive on another engine: not looked at
+        // again from here unless it polls here again.
+        for process in &due {
+            self.liveness.forget(process);
+        }
+        if gone.is_empty() {
+            return Ok((LapsedSwept::default(), next));
+        }
+
+        // Nothing it claimed can be later than now: margin zero.
+        let released = self
+            .executions
+            .release_claims_of_lapsed_workers(&gone, 0)
+            .await?;
+        for claim in &released {
+            self.polling_manager.push_continuation(
+                &claim.task_queue,
+                &claim.namespace,
+                &claim.execution_id,
+                None,
+            );
+            self.polling_manager
+                .notify_work_available(&claim.task_queue, &claim.namespace)
+                .await;
+        }
+
+        let tasks = match &self.tasks {
+            Some(watcher) => {
+                let silent: Vec<_> = gone
+                    .iter()
+                    .map(|process| {
+                        let since = due
+                            .iter()
+                            .find(|d| {
+                                d.organization_id == process.organization_id
+                                    && d.namespace == process.namespace
+                                    && d.worker_instance_id == process.worker_instance_id
+                            })
+                            .map_or(grace, |d| d.since);
+                        (process.clone(), since.as_secs_f64())
+                    })
+                    .collect();
+                watcher
+                    .time_out_tasks_of_disconnected_workers(&silent)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(error = %e, "Could not time out the tasks of disconnected worker processes");
+                        0
+                    })
+            }
+            None => 0,
+        };
+        info!(
+            workers = gone.len(),
+            workflows = released.len(),
+            tasks,
+            "Released what worker processes that dropped their connections held"
+        );
+        Ok((
+            LapsedSwept {
+                workers: gone.len(),
+                workflows: released.len(),
+                tasks,
+            },
+            next,
+        ))
+    }
+
     /// Record, then sweep: one tick of [`run`](Self::run).
     pub async fn tick(&self) -> LapsedSwept {
         if let Err(e) = self.record().await {
             warn!(error = %e, "Could not record the worker processes seen polling");
             return LapsedSwept::default();
         }
-        match self.sweep().await {
+        let swept = match self.sweep().await {
             Ok(swept) => swept,
             Err(e) => {
                 warn!(error = %e, "Could not release the claims of dead worker processes");
                 LapsedSwept::default()
             }
+        };
+        // A backstop for a disconnect `run` did not get round to checking.
+        if let Err(e) = self.release_disconnected().await {
+            warn!(error = %e, "Could not release the claims of disconnected worker processes");
         }
+        swept
     }
 
-    /// Tick every refresh until `stop` resolves.
+    /// Tick every refresh until `stop` resolves. With
+    /// [`release_on_disconnect`](Self::release_on_disconnect), also record at
+    /// once a process seen on a connection new to it, and release what a
+    /// disconnected one held once its grace is up.
     pub async fn run(self: Arc<Self>, stop: impl std::future::Future<Output = ()>) {
         let mut every = tokio::time::interval(self.settings.refresh);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let watching = self.disconnect_grace.is_some();
+        let mut check_at: Option<tokio::time::Instant> = None;
         tokio::pin!(stop);
         loop {
+            let check = async {
+                match check_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = every.tick() => {
                     // Bounded, so a database slow enough to stall it delays
                     // the next tick rather than piling ticks up behind it.
                     if tokio::time::timeout(self.settings.refresh * 2, self.tick()).await.is_err() {
                         warn!("Worker liveness tick took longer than two refreshes; abandoned");
+                    }
+                }
+                _ = self.liveness.disconnects(), if watching => {
+                    let grace = self.disconnect_grace.unwrap_or_default();
+                    let at = tokio::time::Instant::now() + grace;
+                    check_at = Some(check_at.map_or(at, |c| c.min(at)));
+                }
+                _ = self.liveness.reconnected(), if watching => {
+                    if let Err(e) = self.record().await {
+                        debug!(error = %e, "Could not record a reconnected worker process");
+                    }
+                }
+                _ = check => {
+                    check_at = None;
+                    match tokio::time::timeout(self.settings.refresh * 2, self.release_disconnected()).await {
+                        Ok(Ok((_, next))) => {
+                            check_at = next.map(|wait| tokio::time::Instant::now() + wait);
+                        }
+                        Ok(Err(e)) => {
+                            warn!(error = %e, "Could not release the claims of disconnected worker processes");
+                        }
+                        Err(_) => warn!("Releasing disconnected worker processes took longer than two refreshes; abandoned"),
                     }
                 }
                 _ = &mut stop => break,

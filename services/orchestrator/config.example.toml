@@ -175,6 +175,16 @@ refresh_interval_secs = 5
 # Default: 3
 missed_refreshes = 3
 
+# Milliseconds a process whose every connection to this engine has closed has to
+# poll again, here or on another engine, before what it held is released: its
+# activations handed out again, and its task attempts that have not heartbeated
+# since timed out and retried. A killed worker's connections close at once, so
+# this is how soon its work is picked up again; a live worker whose connection
+# breaks reconnects well within it. 0 turns it off, leaving only the lapse above.
+# Overridden by ORCHER_WORKER_DISCONNECT_GRACE_MS.
+# Default: 2000
+disconnect_grace_ms = 2000
+
 # Queue Configuration (Optional)
 # Uncomment and configure to enable queue-based task dispatch
 # This allows workers to consume tasks from message queues instead of direct dispatch

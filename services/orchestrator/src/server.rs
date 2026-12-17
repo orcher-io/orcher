@@ -148,6 +148,12 @@ impl GrpcServerManager {
             };
         }
 
+        // Told when each worker connection closes; see `TrackedStream`.
+        let liveness = self
+            .execution_service
+            .as_ref()
+            .map(|exec| exec.worker_liveness());
+
         if let Some(exec) = self.execution_service {
             routes_builder.add_service(sized!(exec.into_server()));
             service_names.push("ExecutionService");
@@ -211,12 +217,14 @@ impl GrpcServerManager {
         // own setting applies only to listeners it opens itself.
         let incoming = tokio_stream::StreamExt::map(
             tokio_stream::wrappers::TcpListenerStream::new(listener),
-            |accepted| {
-                accepted.inspect(|stream| {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        warn!(error = %e, "Could not turn off Nagle's algorithm on a gRPC connection");
-                    }
-                })
+            move |accepted| {
+                accepted
+                    .inspect(|stream| {
+                        if let Err(e) = stream.set_nodelay(true) {
+                            warn!(error = %e, "Could not turn off Nagle's algorithm on a gRPC connection");
+                        }
+                    })
+                    .map(|stream| TrackedStream::new(stream, liveness.clone()))
             },
         );
 
@@ -393,6 +401,94 @@ impl HttpServerManager {
             info!("HTTP server stopped");
             Ok(())
         }))
+    }
+}
+
+/// A gRPC connection that tells the engine's worker liveness when it closes,
+/// so a worker process killed with its connections open is noticed at once
+/// rather than once it has gone unseen for a lapse; see
+/// `orcher_core::worker::liveness`. Handlers see the same connect info as on
+/// a plain TCP connection, so `Request::remote_addr` names the peer, which is
+/// what the liveness keys the connection by.
+struct TrackedStream {
+    inner: tokio::net::TcpStream,
+    peer: Option<SocketAddr>,
+    liveness: Option<std::sync::Arc<orcher_core::worker::WorkerLiveness>>,
+}
+
+impl TrackedStream {
+    fn new(
+        inner: tokio::net::TcpStream,
+        liveness: Option<std::sync::Arc<orcher_core::worker::WorkerLiveness>>,
+    ) -> Self {
+        let peer = inner.peer_addr().ok();
+        Self {
+            inner,
+            peer,
+            liveness,
+        }
+    }
+}
+
+impl Drop for TrackedStream {
+    fn drop(&mut self) {
+        if let (Some(peer), Some(liveness)) = (self.peer, &self.liveness) {
+            liveness.connection_closed(peer);
+        }
+    }
+}
+
+impl tonic::transport::server::Connected for TrackedStream {
+    type ConnectInfo = tonic::transport::server::TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+impl tokio::io::AsyncRead for TrackedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

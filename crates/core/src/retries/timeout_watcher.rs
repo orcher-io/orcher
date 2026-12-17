@@ -621,6 +621,93 @@ impl TimeoutWatcher {
         Ok(count)
     }
 
+    /// Time out, now, the running attempts of worker processes whose every
+    /// connection to this engine closed `silent_secs` ago and that have not
+    /// been seen since, here or (by the database) on any other engine.
+    /// Returns how many were found to time out; each is handled as in
+    /// [`time_out_tasks_of_lapsed_workers`](Self::time_out_tasks_of_lapsed_workers).
+    ///
+    /// A closed connection is the evidence a busy process cannot give by
+    /// polling: a live worker keeps its connection open, heartbeats and
+    /// completions included, and one whose connection broke opens another and
+    /// is seen on it. So an attempt is timed out here whatever its heartbeat
+    /// timeout, but only if it has not heartbeated since its process's
+    /// connection closed.
+    pub async fn time_out_tasks_of_disconnected_workers(
+        &self,
+        gone: &[(
+            orcher_storage::repositories::domains::worker::LapsedInstance,
+            f64,
+        )],
+    ) -> OrcherResult<usize> {
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let organizations: Vec<Uuid> = gone.iter().map(|(l, _)| l.organization_id).collect();
+        let namespaces: Vec<&str> = gone.iter().map(|(l, _)| l.namespace.as_str()).collect();
+        let instances: Vec<&str> = gone
+            .iter()
+            .map(|(l, _)| l.worker_instance_id.as_str())
+            .collect();
+        let silent: Vec<f64> = gone.iter().map(|(_, secs)| *secs).collect();
+        let sql = r#"
+            SELECT t.id, t.organization_id, t.task_id, t.task_type, t.workflow_id, t.execution_id,
+                   t.task_queue, t.namespace, t.service_identity, t.attempt_number, t.status,
+                   t.scheduled_at, t.started_at, t.completed_at, t.task_token,
+                   t.schedule_to_start_timeout_secs, t.start_to_close_timeout_secs,
+                   t.heartbeat_timeout_secs, t.input, t.result, t.error_message, t.error_type,
+                   t.error_details, t.retry_policy, t.headers, t.metadata,
+                   t.last_heartbeat_at, t.heartbeat_details, t.created_at, t.updated_at
+            FROM unnest($1::uuid[], $2::text[], $3::text[], $4::double precision[])
+                 AS gone(organization_id, namespace, instance, silent_secs)
+            JOIN task_executions t
+              ON t.worker_instance_id = gone.instance
+             AND t.status = 'started'
+             AND t.worker_instance_id IS NOT NULL
+             AND t.namespace = gone.namespace
+             AND COALESCE(t.organization_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                 = gone.organization_id
+            WHERE t.started_at IS NOT NULL
+              AND COALESCE(t.last_heartbeat_at, t.started_at)
+                  < NOW() - make_interval(secs => gone.silent_secs)
+            ORDER BY COALESCE(t.last_heartbeat_at, t.started_at)
+            LIMIT $5
+            "#;
+        let mut stale: Vec<TaskExecutionRow> = Vec::new();
+        for pool in self.scan_pools() {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+                .bind(&organizations)
+                .bind(&namespaces)
+                .bind(&instances)
+                .bind(&silent)
+                .bind(self.config.batch_size as i64)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!(
+                        "Failed to read the tasks of disconnected worker processes: {e}"
+                    ))
+                })?;
+            stale.extend(batch);
+        }
+        let count = stale.len();
+        for row in stale {
+            let task = TaskExecution::from(row);
+            info!(
+                task_id = %task.task_id,
+                attempt = task.attempt_number,
+                "Timing out a task whose worker process dropped its connection"
+            );
+            if let Err(e) = self.handle_timeout(task, "Heartbeat").await {
+                error!(
+                    "Failed to time out a task of a disconnected worker process: {}",
+                    e
+                );
+            }
+        }
+        Ok(count)
+    }
+
     /// Check for workflow execution and run timeouts
     ///
     /// Finds workflows past their execution timeout or their run timeout

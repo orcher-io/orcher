@@ -810,6 +810,19 @@ pub struct WorkerLivenessConfig {
     /// late record is never taken for a death.
     #[serde(default = "default_worker_liveness_missed_refreshes")]
     pub missed_refreshes: u32,
+
+    /// Milliseconds a process whose every connection to this engine has
+    /// closed has to poll again, here or on another engine, before what it
+    /// held is released, rather than after a whole lapse. A killed worker's
+    /// connections close at once, so this is how soon its work is picked up
+    /// again; a live worker whose connection breaks reconnects well within
+    /// it. 0 turns this off. 2000 by default.
+    #[serde(default = "default_worker_disconnect_grace_ms")]
+    pub disconnect_grace_ms: u64,
+}
+
+fn default_worker_disconnect_grace_ms() -> u64 {
+    orcher_core::engine::dispatch::lapsed_worker_claims::DEFAULT_DISCONNECT_GRACE.as_millis() as u64
 }
 
 fn default_worker_liveness_refresh_interval_secs() -> u64 {
@@ -826,6 +839,7 @@ impl Default for WorkerLivenessConfig {
             enabled: default_enabled(),
             refresh_interval_secs: default_worker_liveness_refresh_interval_secs(),
             missed_refreshes: default_worker_liveness_missed_refreshes(),
+            disconnect_grace_ms: default_worker_disconnect_grace_ms(),
         }
     }
 }
@@ -1588,6 +1602,7 @@ mod section_defaults {
         // And the release of a dead worker process's claims, on.
         assert!(config.worker_liveness.enabled);
         assert_eq!(config.worker_liveness.lapse_secs(), 15);
+        assert_eq!(config.worker_liveness.disconnect_grace_ms, 2000);
     }
 
     #[test]
