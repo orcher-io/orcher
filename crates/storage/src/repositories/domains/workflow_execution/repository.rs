@@ -923,6 +923,16 @@ impl ActivationFence {
         self.cancel_requested_at
     }
 
+    /// Leave the fence having changed nothing, and wait until the lock is
+    /// released. Dropping a fence also releases it, but only once its
+    /// connection is next used, so a caller that must see the row unlocked
+    /// straight after leaves it this way.
+    pub async fn leave(self) -> OrcherResult<()> {
+        self.tx.rollback().await.map_err(|e| {
+            OrcherError::internal(format!("Failed to leave the activation fence: {e}"))
+        })
+    }
+
     /// Give up on applying the completion of `activation`, which failed
     /// partway or not at all, and let the workflow be handed out again.
     ///
