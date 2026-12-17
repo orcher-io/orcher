@@ -407,7 +407,7 @@ impl TaskPollingManager {
             let wait_duration = remaining.min(self.retry_interval);
 
             // Register with WaitersRegistry for targeted wake (notify_one)
-            if let Some((_wait_id, _receiver, wake_notify)) =
+            if let Some((wait_id, _receiver, wake_notify)) =
                 self.waiters_registry.register_with_wake(
                     &request.namespace,
                     &request.task_queue,
@@ -415,6 +415,16 @@ impl TaskPollingManager {
                     wait_duration,
                 )
             {
+                // Out of the queue's waiters once this wait ends, however it
+                // ends: on drop, so a poll cancelled while it waits leaves too.
+                // Left there, every pass of every poll stayed in the list
+                // until it was full, and each poll after that was refused.
+                let _registered = Registered {
+                    registry: &self.waiters_registry,
+                    namespace: &request.namespace,
+                    task_queue: &request.task_queue,
+                    wait_id,
+                };
                 // Wait for wake signal or timeout, then claim from outbox
                 tokio::select! {
                     _ = wake_notify.notified() => {}
@@ -575,6 +585,21 @@ pub struct TaskPollingStats {
     // Examples: notification_count, poll_count, timeout_count, etc.
 }
 
+/// A poll's place among its queue's waiters, given up when dropped.
+struct Registered<'a> {
+    registry: &'a WaitersRegistry,
+    namespace: &'a str,
+    task_queue: &'a str,
+    wait_id: uuid::Uuid,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .unregister(self.namespace, self.task_queue, self.wait_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +613,54 @@ mod tests {
         PgPool::connect(&database_url)
             .await
             .expect("Failed to connect to test database")
+    }
+
+    /// A poll that waits out its timeout with nothing to claim leaves no
+    /// waiter behind: each pass of its wait gives its place up when it ends.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn an_idle_poll_leaves_no_waiter_behind() {
+        let pool = create_test_pool().await;
+        orcher_storage::setup::run_migrations(&pool)
+            .await
+            .expect("apply migrations");
+        let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
+        let manager = TaskPollingManager::new(Arc::new(OutboxQueue::new(repo)));
+        let queue = format!("idle-{}", uuid::Uuid::new_v4().simple());
+
+        let polled = manager
+            .poll_task(PollTaskRequest::new(
+                queue.as_str(),
+                "default",
+                "idle-worker",
+                Duration::from_secs(1),
+            ))
+            .await
+            .expect("poll");
+        assert!(polled.is_none());
+        assert_eq!(
+            manager.waiters_registry().waiter_count("default", &queue),
+            0,
+            "the idle poll's waiters are still registered"
+        );
+
+        // Cancelled mid-wait, as when its worker hangs up.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(300),
+            manager.poll_task(PollTaskRequest::new(
+                queue.as_str(),
+                "default",
+                "idle-worker",
+                Duration::from_secs(5),
+            )),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the poll was not still waiting");
+        assert_eq!(
+            manager.waiters_registry().waiter_count("default", &queue),
+            0,
+            "the cancelled poll's waiter is still registered"
+        );
     }
 
     #[tokio::test]
