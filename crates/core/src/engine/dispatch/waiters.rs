@@ -384,7 +384,15 @@ impl WaitersRegistry {
             .entry(key.clone())
             .or_insert_with(VecDeque::new);
 
-        // Check queue limit
+        // Check queue limit, counting only waiters still waiting: one whose
+        // wait ended without anyone taking it out leaves room here.
+        if queue.len() >= self.max_waiters_per_queue {
+            let before = queue.len();
+            queue.retain(|w| !w.is_expired() && !w.is_closed());
+            for _ in queue.len()..before {
+                self.metrics.record_expired();
+            }
+        }
         if queue.len() >= self.max_waiters_per_queue {
             self.metrics.record_rejected();
             warn!(
@@ -469,7 +477,15 @@ impl WaitersRegistry {
             .entry(key.clone())
             .or_insert_with(VecDeque::new);
 
-        // Check queue limit
+        // Check queue limit, counting only waiters still waiting: one whose
+        // wait ended without anyone taking it out leaves room here.
+        if queue.len() >= self.max_waiters_per_queue {
+            let before = queue.len();
+            queue.retain(|w| !w.is_expired() && !w.is_closed());
+            for _ in queue.len()..before {
+                self.metrics.record_expired();
+            }
+        }
         if queue.len() >= self.max_waiters_per_queue {
             self.metrics.record_rejected();
             warn!(
@@ -1131,6 +1147,32 @@ mod tests {
     use jiff::SignedDuration;
     use orcher_common::types::time::Timestamptz;
     use std::time::Duration;
+
+    /// A full queue makes room by dropping the waiters no longer waiting
+    /// before it refuses one that is.
+    #[test]
+    fn a_full_queue_drops_ended_waiters_before_refusing() {
+        let registry = WaitersRegistry::new(3);
+        let register = |worker: &str| {
+            registry
+                .register_with_wake("ns", "q", worker, Duration::from_secs(60))
+                .map(|(_, receiver, _)| receiver)
+        };
+        // Two whose waits have ended (their receivers gone), one still waiting.
+        drop(register("a").expect("room"));
+        drop(register("b").expect("room"));
+        let _c = register("c").expect("room");
+        assert_eq!(registry.waiter_count("ns", "q"), 3);
+
+        let _d = register("d").expect("the ended waiters made no room");
+        assert_eq!(registry.waiter_count("ns", "q"), 2);
+        let _e = register("e").expect("room");
+        assert!(
+            register("f").is_none(),
+            "a queue of waiters all still waiting took one past its limit"
+        );
+        assert_eq!(registry.waiter_count("ns", "q"), 3);
+    }
 
     fn create_test_response(execution_id: &str) -> PollExecutionResponse {
         PollExecutionResponse {
