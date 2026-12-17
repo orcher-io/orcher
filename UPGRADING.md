@@ -6,6 +6,17 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- A worker that dies mid-task has the task retried about 20s after the
+  crash instead of about 35s (#136). Two defaults change: the heartbeat
+  timeout given to a task that sets none, when its worker heartbeats on its
+  own, is 30s instead of 60s (`timeout_watcher.default_heartbeat_timeout_secs`,
+  `ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS`), so such a task is heartbeated
+  every 10s instead of every 20s; and the timeout watcher looks for timed-out
+  tasks and workflows every 5s instead of every 30s
+  (`timeout_watcher.poll_interval_secs`,
+  `ORCHER_TIMEOUT_WATCHER_POLL_INTERVAL_SECS`), so a timeout fires at most 5s
+  (plus the grace period) after it expires. Both mean more small writes and
+  queries against the database; set the old values to keep the old load.
 - A timer whose fire fails is retried after a backoff, 1s doubling to at
   most 5 minutes, until it fires, rather than at once and three times at
   most (#45). `timer_queue.max_retries` no longer limits a timer, and the

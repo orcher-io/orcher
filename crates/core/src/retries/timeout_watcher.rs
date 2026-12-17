@@ -38,6 +38,11 @@ fn is_session_queue(task_queue: &str) -> bool {
 // CONFIGURATION
 // ================================================================================================
 
+/// How often the timeout watcher looks for timed-out tasks and workflows, by
+/// default. A timeout fires up to this long (plus the grace period) after it
+/// expires, so it bounds how late a step whose worker crashed is retried.
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+
 /// Configuration for the timeout watcher
 #[derive(Debug, Clone)]
 pub struct TimeoutWatcherConfig {
@@ -68,7 +73,7 @@ pub struct TimeoutWatcherConfig {
 impl Default for TimeoutWatcherConfig {
     fn default() -> Self {
         Self {
-            poll_interval_secs: 30,
+            poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             batch_size: 100,
             enable_schedule_to_start: true,
             enable_start_to_close: true,
@@ -1836,7 +1841,7 @@ mod tests {
     #[test]
     fn test_timeout_watcher_config_default() {
         let config = TimeoutWatcherConfig::default();
-        assert_eq!(config.poll_interval_secs, 30);
+        assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.batch_size, 100);
         assert!(config.enable_schedule_to_start);
         assert!(config.enable_start_to_close);

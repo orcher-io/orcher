@@ -220,9 +220,13 @@ pub struct ExecutionService {
 
 /// The heartbeat timeout given by default to an attempt of a task that sets
 /// none, when its worker heartbeats on its own. A worker heartbeats at a third
-/// of it or less, so one that dies or never received the task is noticed a
-/// minute on, and a running task costs a heartbeat every twenty seconds.
-pub const DEFAULT_HEARTBEAT_TIMEOUT_SECS: i32 = 60;
+/// of it or less, so a running task costs a heartbeat every ten seconds. One
+/// that dies or never received the task is noticed thirty seconds on, or once
+/// its process has lapsed and its heartbeats have been silent for half of it
+/// (`TimeoutWatcher::time_out_tasks_of_lapsed_workers`): fifteen seconds, the
+/// same as the default lapse, so a crashed worker's tasks are retried with
+/// its workflows rather than a quarter of a minute after them.
+pub const DEFAULT_HEARTBEAT_TIMEOUT_SECS: i32 = 30;
 
 /// What admitting a workflow completion decided.
 // Returned once and matched at once, so the size of `Apply` costs nothing.
