@@ -564,7 +564,7 @@ fn default_enabled() -> bool {
 }
 
 fn default_timeout_poll_interval_secs() -> u64 {
-    30
+    orcher_core::retries::timeout_watcher::DEFAULT_POLL_INTERVAL_SECS
 }
 
 fn default_batch_size() -> usize {
@@ -1430,14 +1430,14 @@ mod tests {
     fn test_timeout_watcher_config_defaults() {
         let config = TimeoutWatcherConfig::default();
         assert!(config.enabled);
-        assert_eq!(config.poll_interval_secs, 30);
+        assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.batch_size, 100);
         assert!(config.enable_schedule_to_start);
         assert!(config.enable_start_to_close);
         assert!(config.enable_heartbeat);
         assert!(config.enable_workflow_timeout);
         assert_eq!(config.grace_period_secs, 5);
-        assert_eq!(config.default_heartbeat_timeout_secs, 60);
+        assert_eq!(config.default_heartbeat_timeout_secs, 30);
     }
 
     #[test]

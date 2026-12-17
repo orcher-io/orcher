@@ -107,9 +107,10 @@ enabled = true
 
 # How often to check for timeouts (seconds)
 # Lower values = faster detection, higher database load
-# Recommended: 30 seconds for production, 10 seconds for low-latency requirements
-# Default: 30
-poll_interval_secs = 30
+# A timeout fires up to this long (plus the grace period) after it expires, which
+# bounds how late a step whose worker crashed is retried.
+# Default: 5
+poll_interval_secs = 5
 
 # Maximum number of tasks to process per poll iteration
 # Higher values = more efficient batch processing but longer query times
@@ -142,8 +143,8 @@ grace_period_secs = 5
 # retried this long after its last heartbeat, even with no timeouts configured.
 # Workers that do not heartbeat on their own are never held to it. 0 disables.
 # Overridden by ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS.
-# Default: 60
-default_heartbeat_timeout_secs = 60
+# Default: 30
+default_heartbeat_timeout_secs = 30
 
 # Releasing what a dead worker process held
 # Every engine records, each refresh_interval_secs, the worker processes it has
