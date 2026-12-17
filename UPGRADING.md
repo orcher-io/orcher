@@ -6,6 +6,16 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- A worker process that dies has what it held released 2s after its
+  connections to the engine close, instead of after the 15s lapse (#136): its
+  unanswered activations are handed to other workers, and its task attempts
+  that have not heartbeated since are timed out and retried. A live worker
+  whose connection breaks keeps its work if it polls again, on any engine,
+  within that grace; one that cannot reach any engine for longer is treated
+  as dead, as it would be after a lapse. `worker_liveness.disconnect_grace_ms`
+  (`ORCHER_WORKER_DISCONNECT_GRACE_MS`) sets the grace; 0 turns this off.
+  Behind a proxy that holds its own connections to the engine, a worker's
+  connection closing is not seen, and its work waits for the lapse as before.
 - A worker that dies mid-task has the task retried about 20s after the
   crash instead of about 35s (#136). Two defaults change: the heartbeat
   timeout given to a task that sets none, when its worker heartbeats on its

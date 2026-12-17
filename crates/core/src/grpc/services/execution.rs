@@ -2895,6 +2895,7 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // The calling tenant, read before the request is consumed.
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let connection = request.remote_addr();
         let req = request.into_inner();
         let mut poll_guard = PollDurationGuard::new(&req.task_queue, &req.namespace);
 
@@ -2924,6 +2925,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &req.namespace,
             &req.worker_instance_id,
             &req.identity,
+            connection,
         );
 
         // A worker that has said it is shutting down gets no more work. Asked
@@ -3942,6 +3944,7 @@ impl ExecutionServiceTrait for ExecutionService {
             .and_then(|ctx| ctx.organization_id);
         // The calling tenant, read before the request is consumed.
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let connection = request.remote_addr();
         let req = request.into_inner();
         let mut poll_guard = PollDurationGuard::new(&req.task_queue, &req.namespace);
 
@@ -3968,6 +3971,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &req.namespace,
             &req.worker_instance_id,
             &req.identity,
+            connection,
         );
 
         // A worker that has said it is shutting down gets no more tasks, on
@@ -5529,6 +5533,7 @@ impl ExecutionServiceTrait for ExecutionService {
             .map(|_| request.metadata().clone());
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let connection = request.remote_addr();
         let req = request.into_inner();
 
         if req.namespace.is_empty() {
@@ -5714,6 +5719,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 &req.namespace,
                 &req.worker_instance_id,
                 &req.identity,
+                connection,
             );
         }
 

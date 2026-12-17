@@ -242,6 +242,11 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(missed) = env_number("ORCHER_WORKER_LIVENESS_MISSED_REFRESHES").filter(|n| *n > 0) {
         config.worker_liveness.missed_refreshes = missed as u32;
     }
+    // How soon a worker process that drops its connections has its claims
+    // released; 0 turns it off.
+    if let Some(ms) = env_number("ORCHER_WORKER_DISCONNECT_GRACE_MS").filter(|n| *n >= 0) {
+        config.worker_liveness.disconnect_grace_ms = ms as u64;
+    }
 
     // How long a poll waits for its claim query before failing as UNAVAILABLE.
     if let Some(ms) = env_number("ORCHER_CLAIM_QUERY_TIMEOUT_MS").filter(|n| *n > 0) {
@@ -1599,6 +1604,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             settings,
         )
         .releasing(config.worker_liveness.enabled);
+        if config.worker_liveness.enabled && config.worker_liveness.disconnect_grace_ms > 0 {
+            release = release.release_on_disconnect(Duration::from_millis(
+                config.worker_liveness.disconnect_grace_ms,
+            ));
+        }
         if let Some((ref timeout_watcher, _)) = timeout_watcher_handle {
             release = release.with_tasks(timeout_watcher.clone());
         }
@@ -1613,7 +1623,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             info!(
                 refresh_interval_secs = settings.refresh.as_secs(),
                 lapse_secs = settings.lapse_secs(),
-                "A worker process's claims are released once it stops polling"
+                disconnect_grace_ms = config.worker_liveness.disconnect_grace_ms,
+                "A worker process's claims are released once it stops polling or drops its connections"
             );
         } else {
             warn!(

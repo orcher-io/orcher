@@ -138,6 +138,59 @@ impl WorkerInstanceRepository {
             .collect())
     }
 
+    /// Of `candidates` — each a process and how many seconds ago its last
+    /// connection to the asking engine closed — the ones no engine has
+    /// recorded since, each with the database's time now as its last
+    /// sighting. A process another engine has seen since is alive there.
+    pub async fn not_seen_since(
+        &self,
+        candidates: &[(Uuid, String, String, f64)],
+    ) -> OrcherResult<Vec<LapsedInstance>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let organizations: Vec<Uuid> = candidates.iter().map(|c| c.0).collect();
+        let namespaces: Vec<&str> = candidates.iter().map(|c| c.1.as_str()).collect();
+        let instances: Vec<&str> = candidates.iter().map(|c| c.2.as_str()).collect();
+        let secs: Vec<f64> = candidates.iter().map(|c| c.3).collect();
+        let rows: Vec<(Uuid, String, String, Timestamptz)> = sqlx::query_as(
+            r#"
+            SELECT c.organization_id, c.namespace, c.instance, NOW()
+            FROM unnest($1::uuid[], $2::text[], $3::text[], $4::double precision[])
+                 AS c(organization_id, namespace, instance, secs)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM worker_instances w
+                WHERE w.organization_id = c.organization_id
+                  AND w.namespace = c.namespace
+                  AND w.worker_instance_id = c.instance
+                  AND w.last_seen >= NOW() - make_interval(secs => c.secs)
+            )
+            "#,
+        )
+        .bind(&organizations)
+        .bind(&namespaces)
+        .bind(&instances)
+        .bind(&secs)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!(
+                "Failed to read whether disconnected worker processes were seen since: {e}"
+            ))
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(organization_id, namespace, worker_instance_id, last_seen)| LapsedInstance {
+                    organization_id,
+                    namespace,
+                    worker_instance_id,
+                    last_seen,
+                },
+            )
+            .collect())
+    }
+
     /// Forget the processes not seen for more than `secs`. By then every
     /// claim they made has timed out and been reclaimed anyway.
     pub async fn forget_older_than(&self, secs: i64) -> OrcherResult<u64> {

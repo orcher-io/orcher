@@ -111,7 +111,7 @@ impl Engine {
 }
 
 async fn engine(pool: &PgPool, shards: Option<Vec<PgPool>>) -> Engine {
-    engine_with(pool, shards, None, false).await
+    engine_with(pool, shards, None, false, None).await
 }
 
 /// `prefetch`: polls claim in batches and hand the rest out from a buffer, as
@@ -121,6 +121,7 @@ async fn engine_with(
     shards: Option<Vec<PgPool>>,
     matching: Option<Arc<PgMatchingStore>>,
     prefetch: bool,
+    disconnect_grace: Option<Duration>,
 ) -> Engine {
     let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
     let journal_service = Arc::new(JournalService::new(journal_repo.clone()));
@@ -195,7 +196,7 @@ async fn engine_with(
     // As `main` wires it: the release records what this engine's polls see,
     // and times out tasks through the timeout watcher, whose own loop is not
     // running here.
-    let release = LapsedWorkerClaims::new(
+    let mut release = LapsedWorkerClaims::new(
         service.worker_liveness(),
         WorkerInstanceRepository::new(pool.clone()),
         exec_repo,
@@ -213,6 +214,9 @@ async fn engine_with(
             ..TimeoutWatcherConfig::default()
         },
     ));
+    if let Some(grace) = disconnect_grace {
+        release = release.release_on_disconnect(grace);
+    }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(Arc::new(release).run(async move {
         let _ = stopped.await;
@@ -266,6 +270,9 @@ struct Process {
     poller: String,
     instance: String,
     organization: Option<Uuid>,
+    /// The peer address its polls come over, as the server reports a TCP
+    /// connection's; none for polls over no connection the engine watches.
+    connection: Option<std::net::SocketAddr>,
 }
 
 fn process(organization: Option<Uuid>) -> Process {
@@ -274,6 +281,7 @@ fn process(organization: Option<Uuid>) -> Process {
         poller: format!("{identity}-wf-driver-poller-0"),
         instance: Uuid::new_v4().to_string(),
         organization,
+        connection: None,
     }
 }
 
@@ -296,21 +304,27 @@ async fn poll(
     process: &Process,
     timeout_secs: i64,
 ) -> PollWorkflowExecutionResponse {
+    let mut request = Request::new(PollWorkflowExecutionRequest {
+        task_queue: task_queue.to_string(),
+        namespace: NAMESPACE.to_string(),
+        identity: process.poller.clone(),
+        poll_timeout: Some(orcher_proto::prost_types::Duration {
+            seconds: timeout_secs,
+            nanos: 0,
+        }),
+        worker_instance_id: process.instance.clone(),
+        ..Default::default()
+    });
+    if let Some(peer) = process.connection {
+        request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(peer),
+            });
+    }
     service
-        .poll_workflow_execution(acting_for(
-            process.organization,
-            Request::new(PollWorkflowExecutionRequest {
-                task_queue: task_queue.to_string(),
-                namespace: NAMESPACE.to_string(),
-                identity: process.poller.clone(),
-                poll_timeout: Some(orcher_proto::prost_types::Duration {
-                    seconds: timeout_secs,
-                    nanos: 0,
-                }),
-                worker_instance_id: process.instance.clone(),
-                ..Default::default()
-            }),
-        ))
+        .poll_workflow_execution(acting_for(process.organization, request))
         .await
         .expect("poll")
         .into_inner()
@@ -612,7 +626,7 @@ async fn a_dead_workers_activation_goes_to_another_worker_within_seconds() {
 #[ignore] // Requires PostgreSQL
 async fn the_first_activation_of_a_batch_is_released_when_its_worker_dies() {
     let pool = pool().await;
-    let engine = engine_with(&pool, None, None, true).await;
+    let engine = engine_with(&pool, None, None, true, None).await;
     let task_queue = queue();
     let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
     let a = process(None);
@@ -833,6 +847,166 @@ async fn a_worker_is_judged_within_its_own_organization() {
     forget_organization(&pool, y).await;
 }
 
+/// A peer address no other test uses.
+fn connection() -> Option<std::net::SocketAddr> {
+    let port = 1024 + (Uuid::new_v4().as_u128() % 60_000) as u16;
+    Some(std::net::SocketAddr::from(([10, 9, 8, 7], port)))
+}
+
+const DISCONNECT_GRACE: Duration = Duration::from_secs(1);
+
+/// A killed worker's connection closes at once. The engine sees that, and
+/// hands its activation to another worker within the grace and a moment,
+/// not a whole lapse later.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_that_drops_its_connection_has_its_activation_released_within_the_grace() {
+    let pool = pool().await;
+    let engine = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&engine.service, &task_queue, &a, 5).await;
+    assert_eq!(held.execution_id, execution_id);
+    let pollers = keep_polling(engine.service.clone(), task_queue.clone(), a.clone());
+    engine.warmed_up().await;
+    assert_eq!(
+        claim_of(&pool, id).await.1.as_deref(),
+        Some(a.instance.as_str())
+    );
+
+    // Killed: its polls end and its connection closes.
+    pollers.abort();
+    let _ = pollers.await;
+    engine
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let killed = Instant::now();
+
+    let b = process(None);
+    let handed = poll(&engine.service, &task_queue, &b, 30).await;
+    let waited = killed.elapsed();
+    eprintln!(
+        "the disconnected worker's activation reached another worker {waited:?} after it died"
+    );
+    assert_eq!(handed.execution_id, execution_id);
+    let bound = DISCONNECT_GRACE + Duration::from_secs(1);
+    assert!(
+        waited <= bound && waited < lapse(),
+        "the activation reached the second worker {waited:?} after the first dropped its \
+         connection; expected within {bound:?}, well before the {:?} lapse",
+        lapse()
+    );
+
+    engine
+        .service
+        .complete_workflow_execution(finish(
+            &b,
+            id,
+            &execution_id,
+            &handed.stream_entry_id,
+            r#"{"by":"b"}"#,
+        ))
+        .await
+        .expect("the second worker finishes the workflow");
+    assert_eq!(status_and_result(&pool, id).await.0, "completed");
+    cleanup(&pool, &[id], &[&a, &b]).await;
+}
+
+/// A worker whose connection to one engine breaks and that polls another
+/// instead is alive: the engine it dropped off finds it recorded by the other
+/// since, and releases nothing.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_that_moves_to_another_engine_keeps_its_activation() {
+    let pool = pool().await;
+    let first = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let second = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&first.service, &task_queue, &a, 5).await;
+    assert_eq!(held.execution_id, execution_id);
+    let pollers = keep_polling(first.service.clone(), task_queue.clone(), a.clone());
+    first.warmed_up().await;
+    second.warmed_up().await;
+    let before = claim_of(&pool, id).await;
+
+    // Its polls to the first engine stop, long enough for that engine's
+    // records of it to be older than what follows. Then its connection
+    // there closes, and it polls the second engine at once, which records it
+    // then rather than at its next refresh.
+    pollers.abort();
+    let _ = pollers.await;
+    tokio::time::sleep(REFRESH * 2).await;
+    first
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let mut moved = a.clone();
+    moved.connection = connection();
+    let pollers = keep_polling(second.service.clone(), task_queue.clone(), moved);
+
+    tokio::time::sleep(DISCONNECT_GRACE * 2).await;
+    // Still claimed for it, and not released and claimed again: the
+    // activation it holds is the one it was handed.
+    assert_eq!(
+        claim_of(&pool, id).await,
+        before,
+        "a worker that moved to another engine lost its activation"
+    );
+
+    pollers.abort();
+    cleanup(&pool, &[id], &[&a]).await;
+}
+
+/// A live worker whose connection breaks polls again over another one: it
+/// keeps its activation.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_that_reconnects_within_the_grace_keeps_its_activation() {
+    let pool = pool().await;
+    let engine = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&engine.service, &task_queue, &a, 5).await;
+    assert_eq!(held.execution_id, execution_id);
+    let pollers = keep_polling(engine.service.clone(), task_queue.clone(), a.clone());
+    engine.warmed_up().await;
+    let before = claim_of(&pool, id).await;
+
+    // The connection breaks; the process polls again over a new one.
+    pollers.abort();
+    let _ = pollers.await;
+    engine
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let mut reconnected = a.clone();
+    reconnected.connection = connection();
+    let pollers = keep_polling(engine.service.clone(), task_queue.clone(), reconnected);
+
+    tokio::time::sleep(DISCONNECT_GRACE * 2).await;
+    // Still claimed for it, and not released and claimed again: the
+    // activation it holds is the one it was handed.
+    assert_eq!(
+        claim_of(&pool, id).await,
+        before,
+        "a worker that reconnected lost its activation"
+    );
+
+    pollers.abort();
+    cleanup(&pool, &[id], &[&a]).await;
+}
+
 /// The test database, and a second one beside it for shards routed away from
 /// the first, created and migrated on first use.
 async fn shard_database(pool: &PgPool) -> PgPool {
@@ -1016,7 +1190,7 @@ async fn attempts(pool: &PgPool, id: Uuid, task_id: &str) -> Vec<(i32, String, O
 async fn a_dead_workers_task_is_retried_and_a_busy_ones_is_not() {
     let pool = pool().await;
     let store = Arc::new(PgMatchingStore::new(pool.clone()));
-    let engine = engine_with(&pool, None, Some(store.clone()), false).await;
+    let engine = engine_with(&pool, None, Some(store.clone()), false, None).await;
     let task_queue = queue();
     let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
     let (dead, busy) = (process(None), process(None));

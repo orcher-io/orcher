@@ -21,6 +21,21 @@
 //! restarted in the same pod), so a heartbeat cannot tell the dead process
 //! from its successor; and not every SDK sends one. A poll names the process.
 //!
+//! # A dropped connection
+//!
+//! A process that is killed drops its connections at once, and the engine
+//! sees each one close. With [`watch_connections`](WorkerLiveness::watch_connections)
+//! on, every poll and sighting also notes the connection it came over (the
+//! peer's address), and a process whose every connection here has closed,
+//! with no poll left open, is [`disconnected`](WorkerLiveness::disconnected)
+//! from that moment. A process that reconnects, here or anywhere, polls again
+//! within moments; one that does not within a short grace is gone, and
+//! [`LapsedWorkerClaims`](crate::engine::dispatch::LapsedWorkerClaims)
+//! releases what it held then rather than a whole lapse later. A process seen
+//! on a connection new to it asks for an immediate record
+//! ([`reconnected`](WorkerLiveness::reconnected)), so that the engine it
+//! dropped off can tell from the database that it is alive elsewhere.
+//!
 //! Counting a poll is a map entry under a short lock, on the hottest path in
 //! the engine, so nothing here touches the database. A poll that names no
 //! process, or names one longer than [`MAX_INSTANCE_ID_BYTES`], is not
@@ -29,8 +44,12 @@
 
 use dashmap::DashMap;
 use orcher_storage::repositories::domains::worker::SeenInstance;
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// The longest process id that is tracked, in bytes, as for shutdowns.
@@ -41,8 +60,10 @@ pub fn tracked_instance(worker_instance_id: &str) -> Option<&str> {
     Some(worker_instance_id).filter(|id| !id.is_empty() && id.len() <= MAX_INSTANCE_ID_BYTES)
 }
 
+/// A worker process, as polls name it: its organization (the nil UUID for
+/// none), namespace and instance id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Key {
+pub struct Key {
     organization_id: Uuid,
     namespace: String,
     instance: String,
@@ -56,12 +77,52 @@ struct Sighting {
     last: Instant,
     /// The identity it last polled under.
     identity: String,
+    /// The connections it has been seen over that are still open, when
+    /// connections are watched.
+    connections: HashSet<SocketAddr>,
+    /// When its last open connection here closed with no poll left open, if
+    /// it has not been seen since.
+    disconnected_at: Option<Instant>,
+}
+
+impl Sighting {
+    fn new() -> Self {
+        Self {
+            open: 0,
+            last: Instant::now(),
+            identity: String::new(),
+            connections: HashSet::new(),
+            disconnected_at: None,
+        }
+    }
+}
+
+/// A process whose connections here have all closed: what
+/// [`WorkerLiveness::disconnected`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disconnected {
+    /// The organization its polls were made for; the nil UUID for none.
+    pub organization_id: Uuid,
+    /// The namespace they polled.
+    pub namespace: String,
+    /// The process.
+    pub worker_instance_id: String,
+    /// How long ago its last connection closed.
+    pub since: Duration,
 }
 
 /// The worker processes polling this engine, and when each was last seen.
 #[derive(Debug, Default)]
 pub struct WorkerLiveness {
     seen: DashMap<Key, Sighting>,
+    /// The processes seen over each open connection, when connections are
+    /// watched.
+    connections: DashMap<SocketAddr, HashSet<Key>>,
+    watching_connections: AtomicBool,
+    /// Woken when a process's last connection closes.
+    disconnects: Notify,
+    /// Woken when a process is seen on a connection new to it.
+    reconnects: Notify,
 }
 
 /// A poll being counted. The process counts as seen for as long as this
@@ -92,12 +153,16 @@ impl WorkerLiveness {
     /// Count a poll from `worker_instance_id`, made for `organization_id` in
     /// `namespace` under `identity`, until the returned presence is dropped.
     /// `None` for a poll that names no process this engine tracks.
+    ///
+    /// `connection` is the peer address the poll came over, if it came over a
+    /// connection the server watches.
     pub fn polling(
         self: &Arc<Self>,
         organization_id: Option<Uuid>,
         namespace: &str,
         worker_instance_id: &str,
         identity: &str,
+        connection: Option<SocketAddr>,
     ) -> Option<PollPresence> {
         let instance = tracked_instance(worker_instance_id)?;
         let key = Key {
@@ -105,22 +170,43 @@ impl WorkerLiveness {
             namespace: namespace.to_string(),
             instance: instance.to_string(),
         };
-        {
-            let mut sighting = self.seen.entry(key.clone()).or_insert_with(|| Sighting {
-                open: 0,
-                last: Instant::now(),
-                identity: String::new(),
-            });
-            sighting.open += 1;
-            sighting.last = Instant::now();
-            if sighting.identity != identity {
-                sighting.identity = identity.to_string();
-            }
-        }
+        self.see(&key, identity, connection, true);
         Some(PollPresence {
             liveness: Arc::clone(self),
             key,
         })
+    }
+
+    /// Note `key` as seen now, with one more poll open if `poll`, over
+    /// `connection`.
+    fn see(&self, key: &Key, identity: &str, connection: Option<SocketAddr>, poll: bool) {
+        let watched = connection.filter(|_| self.watching_connections.load(Ordering::Relaxed));
+        let new_connection = {
+            let mut sighting = self.seen.entry(key.clone()).or_insert_with(Sighting::new);
+            if poll {
+                sighting.open += 1;
+            }
+            sighting.last = Instant::now();
+            if sighting.identity != identity {
+                sighting.identity = identity.to_string();
+            }
+            match watched {
+                Some(addr) => {
+                    sighting.disconnected_at = None;
+                    sighting.connections.insert(addr)
+                }
+                None => false,
+            }
+        };
+        if let Some(addr) = watched {
+            if new_connection {
+                self.connections
+                    .entry(addr)
+                    .or_default()
+                    .insert(key.clone());
+                self.reconnects.notify_one();
+            }
+        }
     }
 
     /// Count `worker_instance_id` as seen now, without a poll: it renewed the
@@ -135,6 +221,7 @@ impl WorkerLiveness {
         namespace: &str,
         worker_instance_id: &str,
         identity: &str,
+        connection: Option<SocketAddr>,
     ) {
         let Some(instance) = tracked_instance(worker_instance_id) else {
             return;
@@ -144,15 +231,84 @@ impl WorkerLiveness {
             namespace: namespace.to_string(),
             instance: instance.to_string(),
         };
-        let mut sighting = self.seen.entry(key).or_insert_with(|| Sighting {
-            open: 0,
-            last: Instant::now(),
-            identity: String::new(),
-        });
-        sighting.last = Instant::now();
-        if sighting.identity != identity {
-            sighting.identity = identity.to_string();
+        self.see(&key, identity, connection, false);
+    }
+
+    /// Note which connection each poll and sighting comes over, and which
+    /// processes are left with none when one closes. Off unless turned on:
+    /// only a server that reports its connections closing
+    /// ([`connection_closed`](Self::connection_closed)) may turn it on.
+    pub fn watch_connections(&self) {
+        self.watching_connections.store(true, Ordering::Relaxed);
+    }
+
+    /// The connection from `peer` has closed. Every process seen over it that
+    /// has no other connection open here, and no poll open, is disconnected
+    /// from now.
+    pub fn connection_closed(&self, peer: SocketAddr) {
+        let Some((_, keys)) = self.connections.remove(&peer) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut any = false;
+        for key in keys {
+            if let Some(mut sighting) = self.seen.get_mut(&key) {
+                sighting.connections.remove(&peer);
+                if sighting.connections.is_empty() {
+                    // Its polls over the connection end with it, a moment
+                    // later; `disconnected` asks for none to be open.
+                    sighting.disconnected_at = Some(now);
+                    any = true;
+                }
+            }
         }
+        if any {
+            self.disconnects.notify_one();
+        }
+    }
+
+    /// Resolves once a process's last connection has closed since the last
+    /// call (or one closes now).
+    pub async fn disconnects(&self) {
+        self.disconnects.notified().await;
+    }
+
+    /// Resolves once a process has been seen on a connection new to it since
+    /// the last call (or is seen now).
+    pub async fn reconnected(&self) {
+        self.reconnects.notified().await;
+    }
+
+    /// The processes disconnected at least `grace` ago, with no poll open and
+    /// not seen since.
+    pub fn disconnected(&self, grace: Duration) -> Vec<Disconnected> {
+        self.seen
+            .iter()
+            .filter_map(|entry| {
+                let sighting = entry.value();
+                let since = sighting.disconnected_at?.elapsed();
+                (since >= grace && sighting.open == 0 && sighting.connections.is_empty()).then(
+                    || Disconnected {
+                        organization_id: entry.key().organization_id,
+                        namespace: entry.key().namespace.clone(),
+                        worker_instance_id: entry.key().instance.clone(),
+                        since,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Forget `process`, once what it held has been released: it is not
+    /// reported seen again unless it polls again.
+    pub fn forget(&self, process: &Disconnected) {
+        let key = Key {
+            organization_id: process.organization_id,
+            namespace: process.namespace.clone(),
+            instance: process.worker_instance_id.clone(),
+        };
+        self.seen
+            .remove_if(&key, |_, sighting| sighting.disconnected_at.is_some());
     }
 
     /// The processes seen since `since`: with a poll open now, or with one
@@ -161,7 +317,17 @@ impl WorkerLiveness {
     pub fn take_seen(&self, since: Instant) -> Vec<SeenInstance> {
         let mut seen = Vec::new();
         self.seen.retain(|key, sighting| {
+            // A process whose connections have all closed was last seen when
+            // the last one closed, not now: it is kept, for `disconnected`,
+            // but not reported, so that the database shows only engines that
+            // see it after that.
+            if sighting.disconnected_at.is_some() && sighting.open == 0 {
+                return true;
+            }
             let current = sighting.open > 0 || sighting.last >= since;
+            // Kept while a connection it was seen over is open, unreported
+            // unless current, so that the connection closing is noticed.
+            let connected = !sighting.connections.is_empty();
             if current {
                 seen.push(SeenInstance {
                     organization_id: key.organization_id,
@@ -170,7 +336,7 @@ impl WorkerLiveness {
                     identity: sighting.identity.clone(),
                 });
             }
-            current
+            current || connected
         });
         seen
     }
@@ -195,7 +361,7 @@ mod tests {
         let liveness = Arc::new(WorkerLiveness::new());
         let start = Instant::now();
         let presence = liveness
-            .polling(None, "default", "process-a", "worker-a")
+            .polling(None, "default", "process-a", "worker-a", None)
             .expect("a named process is tracked");
         let later = Instant::now();
         // Open, so seen whatever the window.
@@ -214,10 +380,10 @@ mod tests {
         let liveness = Arc::new(WorkerLiveness::new());
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let _p1 = liveness.polling(Some(a), "default", "same", "w");
-        let _p2 = liveness.polling(Some(b), "default", "same", "w");
-        let _p3 = liveness.polling(Some(a), "other", "same", "w");
-        let _p4 = liveness.polling(Some(a), "default", "same", "w");
+        let _p1 = liveness.polling(Some(a), "default", "same", "w", None);
+        let _p2 = liveness.polling(Some(b), "default", "same", "w", None);
+        let _p3 = liveness.polling(Some(a), "other", "same", "w", None);
+        let _p4 = liveness.polling(Some(a), "default", "same", "w", None);
         let mut seen = liveness.take_seen(Instant::now());
         seen.sort();
         assert_eq!(seen.len(), 3);
@@ -226,9 +392,11 @@ mod tests {
     #[test]
     fn a_poll_naming_no_process_or_an_oversized_one_is_not_tracked() {
         let liveness = Arc::new(WorkerLiveness::new());
-        assert!(liveness.polling(None, "default", "", "w").is_none());
+        assert!(liveness.polling(None, "default", "", "w", None).is_none());
         let long = "x".repeat(MAX_INSTANCE_ID_BYTES + 1);
-        assert!(liveness.polling(None, "default", &long, "w").is_none());
+        assert!(liveness
+            .polling(None, "default", &long, "w", None)
+            .is_none());
         assert!(liveness.is_empty());
     }
 
@@ -236,7 +404,7 @@ mod tests {
     fn a_renewal_counts_as_a_sighting_with_no_poll_open() {
         let liveness = Arc::new(WorkerLiveness::new());
         let before = Instant::now();
-        liveness.sighted(None, "default", "process-a", "worker-a");
+        liveness.sighted(None, "default", "process-a", "worker-a", None);
         let seen = liveness.take_seen(before);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].worker_instance_id, "process-a");
@@ -245,7 +413,76 @@ mod tests {
         let after = Instant::now() + std::time::Duration::from_millis(1);
         assert!(liveness.take_seen(after).is_empty());
         // And one naming no process is not tracked.
-        liveness.sighted(None, "default", "", "w");
+        liveness.sighted(None, "default", "", "w", None);
         assert!(liveness.is_empty());
+    }
+
+    fn peer(port: u16) -> Option<SocketAddr> {
+        Some(SocketAddr::from(([10, 0, 0, 1], port)))
+    }
+
+    #[test]
+    fn a_process_whose_last_connection_closes_is_disconnected() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        liveness.watch_connections();
+        let poll = liveness.polling(None, "default", "process-a", "worker-a", peer(1));
+        liveness.sighted(None, "default", "process-a", "worker-a", peer(2));
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+
+        // One connection of two closing leaves it connected.
+        liveness.connection_closed(peer(2).unwrap());
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+
+        // The last one closing, its poll ending with it, disconnects it.
+        liveness.connection_closed(peer(1).unwrap());
+        assert!(
+            liveness.disconnected(Duration::ZERO).is_empty(),
+            "not while its poll is still open"
+        );
+        drop(poll);
+        let gone = liveness.disconnected(Duration::ZERO);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].worker_instance_id, "process-a");
+        assert!(liveness.disconnected(Duration::from_secs(60)).is_empty());
+
+        // Not reported seen from then on, but kept until forgotten.
+        assert!(liveness.take_seen(Instant::now()).is_empty());
+        assert_eq!(liveness.len(), 1);
+        liveness.forget(&gone[0]);
+        assert!(liveness.is_empty());
+    }
+
+    #[test]
+    fn a_process_seen_again_is_not_disconnected() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        liveness.watch_connections();
+        drop(liveness.polling(None, "default", "process-a", "worker-a", peer(1)));
+        liveness.connection_closed(peer(1).unwrap());
+        assert_eq!(liveness.disconnected(Duration::ZERO).len(), 1);
+
+        let _poll = liveness.polling(None, "default", "process-a", "worker-a", peer(3));
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+        assert_eq!(liveness.take_seen(Instant::now()).len(), 1);
+    }
+
+    #[test]
+    fn connections_are_ignored_unless_watched() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        drop(liveness.polling(None, "default", "process-a", "worker-a", peer(1)));
+        liveness.connection_closed(peer(1).unwrap());
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn a_process_of_another_tenant_on_the_same_connection_is_its_own() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        liveness.watch_connections();
+        let a = Uuid::new_v4();
+        drop(liveness.polling(Some(a), "default", "same", "w", peer(1)));
+        drop(liveness.polling(None, "default", "same", "w", peer(2)));
+        liveness.connection_closed(peer(1).unwrap());
+        let gone = liveness.disconnected(Duration::ZERO);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].organization_id, a);
     }
 }
