@@ -454,11 +454,19 @@ impl TaskPollingManager {
         // Lease long enough for the worker to build a response and start the task; the
         // matching reclaimer returns an expired lease to `ready`.
         let lease = Duration::from_secs(300);
+        // The claim names the worker process when the poll says which it is, so
+        // that if the process dies before the task is started its claim can be
+        // found and returned at once (see `lapsed_worker_claims`), not after the
+        // lease. A poll that names no process is named by its identity.
+        let owner = request
+            .worker_instance_id
+            .as_deref()
+            .unwrap_or(&request.identity);
         let claimed = store
             .claim(
                 &request.namespace,
                 &request.task_queue,
-                &request.identity,
+                owner,
                 lease,
                 request.organization_id,
             )
