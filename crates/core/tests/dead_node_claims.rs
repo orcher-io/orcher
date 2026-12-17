@@ -1148,7 +1148,7 @@ async fn no_claim_takes_an_execution_whose_completion_is_being_applied() {
         .await
         .expect("claim by id")
         .is_none());
-    drop(fence);
+    fence.leave().await.expect("leave the fence");
 
     // Unfenced, it is claimed — and a claimed activation is not handed on
     // from the prefetch buffer while a completion holds the fence either.
@@ -1187,7 +1187,7 @@ async fn no_claim_takes_an_execution_whose_completion_is_being_applied() {
             .expect("hand out"),
         HandOut::Busy
     );
-    drop(fence);
+    fence.leave().await.expect("leave the fence");
     assert_eq!(
         a.repo
             .hand_to(

@@ -134,6 +134,107 @@ impl PgMatchingStore {
             )
             .collect())
     }
+
+    /// The tasks worker processes that died claimed and may not have
+    /// started, as `(matching task id, task execution id)` — the candidates
+    /// for [`release_claims_of_workers`](Self::release_claims_of_workers).
+    ///
+    /// Each worker is `(organization, namespace, worker instance id)`; the nil
+    /// organization is none. A poll that names its process claims a task's
+    /// matching row under that id, with a lease of minutes, and then marks
+    /// the task started. A process whose poll was cut off in between — it
+    /// died while the poll was being answered — left the row claimed and the
+    /// task scheduled until the lease ran out. A delivered task's row is
+    /// removed, so the rows still claimed are few; whether a candidate's task
+    /// is still scheduled is for the caller to find out.
+    pub async fn claims_of_workers(
+        &self,
+        workers: &[(Uuid, String, String)],
+    ) -> OrcherResult<Vec<(Uuid, Uuid)>> {
+        let workers: Vec<_> = workers.iter().filter(|w| !w.2.is_empty()).collect();
+        if workers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let organizations: Vec<Uuid> = workers.iter().map(|w| w.0).collect();
+        let namespaces: Vec<&str> = workers.iter().map(|w| w.1.as_str()).collect();
+        let instances: Vec<&str> = workers.iter().map(|w| w.2.as_str()).collect();
+        let rows = sqlx::query_as::<_, (Uuid, Option<String>)>(
+            r#"
+            SELECT m.task_id, m.payload->>'task_execution_id'
+            FROM matching_partitions m
+            JOIN unnest($1::uuid[], $2::text[], $3::text[]) AS gone(organization_id, namespace, instance)
+              ON m.lease_owner = gone.instance
+             AND m.namespace = gone.namespace
+             AND COALESCE(m.organization_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                 = gone.organization_id
+            WHERE m.status = 'claimed'
+            "#,
+        )
+        .bind(&organizations)
+        .bind(&namespaces)
+        .bind(&instances)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("matching dead-worker read failed: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(task_id, execution)| {
+                Some((task_id, Uuid::parse_str(execution.as_deref()?).ok()?))
+            })
+            .collect())
+    }
+
+    /// Return to `ready` the rows among `task_ids` that are still claimed by
+    /// one of the worker processes `instances`, and say which were returned,
+    /// with their partition. Each row is returned once however many engines
+    /// try.
+    pub async fn release_claims_of_workers(
+        &self,
+        task_ids: &[Uuid],
+        instances: &[String],
+    ) -> OrcherResult<Vec<MatchTask>> {
+        if task_ids.is_empty() || instances.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[allow(clippy::type_complexity)]
+        let rows =
+            sqlx::query_as::<_, (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>)>(
+                r#"
+            UPDATE matching_partitions
+            SET status = 'ready',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                claimed_on_node = NULL,
+                claimed_at = NULL
+            WHERE task_id = ANY($1)
+              AND status = 'claimed'
+              AND lease_owner = ANY($2)
+            RETURNING task_id, namespace, task_queue, workflow_id, payload, organization_id
+            "#,
+            )
+            .bind(task_ids)
+            .bind(instances)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("matching dead-worker release failed: {e}"))
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(task_id, namespace, task_queue, workflow_id, payload, organization_id)| {
+                    MatchTask {
+                        task_id,
+                        namespace,
+                        task_queue,
+                        workflow_id,
+                        payload,
+                        organization_id,
+                    }
+                },
+            )
+            .collect())
+    }
 }
 
 #[async_trait]

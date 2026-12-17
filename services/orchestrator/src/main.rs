@@ -1580,60 +1580,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         });
     }
 
-    // Release what a worker process held once nobody sees it polling. Its
-    // unanswered activations are handed out again within seconds, and its
-    // task attempts timed out once their heartbeats stop too, rather than
-    // both waiting out their timeouts. Every replica records the processes it
-    // sees — one that does not release included, or the others would take
-    // the workers polling it for dead — and the ones that release sweep; see
-    // `orcher_core::engine::dispatch::lapsed_worker_claims`.
-    {
-        use orcher_core::engine::dispatch::{LapsedWorkerClaims, LivenessSettings};
-        let settings = LivenessSettings {
-            refresh: Duration::from_secs(config.worker_liveness.refresh_interval_secs.max(1)),
-            missed_refreshes: config.worker_liveness.missed_refreshes,
-            claim_timeout_secs: config.polling.claim_timeout_secs as i64,
-        };
-        let mut release = LapsedWorkerClaims::new(
-            execution_service.worker_liveness(),
-            orcher_storage::repositories::domains::worker::WorkerInstanceRepository::new(
-                pool.clone(),
-            ),
-            workflow_execution_repo.clone(),
-            polling_manager.clone(),
-            settings,
-        )
-        .releasing(config.worker_liveness.enabled);
-        if config.worker_liveness.enabled && config.worker_liveness.disconnect_grace_ms > 0 {
-            release = release.release_on_disconnect(Duration::from_millis(
-                config.worker_liveness.disconnect_grace_ms,
-            ));
-        }
-        if let Some((ref timeout_watcher, _)) = timeout_watcher_handle {
-            release = release.with_tasks(timeout_watcher.clone());
-        }
-        let mut stop = shutdown.subscribe();
-        engine_loops.spawn(
-            "worker claim release",
-            Arc::new(release).run(async move {
-                let _ = stop.recv().await;
-            }),
-        );
-        if config.worker_liveness.enabled {
-            info!(
-                refresh_interval_secs = settings.refresh.as_secs(),
-                lapse_secs = settings.lapse_secs(),
-                disconnect_grace_ms = config.worker_liveness.disconnect_grace_ms,
-                "A worker process's claims are released once it stops polling or drops its connections"
-            );
-        } else {
-            warn!(
-                "worker_liveness disabled - a worker process that dies holding an activation \
-                 leaves its workflow claimed until the claim timeout"
-            );
-        }
-    }
-
     // Hand out each delayed start's run once it is due. Every engine runs
     // this, each for its own shards; see
     // `orcher_core::engine::dispatch::delayed_starts`.
@@ -1784,6 +1730,67 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         info!(
             "matching layer enabled: DispatchTask delivery via (namespace, task_queue) partitions"
         );
+    }
+
+    // Release what a worker process held once nobody sees it polling. Its
+    // unanswered activations are handed out again within seconds, and its
+    // task attempts timed out once their heartbeats stop too, rather than
+    // both waiting out their timeouts. Every replica records the processes it
+    // sees — one that does not release included, or the others would take
+    // the workers polling it for dead — and the ones that release sweep; see
+    // `orcher_core::engine::dispatch::lapsed_worker_claims`.
+    {
+        use orcher_core::engine::dispatch::{LapsedWorkerClaims, LivenessSettings};
+        let settings = LivenessSettings {
+            refresh: Duration::from_secs(config.worker_liveness.refresh_interval_secs.max(1)),
+            missed_refreshes: config.worker_liveness.missed_refreshes,
+            claim_timeout_secs: config.polling.claim_timeout_secs as i64,
+        };
+        let mut release = LapsedWorkerClaims::new(
+            execution_service.worker_liveness(),
+            orcher_storage::repositories::domains::worker::WorkerInstanceRepository::new(
+                pool.clone(),
+            ),
+            workflow_execution_repo.clone(),
+            polling_manager.clone(),
+            settings,
+        )
+        .releasing(config.worker_liveness.enabled);
+        if config.worker_liveness.enabled && config.worker_liveness.disconnect_grace_ms > 0 {
+            release = release.release_on_disconnect(Duration::from_millis(
+                config.worker_liveness.disconnect_grace_ms,
+            ));
+        }
+        if let Some((ref timeout_watcher, _)) = timeout_watcher_handle {
+            release = release.with_tasks(timeout_watcher.clone());
+        }
+        if let Some(store) = &pg_matching_store {
+            release = release.with_matching(
+                store.clone(),
+                task_execution_repo.clone(),
+                task_polling_manager.clone(),
+            );
+        }
+        let mut stop = shutdown.subscribe();
+        engine_loops.spawn(
+            "worker claim release",
+            Arc::new(release).run(async move {
+                let _ = stop.recv().await;
+            }),
+        );
+        if config.worker_liveness.enabled {
+            info!(
+                refresh_interval_secs = settings.refresh.as_secs(),
+                lapse_secs = settings.lapse_secs(),
+                disconnect_grace_ms = config.worker_liveness.disconnect_grace_ms,
+                "A worker process's claims are released once it stops polling or drops its connections"
+            );
+        } else {
+            warn!(
+                "worker_liveness disabled - a worker process that dies holding an activation \
+                 leaves its workflow claimed until the claim timeout"
+            );
+        }
     }
 
     // A member is treated as dead one heartbeat interval after it drops out

@@ -23,7 +23,14 @@
 //!   all, is then acknowledged without being applied;
 //! - each task attempt it was running is timed out as a heartbeat timeout
 //!   would time it out, but only once the attempt's own heartbeats have
-//!   stopped too; see `TimeoutWatcher::time_out_tasks_of_lapsed_workers`.
+//!   stopped too; see `TimeoutWatcher::time_out_tasks_of_lapsed_workers`;
+//! - with [`with_matching`](LapsedWorkerClaims::with_matching), each task it
+//!   claimed and never started is returned to its queue. A poll claims a
+//!   task's matching row, in the process's name and with a lease of minutes,
+//!   before it marks the task started; a worker that died while its
+//!   poll was being answered left the row claimed and the task waiting out
+//!   the lease. Only a task still scheduled is returned, so no second copy is
+//!   handed out: whichever poll marks it started first has it.
 //!
 //! A process is known within the organization and namespace its polls were
 //! made for, and only claims in those are released on its account, so a
@@ -87,11 +94,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orcher_common::OrcherResult;
-use orcher_storage::repositories::domains::worker::WorkerInstanceRepository;
+use orcher_storage::repositories::domains::matching::PgMatchingStore;
+use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
+use orcher_storage::repositories::domains::worker::{LapsedInstance, WorkerInstanceRepository};
 use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
 use tracing::{debug, info, warn};
 
-use super::PollingManager;
+use super::{PollingManager, TaskPollingManager};
 use crate::retries::timeout_watcher::TimeoutWatcher;
 use crate::worker::WorkerLiveness;
 
@@ -159,6 +168,14 @@ struct Recording {
     watching_since: Option<Instant>,
 }
 
+/// Where tasks are claimed, where their state is, and who to tell when one
+/// is offered again.
+struct MatchingSide {
+    matching: Arc<PgMatchingStore>,
+    tasks: Arc<TaskExecutionRepository>,
+    polling: Arc<TaskPollingManager>,
+}
+
 /// Records which worker processes this engine sees and releases what the
 /// ones nobody sees any more held.
 pub struct LapsedWorkerClaims {
@@ -167,6 +184,7 @@ pub struct LapsedWorkerClaims {
     executions: Arc<WorkflowExecutionRepository>,
     polling_manager: Arc<PollingManager>,
     tasks: Option<TimeoutWatcher>,
+    matching: Option<MatchingSide>,
     settings: LivenessSettings,
     releasing: bool,
     disconnect_grace: Option<Duration>,
@@ -190,6 +208,7 @@ impl LapsedWorkerClaims {
             executions,
             polling_manager,
             tasks: None,
+            matching: None,
             settings,
             releasing: true,
             disconnect_grace: None,
@@ -205,6 +224,80 @@ impl LapsedWorkerClaims {
     pub fn with_tasks(mut self, watcher: TimeoutWatcher) -> Self {
         self.tasks = Some(watcher);
         self
+    }
+
+    /// Also return to their queue the tasks the dead processes claimed from
+    /// `matching` and never started.
+    pub fn with_matching(
+        mut self,
+        matching: Arc<PgMatchingStore>,
+        tasks: Arc<TaskExecutionRepository>,
+        polling: Arc<TaskPollingManager>,
+    ) -> Self {
+        self.matching = Some(MatchingSide {
+            matching,
+            tasks,
+            polling,
+        });
+        self
+    }
+
+    /// Return to their queue the tasks `gone` claimed and never started.
+    async fn release_unstarted_tasks(&self, gone: &[LapsedInstance]) -> usize {
+        let Some(side) = &self.matching else {
+            return 0;
+        };
+        match Self::release_unstarted(side, gone).await {
+            Ok(returned) => returned,
+            Err(e) => {
+                warn!(error = %e, "Could not return the unstarted tasks of dead worker processes");
+                0
+            }
+        }
+    }
+
+    async fn release_unstarted(
+        side: &MatchingSide,
+        gone: &[LapsedInstance],
+    ) -> OrcherResult<usize> {
+        let workers: Vec<_> = gone
+            .iter()
+            .map(|g| {
+                (
+                    g.organization_id,
+                    g.namespace.clone(),
+                    g.worker_instance_id.clone(),
+                )
+            })
+            .collect();
+        let candidates = side.matching.claims_of_workers(&workers).await?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let executions: Vec<_> = candidates.iter().map(|(_, execution)| *execution).collect();
+        let scheduled = side.tasks.still_scheduled(&executions).await?;
+        let unstarted: Vec<_> = candidates
+            .iter()
+            .filter(|(_, execution)| scheduled.contains(execution))
+            .map(|(task_id, _)| *task_id)
+            .collect();
+        let instances: Vec<String> = gone.iter().map(|g| g.worker_instance_id.clone()).collect();
+        let returned = side
+            .matching
+            .release_claims_of_workers(&unstarted, &instances)
+            .await?;
+        for task in &returned {
+            side.polling
+                .notify_work_available(&task.task_queue, &task.namespace)
+                .await;
+        }
+        if !returned.is_empty() {
+            info!(
+                returned = returned.len(),
+                "Returned to their queues the tasks a dead worker process claimed and never started"
+            );
+        }
+        Ok(returned.len())
     }
 
     /// Whether this engine releases what lapsed processes held, or only
@@ -313,7 +406,7 @@ impl LapsedWorkerClaims {
                     0
                 }),
             None => 0,
-        };
+        } + self.release_unstarted_tasks(&lapsed).await;
 
         Ok(LapsedSwept {
             workers: lapsed.len(),
@@ -403,7 +496,7 @@ impl LapsedWorkerClaims {
                     })
             }
             None => 0,
-        };
+        } + self.release_unstarted_tasks(&gone).await;
         info!(
             workers = gone.len(),
             workflows = released.len(),

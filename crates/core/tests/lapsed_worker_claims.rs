@@ -176,9 +176,16 @@ async fn engine_with(
     .with_coordinator(coordinator)
     .with_polling_manager(polling_manager.clone());
     let task_polling_manager = Arc::new(TaskPollingManager::new(outbox_queue));
-    if let Some(store) = matching {
+    if let Some(store) = matching.clone() {
         task_polling_manager.set_matching_store(store as Arc<dyn MatchingStore>);
     }
+    let task_side = matching.map(|store| {
+        (
+            store,
+            task_execution_repo.clone(),
+            task_polling_manager.clone(),
+        )
+    });
     let service = Arc::new(
         ExecutionService::new(
             Arc::new(command_processor),
@@ -216,6 +223,9 @@ async fn engine_with(
     ));
     if let Some(grace) = disconnect_grace {
         release = release.release_on_disconnect(grace);
+    }
+    if let Some((store, tasks, polling)) = task_side {
+        release = release.with_matching(store, tasks, polling);
     }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(Arc::new(release).run(async move {
@@ -1246,4 +1256,71 @@ async fn a_dead_workers_task_is_retried_and_a_busy_ones_is_not() {
     assert_eq!(busy_attempts[0].1, "started");
 
     cleanup(&pool, &[id], &[&dead, &busy]).await;
+}
+
+/// A worker killed while its task poll was being answered — after the poll
+/// claimed the task, before it marked it started — left the task claimed by
+/// nobody alive for the five-minute lease. The engine sees its connection
+/// close, returns the claim within the grace and a moment, and the task goes
+/// to another worker, once.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_claimed_by_a_worker_that_died_before_starting_it_goes_to_another_worker() {
+    let pool = pool().await;
+    let store = Arc::new(PgMatchingStore::new(pool.clone()));
+    let engine = engine_with(
+        &pool,
+        None,
+        Some(store.clone()),
+        false,
+        Some(DISCONNECT_GRACE),
+    )
+    .await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut dead = process(None);
+    dead.connection = connection();
+    let pollers = keep_polling(engine.service.clone(), queue(), dead.clone());
+    engine.warmed_up().await;
+
+    // Its poll claimed the task in its name and got no further.
+    offered_task(&pool, &store, id, &execution_id, &task_queue, "charge_0").await;
+    store
+        .claim(
+            NAMESPACE,
+            &task_queue,
+            &dead.instance,
+            Duration::from_secs(CLAIM_TIMEOUT_SECS as u64),
+            None,
+        )
+        .await
+        .expect("claim")
+        .expect("the offered task is claimed");
+
+    // Killed: its polls end and its connection closes.
+    pollers.abort();
+    let _ = pollers.await;
+    engine
+        .service
+        .worker_liveness()
+        .connection_closed(dead.connection.unwrap());
+    let killed = Instant::now();
+
+    let other = process(None);
+    let taken = take_task(&engine.service, &task_queue, &other).await;
+    let waited = killed.elapsed();
+    eprintln!("the dead worker's unstarted task reached another worker {waited:?} after it died");
+    assert_eq!(taken.task_id, "charge_0");
+    let bound = DISCONNECT_GRACE + Duration::from_secs(1);
+    assert!(
+        waited <= bound,
+        "the task reached the second worker {waited:?} after the first dropped its \
+         connection; expected within {bound:?}"
+    );
+    assert_eq!(
+        attempts(&pool, id, "charge_0").await,
+        vec![(1, "started".to_string(), None)],
+        "the task was handed out more than once"
+    );
+    cleanup(&pool, &[id], &[&dead, &other]).await;
 }
