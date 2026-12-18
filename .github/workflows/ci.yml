@@ -172,6 +172,16 @@ jobs:
       - name: Database guards
         run: scripts/ci.sh guards
 
+      # The contract suite's run.sh installs orcher-verify, sdk-core's
+      # scenario runner, from the sdk-core commit sdk-rust pins in
+      # contract/orcher-verify.rev, under ~/.cache/orcher-verify/<rev>. Kept
+      # by that commit, so it is compiled once per pin, not on every run.
+      - name: Cache orcher-verify
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/orcher-verify
+          key: orcher-verify-${{ runner.os }}-${{ hashFiles('sdk-rust/contract/orcher-verify.rev') }}
+
       - name: Contract suite and tenancy checks
         env:
           CONTRACT_SDK_RUST_DIR: ${{ github.workspace }}/sdk-rust
