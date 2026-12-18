@@ -82,6 +82,14 @@ for every release between the one you run and the one you are moving to.
   reach. A relayed invoke waits up to the completion timeout plus the relay
   timeout (`ORCHER_FORWARD_TIMEOUT_MS`, default 30s); when the owner is gone,
   the call is handled where it arrived.
+- `SetState` and `DeleteState` take the `operation_id` of the operation
+  making the write (orcher-proto 0.18). A write naming one is accepted only
+  from an exclusive operation the instance's owner admitted and is still
+  running: one admitted by an engine that owned the instance before it moved
+  is refused with `ABORTED`, so it no longer races the operation the new
+  owner admitted next (#121), and one from a shared operation with
+  `FAILED_PRECONDITION`. A write naming none, as from an SDK that predates the
+  field, is decided as before.
 - `[polling] affinity_enabled`, `affinity_lease_secs` and
   `affinity_max_lease_secs` no longer do anything: a resumed run is held for
   the worker process that keeps its journal (`journal_holder_hold_ms`)
