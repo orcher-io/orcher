@@ -180,6 +180,11 @@ pub struct WorkflowCoordinator {
     /// timer up on its next poll, just later.
     timer_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
 
+    /// Signals the outbox processor that a task dispatch was just committed, so
+    /// it moves the dispatch to the task pollers at once. Absent → the dispatch
+    /// waits for the processor's next poll (up to its polling interval).
+    outbox_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+
     /// Shard-ownership fencing (set once at startup when clustering is enabled).
     /// When present, per-shard state transitions are committed only if this node
     /// still holds the shard's generation. Absent (single-node / clustering off) →
@@ -261,6 +266,7 @@ impl WorkflowCoordinator {
             workflow_retry_scheduler: None,
             task_dispatch_service: std::sync::OnceLock::new(),
             timer_wake: std::sync::OnceLock::new(),
+            outbox_wake: std::sync::OnceLock::new(),
             shard_ownership: std::sync::OnceLock::new(),
             shard_router: std::sync::OnceLock::new(),
             outbox_retention_days: std::sync::OnceLock::new(),
@@ -1223,6 +1229,13 @@ impl WorkflowCoordinator {
         task_id: Uuid,
         payload: &Value,
     ) {
+        // The dispatch row is committed: have the outbox processor move it to
+        // the task pollers now instead of on its next poll. `notify_one` keeps
+        // the signal if the processor is mid-cycle, as for the timer wake.
+        if let Some(wake) = self.outbox_wake.get() {
+            wake.notify_one();
+        }
+
         // Write user-facing log. After the commit: it goes through the pool,
         // and taking a second connection while the transaction held the first
         // is how concurrent dispatches exhausted it — each holding one, all
@@ -1586,6 +1599,13 @@ impl WorkflowCoordinator {
         let _ = self.timer_wake.set(wake);
     }
 
+    /// Let the coordinator wake the outbox processor when it commits a task
+    /// dispatch (called once at startup). Until set, a dispatch waits for the
+    /// processor's next poll.
+    pub fn set_outbox_wake(&self, wake: Arc<tokio::sync::Notify>) {
+        let _ = self.outbox_wake.set(wake);
+    }
+
     /// Enable shard-ownership fencing on the write path (called once at startup by
     /// the orchestrator when clustering is enabled). Until set, writes are unguarded.
     pub fn set_shard_ownership(&self, ownership: Arc<orcher_cluster::ShardOwnership>) {
@@ -1685,6 +1705,13 @@ impl Clone for WorkflowCoordinator {
             timer_wake: {
                 let lock = std::sync::OnceLock::new();
                 if let Some(wake) = self.timer_wake.get() {
+                    let _ = lock.set(wake.clone());
+                }
+                lock
+            },
+            outbox_wake: {
+                let lock = std::sync::OnceLock::new();
+                if let Some(wake) = self.outbox_wake.get() {
                     let _ = lock.set(wake.clone());
                 }
                 lock

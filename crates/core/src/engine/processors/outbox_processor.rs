@@ -273,6 +273,12 @@ impl OutboxProcessor {
         self.wake.notify_one();
     }
 
+    /// The processor's wake signal, for a caller that commits outbox rows
+    /// through a queue of its own (see `Coordinator::set_outbox_wake`).
+    pub fn wake_handle(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
     /// The processor's loops, to ask whether they still run.
     pub fn loops(&self) -> &Loops {
         &self.loops

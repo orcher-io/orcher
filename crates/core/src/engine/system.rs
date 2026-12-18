@@ -224,6 +224,9 @@ impl OrchestrationSystem {
         // Let a scheduled timer wake the processor immediately instead of
         // waiting out its idle sleep.
         coordinator.set_timer_wake(timer_processor.wake_handle());
+        // Likewise a committed task dispatch wakes the outbox processor, which
+        // otherwise picks it up only on its next poll.
+        coordinator.set_outbox_wake(outbox_processor.wake_handle());
 
         let schedule_repo = Arc::new(
             orcher_storage::repositories::domains::schedule::ScheduleRepository::new(
