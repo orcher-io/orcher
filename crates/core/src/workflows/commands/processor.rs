@@ -353,7 +353,50 @@ impl CommandProcessor {
         let commands = screen_payloads(workflow_id, execution_id, commands, &self.payload_limits);
 
         // Process each command in order
-        for (index, command) in commands.iter().enumerate() {
+        let mut next = 0;
+        while next < commands.len() {
+            // A run of ScheduleTask commands is applied in one go; see
+            // handle_schedule_tasks_with_result.
+            let run = self.schedule_task_run(workflow_id, execution_id, &commands[next..]);
+            if run.len() > 1 {
+                let scheduled = handlers::task::handle_schedule_tasks_with_result(
+                    &self.journal_service,
+                    &self.task_execution_repository,
+                    &self.coordinator,
+                    &self.logs_repository,
+                    workflow_id,
+                    execution_id,
+                    namespace,
+                    &run,
+                )
+                .await
+                .inspect_err(|e| {
+                    error!(
+                        workflow_id = %workflow_id,
+                        execution_id = %execution_id,
+                        command_index = next,
+                        commands = run.len(),
+                        error = %e,
+                        "Failed to process a run of ScheduleTask commands"
+                    );
+                })?;
+                for task in scheduled.into_iter().flatten() {
+                    debug!(
+                        workflow_id = %workflow_id,
+                        execution_id = %execution_id,
+                        task_id = %task.task_id,
+                        task_execution_id = %task.id,
+                        "EAGER_TASK: Captured scheduled task for eager return"
+                    );
+                    result.scheduled_tasks.push(task);
+                }
+                result.commands_processed += run.len();
+                next += run.len();
+                continue;
+            }
+            let index = next;
+            let command = &commands[index];
+            next += 1;
             debug!(
                 workflow_id = %workflow_id,
                 execution_id = %execution_id,
@@ -468,6 +511,29 @@ impl CommandProcessor {
         );
 
         Ok(result)
+    }
+
+    /// The ScheduleTask commands at the start of `commands` that can be
+    /// applied together: each one readable, so a command refused as invalid is
+    /// still refused on its own, with its own index, as before.
+    fn schedule_task_run<'c>(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        commands: &'c [Command],
+    ) -> Vec<&'c Command> {
+        if uuid::Uuid::parse_str(workflow_id).is_err()
+            || uuid::Uuid::parse_str(execution_id).is_err()
+        {
+            return Vec::new();
+        }
+        commands
+            .iter()
+            .take_while(|command| {
+                CommandType::try_from(command.command_type) == Ok(CommandType::ScheduleTask)
+                    && handlers::task::plan_schedule_task(command).is_ok()
+            })
+            .collect()
     }
 
     /// Process a single command, returning what it produced that the caller
