@@ -69,6 +69,8 @@ use orcher_storage::traits::domain::NamespaceRepositoryTrait;
 use orcher_monitoring::metrics::polling::PollDurationGuard;
 use uuid::Uuid;
 
+use super::task_completions::TaskCompletion;
+
 // Import Queue trait for Redis workflow re-queue support
 
 // Long-polling configuration constants
@@ -110,6 +112,9 @@ pub struct ExecutionService {
     /// This service itself, once it is serving (see `into_server`): what a
     /// completion is applied through on a task of its own.
     this: std::sync::OnceLock<std::sync::Weak<ExecutionService>>,
+
+    /// Task completions of one execution, applied together.
+    task_completions: super::task_completions::TaskCompletions,
 
     /// Command processor for handling workflow commands
     command_processor: Arc<CommandProcessor>,
@@ -638,6 +643,7 @@ impl ExecutionService {
             child_outcomes,
             owner_forwarder: None,
             require_activation_token: false,
+            task_completions: Default::default(),
             worker_shutdowns,
             worker_liveness: Arc::new(crate::worker::WorkerLiveness::new()),
             default_heartbeat_timeout_secs: Some(DEFAULT_HEARTBEAT_TIMEOUT_SECS),
@@ -5815,7 +5821,7 @@ impl ExecutionServiceTrait for ExecutionService {
 
 /// What a task completion found when it came to record itself.
 #[derive(Debug)]
-enum CompletionOutcome {
+pub(crate) enum CompletionOutcome {
     /// This report completed the attempt and journaled TaskCompleted.
     Applied,
     /// The task's completion was already journaled. Carries the recorded
@@ -5883,12 +5889,17 @@ impl ExecutionService {
         }
     }
 
-    /// Batch task completion: mark_completed + outbox complete + journal append
-    /// in a single PostgreSQL transaction.
+    /// Record a task's completion: mark the attempt completed and journal its
+    /// `TaskCompleted` and `StepCompleted` entries, in one transaction.
     ///
-    /// This reduces 5 sequential DB round-trips (each with its own commit) to 1 transaction
-    /// with 1 commit. With synchronous_commit=on, this saves ~880ms per task (4 × 220ms fdatasync).
-    /// With synchronous_commit=off, saves ~4-8ms per task (4 × 1-2ms).
+    /// Each completion takes the execution's journal lock and holds it to its
+    /// commit, so the completions of one workflow's parallel tasks used to run
+    /// strictly one after another, each with a commit of its own: a hundred of
+    /// them took about 1.6s. Completions of one execution that arrive while
+    /// one is being applied now wait for it and are then applied together, in
+    /// one transaction that takes the lock once and commits once (see
+    /// [`TaskCompletions`]). Each request still gets its own outcome.
+    #[allow(clippy::too_many_arguments)]
     async fn complete_task_batch(
         &self,
         task_execution_id: uuid::Uuid,
@@ -5900,261 +5911,39 @@ impl ExecutionService {
         execution_attempt: i32,
         duration_ms: Option<i64>,
     ) -> OrcherResult<CompletionOutcome> {
-        use sqlx::Row;
-
         // Route the completion transaction to the workflow's shard so the task-status
-        // UPDATE, outbox complete, and TaskCompleted journal insert all land on the same
-        // pool that holds the workflow's rows (co-located; matches the create path).
+        // UPDATE and the journal entries land on the same pool that holds the
+        // workflow's rows (co-located; matches the create path).
         let wf_uuid = uuid::Uuid::parse_str(workflow_id).map_err(|e| {
             OrcherError::internal(format!("Invalid workflow_id UUID in completion: {}", e))
         })?;
-        let pool = self.task_execution_repository.pool_for_workflow(wf_uuid);
-        let mut tx = pool.begin().await.map_err(|e| {
-            OrcherError::internal(format!(
-                "Failed to begin task completion transaction: {}",
-                e
-            ))
-        })?;
-
-        let now = Timestamptz::now();
-
-        // Serialize journal work for this execution and make completion idempotent
-        // to at-least-once re-delivery: a task re-dispatched during failover re-drive
-        // can be completed more than once. The transaction-scoped advisory lock (held
-        // until commit) makes the dedup check + append below atomic against a
-        // concurrent completion, and shares the same key as get_next_event_id.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("{}:{}", workflow_id, execution_id))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| OrcherError::internal(format!("Failed to acquire journal lock: {}", e)))?;
-
-        // 1. Mark this attempt completed — only if it is still the one running.
-        //    The row is the attempt: a retry is a new row with its own token, so
-        //    a report from an attempt that was timed out or failed and then
-        //    retried finds its own row no longer started, whatever became of
-        //    the attempt that replaced it.
-        let rows_affected = sqlx::query(
-            r#"
-            UPDATE task_executions
-            SET status = 'completed',
-                result = $2,
-                completed_at = $3,
-                updated_at = $4
-            WHERE id = $1 AND status = 'started'
-            "#,
-        )
-        .bind(task_execution_id)
-        .bind(result)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| OrcherError::internal(format!("Failed to mark task as completed: {}", e)))?
-        .rows_affected();
-
-        if rows_affected == 0 {
-            // Say why, from the same transaction. A row already completed was
-            // completed by this very attempt, so this report repeats one that
-            // is recorded; any other status means the attempt ended some other
-            // way and its result must not be recorded now.
-            let row: Option<(String, Option<Vec<u8>>, i32)> = sqlx::query_as(
-                "SELECT status, result, attempt_number FROM task_executions WHERE id = $1",
+        let pool = self
+            .task_execution_repository
+            .pool_for_workflow(wf_uuid)
+            .clone();
+        let outcome = self
+            .task_completions
+            .apply(
+                pool,
+                TaskCompletion {
+                    task_execution_id,
+                    result: result.to_vec(),
+                    workflow_id: workflow_id.to_string(),
+                    execution_id: execution_id.to_string(),
+                    task_id: task_id.to_string(),
+                    execution_attempt,
+                    duration_ms,
+                },
             )
-            .bind(task_execution_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("Failed to read the task's status: {}", e))
-            })?;
-            return Ok(match row {
-                Some((status, result, attempt)) if status == "completed" => {
-                    CompletionOutcome::AlreadyCompleted {
-                        result: result.unwrap_or_default(),
-                        attempt,
-                    }
-                }
-                Some((status, _, _)) => CompletionOutcome::NotStarted(status),
-                None => CompletionOutcome::Missing,
-            });
-        }
-
-        // A task re-dispatched during failover re-drive can be running as a
-        // second row while the first has already answered it. The journal is
-        // what the workflow replays, so it gets one TaskCompleted per task: if
-        // one is there, this report is a duplicate and its own result is not
-        // kept. Its row is still finished, though, and with the journaled
-        // result: left started, the timeout watcher would retry a task that
-        // has completed, and the workflow would count it as still running.
-        // (V049 keeps a repeated ScheduleTask from inserting such a row, but
-        // only for rows scheduled by command, so this stays reachable.)
-        // The result is the task's StepCompleted entry's; a TaskCompleted
-        // written before those entries carries it itself.
-        type Journaled = (Option<String>, Option<i32>, Option<serde_json::Value>);
-        let journaled: Option<Journaled> = sqlx::query_as(
-            r#"
-            SELECT tc.payload->>'result', (tc.payload->>'execution_attempt')::int,
-                   (SELECT sc.payload->'result'
-                    FROM workflow_execution_journal sc
-                    WHERE sc.workflow_id = $1 AND sc.execution_id = $2
-                      AND sc.event_type = 'StepCompleted'
-                      AND sc.payload->>'step_name' = $3
-                    LIMIT 1)
-            FROM workflow_execution_journal tc
-            WHERE tc.workflow_id = $1 AND tc.execution_id = $2
-              AND tc.event_type = 'TaskCompleted'
-              AND tc.payload->>'task_id' = $3
-            ORDER BY tc.event_id
-            LIMIT 1
-            "#,
-        )
-        .bind(workflow_id)
-        .bind(execution_id)
-        .bind(task_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
-            OrcherError::internal(format!("Failed to check completion idempotency: {}", e))
-        })?;
-        if let Some((journaled_result, journaled_attempt, step_result)) = journaled {
-            let from_step =
-                step_result.map(|result| serde_json::to_vec(&result).unwrap_or_default());
-            let recorded = journaled_result
-                .map(|encoded| {
-                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
-                        .map_err(|e| {
-                            OrcherError::internal(format!(
-                                "Journaled task result is not base64: {}",
-                                e
-                            ))
-                        })
-                })
-                .transpose()?
-                .or(from_step)
-                .unwrap_or_default();
-            sqlx::query("UPDATE task_executions SET result = $2 WHERE id = $1")
-                .bind(task_execution_id)
-                .bind(&recorded)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!("Failed to finish a duplicate task row: {}", e))
-                })?;
-            tx.commit().await.map_err(|e| {
-                OrcherError::internal(format!("Failed to commit a duplicate task row: {}", e))
-            })?;
+            .await?;
+        if matches!(outcome, CompletionOutcome::Applied) {
             info!(
+                task_execution_id = %task_execution_id_str,
                 task_id = %task_id,
-                workflow_id = %workflow_id,
-                "Duplicate task completion: row finished, journaled result kept"
+                "Task completion committed (mark_completed + journal)"
             );
-            return Ok(CompletionOutcome::AlreadyCompleted {
-                result: recorded,
-                attempt: journaled_attempt.unwrap_or(execution_attempt),
-            });
         }
-
-        // 2. The outbox row is already completed by this point, so nothing is done
-        //    here.
-        //
-        //    A dispatch_task's outbox entry records that the dispatch was
-        //    *emitted*, and the outbox processor completes it as soon as the
-        //    executor returns — long before the worker's result arrives here.
-        //    This step used to look the row up by `payload->>'task_execution_id'`
-        //    and complete it if still pending; measured over a live workload it
-        //    matched 0 of 540 times, because there is nothing left to find.
-        //
-        //    It was a fallback for the rare case where the processor's own
-        //    mark_completed fails and leaves a row in 'processing'. That case is
-        //    already handled by cleanup_stuck_tasks, which the outbox processor
-        //    runs on a timer — so the fallback bought nothing and cost an
-        //    unindexable JSON predicate on the hottest table, inside the
-        //    completion transaction.
-
-        // 3. Get next event ID and append TaskCompleted journal entry
-        let next_event_id: i64 = sqlx::query("SELECT get_next_event_id($1, $2) as next_id")
-            .bind(workflow_id)
-            .bind(execution_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("Failed to get next event ID in batch tx: {}", e))
-            })?
-            .try_get("next_id")
-            .map_err(|e| OrcherError::internal(format!("Failed to parse next event ID: {}", e)))?;
-
-        // The result goes in the task's StepCompleted entry, appended below,
-        // and only there: it is what the workflow reads.
-        let attributes = serde_json::json!({
-            "task_id": task_id,
-            "execution_attempt": execution_attempt,
-            "duration_ms": duration_ms,
-            "completed_at": Timestamptz::now().to_rfc3339(),
-        });
-
-        let journal_entry = orcher_storage::schema::types::journal::JournalEntry::new(
-            workflow_id.to_string(),
-            execution_id.to_string(),
-            next_event_id,
-            "TaskCompleted".to_string(),
-            attributes,
-        );
-
-        sqlx::query(
-            r#"
-            INSERT INTO workflow_execution_journal (
-                organization_id, workflow_id, execution_id, event_id, event_type,
-                timestamp, payload, version, task_id
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            -- Defense-in-depth: the advisory lock above already serializes event_id
-            -- allocation, but a residual duplicate append degrades to a no-op rather
-            -- than surfacing a uq_journal_event_id error to the client.
-            ON CONFLICT (workflow_id, execution_id, event_id) DO NOTHING
-            "#,
-        )
-        .bind(journal_entry.organization_id)
-        .bind(&journal_entry.workflow_id)
-        .bind(&journal_entry.execution_id)
-        .bind(journal_entry.event_id)
-        .bind(&journal_entry.event_type)
-        .bind(journal_entry.timestamp)
-        .bind(&journal_entry.payload)
-        .bind(journal_entry.version)
-        .bind(journal_entry.task_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            OrcherError::internal(format!("Failed to append journal entry in batch tx: {}", e))
-        })?;
-
-        // 4. The step's result, as its workflow reads it, with the rest.
-        crate::workflows::journal::SettledStep {
-            step_name: task_id.to_string(),
-            step_type: ExecutionStepType::Task,
-            status: ExecutionLogStatus::Completed,
-            execution_attempt,
-            result: Some(crate::workflows::journal::result_value(result)),
-            error_message: None,
-            error_details: None,
-            completed_at: Some(now),
-            duration_ms,
-        }
-        .append_on(&mut tx, workflow_id, execution_id)
-        .await?;
-
-        // Commit all 4 operations in one round-trip
-        tx.commit().await.map_err(|e| {
-            OrcherError::internal(format!("Failed to commit task completion batch: {}", e))
-        })?;
-
-        info!(
-            task_execution_id = %task_execution_id_str,
-            task_id = %task_id,
-            "Task completion batch committed (mark_completed + outbox + journal)"
-        );
-
-        Ok(CompletionOutcome::Applied)
+        Ok(outcome)
     }
 
     /// Rebuild the `StepCompleted` entries of a run whose journal does not
