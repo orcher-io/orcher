@@ -254,3 +254,80 @@ async fn a_timer_whose_workflow_is_gone_is_done() {
         .await
         .expect("a fire for a workflow that is gone");
 }
+
+/// Timers falling due together fire concurrently. Fired one after another,
+/// each waited for the round trips of every timer claimed ahead of it, and a
+/// burst of a thousand took six seconds to fire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore] // Requires PostgreSQL
+async fn timers_due_together_fire_concurrently() {
+    const TIMERS: usize = 32;
+    const FIRE_TAKES: Duration = Duration::from_millis(200);
+    let pool = pool().await;
+    let timers = Arc::new(TimerRepository::new(Arc::new(pool.clone())));
+    let mut ours = std::collections::HashSet::new();
+    for _ in 0..TIMERS {
+        ours.insert(due_timer(&timers).await.1);
+    }
+    let ours = Arc::new(ours);
+
+    let processor = Arc::new(TimerProcessor::new(
+        TimerQueue::new(timers.clone()),
+        TimerProcessorConfig {
+            max_sleep_duration: Duration::from_millis(50),
+            ..TimerProcessorConfig::default()
+        },
+    ));
+    let running = Arc::new(AtomicUsize::new(0));
+    let most_at_once = Arc::new(AtomicUsize::new(0));
+    let (fired, counted, seen) = (ours.clone(), running.clone(), most_at_once.clone());
+    let started = tokio::time::Instant::now();
+    processor
+        .clone()
+        .start(move |timer: TimerTask| {
+            let (fired, counted, seen) = (fired.clone(), counted.clone(), seen.clone());
+            Box::pin(async move {
+                if !fired.contains(&timer.task_id) {
+                    // Another test's timer; leave it be.
+                    return Err(OrcherError::internal("not this test's timer"));
+                }
+                let now = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                seen.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(FIRE_TAKES).await;
+                counted.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            })
+        })
+        .await
+        .expect("start the processor");
+
+    // One after another they take TIMERS × FIRE_TAKES, 6.4s.
+    let deadline = started + FIRE_TAKES * (TIMERS as u32) / 2;
+    loop {
+        let completed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM timer_queue WHERE task_id = ANY($1) AND status = 'completed'",
+        )
+        .bind(ours.iter().copied().collect::<Vec<_>>())
+        .fetch_one(&pool)
+        .await
+        .expect("count fired timers");
+        if completed == TIMERS as i64 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{completed} of {TIMERS} timers fired by {:?}: they fire one at a time",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        most_at_once.load(Ordering::SeqCst) > 1,
+        "no two timers fired at once"
+    );
+
+    processor.shutdown().await;
+    for task_id in ours.iter() {
+        forget(&pool, *task_id).await;
+    }
+}

@@ -1225,6 +1225,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     let timer_processor_config = TimerProcessorConfig {
         batch_size: 100,
+        concurrency: 16,
         max_sleep_duration: std::time::Duration::from_secs(30),
         min_sleep_duration: std::time::Duration::from_millis(10),
         stuck_threshold_secs: 30, // 30 seconds instead of 300 for faster recovery
