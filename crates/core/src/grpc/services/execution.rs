@@ -3194,27 +3194,6 @@ impl ExecutionServiceTrait for ExecutionService {
                     "Workflow start logged for real-time streaming"
                 );
             }
-
-            // Set started_at timestamp in workflow_executions table on first poll
-            if let Err(e) = self
-                .workflow_execution_repository
-                .update_started_at(&poll_response.execution_id, now)
-                .await
-            {
-                warn!(
-                    workflow_id = %poll_response.workflow_id,
-                    execution_id = %poll_response.execution_id,
-                    error = %e,
-                    "Failed to update started_at timestamp (non-fatal)"
-                );
-            } else {
-                debug!(
-                    workflow_id = %poll_response.workflow_id,
-                    execution_id = %poll_response.execution_id,
-                    started_at = %now,
-                    "Workflow started_at timestamp updated"
-                );
-            }
         }
 
         // Convert journal entries to proto format using JournalMapper

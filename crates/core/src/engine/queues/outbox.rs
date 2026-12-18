@@ -1,5 +1,6 @@
 //! Outbox queue for atomic task dispatch.
 
+use crate::engine::queues::coalesce::Coalescer;
 use crate::engine::queues::types::{OutboxTask, QueueMetrics};
 use jiff::SignedDuration;
 use orcher_common::error::{OrcherError, OrcherResult};
@@ -19,6 +20,8 @@ pub struct OutboxQueue {
     /// Shared wake signal — triggers the OutboxProcessor to process tasks immediately
     /// instead of waiting for the next poll interval. Set via `with_wake_signal`.
     wake: Arc<Notify>,
+    /// Completions of tasks dispatched together, written together.
+    completions: Arc<Coalescer>,
 }
 
 impl OutboxQueue {
@@ -28,9 +31,15 @@ impl OutboxQueue {
     ///
     /// * `repository` - The outbox repository for database operations
     pub fn new(repository: Arc<OutboxRepository>) -> Self {
+        let writer = repository.clone();
+        let completions = Coalescer::new("outbox", move |ids| {
+            let writer = writer.clone();
+            async move { writer.complete_many(&ids).await }
+        });
         Self {
             repository,
             wake: Arc::new(Notify::new()),
+            completions,
         }
     }
 
@@ -157,8 +166,10 @@ impl OutboxQueue {
     /// # Arguments
     ///
     /// * `task_id` - The task ID to mark as completed
+    ///
+    /// Tasks completed at the same time share one statement and commit.
     pub async fn mark_completed(&self, task_id: Uuid) -> OrcherResult<()> {
-        self.repository.complete(task_id).await
+        self.completions.complete(task_id).await
     }
 
     /// Complete a dispatch this engine claimed but could not deliver, its task

@@ -1,5 +1,6 @@
 //! Timer queue for durable scheduling.
 
+use crate::engine::queues::coalesce::Coalescer;
 use crate::engine::queues::types::{QueueMetrics, TimerTask};
 use orcher_common::error::{OrcherError, OrcherResult};
 use orcher_storage::repositories::domains::coordination::TimerRepository;
@@ -17,6 +18,8 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct TimerQueue {
     repository: Arc<TimerRepository>,
+    /// Completions of timers fired together, written together.
+    completions: Arc<Coalescer>,
 }
 
 impl TimerQueue {
@@ -26,7 +29,15 @@ impl TimerQueue {
     ///
     /// * `repository` - The timer repository for database operations
     pub fn new(repository: Arc<TimerRepository>) -> Self {
-        Self { repository }
+        let writer = repository.clone();
+        let completions = Coalescer::new("timer", move |ids| {
+            let writer = writer.clone();
+            async move { writer.complete_many(&ids).await }
+        });
+        Self {
+            repository,
+            completions,
+        }
     }
 
     /// Create a new timer task (atomic with transaction)
@@ -121,8 +132,10 @@ impl TimerQueue {
     /// # Arguments
     ///
     /// * `task_id` - The task ID to mark as completed
+    ///
+    /// Timers completed at the same time share one statement and commit.
     pub async fn mark_completed(&self, task_id: Uuid) -> OrcherResult<()> {
-        self.repository.complete(task_id).await
+        self.completions.complete(task_id).await
     }
 
     /// Put a timer whose fire failed back in the queue, due again after a

@@ -635,6 +635,43 @@ impl OutboxRepository {
         Ok(task)
     }
 
+    /// Mark several outbox tasks as completed, in one statement and one
+    /// commit. Ids that name no row are skipped.
+    pub async fn complete_many(&self, task_ids: &[Uuid]) -> OrcherResult<()> {
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        let rows_affected = sqlx::query(
+            r#"
+            UPDATE outbox_queue
+            SET status = 'completed',
+                completed_at = NOW()
+            WHERE task_id = ANY($1)
+            "#,
+        )
+        .bind(task_ids)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| {
+            error!("Failed to complete outbox tasks: {}", e);
+            orcher_common::error::OrcherError::Internal {
+                message: format!("Failed to complete outbox tasks: {}", e),
+                source: None,
+            }
+        })?
+        .rows_affected();
+
+        if rows_affected < task_ids.len() as u64 {
+            warn!(
+                requested = task_ids.len(),
+                completed = rows_affected,
+                "Some outbox tasks were not found for completion"
+            );
+        }
+
+        Ok(())
+    }
+
     /// Mark a task as completed
     pub async fn complete(&self, task_id: Uuid) -> OrcherResult<()> {
         let rows_affected = sqlx::query(
