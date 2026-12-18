@@ -489,6 +489,10 @@ pub mod sql {
         /// engine can see them, for clustering.
         pub const V095_ACTOR_READY_OPERATIONS: &str =
             include_str!("sql/postgres/V095__actor_ready_operations.sql");
+        /// V096 — drop 21 indexes on workflow_executions, task_executions and
+        /// outbox_queue that no query can use, which every update paid for.
+        pub const V096_HOT_TABLE_INDEX_DIET: &str =
+            include_str!("sql/postgres/V096__hot_table_index_diet.sql");
     }
 }
 
