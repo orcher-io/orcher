@@ -90,7 +90,7 @@ use crate::migrations::sql::postgres::{
     V088_TASK_SCHEDULED_THROUGH_ENTRY, V089_OUTBOX_ANALYZED_AFTER_A_THOUSAND_CHANGES,
     V090_SCHEDULE_FIRES_LINK_THEIR_RUNS, V091_TIMERS_RETRIED_UNTIL_THEY_FIRE,
     V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY, V093_ACTOR_HANDLER_REGISTRATIONS,
-    V094_ACTIVATION_CLAIM_RENEWAL, V095_ACTOR_READY_OPERATIONS,
+    V094_ACTIVATION_CLAIM_RENEWAL, V095_ACTOR_READY_OPERATIONS, V096_HOT_TABLE_INDEX_DIET,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -839,6 +839,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 95,
             description: "actor_ready_operations",
             sql: V095_ACTOR_READY_OPERATIONS,
+        },
+        MigrationDef {
+            version: 96,
+            description: "hot_table_index_diet",
+            sql: V096_HOT_TABLE_INDEX_DIET,
         },
     ]
 }
