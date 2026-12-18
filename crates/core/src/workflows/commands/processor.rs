@@ -318,6 +318,41 @@ impl CommandProcessor {
         Ok(())
     }
 
+    /// Record the results of steps a running activation has finished, which
+    /// its worker sent ahead of the completion on a checkpoint, in the order
+    /// it sent them. Only RecordStepResult commands; the caller checks.
+    ///
+    /// A result over the payload limits is not recorded here: the completion
+    /// carries it again and fails the run with the reason, as it would have.
+    pub async fn record_finished_steps(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        commands: &[Command],
+    ) -> OrcherResult<()> {
+        for command in commands {
+            if let Some(reason) = oversized_payload(command, &self.payload_limits) {
+                debug!(
+                    workflow_id = %workflow_id,
+                    execution_id = %execution_id,
+                    reason = %reason,
+                    "Step result over the payload limits left for the completion"
+                );
+                continue;
+            }
+            handlers::task::handle_record_step_result(
+                &self.journal_service,
+                &self.execution_log_repository,
+                &self.logs_repository,
+                workflow_id,
+                execution_id,
+                command,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Process commands and return result with scheduled tasks for eager dispatch
     #[instrument(skip(self, commands), fields(
         workflow_id = %workflow_id,

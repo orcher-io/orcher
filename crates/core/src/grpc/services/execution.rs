@@ -1441,6 +1441,7 @@ impl ExecutionService {
         workflow_id: &str,
         execution_id: &str,
         activation: i64,
+        finished_steps: &[orcher_proto::orcher::v1::Command],
         completer: Completer<'_>,
     ) -> Result<(Timestamptz, bool), (tonic::Code, String)> {
         use orcher_storage::repositories::domains::workflow_execution::Renewal;
@@ -1479,6 +1480,34 @@ impl ExecutionService {
             return Err(not_found());
         }
         let cancel_requested = fence.cancel_requested_at().is_some();
+        // The results of the steps the activation has finished, recorded
+        // under the fence and only while the activation still holds the claim,
+        // so one that was handed on records nothing; `renewed` below tells it
+        // so. A step already recorded keeps its first result, so the
+        // completion repeating them changes nothing. Not recorded, the
+        // renewal is not made either: the worker sends them again with its
+        // next one, well inside the term.
+        let holds_claim = fence.current() == activation
+            && fence.claimed_by().is_some()
+            && fence.completed().is_none_or(|done| activation > done);
+        if holds_claim && !finished_steps.is_empty() {
+            if let Err(e) = self
+                .command_processor
+                .record_finished_steps(workflow_id, execution_id, finished_steps)
+                .await
+            {
+                warn!(
+                    execution_id = %execution_id,
+                    activation,
+                    error = %e,
+                    "Could not record the step results a checkpoint carried; not renewed"
+                );
+                return Err((
+                    tonic::Code::Unavailable,
+                    format!("the step results could not be recorded now: {e}"),
+                ));
+            }
+        }
         match fence
             .renewed(
                 activation,
@@ -3329,6 +3358,9 @@ impl ExecutionServiceTrait for ExecutionService {
             history_after_entry_id: poll_response.history_after_entry_id,
             client_workflow_id: poll_response.client_workflow_id.clone(),
             claim_term,
+            // Step results ride on a checkpoint, which only an activation with
+            // a token can send.
+            checkpoint_commands_accepted: poll_response.activation_seq > 0,
         };
 
         info!(
@@ -5581,13 +5613,17 @@ impl ExecutionServiceTrait for ExecutionService {
                 );
                 continue;
             }
-            // Reserved for results recorded before the activation ends; none
-            // are recorded yet, so none may be sent, rather than dropped.
-            if !checkpoint.commands.is_empty() {
+            // The results of steps the activation has finished, recorded with
+            // the renewal; any other command is the completion's to send.
+            if checkpoint
+                .commands
+                .iter()
+                .any(|command| command.command_type != CommandType::RecordStepResult as i32)
+            {
                 refuse(
                     &mut answers[index],
                     tonic::Code::InvalidArgument,
-                    "a checkpoint may not carry commands",
+                    "a checkpoint may carry only RecordStepResult commands",
                 );
                 continue;
             }
@@ -5701,6 +5737,7 @@ impl ExecutionServiceTrait for ExecutionService {
                     &checkpoint.workflow_id,
                     &checkpoint.execution_id,
                     activation,
+                    &checkpoint.commands,
                     Completer {
                         identity: &req.identity,
                         organization_id: caller,
