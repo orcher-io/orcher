@@ -3279,45 +3279,6 @@ impl WorkflowExecutionRepository {
         Ok(())
     }
 
-    /// Update started_at timestamp
-    pub async fn update_started_at(
-        &self,
-        execution_id: &str,
-        started_at: Timestamptz,
-    ) -> OrcherResult<()> {
-        debug!(execution_id = %execution_id, "Updating workflow execution started_at timestamp");
-
-        // Only stamp started_at once. The poll path calls this on every activation
-        // delivery, but started_at must reflect the *first* start — the `IS NULL`
-        // guard makes repeat calls a cheap no-op (no row rewrite / WAL) and keeps
-        // the value stable instead of bumping it to the latest poll time.
-        for pool in self.scan_pools() {
-            let done = sqlx::query(
-                r#"
-                        UPDATE workflow_executions
-                        SET started_at = $1, updated_at = $2
-                        WHERE execution_id = $3 AND started_at IS NULL
-                        "#,
-            )
-            .bind(started_at)
-            .bind(Timestamptz::now())
-            .bind(execution_id)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!(
-                    "Failed to update workflow execution started_at: {}",
-                    e
-                ))
-            })?;
-            if done.rows_affected() > 0 {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
     /// Update workflow duration in milliseconds
     pub async fn update_duration(&self, execution_id: &str, duration_ms: i64) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, duration_ms = %duration_ms, "Updating workflow execution duration");
@@ -4478,6 +4439,9 @@ impl WorkflowExecutionRepository {
                 -- wake-up deferred for the one before it is answered by it.
                 pending_requeue = FALSE,
                 pending_requeue_at = NULL,
+                -- The run starts when it is first handed out: stamped here,
+                -- by the claim, so every activation reports the same start.
+                started_at = COALESCE(we.started_at, NOW()),
                 updated_at = NOW()
             FROM next_execution ne
             WHERE we.id = ne.id
@@ -5528,6 +5492,9 @@ impl WorkflowExecutionRepository {
                 -- wake-up deferred for the one before it is answered by it.
                 pending_requeue = FALSE,
                 pending_requeue_at = NULL,
+                -- The run starts when it is first handed out: stamped here,
+                -- by the claim, so every activation reports the same start.
+                started_at = COALESCE(we.started_at, NOW()),
                 updated_at = NOW()
             FROM next_executions ne
             WHERE we.id = ne.id
@@ -5745,6 +5712,9 @@ impl WorkflowExecutionRepository {
                 -- Answers any wake-up deferred for the activation before it.
                 pending_requeue = FALSE,
                 pending_requeue_at = NULL,
+                -- The run starts when it is first handed out: stamped here,
+                -- by the claim, so every activation reports the same start.
+                started_at = COALESCE(started_at, NOW()),
                 updated_at = NOW()
             WHERE execution_id = $3
               AND claimed_at IS NULL

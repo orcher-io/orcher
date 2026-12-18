@@ -1298,3 +1298,81 @@ async fn a_repeated_event_with_start_seeds_its_event_once() {
 
     engine.cleanup().await;
 }
+
+/// A run's start is stamped by the claim that first hands it out, whichever
+/// path that is, and a later claim leaves it as it was.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn the_first_claim_stamps_the_start() {
+    let engine = Engine::new().await;
+    let start = |name: &str| {
+        engine.request(
+            &format!("{name}-{}", Uuid::new_v4()),
+            StartWorkflowRequest::default(),
+        )
+    };
+
+    // Each run is started and claimed before the next is started, so each
+    // claim can only take the run meant for it.
+    let polled = engine.start(start("polled")).await;
+    assert_eq!(polled.started_at, None, "not started before it is claimed");
+    assert_eq!(
+        engine.poll().await.as_deref(),
+        Some(polled.execution_id.as_str())
+    );
+    assert!(engine.run(&polled.execution_id).await.started_at.is_some());
+
+    let batched = engine.start(start("batched")).await;
+    let claimed = engine
+        .executions
+        .claim_batch(&engine.task_queue, NAMESPACE, WORKER, 30, 10, None, None)
+        .await
+        .expect("batch claim");
+    assert_eq!(claimed.len(), 1);
+    assert!(
+        claimed[0].started_at.is_some(),
+        "the claim returns its stamp"
+    );
+    assert_eq!(
+        engine.run(&batched.execution_id).await.started_at,
+        claimed[0].started_at
+    );
+
+    let by_id = engine.start(start("by-id")).await;
+    let claimed = engine
+        .executions
+        .claim_execution_by_id(&by_id.execution_id, WORKER, 30, None, None)
+        .await
+        .expect("claim by id")
+        .expect("the run is claimable");
+    assert!(claimed.started_at.is_some());
+
+    // A run already stamped keeps its stamp when claimed again.
+    let again = engine.start(start("again")).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET started_at = TIMESTAMPTZ '2020-01-01 00:00:00+00' \
+         WHERE execution_id = $1",
+    )
+    .bind(&again.execution_id)
+    .execute(&engine.pool)
+    .await
+    .expect("stamp the run");
+    let claimed = engine
+        .executions
+        .claim_execution_by_id(&again.execution_id, WORKER, 30, None, None)
+        .await
+        .expect("claim by id")
+        .expect("the run is claimable");
+    assert!(claimed.started_at.is_some());
+    let stamped: bool = sqlx::query_scalar(
+        "SELECT started_at = TIMESTAMPTZ '2020-01-01 00:00:00+00' \
+         FROM workflow_executions WHERE execution_id = $1",
+    )
+    .bind(&again.execution_id)
+    .fetch_one(&engine.pool)
+    .await
+    .expect("read the stamp");
+    assert!(stamped, "a later claim keeps the first start");
+
+    engine.cleanup().await;
+}
