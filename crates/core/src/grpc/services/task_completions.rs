@@ -543,11 +543,13 @@ mod tests {
         let pool = pool().await;
         let (id, execution_id, rows) = workflow_with_started_tasks(&pool, 3).await;
         // Task 2's attempt ended another way before its report arrived.
-        sqlx::query("UPDATE task_executions SET status = 'timed_out', completed_at = NOW() WHERE id = $1")
-            .bind(rows[2])
-            .execute(&pool)
-            .await
-            .expect("time out task 2");
+        sqlx::query(
+            "UPDATE task_executions SET status = 'timed_out', completed_at = NOW() WHERE id = $1",
+        )
+        .bind(rows[2])
+        .execute(&pool)
+        .await
+        .expect("time out task 2");
         let completions = Arc::new(TaskCompletions::default());
 
         // Task 0 reported twice, task 1 once, task 2 late, all at once.
