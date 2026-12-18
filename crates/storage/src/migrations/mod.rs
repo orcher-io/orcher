@@ -493,6 +493,10 @@ pub mod sql {
         /// outbox_queue that no query can use, which every update paid for.
         pub const V096_HOT_TABLE_INDEX_DIET: &str =
             include_str!("sql/postgres/V096__hot_table_index_diet.sql");
+        /// V097 — let the once-only checks of the journal and the timer
+        /// queue read their own workflow's rows, not every row of their kind.
+        pub const V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW: &str =
+            include_str!("sql/postgres/V097__once_checks_read_their_own_workflow.sql");
     }
 }
 
