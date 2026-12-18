@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.7.11](https://github.com/orcher-io/orcher/compare/v0.7.10...v0.7.11) (2026-12-18)
+
+
+### Features
+
+* **core:** release a dead worker's work 2s after its connection closes ([#138](https://github.com/orcher-io/orcher/issues/138)) ([dcb2f35](https://github.com/orcher-io/orcher/commit/dcb2f358267dff8a09f67ee3feecaad4183ea18b))
+
+
+### Bug Fixes
+
+* **core:** hand out at once a task a dead worker claimed but never started ([#142](https://github.com/orcher-io/orcher/issues/142)) ([040c804](https://github.com/orcher-io/orcher/commit/040c804ef252166afef2ae57e266ed216469278c))
+* **core:** retry a crashed worker's task within 20s instead of 35s ([#137](https://github.com/orcher-io/orcher/issues/137)) ([f9981e4](https://github.com/orcher-io/orcher/commit/f9981e41773eddbc010269e6306f7904d1e662c0))
+* **core:** take a task poll out of its queue's waiters when its wait ends ([#146](https://github.com/orcher-io/orcher/issues/146)) ([73045ad](https://github.com/orcher-io/orcher/commit/73045ad0596bac1622c88c2dc46101b9858a1f5d))
+* **core:** wake the outbox processor when a task dispatch commits ([#153](https://github.com/orcher-io/orcher/issues/153)) ([8999822](https://github.com/orcher-io/orcher/commit/89998224504d98432d0365f0842dda61a97c1a84))
+* **dispatch:** stop the task predictor growing with every completed task ([#140](https://github.com/orcher-io/orcher/issues/140)) ([076cfaf](https://github.com/orcher-io/orcher/commit/076cfaf64ea82da94d38f7d8a4b5537710502640))
+* **storage:** wake a workflow parked on an outcome its activation never read ([#144](https://github.com/orcher-io/orcher/issues/144)) ([673469c](https://github.com/orcher-io/orcher/commit/673469cb5a62dd20d54d5089587deb339dc1aab4))
+
+
+### Performance
+
+* **core:** fire timers that fall due together concurrently ([#152](https://github.com/orcher-io/orcher/issues/152)) ([8fc51c6](https://github.com/orcher-io/orcher/commit/8fc51c634749fa7db45dec7483cbdd889c7a1fa9))
+* **core:** schedule a completion's run of tasks in one transaction ([#148](https://github.com/orcher-io/orcher/issues/148)) ([ccfae3a](https://github.com/orcher-io/orcher/commit/ccfae3af2dfc7508244c8e2b85b2109a6c37df8b))
+* **storage:** drop 21 indexes no query uses from the hot tables ([#154](https://github.com/orcher-io/orcher/issues/154)) ([88a34a3](https://github.com/orcher-io/orcher/commit/88a34a34e8dfe3dc1e07a3be5439a2a0aa1cc270))
+
+
+### Changes
+
+* **dispatch:** remove the poller affinity the journal holder replaces ([#115](https://github.com/orcher-io/orcher/issues/115)) ([d8b4b5d](https://github.com/orcher-io/orcher/commit/d8b4b5dfc874e38a15e5af151d78daa07ece853e))
+
 ## [0.7.10](https://github.com/orcher-io/orcher/compare/v0.7.9...v0.7.10) (2026-12-14)
 
 
