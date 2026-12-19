@@ -8,6 +8,7 @@ use orcher_core::grpc::auth_layer::AuthLayer;
 use orcher_core::grpc::services::execution::ExecutionService;
 use orcher_core::grpc::services::namespace::NamespaceServiceImpl;
 use orcher_core::grpc::services::query::QueryService;
+use orcher_core::grpc::services::release::ReleaseServiceImpl;
 use orcher_core::grpc::services::workflow::WorkflowService;
 use orcher_core::grpc::services::ActorServiceImpl;
 use orcher_core::grpc::services::WorkerServiceImpl;
@@ -30,6 +31,7 @@ pub struct GrpcServerManager {
     actor_service: Option<ActorServiceImpl>,
     worker_service: Option<WorkerServiceImpl>,
     namespace_service: Option<NamespaceServiceImpl>,
+    release_service: Option<ReleaseServiceImpl>,
     /// In-process connections to serve beside the socket's, for the REST API.
     loopback: Option<orcher_core::grpc::loopback::LoopbackIncoming>,
 }
@@ -60,8 +62,15 @@ impl GrpcServerManager {
             actor_service: Some(actor_service),
             worker_service: Some(worker_service),
             namespace_service: Some(namespace_service),
+            release_service: None,
             loopback: None,
         }
+    }
+
+    /// Also serve the release service: current releases and release checks.
+    pub fn with_release_service(mut self, release_service: ReleaseServiceImpl) -> Self {
+        self.release_service = Some(release_service);
+        self
     }
 
     /// Also serve the connections `incoming` receives: the engine's own REST
@@ -177,6 +186,10 @@ impl GrpcServerManager {
         if let Some(ns) = self.namespace_service {
             routes_builder.add_service(sized!(ns.into_server()));
             service_names.push("NamespaceService");
+        }
+        if let Some(release) = self.release_service {
+            routes_builder.add_service(sized!(release.into_server()));
+            service_names.push("ReleaseService");
         }
 
         if service_names.is_empty() {
@@ -540,6 +553,7 @@ mod tests {
             actor_service: None,
             worker_service: None,
             namespace_service: None,
+            release_service: None,
             loopback: None,
         };
         manager

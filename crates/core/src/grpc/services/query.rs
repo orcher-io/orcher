@@ -327,70 +327,83 @@ impl QueryService {
 
 impl QueryService {
     /// The activation a poll would carry for `exec`, built from its whole
-    /// journal: no claim, no queries or updates, and the journal not cut at a
-    /// claim's position, so a replay reads every entry the run has so far.
+    /// journal; see [`replay_activation`].
     async fn replay_activation(
         &self,
         exec: &WorkflowExecution,
     ) -> Result<PollWorkflowExecutionResponse, Status> {
-        let workflow_id = exec.id.as_uuid().to_string();
-        let entries = self
-            .journal_repository
-            .get_journal(&workflow_id, &exec.execution_id)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to get execution journal");
-                Status::internal(format!("Failed to get execution journal: {}", e))
-            })?;
-        let started_event_id = entries
-            .iter()
-            .find(|e| e.event_type == "WorkflowExecutionStarted")
-            .map(|e| e.event_id)
-            .unwrap_or(1);
-        let mut journal = JournalMapper::new().to_proto_vec(&entries).map_err(|e| {
-            error!(error = %e, "Failed to map journal entries to proto");
-            Status::internal(format!("Failed to map journal entries: {}", e))
-        })?;
-
-        if !exec.step_results_journaled {
-            let Some(log) = self.execution_log_repository.as_ref() else {
-                return Err(Status::failed_precondition(
-                    "this run's step results predate the journal, and this server cannot read them",
-                ));
-            };
-            super::execution::rebuild_step_results(&mut journal, &workflow_id, log.as_ref())
-                .await?;
-        }
-        super::execution::strip_replayed_payloads(&mut journal);
-
-        let timestamp = |at: &orcher_common::types::time::Timestamptz| {
-            Some(orcher_proto::prost_types::Timestamp {
-                seconds: at.timestamp(),
-                nanos: at.timestamp_subsec_nanos() as i32,
-            })
-        };
-        let started_at = exec.started_at.unwrap_or(exec.submitted_at);
-
-        Ok(PollWorkflowExecutionResponse {
-            workflow_id,
-            execution_id: exec.execution_id.clone(),
-            workflow_type: exec.workflow_type.clone(),
-            task_queue: exec.task_queue.clone(),
-            previous_execution_id: exec.parent_execution_id.clone().unwrap_or_default(),
-            attempt: crate::engine::dispatch::converter::workflow_attempt(exec.retry_count),
-            journal,
-            started_event_id,
-            workflow_start_time: timestamp(&started_at),
-            execution_start_time: timestamp(exec.claimed_at.as_ref().unwrap_or(&started_at)),
-            input: serde_json::to_vec(&exec.parameters).map_err(|e| {
-                Status::internal(format!("Failed to serialize workflow input: {}", e))
-            })?,
-            step_ids: exec.step_id_scheme.map_or(0, i32::from),
-            history_lineage: exec.lineage(),
-            client_workflow_id: exec.client_workflow_id().to_string(),
-            ..Default::default()
-        })
+        replay_activation(
+            &self.journal_repository,
+            self.execution_log_repository.as_deref(),
+            exec,
+        )
+        .await
     }
+}
+
+/// The activation a poll would carry for `exec`, built from its whole
+/// journal: no claim, no queries or updates, and the journal not cut at a
+/// claim's position, so a replay reads every entry the run has so far. What
+/// `GetReplayActivation` answers, and what a verify activation carries.
+pub(crate) async fn replay_activation(
+    journal_repository: &JournalRepository,
+    execution_log_repository: Option<&dyn ExecutionLogRepository>,
+    exec: &WorkflowExecution,
+) -> Result<PollWorkflowExecutionResponse, Status> {
+    let workflow_id = exec.id.as_uuid().to_string();
+    let entries = journal_repository
+        .get_journal(&workflow_id, &exec.execution_id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to get execution journal");
+            Status::internal(format!("Failed to get execution journal: {}", e))
+        })?;
+    let started_event_id = entries
+        .iter()
+        .find(|e| e.event_type == "WorkflowExecutionStarted")
+        .map(|e| e.event_id)
+        .unwrap_or(1);
+    let mut journal = JournalMapper::new().to_proto_vec(&entries).map_err(|e| {
+        error!(error = %e, "Failed to map journal entries to proto");
+        Status::internal(format!("Failed to map journal entries: {}", e))
+    })?;
+
+    if !exec.step_results_journaled {
+        let Some(log) = execution_log_repository else {
+            return Err(Status::failed_precondition(
+                "this run's step results predate the journal, and this server cannot read them",
+            ));
+        };
+        super::execution::rebuild_step_results(&mut journal, &workflow_id, log).await?;
+    }
+    super::execution::strip_replayed_payloads(&mut journal);
+
+    let timestamp = |at: &orcher_common::types::time::Timestamptz| {
+        Some(orcher_proto::prost_types::Timestamp {
+            seconds: at.timestamp(),
+            nanos: at.timestamp_subsec_nanos() as i32,
+        })
+    };
+    let started_at = exec.started_at.unwrap_or(exec.submitted_at);
+
+    Ok(PollWorkflowExecutionResponse {
+        workflow_id,
+        execution_id: exec.execution_id.clone(),
+        workflow_type: exec.workflow_type.clone(),
+        task_queue: exec.task_queue.clone(),
+        previous_execution_id: exec.parent_execution_id.clone().unwrap_or_default(),
+        attempt: crate::engine::dispatch::converter::workflow_attempt(exec.retry_count),
+        journal,
+        started_event_id,
+        workflow_start_time: timestamp(&started_at),
+        execution_start_time: timestamp(exec.claimed_at.as_ref().unwrap_or(&started_at)),
+        input: serde_json::to_vec(&exec.parameters)
+            .map_err(|e| Status::internal(format!("Failed to serialize workflow input: {}", e)))?,
+        step_ids: exec.step_id_scheme.map_or(0, i32::from),
+        history_lineage: exec.lineage(),
+        client_workflow_id: exec.client_workflow_id().to_string(),
+        ..Default::default()
+    })
 }
 
 #[tonic::async_trait]

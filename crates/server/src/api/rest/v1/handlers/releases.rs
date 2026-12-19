@@ -243,3 +243,104 @@ pub async fn rebind_execution(
         rebound,
     }))
 }
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartReleaseCheckRequest {
+    /// Check this many of the queue's runs, picked at random, instead of all.
+    pub sample: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartReleaseCheckResponse {
+    pub check_id: uuid::Uuid,
+    pub task_queue: String,
+    pub namespace: String,
+    pub version_id: String,
+    /// How many runs the check covers.
+    pub runs: usize,
+}
+
+pub use orcher_core::grpc::services::release::ReleaseCheckReport;
+
+/// `POST /task-queues/:task_queue/releases/:version_id/checks`
+///
+/// Check whether a release can take over the queue's open runs: each run
+/// bound to another release is replayed, without running anything, by a
+/// worker of this one, and judged. Workers of the release must be running
+/// (with verify activations on, which current SDKs ask for by default).
+/// Read the result with `GET .../check`.
+pub async fn start_release_check(
+    State(state): State<AppState>,
+    Path((task_queue, version_id)): Path<(String, String)>,
+    Query(query): Query<QueueQuery>,
+    body: Option<Json<StartReleaseCheckRequest>>,
+) -> Result<Json<StartReleaseCheckResponse>> {
+    if version_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("version_id is required".into()));
+    }
+    let sample = body.and_then(|Json(body)| body.sample);
+    if sample == Some(0) {
+        return Err(ServerError::BadRequest("sample must be at least 1".into()));
+    }
+    let started = state
+        .execution_repository()
+        .start_release_check(
+            &task_queue,
+            &query.namespace,
+            &version_id,
+            sample,
+            orcher_core::grpc::tenant::current_organization(),
+        )
+        .await
+        .map_err(|e| ServerError::Internal(e.to_string()))?;
+
+    info!(
+        task_queue = %task_queue,
+        namespace = %query.namespace,
+        version_id = %version_id,
+        runs = started.selected,
+        "Release check started"
+    );
+
+    Ok(Json(StartReleaseCheckResponse {
+        check_id: started.check_id,
+        task_queue,
+        namespace: query.namespace,
+        version_id,
+        runs: started.selected,
+    }))
+}
+
+/// `GET /task-queues/:task_queue/releases/:version_id/check`
+///
+/// The latest check of a release on a queue: a verdict per run, the runs
+/// that diverge grouped by where and why, and the patches whose old branch
+/// some runs still take.
+pub async fn get_release_check(
+    State(state): State<AppState>,
+    Path((task_queue, version_id)): Path<(String, String)>,
+    Query(query): Query<QueueQuery>,
+) -> Result<Json<ReleaseCheckReport>> {
+    let check = state
+        .execution_repository()
+        .latest_release_check(
+            &task_queue,
+            &query.namespace,
+            &version_id,
+            orcher_core::grpc::tenant::current_organization(),
+        )
+        .await
+        .map_err(|e| ServerError::Internal(e.to_string()))?
+        .ok_or_else(|| {
+            ServerError::NotFound(format!(
+                "Release '{version_id}' has not been checked on task queue '{task_queue}'"
+            ))
+        })?;
+    Ok(Json(ReleaseCheckReport::of(
+        task_queue,
+        query.namespace,
+        check,
+    )))
+}
