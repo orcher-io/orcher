@@ -17,6 +17,12 @@ use crate::sharding::pool_routing::ShardPoolResolver;
 use crate::sharding::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope, WriteFence};
 use crate::stale_plan::retry_on_stale_plan;
 
+mod release_checks;
+pub use release_checks::{
+    ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReplayJudgement, VerifyLease,
+    VERIFY_LEASE_SECS,
+};
+
 /// Claim-time release routing, shared by every path that can claim work.
 ///
 /// Two rules in one predicate:

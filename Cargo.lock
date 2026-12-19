@@ -2676,6 +2676,7 @@ dependencies = [
  "nix",
  "orcher-common",
  "orcher-config",
+ "rand 0.8.5",
  "redis",
  "rmp-serde",
  "serde",
