@@ -197,10 +197,11 @@ const EXECUTION_METHODS: [&str; 16] = [
     "ShutdownWorker",
 ];
 
-const QUERY_METHODS: [&str; 8] = [
+const QUERY_METHODS: [&str; 9] = [
     "ListWorkflows",
     "SearchWorkflows",
     "GetExecutionJournal",
+    "GetReplayActivation",
     "GetExecutionLogs",
     "GetTaskExecutions",
     "DescribeWorkflowExecution",
