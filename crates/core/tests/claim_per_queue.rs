@@ -749,3 +749,48 @@ async fn a_retry_keeps_its_priority_and_the_poll_reports_it() {
 
     cleanup(&pool, &[wf.0]).await;
 }
+
+/// A failed or timed-out attempt's retry, as the engine schedules it, keeps
+/// the attempt's priority, even from an attempt read without it: the sweeps
+/// that time out a lost worker's tasks do not select it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_failed_or_timed_out_attempts_retry_keeps_its_priority() {
+    let pool = pool().await;
+    let engine = engine(&pool).await;
+    let task_queue = queue("priority-retry-scheduler");
+    let wf = workflow(&pool, &task_queue).await;
+    let retries = orcher_core::retries::TaskRetryScheduler::new(pool.clone());
+
+    for (task_id, timed_out) in [("failed", false), ("timed_out", true)] {
+        let first = dispatched_with_priority(&engine, &pool, &wf, &task_queue, task_id, 7).await;
+        let mut read = first.clone();
+        read.priority = 0;
+        read.error_type = Some("Boom".to_string());
+        let outcome = if timed_out {
+            retries.handle_task_timeout(&read, "Heartbeat").await
+        } else {
+            retries.handle_task_failure(&read).await
+        }
+        .expect("decide the retry");
+        let orcher_core::retries::RetryOutcome::Rescheduled {
+            new_task_execution_id,
+            ..
+        } = outcome
+        else {
+            panic!("the {task_id} attempt was not retried: {outcome:?}");
+        };
+        let (priority,): (i32,) =
+            sqlx::query_as("SELECT priority FROM task_executions WHERE id = $1")
+                .bind(new_task_execution_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("read the retry");
+        assert_eq!(
+            priority, 7,
+            "the {task_id} attempt's retry lost its priority"
+        );
+    }
+
+    cleanup(&pool, &[wf.0]).await;
+}
