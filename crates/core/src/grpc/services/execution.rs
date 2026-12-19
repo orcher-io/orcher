@@ -102,6 +102,19 @@ fn items_per_poll(max_items: u32) -> usize {
 /// says otherwise.
 const DEFAULT_CLAIM_TIMEOUT_SECS: i64 = 300; // 5 minutes
 
+/// Marks a worker's task report — a completion, failure or cancellation —
+/// as already running on a task of its own.
+///
+/// The server drops a request's handler where it stands when its caller goes
+/// away. A worker killed just after it sent a task's result left the result
+/// committed and its workflow not woken, because the wake-up comes after the
+/// commit, and nothing else wakes a workflow whose activation is not out: it
+/// stood still until a sweep found it, some ten seconds later under load. So
+/// a report is handed to a task of its own, and applied in full whether or
+/// not anyone still waits for the answer, as a workflow completion is.
+#[derive(Clone, Copy)]
+struct AppliedApart;
+
 /// ExecutionService gRPC implementation
 ///
 /// Handles polling for workflow/task work and processing execution results.
@@ -4175,6 +4188,19 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CompleteTaskExecutionRequest>,
     ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
+        // Applied on a task of its own: see `AppliedApart`.
+        if request.extensions().get::<AppliedApart>().is_none() {
+            if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
+                let mut request = request;
+                request.extensions_mut().insert(AppliedApart);
+                return tokio::spawn(async move { this.complete_task_execution(request).await })
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("The completion could not be applied: {e}"))
+                    })?;
+            }
+        }
+
         authorize_op(
             &request,
             ServiceOperation::CompleteActivityTask,
@@ -4530,6 +4556,19 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<FailTaskExecutionRequest>,
     ) -> Result<Response<FailTaskExecutionResponse>, Status> {
+        // Applied on a task of its own: see `AppliedApart`.
+        if request.extensions().get::<AppliedApart>().is_none() {
+            if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
+                let mut request = request;
+                request.extensions_mut().insert(AppliedApart);
+                return tokio::spawn(async move { this.fail_task_execution(request).await })
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("The failure could not be applied: {e}"))
+                    })?;
+            }
+        }
+
         authorize_op(
             &request,
             ServiceOperation::FailActivityTask,
@@ -4915,6 +4954,19 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CancelTaskExecutionRequest>,
     ) -> Result<Response<CancelTaskExecutionResponse>, Status> {
+        // Applied on a task of its own: see `AppliedApart`.
+        if request.extensions().get::<AppliedApart>().is_none() {
+            if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
+                let mut request = request;
+                request.extensions_mut().insert(AppliedApart);
+                return tokio::spawn(async move { this.cancel_task_execution(request).await })
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("The cancellation could not be applied: {e}"))
+                    })?;
+            }
+        }
+
         authorize_op(
             &request,
             ServiceOperation::CancelWorkflow,

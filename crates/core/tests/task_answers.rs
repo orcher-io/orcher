@@ -919,3 +919,60 @@ async fn an_outcome_wakes_the_workflow_while_another_task_runs() {
         "a failure whose retry is waiting woke the workflow"
     );
 }
+
+/// A worker killed just after it sent a task's result left the result
+/// recorded and its workflow never woken: the server drops a request's
+/// handler when its caller goes away, and the wake-up came after the commit.
+/// The workflow stood still until a sweep found it. Here the caller gives up
+/// after a millisecond, which ends the handler the same way; the completion
+/// is applied in full regardless, wake-up included.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_whose_caller_goes_away_still_wakes_the_workflow() {
+    use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
+
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("caller-goes-away").await;
+    let token = started_attempt(&engine, id, &execution_id, "charge_0", 1).await;
+    let Engine { pool, service, .. } = engine;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let address = listener.local_addr().unwrap();
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .expect("incoming");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service.into_server())
+            .serve_with_incoming(incoming),
+    );
+    let mut client = ExecutionServiceClient::connect(format!("http://{address}"))
+        .await
+        .expect("connect");
+
+    let mut request = completion(&token, "done");
+    request.set_timeout(std::time::Duration::from_millis(1));
+    let answer = client.complete_task_execution(request).await;
+    assert!(
+        answer.is_err(),
+        "the caller was meant to give up before the answer: {answer:?}"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (status, _) = attempt_status(&pool, &token).await;
+        if status == "completed" && woken(&pool, id).await {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the completion was not applied in full after its caller went away: \
+             attempt {status}, woken {}",
+            woken(&pool, id).await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    Engine::new().await.cleanup(&[id]).await;
+}
