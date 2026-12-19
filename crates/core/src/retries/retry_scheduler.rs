@@ -312,7 +312,7 @@ impl TaskRetryScheduler {
                 task_queue, namespace, attempt_number, status, scheduled_at,
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
-                created_at, updated_at, organization_id
+                created_at, updated_at, organization_id, priority
             )
             -- The workflow's organization where the workflow is on this
             -- database, the attempt's own otherwise: an attempt written before
@@ -322,6 +322,12 @@ impl TaskRetryScheduler {
                     COALESCE(
                         (SELECT organization_id FROM workflow_executions WHERE id = $4),
                         $20
+                    ),
+                    -- The failed attempt's priority as stored: not every read
+                    -- of an attempt selects it.
+                    COALESCE(
+                        (SELECT priority FROM task_executions WHERE id = $21),
+                        $22
                     ))
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
@@ -352,6 +358,8 @@ impl TaskRetryScheduler {
         .bind(Timestamptz::now())
         .bind(Timestamptz::now())
         .bind(original_task.organization_id)
+        .bind(original_task.id.as_uuid())
+        .bind(original_task.priority)
         .fetch_one(executor)
         .await
         .map_err(|e| {
