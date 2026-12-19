@@ -926,6 +926,79 @@ async fn a_worker_that_drops_its_connection_has_its_activation_released_within_t
     cleanup(&pool, &[id], &[&a, &b]).await;
 }
 
+/// As the engine runs by default, with polls claiming in batches: a worker's
+/// poll claims a batch, is handed the first run, and the rest wait in the
+/// buffer for the next poll. The worker is killed and none comes back for the
+/// queue. Every run of the batch is released within the grace and a moment,
+/// not only the one it was handed: the buffered ones named no process, so the
+/// release never found them, and they stayed claimed for the claim timeout.
+/// A worker that comes for the queue later is handed each of them once.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_dead_workers_buffered_batch_is_released_when_no_worker_comes_back() {
+    let pool = pool().await;
+    let engine = engine_with(&pool, None, None, true, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let mut runs = Vec::new();
+    for _ in 0..4 {
+        runs.push(workflow(&pool, Uuid::new_v4(), &task_queue, None).await);
+    }
+    let ids: Vec<Uuid> = runs.iter().map(|(id, _)| *id).collect();
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&engine.service, &task_queue, &a, 5).await;
+    assert!(runs.iter().any(|(_, e)| *e == held.execution_id));
+    for id in &ids {
+        let (claimed_by, instance, _) = claim_of(&pool, *id).await;
+        assert!(claimed_by.is_some(), "the batch did not claim every run");
+        assert_eq!(
+            instance.as_deref(),
+            Some(a.instance.as_str()),
+            "a run of the batch does not name the process whose poll claimed it"
+        );
+    }
+    // Alive meanwhile, polling another queue, so that only its death
+    // releases anything.
+    let pollers = keep_polling(engine.service.clone(), queue(), a.clone());
+    engine.warmed_up().await;
+    for id in &ids {
+        assert!(
+            claim_of(&pool, *id).await.0.is_some(),
+            "released while alive"
+        );
+    }
+
+    // Killed: its polls end and its connection closes. Nobody else polls.
+    pollers.abort();
+    let _ = pollers.await;
+    engine
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let bound = DISCONNECT_GRACE + Duration::from_secs(1);
+    for id in &ids {
+        assert!(
+            released_within(&pool, *id, bound).await,
+            "a run of the dead worker's batch was still claimed {bound:?} after it died"
+        );
+    }
+
+    // A worker that comes later is handed each run once, none of them left
+    // stale in the buffer.
+    let b = process(None);
+    let mut handed = Vec::new();
+    for _ in 0..runs.len() {
+        handed.push(poll(&engine.service, &task_queue, &b, 5).await.execution_id);
+    }
+    handed.sort();
+    let mut expected: Vec<String> = runs.iter().map(|(_, e)| e.clone()).collect();
+    expected.sort();
+    assert_eq!(handed, expected);
+
+    cleanup(&pool, &ids, &[&a, &b]).await;
+}
+
 /// A worker whose connection to one engine breaks and that polls another
 /// instead is alive: the engine it dropped off finds it recorded by the other
 /// since, and releases nothing.
@@ -1323,6 +1396,90 @@ async fn a_task_claimed_by_a_worker_that_died_before_starting_it_goes_to_another
         "the task was handed out more than once"
     );
     cleanup(&pool, &[id], &[&dead, &other]).await;
+}
+
+/// A worker killed just after its task poll marked the task started, before
+/// the poll removed the task's matching row. The engine sees its connection
+/// close and times the attempt out, to be retried under a row of its own; the
+/// old row is removed with it. Left, it stayed claimed for its five-minute
+/// lease, then went back to `ready` for a poll that could only refuse it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn the_matching_row_of_a_task_a_dead_worker_started_is_removed() {
+    let pool = pool().await;
+    let store = Arc::new(PgMatchingStore::new(pool.clone()));
+    let engine = engine_with(
+        &pool,
+        None,
+        Some(store.clone()),
+        false,
+        Some(DISCONNECT_GRACE),
+    )
+    .await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut dead = process(None);
+    dead.connection = connection();
+    let pollers = keep_polling(engine.service.clone(), queue(), dead.clone());
+    engine.warmed_up().await;
+
+    // Its poll claimed the task in its name and marked it started, and got
+    // no further.
+    offered_task(&pool, &store, id, &execution_id, &task_queue, "charge_0").await;
+    let row = store
+        .claim(
+            NAMESPACE,
+            &task_queue,
+            &dead.instance,
+            Duration::from_secs(CLAIM_TIMEOUT_SECS as u64),
+            None,
+        )
+        .await
+        .expect("claim")
+        .expect("the offered task is claimed");
+    sqlx::query(
+        "UPDATE task_executions SET status = 'started', worker_instance_id = $2, \
+         auto_heartbeat_timeout_secs = 30, started_at = NOW() - INTERVAL '10 seconds' \
+         WHERE workflow_id = $1",
+    )
+    .bind(id)
+    .bind(&dead.instance)
+    .execute(&pool)
+    .await
+    .expect("start the task");
+
+    // Killed: its polls end and its connection closes.
+    pollers.abort();
+    let _ = pollers.await;
+    engine
+        .service
+        .worker_liveness()
+        .connection_closed(dead.connection.unwrap());
+
+    let deadline = Instant::now() + DISCONNECT_GRACE + Duration::from_secs(2);
+    loop {
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM matching_partitions WHERE task_id = $1")
+                .bind(row.task_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the matching row");
+        if left == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the matching row of the dead worker's started task was not removed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        attempts(&pool, id, "charge_0").await[0].1,
+        "timed_out",
+        "the started attempt was not timed out"
+    );
+
+    cleanup(&pool, &[id], &[&dead]).await;
 }
 
 /// `count` tasks of the workflow `id`, each started by `process` `started_secs_ago`,

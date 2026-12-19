@@ -610,6 +610,12 @@ impl PollingManager {
                             request.version_id.as_deref(),
                             request.organization_id,
                             &request.step_ids,
+                            // The whole batch names this poll's process, not
+                            // only the run handed to it: should the process
+                            // die before another poll takes the rest from the
+                            // buffer, they are released with what it held
+                            // rather than when their claims time out.
+                            claimant_instance(request),
                         ),
                     )
                     .await;
@@ -1077,10 +1083,10 @@ impl PollingManager {
     /// in the buffer, still claimed for it, and [`HandOut::Gone`] drops it.
     ///
     /// The first execution of a batch is handed out here too, to the poller
-    /// whose claim filled the buffer. Delivered straight from the batch, its
-    /// claim would name no process: the release of a lapsed worker's claims
-    /// would never find it, nor would its resume be held for the process
-    /// that keeps its journal.
+    /// whose claim filled the buffer, so that its claim is restarted and
+    /// moved to that poller as every other hand-out is. The batch names that
+    /// poller's process from the start, so a buffered run is released with
+    /// what the process held if it dies first.
     async fn hand_out(
         &self,
         prefetch: &orcher_dispatch::polling::prefetch::WorkPrefetchBuffer,
@@ -1499,6 +1505,7 @@ impl PollingManager {
                 request.version_id.as_deref(),
                 request.organization_id,
                 &request.step_ids,
+                claimant_instance(&request),
             )
             .await?;
 
