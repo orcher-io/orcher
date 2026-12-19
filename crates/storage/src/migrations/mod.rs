@@ -501,6 +501,10 @@ pub mod sql {
         /// waiting tasks out by priority, then age.
         pub const V098_TASK_DISPATCH_PRIORITY: &str =
             include_str!("sql/postgres/V098__task_dispatch_priority.sql");
+        /// V099 — let a step's journal lookups (the next event id, a task's
+        /// earlier completion) read one entry, not every entry of the run.
+        pub const V099_LONG_JOURNALS_READ_ONE_ENTRY: &str =
+            include_str!("sql/postgres/V099__long_journals_read_one_entry.sql");
     }
 }
 
