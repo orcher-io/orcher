@@ -28,9 +28,9 @@ use orcher_proto::orcher::v1::query_service_server::QueryService as QueryService
 use orcher_proto::orcher::v1::workflow_service_server::WorkflowService as WorkflowServiceTrait;
 use orcher_proto::orcher::v1::{
     CancelWorkflowRequest, DescribeWorkflowExecutionRequest, GetExecutionJournalRequest,
-    GetExecutionLogsRequest, GetTaskExecutionsRequest, GetWorkflowResultRequest,
-    GetWorkflowStatusRequest, QueryWorkflowRequest, ResetWorkflowRequest, SendEventRequest,
-    TerminateWorkflowRequest, UpdateWorkflowRequest,
+    GetExecutionLogsRequest, GetReplayActivationRequest, GetTaskExecutionsRequest,
+    GetWorkflowResultRequest, GetWorkflowStatusRequest, QueryWorkflowRequest, ResetWorkflowRequest,
+    SendEventRequest, TerminateWorkflowRequest, UpdateWorkflowRequest,
 };
 use orcher_storage::repositories::domains::{
     coordination::{CoordinationRepository, OutboxRepository},
@@ -82,6 +82,9 @@ fn query_service(pool: &PgPool) -> QueryService {
         Arc::new(TaskExecutionRepository::new(pool.clone())),
         Arc::new(CoordinationRepository::new(Arc::new(pool.clone()))),
     )
+    .with_execution_log_repository(Arc::new(
+        orcher_storage::repositories::PostgresExecutionLogRepository::new(pool.clone()),
+    ))
 }
 
 async fn organization(pool: &PgPool) -> Uuid {
@@ -249,6 +252,30 @@ async fn a_workflow_is_described_by_its_id() {
         .await
         .expect("journal by workflow id");
 
+    // So is the activation a replay takes: the run's own, with nothing that
+    // could complete it.
+    let activation = query
+        .get_replay_activation(as_org(
+            ours,
+            GetReplayActivationRequest {
+                namespace: "default".into(),
+                workflow_id: workflow_id.clone(),
+                execution_id: String::new(),
+            },
+        ))
+        .await
+        .expect("replay activation by workflow id")
+        .into_inner()
+        .activation
+        .expect("an activation");
+    assert_eq!(activation.execution_id, run);
+    assert_eq!(activation.client_workflow_id, workflow_id);
+    assert_eq!(activation.workflow_type, "orders");
+    assert_eq!(activation.task_queue, "q");
+    assert!(activation.stream_entry_id.is_empty(), "no claim token");
+    assert!(activation.claim_term.is_none(), "no claim term");
+    assert_eq!(activation.history_after_entry_id, 0, "the whole journal");
+
     // And a workflow *type* is no longer accepted as if it were an id.
     assert_not_found(
         "describe by type",
@@ -370,6 +397,20 @@ async fn every_rpc_names_only_the_callers_own_run() {
                         workflow_id: w,
                         execution_id: e,
                         ..Default::default()
+                    },
+                ))
+                .await,
+        );
+        let (w, e, n) = r();
+        assert_not_found(
+            "replay activation",
+            query
+                .get_replay_activation(as_org(
+                    stranger,
+                    GetReplayActivationRequest {
+                        namespace: n,
+                        workflow_id: w,
+                        execution_id: e,
                     },
                 ))
                 .await,

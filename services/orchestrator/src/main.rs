@@ -1621,7 +1621,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         workflow_logs_repo.clone(),
         task_execution_repo.clone(),
         coordination_repo.clone(),
-    );
+    )
+    .with_execution_log_repository(execution_log_repo.clone());
 
     info!(
         service = "grpc",
