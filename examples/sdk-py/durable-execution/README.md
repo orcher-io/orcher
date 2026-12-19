@@ -89,20 +89,12 @@ TASK_QUEUE=payment-processing \
 python -m src.load_test
 ```
 
-## Running with the Benchmark Script
+## Benchmarking
 
-The unified benchmark script supports Python SDK testing:
-
-```bash
-# From project root
-./scripts/benchmark.sh --sdk python --workers 1,2
-
-# Test all SDKs
-./scripts/benchmark.sh --sdk all --workers 1,2
-
-# Quick test
-./scripts/benchmark.sh --sdk python --quick
-```
+To measure the Python SDK's throughput and how it scales across worker
+processes, use the benchmark suite in
+[sdk-core's `bench/`](https://github.com/orcher-io/sdk-core/tree/main/bench)
+with `--worker python`.
 
 ## Workflows
 
