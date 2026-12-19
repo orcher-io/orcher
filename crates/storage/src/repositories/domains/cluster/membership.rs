@@ -83,6 +83,28 @@ impl ClusterMembershipRepository {
         .map_err(|e| OrcherError::internal(format!("Failed to upsert cluster member: {e}")))
     }
 
+    /// Register one run of an engine that runs without clustering, and stamp
+    /// a fresh heartbeat. Marked `solo`, so it is never in a cluster's live
+    /// set ([`live_members`](Self::live_members) reads `active` alone) and
+    /// owns no shard; it is in [`stale_members`](Self::stale_members) once it
+    /// stops heartbeating, which is what releases what it left claimed.
+    pub async fn upsert_solo_member(&self, node_id: &str) -> OrcherResult<ClusterMember> {
+        sqlx::query_as::<_, ClusterMember>(
+            r#"
+            INSERT INTO cluster_members (node_id, address, status, heartbeat_at, created_at)
+            VALUES ($1, '', 'solo', now(), now())
+            ON CONFLICT (node_id) DO UPDATE
+                SET status = 'solo',
+                    heartbeat_at = now()
+            RETURNING node_id, address, status, heartbeat_at, created_at
+            "#,
+        )
+        .bind(node_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to register an engine run: {e}")))
+    }
+
     /// Refresh only the heartbeat (the steady-state tick). Returns `false` if the
     /// node has no membership row (it must `upsert_member` first).
     pub async fn heartbeat(&self, node_id: &str) -> OrcherResult<bool> {
