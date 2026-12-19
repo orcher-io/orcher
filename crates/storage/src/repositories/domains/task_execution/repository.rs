@@ -311,6 +311,29 @@ impl TaskExecutionRepository {
         Ok(scheduled)
     }
 
+    /// Which of `ids` are task executions that some poll has taken — started,
+    /// or ended since — on whichever database holds them. One not found is in
+    /// neither this nor [`still_scheduled`](Self::still_scheduled).
+    pub async fn taken(&self, ids: &[Uuid]) -> OrcherResult<Vec<Uuid>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut taken = Vec::new();
+        for pool in self.scan_pools() {
+            let found: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM task_executions WHERE id = ANY($1) AND status <> 'scheduled'",
+            )
+            .bind(ids)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to read task execution status: {e}"))
+            })?;
+            taken.extend(found);
+        }
+        Ok(taken)
+    }
+
     /// Get a reference to the connection pool
     pub fn pool(&self) -> &PgPool {
         &self.pool

@@ -30,7 +30,10 @@
 //!   before it marks the task started; a worker that died while its
 //!   poll was being answered left the row claimed and the task waiting out
 //!   the lease. Only a task still scheduled is returned, so no second copy is
-//!   handed out: whichever poll marks it started first has it.
+//!   handed out: whichever poll marks it started first has it. The row of a
+//!   task it claimed and had marked started, but was killed before removing,
+//!   is removed instead: that attempt is timed out above, and its retry is
+//!   offered under a row of its own.
 //!
 //! A process is known within the organization and namespace its polls were
 //! made for, and only claims in those are released on its account, so a
@@ -242,7 +245,8 @@ impl LapsedWorkerClaims {
         self
     }
 
-    /// Return to their queue the tasks `gone` claimed and never started.
+    /// Return to their queue the tasks `gone` claimed and never started, and
+    /// remove the rows still claimed for the ones they did start.
     async fn release_unstarted_tasks(&self, gone: &[LapsedInstance]) -> usize {
         let Some(side) = &self.matching else {
             return 0;
@@ -282,6 +286,36 @@ impl LapsedWorkerClaims {
             .map(|(task_id, _)| *task_id)
             .collect();
         let instances: Vec<String> = gone.iter().map(|g| g.worker_instance_id.clone()).collect();
+
+        // Taken, but its row still claimed in the dead process's name: the
+        // process died between marking the task started and removing the
+        // row. The attempt is timed out on its account, and a retry is
+        // offered under a new row, so this one has nothing left to deliver.
+        // Left, it waited out its lease and went back to `ready`, for every
+        // poll that claimed it to refuse.
+        let taken = side.tasks.taken(&executions).await?;
+        let settled: Vec<_> = candidates
+            .iter()
+            .filter(|(_, execution)| taken.contains(execution))
+            .map(|(task_id, _)| *task_id)
+            .collect();
+        match side
+            .matching
+            .remove_claims_of_workers(&settled, &instances)
+            .await
+        {
+            Ok(0) => {}
+            Ok(removed) => debug!(
+                removed,
+                "Removed the matching rows of tasks a dead worker process had already started"
+            ),
+            Err(e) => warn!(
+                error = %e,
+                "Could not remove the matching rows of tasks a dead worker process started; \
+                 their leases expire"
+            ),
+        }
+
         let returned = side
             .matching
             .release_claims_of_workers(&unstarted, &instances)
