@@ -497,6 +497,10 @@ pub mod sql {
         /// queue read their own workflow's rows, not every row of their kind.
         pub const V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW: &str =
             include_str!("sql/postgres/V097__once_checks_read_their_own_workflow.sql");
+        /// V098 — record a task's dispatch priority, and hand a queue's
+        /// waiting tasks out by priority, then age.
+        pub const V098_TASK_DISPATCH_PRIORITY: &str =
+            include_str!("sql/postgres/V098__task_dispatch_priority.sql");
     }
 }
 

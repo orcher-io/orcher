@@ -250,6 +250,7 @@ impl Engine {
                 None,
                 None,
                 None,
+                0,
             )
             .await
             .expect("schedule the task")
@@ -622,6 +623,7 @@ async fn a_task_is_scheduled_by_the_database_clock() {
             None,
             None,
             None,
+            0,
         )
         .await
         .expect("schedule the task")

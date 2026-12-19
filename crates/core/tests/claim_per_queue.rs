@@ -614,3 +614,138 @@ async fn an_organizations_pollers_take_its_dispatches_oldest_first_and_once() {
 
     cleanup(&pool, &[a.0, b.0, other.0]).await;
 }
+
+/// [`dispatched`], scheduled as a workflow's command is, with `priority`.
+async fn dispatched_with_priority(
+    engine: &Engine,
+    pool: &PgPool,
+    (id, execution_id): &(Uuid, String),
+    task_queue: &str,
+    task_id: &str,
+    priority: i32,
+) -> TaskExecution {
+    let task = TaskExecutionRepository::new(pool.clone())
+        .create_scheduled_once(
+            task_id.to_string(),
+            "Echo".to_string(),
+            WorkflowId::from_uuid(*id),
+            ExecutionId::from_uuid(Uuid::parse_str(execution_id).unwrap()),
+            task_queue.to_string(),
+            NAMESPACE.to_string(),
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            priority,
+        )
+        .await
+        .expect("schedule the task")
+        .expect("scheduled once");
+    engine
+        .coordinator
+        .dispatch_task(
+            *id,
+            OutboxTaskType::DispatchTask,
+            WorkflowCoordinator::task_dispatch_payload(&task),
+        )
+        .await
+        .expect("dispatch the task");
+    task
+}
+
+/// A queue's waiting tasks are handed out highest priority first, oldest
+/// first within one priority, for a poll made for an organization and for
+/// one made for none (sdk-core#40).
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_queue_hands_out_its_higher_priority_tasks_first() {
+    let pool = pool().await;
+    let engine = engine(&pool).await;
+    let org = organization(&pool).await;
+    let mut ids = Vec::new();
+    for organization in [None, Some(org)] {
+        let task_queue = queue("priority");
+        let wf = workflow_of(&pool, &task_queue, organization).await;
+        ids.push(wf.0);
+        for (task_id, priority) in [
+            ("low_0", 0),
+            ("high_0", 5),
+            ("low_1", 0),
+            ("high_1", 5),
+            ("mid", 2),
+        ] {
+            dispatched_with_priority(&engine, &pool, &wf, &task_queue, task_id, priority).await;
+        }
+
+        assert_eq!(
+            claim_all(&pool, organization, &task_queue, 1, 1).await,
+            ["high_0", "high_1", "mid", "low_0", "low_1"],
+            "the claim order of a poll made for {organization:?}"
+        );
+    }
+    cleanup(&pool, &ids).await;
+}
+
+/// A retry keeps the priority its first attempt was scheduled with, and the
+/// worker's poll is told it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_retry_keeps_its_priority_and_the_poll_reports_it() {
+    let pool = pool().await;
+    let engine = engine(&pool).await;
+    let task_queue = queue("priority-retry");
+    let wf = workflow(&pool, &task_queue).await;
+
+    let first = dispatched_with_priority(&engine, &pool, &wf, &task_queue, "urgent", 7).await;
+    assert_eq!(first.priority, 7);
+    let retry = TaskExecutionRepository::new(pool.clone())
+        .create_scheduled(
+            "urgent".to_string(),
+            "Echo".to_string(),
+            first.workflow_id,
+            first.execution_id,
+            task_queue.clone(),
+            NAMESPACE.to_string(),
+            2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("schedule the retry");
+    assert_eq!(
+        retry.priority, 7,
+        "the retry lost its first attempt's priority"
+    );
+
+    let polled = engine
+        .service
+        .poll_task_execution(Request::new(PollTaskExecutionRequest {
+            task_queue: task_queue.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity: format!("task-worker-{}", Uuid::new_v4().simple()),
+            poll_timeout: Some(orcher_proto::prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("poll the service")
+        .into_inner();
+    assert_eq!(polled.task_id, "urgent");
+    assert_eq!(
+        polled.priority, 7,
+        "the poll did not report the task's priority"
+    );
+
+    cleanup(&pool, &[wf.0]).await;
+}

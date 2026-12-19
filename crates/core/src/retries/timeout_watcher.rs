@@ -387,7 +387,7 @@ impl TimeoutWatcher {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = 'scheduled'
               AND schedule_to_start_timeout_secs IS NOT NULL
@@ -437,7 +437,7 @@ impl TimeoutWatcher {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = 'started'
               AND start_to_close_timeout_secs IS NOT NULL
@@ -492,7 +492,7 @@ impl TimeoutWatcher {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = 'started'
               AND COALESCE(heartbeat_timeout_secs, auto_heartbeat_timeout_secs) IS NOT NULL
@@ -970,7 +970,7 @@ impl TimeoutWatcher {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE task_queue = $1 AND status IN ('scheduled', 'started') AND id <> $2
             "#;
@@ -1361,6 +1361,8 @@ struct TaskExecutionRow {
     heartbeat_details: Option<Vec<u8>>,
     created_at: Timestamptz,
     updated_at: Timestamptz,
+    #[sqlx(default)]
+    priority: i32,
 }
 
 impl From<TaskExecutionRow> for TaskExecution {
@@ -1396,6 +1398,7 @@ impl From<TaskExecutionRow> for TaskExecution {
             heartbeat_details: row.heartbeat_details,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            priority: row.priority,
         }
     }
 }

@@ -91,7 +91,7 @@ use crate::migrations::sql::postgres::{
     V090_SCHEDULE_FIRES_LINK_THEIR_RUNS, V091_TIMERS_RETRIED_UNTIL_THEY_FIRE,
     V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY, V093_ACTOR_HANDLER_REGISTRATIONS,
     V094_ACTIVATION_CLAIM_RENEWAL, V095_ACTOR_READY_OPERATIONS, V096_HOT_TABLE_INDEX_DIET,
-    V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW,
+    V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW, V098_TASK_DISPATCH_PRIORITY,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -850,6 +850,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 97,
             description: "once_checks_read_their_own_workflow",
             sql: V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW,
+        },
+        MigrationDef {
+            version: 98,
+            description: "task_dispatch_priority",
+            sql: V098_TASK_DISPATCH_PRIORITY,
         },
     ]
 }

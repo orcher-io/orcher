@@ -97,6 +97,7 @@ fn create_test_task_execution(
         heartbeat_details: None,
         created_at: now,
         updated_at: now,
+        priority: 0,
     }
 }
 
@@ -110,9 +111,9 @@ async fn insert_task_execution(pool: &PgPool, task: &TaskExecution) -> Result<()
             schedule_to_start_timeout_secs, start_to_close_timeout_secs,
             heartbeat_timeout_secs, input, result, error_message, error_type,
             error_details, retry_policy, headers, metadata,
-            last_heartbeat_at, heartbeat_details, created_at, updated_at
+            last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
         "#,
     )
     .bind(task.id.as_uuid())
@@ -144,6 +145,7 @@ async fn insert_task_execution(pool: &PgPool, task: &TaskExecution) -> Result<()
     .bind(&task.heartbeat_details)
     .bind(task.created_at)
     .bind(task.updated_at)
+    .bind(task.priority)
     .execute(pool)
     .await?;
 

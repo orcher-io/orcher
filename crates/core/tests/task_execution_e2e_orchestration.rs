@@ -274,6 +274,7 @@ async fn test_complete_task_flow_with_command_processor() {
             non_retryable_error_types: vec![],
         }),
         headers: Default::default(),
+        priority: 0,
     };
 
     let command = Command {
@@ -520,6 +521,7 @@ async fn test_task_failure_flow_with_retry() {
             non_retryable_error_types: vec![],
         }),
         headers: Default::default(),
+        priority: 0,
     };
 
     let command = Command {
@@ -668,6 +670,7 @@ async fn test_multiple_tasks_in_workflow() {
                     heartbeat_timeout: None,
                     retry_policy: None,
                     headers: Default::default(),
+                    priority: 0,
                 },
             )),
         },
@@ -684,6 +687,7 @@ async fn test_multiple_tasks_in_workflow() {
                     heartbeat_timeout: None,
                     retry_policy: None,
                     headers: Default::default(),
+                    priority: 0,
                 },
             )),
         },
@@ -700,6 +704,7 @@ async fn test_multiple_tasks_in_workflow() {
                     heartbeat_timeout: None,
                     retry_policy: None,
                     headers: Default::default(),
+                    priority: 0,
                 },
             )),
         },
@@ -802,6 +807,7 @@ async fn test_task_with_heartbeat_updates() {
         }),
         retry_policy: None,
         headers: Default::default(),
+        priority: 0,
     };
 
     ctx.command_processor

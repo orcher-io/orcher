@@ -402,8 +402,9 @@ impl OutboxRepository {
     /// Each dispatch is handed out once at a time. A row is claimed by moving
     /// it from `pending` to `processing` under its row lock, and a row another
     /// poller holds is skipped, never waited on or taken a second time.
-    /// Dispatches leave in the order they were made, oldest first within the
-    /// queue, as the matching layer hands them out. There is no ordering
+    /// Dispatches leave highest priority first (V098), and in the order they
+    /// were made, oldest first, within one priority, as the matching layer
+    /// hands them out. There is no ordering
     /// between one workflow's dispatches beyond that: its tasks pending at once
     /// were scheduled without waiting on each other, two of them already run
     /// at the same time once the first is claimed, and the eager hand-out takes
@@ -471,33 +472,33 @@ impl OutboxRepository {
             Some(organization_id) => format!(
                 r#"
             stamped AS (
-                SELECT oq.task_id, oq.created_at
+                SELECT oq.task_id, oq.created_at, COALESCE((oq.payload->>'priority')::integer, 0) AS priority
                 FROM outbox_queue oq
                 WHERE $1::uuid IS NOT NULL
                   AND oq.organization_id = '{organization_id}'::uuid
                   AND {claimable}
-                ORDER BY oq.created_at ASC
+                ORDER BY COALESCE((oq.payload->>'priority')::integer, 0) DESC, oq.created_at ASC
                 LIMIT $2
                 FOR UPDATE OF oq SKIP LOCKED
             ),
             unstamped AS (
-                SELECT oq.task_id, oq.created_at
+                SELECT oq.task_id, oq.created_at, COALESCE((oq.payload->>'priority')::integer, 0) AS priority
                 FROM outbox_queue oq
                 WHERE oq.organization_id IS NULL
                   AND EXISTS (SELECT 1 FROM workflow_executions w
                               WHERE w.id = oq.workflow_id
                                 AND w.organization_id = '{organization_id}'::uuid)
                   AND {claimable}
-                ORDER BY oq.created_at ASC
+                ORDER BY COALESCE((oq.payload->>'priority')::integer, 0) DESC, oq.created_at ASC
                 LIMIT $2
                 FOR UPDATE OF oq SKIP LOCKED
             ),
             selected_tasks AS (
                 SELECT task_id
-                FROM (SELECT task_id, created_at FROM stamped
+                FROM (SELECT task_id, created_at, priority FROM stamped
                       UNION ALL
-                      SELECT task_id, created_at FROM unstamped) candidates
-                ORDER BY created_at ASC
+                      SELECT task_id, created_at, priority FROM unstamped) candidates
+                ORDER BY priority DESC, created_at ASC
                 LIMIT $2
             )"#
             ),
@@ -508,7 +509,7 @@ impl OutboxRepository {
                 FROM outbox_queue oq
                 WHERE $1::uuid IS NULL
                   AND {claimable}
-                ORDER BY oq.created_at ASC
+                ORDER BY COALESCE((oq.payload->>'priority')::integer, 0) DESC, oq.created_at ASC
                 LIMIT $2
                 FOR UPDATE OF oq SKIP LOCKED
             )"#
@@ -599,7 +600,7 @@ impl OutboxRepository {
                   AND attempt_count < max_retries + 1
                   AND payload->>'task_queue' = $2
                   AND payload->>'namespace' = $3
-                ORDER BY created_at ASC
+                ORDER BY COALESCE((payload->>'priority')::integer, 0) DESC, created_at ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )

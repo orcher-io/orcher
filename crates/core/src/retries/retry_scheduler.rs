@@ -329,7 +329,7 @@ impl TaskRetryScheduler {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(new_task_id.as_uuid())
@@ -509,7 +509,7 @@ impl TaskRetryScheduler {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions t
             WHERE t.status = 'scheduled'
               AND t.attempt_number > 1
@@ -605,7 +605,7 @@ impl TaskRetryScheduler {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions t
             WHERE t.status = 'scheduled'
               AND t.attempt_number = 1
@@ -722,6 +722,8 @@ struct TaskExecutionRow {
     heartbeat_details: Option<Vec<u8>>,
     created_at: Timestamptz,
     updated_at: Timestamptz,
+    #[sqlx(default)]
+    priority: i32,
 }
 
 impl From<TaskExecutionRow> for TaskExecution {
@@ -757,6 +759,7 @@ impl From<TaskExecutionRow> for TaskExecution {
             heartbeat_details: row.heartbeat_details,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            priority: row.priority,
         }
     }
 }

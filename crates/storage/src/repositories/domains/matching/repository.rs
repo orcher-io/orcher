@@ -291,7 +291,8 @@ impl MatchingStore for PgMatchingStore {
         lease: Duration,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<Option<MatchTask>> {
-        // Claim the oldest ready task in the partition, atomically leasing it. The
+        // Claim the partition's ready task of the highest priority, the oldest of
+        // them (V098), atomically leasing it. The
         // subquery + FOR UPDATE SKIP LOCKED lets many pollers race without blocking.
         let lease_secs = lease.as_secs_f64();
         // The row's own stamp first, and its workflow's organization only for
@@ -320,7 +321,7 @@ impl MatchingStore for PgMatchingStore {
                 SELECT mp.task_id FROM matching_partitions mp
                 WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
                   AND {organization}
-                ORDER BY mp.created_at
+                ORDER BY COALESCE((mp.payload->>'priority')::integer, 0) DESC, mp.created_at
                 FOR UPDATE OF mp SKIP LOCKED
                 LIMIT 1
             )

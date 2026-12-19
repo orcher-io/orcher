@@ -41,6 +41,10 @@ pub struct TaskExecution {
     pub heartbeat_details: Option<Vec<u8>>,
     pub created_at: Timestamptz,
     pub updated_at: Timestamptz,
+    /// Dispatch priority among the queue's waiting tasks; higher first, 0
+    /// the default. A retry keeps its first attempt's.
+    #[serde(default)]
+    pub priority: i32,
 }
 
 impl orcher_common::types::dispatch::EagerDispatchable for TaskExecution {
@@ -822,6 +826,7 @@ impl TaskExecution {
             heartbeat_details: None,
             created_at: now,
             updated_at: now,
+            priority: 0,
         }
     }
 
@@ -872,6 +877,7 @@ impl TaskExecution {
             heartbeat_details: None,
             created_at: now,
             updated_at: now,
+            priority: 0,
         }
     }
 

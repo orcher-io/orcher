@@ -67,6 +67,9 @@ struct TaskExecutionRow {
     heartbeat_details: Option<Vec<u8>>,
     created_at: Timestamptz,
     updated_at: Timestamptz,
+    /// Read by the statements that select it; 0 from those that do not.
+    #[sqlx(default)]
+    priority: i32,
 }
 
 impl From<TaskExecutionRow> for TaskExecution {
@@ -102,6 +105,7 @@ impl From<TaskExecutionRow> for TaskExecution {
             heartbeat_details: row.heartbeat_details,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            priority: row.priority,
         }
     }
 }
@@ -180,7 +184,7 @@ const STARTED_COLUMNS: &str =
      schedule_to_start_timeout_secs, start_to_close_timeout_secs, \
      heartbeat_timeout_secs, input, result, error_message, error_type, \
      error_details, retry_policy, headers, metadata, \
-     last_heartbeat_at, heartbeat_details, created_at, updated_at";
+     last_heartbeat_at, heartbeat_details, created_at, updated_at, priority";
 
 /// Settle the dispatch row of the attempt in the CTE `started`; see
 /// [`ATTEMPT_DISPATCH`].
@@ -350,6 +354,7 @@ impl TaskExecutionRepository {
             heartbeat_timeout_secs,
             headers,
             metadata,
+            None,
         )
         .await?
         .ok_or_else(|| OrcherError::internal("task execution insert returned no row"))
@@ -380,6 +385,7 @@ impl TaskExecutionRepository {
         heartbeat_timeout_secs: Option<i32>,
         headers: Option<JsonValue>,
         metadata: Option<JsonValue>,
+        priority: i32,
     ) -> OrcherResult<Option<TaskExecution>> {
         self.insert_scheduled(
             self.pool_for(workflow_id.as_uuid()),
@@ -398,6 +404,7 @@ impl TaskExecutionRepository {
             heartbeat_timeout_secs,
             headers,
             metadata,
+            Some(priority),
         )
         .await
     }
@@ -424,6 +431,7 @@ impl TaskExecutionRepository {
         heartbeat_timeout_secs: Option<i32>,
         headers: Option<JsonValue>,
         metadata: Option<JsonValue>,
+        priority: i32,
     ) -> OrcherResult<Option<TaskExecution>> {
         self.insert_scheduled(
             &mut **tx,
@@ -442,6 +450,7 @@ impl TaskExecutionRepository {
             heartbeat_timeout_secs,
             headers,
             metadata,
+            Some(priority),
         )
         .await
     }
@@ -512,6 +521,7 @@ impl TaskExecutionRepository {
         heartbeat_timeout_secs: Option<i32>,
         headers: Option<JsonValue>,
         metadata: Option<JsonValue>,
+        priority: Option<i32>,
     ) -> OrcherResult<Option<TaskExecution>> {
         debug!(
             "Creating scheduled task execution: task_id={}, workflow_id={}, attempt={}",
@@ -535,7 +545,7 @@ impl TaskExecutionRepository {
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
                 created_at, updated_at, shard_id, scheduled_by_command, organization_id,
-                scheduled_through_entry
+                scheduled_through_entry, priority
             )
             -- A task belongs to its workflow's organization. Recorded here, it
             -- is what the task's dispatch is stamped with, so the claims that
@@ -556,7 +566,13 @@ impl TaskExecutionRepository {
                     CASE WHEN $20 THEN
                         (SELECT claimed_through_entry FROM workflow_executions
                          WHERE execution_id = $5::text)
-                    END)
+                    END,
+                    -- The command's priority; a retry, scheduled with none,
+                    -- keeps the attempt before it's (V098).
+                    COALESCE($21, (SELECT p.priority FROM task_executions p
+                                   WHERE p.task_id = $2 AND p.attempt_number = $8 - 1
+                                     AND p.execution_id = $5
+                                   LIMIT 1), 0))
             ON CONFLICT (execution_id, task_id, attempt_number) WHERE scheduled_by_command
             DO NOTHING
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
@@ -565,7 +581,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(id)
@@ -588,6 +604,7 @@ impl TaskExecutionRepository {
         .bind(now)
         .bind(self.shard_for(workflow_id.as_uuid()))
         .bind(once.then_some(true))
+        .bind(priority)
         // The caller routes: the pool that owns the workflow's shard, or a
         // transaction on it.
         .fetch_optional(executor)
@@ -928,7 +945,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1
               AND status = 'scheduled'
@@ -978,7 +995,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
             )
             .bind(id.as_uuid())
@@ -1038,7 +1055,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1102,7 +1119,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(id.as_uuid())
@@ -1139,7 +1156,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(id.as_uuid())
@@ -1248,7 +1265,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions t
             WHERE t.status = 'scheduled'
               {scope}
@@ -1305,7 +1322,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#
         ))
         .bind(id.as_uuid())
@@ -1357,7 +1374,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1415,7 +1432,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1476,7 +1493,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1574,7 +1591,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE id = $1
             "#;
@@ -1701,7 +1718,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1
             ORDER BY scheduled_at ASC
@@ -1736,7 +1753,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE execution_id = $1
             ORDER BY scheduled_at ASC
@@ -1771,7 +1788,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = $1
             ORDER BY scheduled_at DESC
@@ -1812,7 +1829,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE service_identity = $1
             ORDER BY started_at DESC
@@ -1847,7 +1864,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE task_id = $1
             ORDER BY attempt_number ASC, scheduled_at ASC
@@ -1905,7 +1922,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1 AND execution_id = $2 AND task_id = $3
             ORDER BY attempt_number DESC
@@ -1944,7 +1961,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1 AND task_id = $2
             ORDER BY attempt_number ASC
@@ -1981,7 +1998,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status IN ('failed', 'timed_out')
               AND completed_at >= $1
@@ -2233,16 +2250,16 @@ impl CrudOperations<TaskExecution, TaskExecutionId> for TaskExecutionRepository 
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, result, error_message, error_type,
                 error_details, retry_policy, headers, metadata,
-                last_heartbeat_at, heartbeat_details, created_at, updated_at
+                last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(entity.id.as_uuid())
@@ -2274,6 +2291,7 @@ impl CrudOperations<TaskExecution, TaskExecutionId> for TaskExecutionRepository 
         .bind(&entity.heartbeat_details)
         .bind(entity.created_at)
         .bind(entity.updated_at)
+        .bind(entity.priority)
         .fetch_one(self.pool_for(entity.workflow_id.as_uuid()))
         .await
         .map_err(|e| {
@@ -2330,7 +2348,7 @@ impl CrudOperations<TaskExecution, TaskExecutionId> for TaskExecutionRepository 
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(entity.id.as_uuid())
