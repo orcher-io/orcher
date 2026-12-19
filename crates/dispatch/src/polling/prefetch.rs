@@ -113,6 +113,9 @@ struct QueueBuffer {
     claimed_by: String,
     /// Only one worker can attempt a batch claim at a time.
     refill_in_progress: AtomicBool,
+    /// Signalled when a batch claim finishes, for the polls that lost the
+    /// race to it and wait to see what it brought.
+    refilled: Arc<tokio::sync::Notify>,
 }
 
 impl QueueBuffer {
@@ -122,6 +125,7 @@ impl QueueBuffer {
             last_claim_at: Instant::now(),
             claimed_by,
             refill_in_progress: AtomicBool::new(false),
+            refilled: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -141,6 +145,7 @@ impl QueueBuffer {
 
     fn finish_refill(&self) {
         self.refill_in_progress.store(false, Ordering::SeqCst);
+        self.refilled.notify_waiters();
     }
 
     fn is_refilling(&self) -> bool {
@@ -256,6 +261,30 @@ impl WorkPrefetchBuffer {
                 "PREFETCH: Refill complete, lock released"
             );
         }
+    }
+
+    /// Wait until the batch claim in progress for `key` finishes, or `limit`
+    /// passes, whichever is first; at once if none is in progress.
+    ///
+    /// For a poll that lost the race to refill: it slept a flat 50 ms instead,
+    /// however soon the claim finished. A workflow started while another
+    /// poll's claim was already under way is not in that claim's batch, so
+    /// the poll woken for it, the loser, found the buffer empty only after the
+    /// whole 50 ms, and then claimed the workflow itself: on a lightly loaded
+    /// queue, one first activation in six took 50 ms longer than the rest.
+    pub async fn wait_for_refill(&self, key: &PrefetchKey, limit: Duration) {
+        let Some(refilled) = self.buffers.get(key).map(|b| b.refilled.clone()) else {
+            return;
+        };
+        let notified = refilled.notified();
+        tokio::pin!(notified);
+        // Registered before the check, so a claim finishing in between is
+        // not missed.
+        notified.as_mut().enable();
+        if !self.is_refilling(key) {
+            return;
+        }
+        let _ = tokio::time::timeout(limit, notified).await;
     }
 
     pub fn is_refilling(&self, key: &PrefetchKey) -> bool {
@@ -611,5 +640,62 @@ mod tests {
                 || buffer.is_refilling(&PrefetchKey::new("queue", "ns", None))
         ); // Check it's set
         buffer.finish_refill(&PrefetchKey::new("queue", "ns", None));
+    }
+
+    /// A poll that lost the refill race waits for the claim to finish, not a
+    /// fixed time: it is let go as soon as the claim is done.
+    #[tokio::test]
+    async fn a_lost_race_waits_only_until_the_refill_finishes() {
+        let buffer = Arc::new(WorkPrefetchBuffer::new());
+        let key = PrefetchKey::new("queue", "ns", None);
+        assert!(buffer.try_start_refill(&key));
+
+        let waiter = {
+            let buffer = buffer.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                buffer.wait_for_refill(&key, Duration::from_secs(60)).await;
+                started.elapsed()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        buffer.finish_refill(&key);
+        let waited = waiter.await.unwrap();
+        assert!(
+            waited < Duration::from_secs(1),
+            "waited {waited:?} after the refill finished"
+        );
+    }
+
+    /// With no claim in progress there is nothing to wait for; with one that
+    /// never finishes, the wait ends at its limit.
+    #[tokio::test]
+    async fn waiting_for_a_refill_is_bounded() {
+        let buffer = WorkPrefetchBuffer::new();
+        let key = PrefetchKey::new("queue", "ns", None);
+        let soon = Duration::from_secs(1);
+        let limit = Duration::from_secs(5);
+
+        let started = tokio::time::Instant::now();
+        buffer.wait_for_refill(&key, limit).await;
+        assert!(started.elapsed() < soon, "no buffer yet");
+
+        assert!(buffer.try_start_refill(&key));
+        buffer.finish_refill(&key);
+        let started = tokio::time::Instant::now();
+        buffer.wait_for_refill(&key, limit).await;
+        assert!(started.elapsed() < soon, "no claim in progress");
+
+        assert!(buffer.try_start_refill(&key));
+        let started = tokio::time::Instant::now();
+        buffer
+            .wait_for_refill(&key, Duration::from_millis(50))
+            .await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(50) && waited < soon,
+            "a claim that never finishes is waited for {waited:?}"
+        );
     }
 }
