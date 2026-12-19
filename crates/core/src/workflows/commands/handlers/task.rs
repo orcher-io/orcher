@@ -499,6 +499,7 @@ pub async fn handle_schedule_tasks_with_result(
                 plan.heartbeat_timeout_secs,
                 None, // headers
                 None, // metadata
+                task_priority(attrs),
             )
             .await
             .map_err(|e| {
@@ -746,6 +747,7 @@ async fn record_and_dispatch(
                 heartbeat_timeout_secs,
                 None, // headers
                 None, // metadata
+                task_priority(attrs),
             )
             .await
             .map_err(record_failed);
@@ -772,6 +774,7 @@ async fn record_and_dispatch(
             heartbeat_timeout_secs,
             None, // headers
             None, // metadata
+            task_priority(attrs),
         )
         .await
         .map_err(record_failed)?
@@ -1057,6 +1060,12 @@ pub(crate) fn task_retry_policy(
         "backoff_coefficient": backoff_coefficient,
         "non_retryable_error_types": rp.non_retryable_error_types,
     }))
+}
+
+/// A task's dispatch priority as its row stores it: the command's, past
+/// `i32::MAX` taken as `i32::MAX`.
+fn task_priority(attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes) -> i32 {
+    i32::try_from(attrs.priority).unwrap_or(i32::MAX)
 }
 
 #[cfg(test)]

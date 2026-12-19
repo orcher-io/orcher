@@ -558,6 +558,17 @@ fn dispatched_attempt(payload: &serde_json::Value) -> i32 {
         .unwrap_or(1)
 }
 
+/// The priority a task was dispatched with (V098): 0 for a dispatch written
+/// before dispatches carried one, or carrying anything but a whole number from
+/// 0 up.
+fn dispatched_priority(payload: &serde_json::Value) -> u32 {
+    payload
+        .get("priority")
+        .and_then(|v| v.as_u64())
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(0)
+}
+
 /// Whether a claim that numbered its activation `activation_seq` is the first
 /// to hand its run to a worker.
 ///
@@ -1753,6 +1764,7 @@ impl ExecutionService {
             heartbeat_timeout: None,
             retry_policy: None,
             client_workflow_id: String::new(),
+            priority: 0,
         }
     }
 
@@ -2036,6 +2048,7 @@ impl ExecutionService {
             retry_policy,
             // Named by `deliverable_task`, which every polled task passes.
             client_workflow_id: String::new(),
+            priority: dispatched_priority(payload),
         };
 
         Ok(Response::new(response))
@@ -2181,6 +2194,7 @@ impl ExecutionService {
             retry_policy,
             // Named by `deliverable_task`, which every polled task passes.
             client_workflow_id: String::new(),
+            priority: dispatched_priority(payload),
         };
 
         Ok(Response::new(response))
@@ -2299,6 +2313,7 @@ impl ExecutionService {
             retry_policy,
             // Named by the completion that returns it, from the run it reads.
             client_workflow_id: String::new(),
+            priority: u32::try_from(task.priority).unwrap_or(0),
         })
     }
 

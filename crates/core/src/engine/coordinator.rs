@@ -1134,6 +1134,9 @@ impl WorkflowCoordinator {
             // Carried so the dispatch is stamped with its organization, which
             // the claims that hand it to a worker are scoped by.
             "organization_id": task.organization_id,
+            // What the claims hand a queue's dispatches out by, highest first
+            // (V098), and what the poll tells the worker.
+            "priority": task.priority,
         })
     }
 

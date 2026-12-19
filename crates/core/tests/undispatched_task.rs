@@ -261,6 +261,7 @@ async fn scheduled_never_dispatched(
             None,
             None,
             None,
+            0,
         )
         .await
         .expect("insert the task row")
@@ -859,6 +860,7 @@ async fn a_task_on_a_shard_database_is_dispatched_there() {
             None,
             None,
             None,
+            0,
         )
         .await
         .expect("insert the task row")

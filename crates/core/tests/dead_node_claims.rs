@@ -791,6 +791,7 @@ async fn scheduled_task(engine: &Engine, id: Uuid, execution_id: &str, task_id: 
             None,
             None,
             None,
+            0,
         )
         .await
         .expect("insert the task row")
