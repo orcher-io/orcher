@@ -667,8 +667,11 @@ impl PollingManager {
                         "poll_with_postgres: lost refill race, waiting"
                     );
 
-                    // Brief wait for the winning worker to complete batch claim
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    // Wait for the winning poll's batch claim to finish, and
+                    // no longer: at most 50 ms, as the flat wait was.
+                    prefetch
+                        .wait_for_refill(&key, Duration::from_millis(50))
+                        .await;
 
                     // Check buffer again - it might have been filled by the other worker
                     if let Some(execution) = self.take_prefetched(prefetch, request).await? {
