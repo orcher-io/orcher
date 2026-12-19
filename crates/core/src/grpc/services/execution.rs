@@ -315,6 +315,60 @@ pub(crate) fn strip_replayed_payloads(journal: &mut [orcher_proto::orcher::v1::J
     }
 }
 
+/// Rebuild the `StepCompleted` entries of a run whose journal does not
+/// hold them (one created before step results were journal entries) from
+/// its execution log, appended after the journal's own entries and
+/// numbered on from them. `StepCompleted` entries its journal does hold
+/// are sent without attributes, as they were then.
+///
+/// Every activation of such a run reads its whole execution log; a run
+/// created now reads neither.
+pub(crate) async fn rebuild_step_results(
+    journal: &mut Vec<orcher_proto::orcher::v1::JournalEntry>,
+    workflow_id: &str,
+    execution_log_repository: &dyn ExecutionLogRepository,
+) -> Result<(), Status> {
+    use orcher_proto::orcher::v1::{journal_entry::Attributes, EntryType, JournalEntry};
+
+    for entry in journal.iter_mut() {
+        if entry.entry_type == EntryType::StepCompleted as i32 {
+            entry.entry_type = EntryType::Unspecified as i32;
+            entry.attributes = None;
+        }
+    }
+
+    let workflow_uuid = Uuid::parse_str(workflow_id).map_err(|e| {
+        error!(error = %e, workflow_id = %workflow_id, "Invalid workflow_id UUID");
+        Status::internal(format!("Invalid workflow_id: {}", e))
+    })?;
+    let steps = execution_log_repository
+        .list_entries(workflow_uuid)
+        .await
+        .map_err(|e| {
+            error!(error = %e, workflow_id = %workflow_id, "Failed to load step results");
+            Status::internal(format!("Failed to load step results: {}", e))
+        })?;
+
+    let mut next_entry_id = journal.iter().map(|e| e.entry_id).max().unwrap_or(0) + 1;
+    for row in &steps {
+        let step = crate::workflows::journal::SettledStep::from(row);
+        if !step.is_readable() {
+            continue;
+        }
+        let attributes = step.attributes();
+        journal.push(JournalEntry {
+            entry_id: next_entry_id,
+            timestamp: attributes.completed_at,
+            entry_type: EntryType::StepCompleted as i32,
+            version: 1,
+            task_id: 0,
+            attributes: Some(Attributes::StepCompleted(attributes)),
+        });
+        next_entry_id += 1;
+    }
+    Ok(())
+}
+
 /// An activation claimed for a poll and not yet returned to it. Dropped
 /// while armed — the poll ended, or failed, before returning it — it is
 /// handed back for the next poll; left claimed, its workflow would wait until
@@ -5978,58 +6032,13 @@ impl ExecutionService {
     }
 
     /// Rebuild the `StepCompleted` entries of a run whose journal does not
-    /// hold them (one created before step results were journal entries) from
-    /// its execution log, appended after the journal's own entries and
-    /// numbered on from them. `StepCompleted` entries its journal does hold
-    /// are sent without attributes, as they were then.
-    ///
-    /// Every activation of such a run reads its whole execution log; a run
-    /// created now reads neither.
+    /// hold them; see [`rebuild_step_results`].
     async fn rebuild_step_results(
         &self,
         journal: &mut Vec<orcher_proto::orcher::v1::JournalEntry>,
         workflow_id: &str,
     ) -> Result<(), Status> {
-        use orcher_proto::orcher::v1::{journal_entry::Attributes, EntryType, JournalEntry};
-
-        for entry in journal.iter_mut() {
-            if entry.entry_type == EntryType::StepCompleted as i32 {
-                entry.entry_type = EntryType::Unspecified as i32;
-                entry.attributes = None;
-            }
-        }
-
-        let workflow_uuid = Uuid::parse_str(workflow_id).map_err(|e| {
-            error!(error = %e, workflow_id = %workflow_id, "Invalid workflow_id UUID");
-            Status::internal(format!("Invalid workflow_id: {}", e))
-        })?;
-        let steps = self
-            .execution_log_repository
-            .list_entries(workflow_uuid)
-            .await
-            .map_err(|e| {
-                error!(error = %e, workflow_id = %workflow_id, "Failed to load step results");
-                Status::internal(format!("Failed to load step results: {}", e))
-            })?;
-
-        let mut next_entry_id = journal.iter().map(|e| e.entry_id).max().unwrap_or(0) + 1;
-        for row in &steps {
-            let step = crate::workflows::journal::SettledStep::from(row);
-            if !step.is_readable() {
-                continue;
-            }
-            let attributes = step.attributes();
-            journal.push(JournalEntry {
-                entry_id: next_entry_id,
-                timestamp: attributes.completed_at,
-                entry_type: EntryType::StepCompleted as i32,
-                version: 1,
-                task_id: 0,
-                attributes: Some(Attributes::StepCompleted(attributes)),
-            });
-            next_entry_id += 1;
-        }
-        Ok(())
+        rebuild_step_results(journal, workflow_id, self.execution_log_repository.as_ref()).await
     }
 
     /// Hand the run `execution_id`'s outcome to the clients waiting on its

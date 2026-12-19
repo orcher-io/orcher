@@ -8,8 +8,9 @@ use orcher_proto::orcher::v1::{
     CountWorkflowsRequest, CountWorkflowsResponse, DescribeWorkflowExecutionRequest,
     DescribeWorkflowExecutionResponse, ExecutionLogEntry, GetExecutionJournalRequest,
     GetExecutionJournalResponse, GetExecutionLogsRequest, GetExecutionLogsResponse,
-    GetTaskExecutionsRequest, GetTaskExecutionsResponse, GetWorkflowExecutionStatsRequest,
-    GetWorkflowExecutionStatsResponse, ListWorkflowsRequest, ListWorkflowsResponse,
+    GetReplayActivationRequest, GetReplayActivationResponse, GetTaskExecutionsRequest,
+    GetTaskExecutionsResponse, GetWorkflowExecutionStatsRequest, GetWorkflowExecutionStatsResponse,
+    ListWorkflowsRequest, ListWorkflowsResponse, PollWorkflowExecutionResponse,
     SearchWorkflowsRequest, SearchWorkflowsResponse, TaskExecutionInfo, WorkflowExecutionInfo,
     WorkflowExecutionStatus,
 };
@@ -20,6 +21,7 @@ use orcher_storage::repositories::domains::task_execution::TaskExecutionReposito
 use orcher_storage::repositories::domains::workflow_execution::{
     ListExecutionsFilters, WorkflowExecutionLogsRepository, WorkflowExecutionRepository,
 };
+use orcher_storage::repositories::ExecutionLogRepository;
 use orcher_storage::schema::types::execution::WorkflowExecution;
 use orcher_storage::traits::domain::CoordinationRepositoryTrait;
 use std::sync::Arc;
@@ -44,6 +46,11 @@ pub struct QueryService {
 
     /// Repository for coordination queues (timers, outbox, DLQ)
     coordination_repository: Arc<CoordinationRepository>,
+
+    /// The step log, read to rebuild the step results of a run created before
+    /// they were journal entries. Without it, such a run's replay activation
+    /// is refused.
+    execution_log_repository: Option<Arc<dyn ExecutionLogRepository>>,
 }
 /// The filters a SQL-like search query names (see `parse_search_query`).
 #[derive(Debug, Default, PartialEq)]
@@ -70,7 +77,18 @@ impl QueryService {
             logs_repository,
             task_execution_repository,
             coordination_repository,
+            execution_log_repository: None,
         }
+    }
+
+    /// Read the step log for runs whose step results predate the journal, so
+    /// their replay activation can be served.
+    pub fn with_execution_log_repository(
+        mut self,
+        execution_log_repository: Arc<dyn ExecutionLogRepository>,
+    ) -> Self {
+        self.execution_log_repository = Some(execution_log_repository);
+        self
     }
 
     /// Create a gRPC server for this service
@@ -307,6 +325,74 @@ impl QueryService {
     }
 }
 
+impl QueryService {
+    /// The activation a poll would carry for `exec`, built from its whole
+    /// journal: no claim, no queries or updates, and the journal not cut at a
+    /// claim's position, so a replay reads every entry the run has so far.
+    async fn replay_activation(
+        &self,
+        exec: &WorkflowExecution,
+    ) -> Result<PollWorkflowExecutionResponse, Status> {
+        let workflow_id = exec.id.as_uuid().to_string();
+        let entries = self
+            .journal_repository
+            .get_journal(&workflow_id, &exec.execution_id)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to get execution journal");
+                Status::internal(format!("Failed to get execution journal: {}", e))
+            })?;
+        let started_event_id = entries
+            .iter()
+            .find(|e| e.event_type == "WorkflowExecutionStarted")
+            .map(|e| e.event_id)
+            .unwrap_or(1);
+        let mut journal = JournalMapper::new().to_proto_vec(&entries).map_err(|e| {
+            error!(error = %e, "Failed to map journal entries to proto");
+            Status::internal(format!("Failed to map journal entries: {}", e))
+        })?;
+
+        if !exec.step_results_journaled {
+            let Some(log) = self.execution_log_repository.as_ref() else {
+                return Err(Status::failed_precondition(
+                    "this run's step results predate the journal, and this server cannot read them",
+                ));
+            };
+            super::execution::rebuild_step_results(&mut journal, &workflow_id, log.as_ref())
+                .await?;
+        }
+        super::execution::strip_replayed_payloads(&mut journal);
+
+        let timestamp = |at: &orcher_common::types::time::Timestamptz| {
+            Some(orcher_proto::prost_types::Timestamp {
+                seconds: at.timestamp(),
+                nanos: at.timestamp_subsec_nanos() as i32,
+            })
+        };
+        let started_at = exec.started_at.unwrap_or(exec.submitted_at);
+
+        Ok(PollWorkflowExecutionResponse {
+            workflow_id,
+            execution_id: exec.execution_id.clone(),
+            workflow_type: exec.workflow_type.clone(),
+            task_queue: exec.task_queue.clone(),
+            previous_execution_id: exec.parent_execution_id.clone().unwrap_or_default(),
+            attempt: crate::engine::dispatch::converter::workflow_attempt(exec.retry_count),
+            journal,
+            started_event_id,
+            workflow_start_time: timestamp(&started_at),
+            execution_start_time: timestamp(exec.claimed_at.as_ref().unwrap_or(&started_at)),
+            input: serde_json::to_vec(&exec.parameters).map_err(|e| {
+                Status::internal(format!("Failed to serialize workflow input: {}", e))
+            })?,
+            step_ids: exec.step_id_scheme.map_or(0, i32::from),
+            history_lineage: exec.lineage(),
+            client_workflow_id: exec.client_workflow_id().to_string(),
+            ..Default::default()
+        })
+    }
+}
+
 #[tonic::async_trait]
 impl QueryServiceTrait for QueryService {
     /// List workflow executions with optional filtering
@@ -493,6 +579,42 @@ impl QueryServiceTrait for QueryService {
     }
 
     /// Get execution journal for a workflow
+    /// The activation a worker would be sent for a run, whole, with no claim:
+    /// what a replay against workflow code needs, and nothing that could
+    /// complete it.
+    #[instrument(skip(self, request), fields(
+        workflow_id = %request.get_ref().workflow_id,
+        execution_id = %request.get_ref().execution_id
+    ))]
+    async fn get_replay_activation(
+        &self,
+        request: Request<GetReplayActivationRequest>,
+    ) -> Result<Response<GetReplayActivationResponse>, Status> {
+        let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+
+        if req.workflow_id.is_empty() && req.execution_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "workflow_id or execution_id is required",
+            ));
+        }
+
+        let exec = find_named_run(
+            &self.workflow_execution_repository,
+            organization_id,
+            &req.namespace,
+            &req.workflow_id,
+            &req.execution_id,
+        )
+        .await?
+        .ok_or_else(|| Status::not_found("No execution found for workflow"))?;
+
+        let activation = self.replay_activation(&exec).await?;
+        Ok(Response::new(GetReplayActivationResponse {
+            activation: Some(activation),
+        }))
+    }
+
     #[instrument(skip(self, request), fields(
         workflow_id = %request.get_ref().workflow_id,
         execution_id = %request.get_ref().execution_id

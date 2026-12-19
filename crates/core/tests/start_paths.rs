@@ -48,9 +48,10 @@ use orcher_proto::orcher::v1::query_service_server::QueryService as QueryService
 use orcher_proto::orcher::v1::workflow_service_server::WorkflowService as WorkflowServiceTrait;
 use orcher_proto::orcher::v1::{
     command, BatchStartWorkflowRequest, Command, CommandType, CompleteWorkflowExecutionRequest,
-    DescribeWorkflowExecutionRequest, RetryPolicy, ScheduleConfig,
-    SendEventWithStartWorkflowRequest, StartChildWorkflowCommandAttributes, StartWorkflowRequest,
-    StartWorkflowResponse, WorkflowExecutionInfo, WorkflowIdReusePolicy,
+    DescribeWorkflowExecutionRequest, GetReplayActivationRequest, PollWorkflowExecutionRequest,
+    RetryPolicy, ScheduleConfig, SendEventWithStartWorkflowRequest,
+    StartChildWorkflowCommandAttributes, StartWorkflowRequest, StartWorkflowResponse, StepIdScheme,
+    WorkflowExecutionInfo, WorkflowIdReusePolicy,
 };
 use orcher_proto::prost_types;
 use orcher_storage::repositories::domains::{
@@ -170,7 +171,8 @@ impl Engine {
             Arc::new(WorkflowExecutionLogsRepository::new(pool.clone())),
             task_execution_repo,
             Arc::new(CoordinationRepository::new(Arc::new(pool.clone()))),
-        );
+        )
+        .with_execution_log_repository(Arc::new(PostgresExecutionLogRepository::new(pool.clone())));
         Self {
             pool,
             task_queue,
@@ -847,6 +849,75 @@ async fn describe_reports_the_runs_attempt() {
         annotations(),
         "a retry carries the workflow's annotations"
     );
+
+    engine.cleanup().await;
+}
+
+/// The activation a replay fetches is the one the run's poll handed a worker:
+/// the same journal, input, scheme and lineage, with no claim to complete it
+/// by, and fetching it claims nothing.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_replay_activation_is_the_activation_a_poll_hands_out() {
+    let engine = Engine::new().await;
+    let workflow_id = format!("replayed-{}", Uuid::new_v4());
+    let run = engine
+        .start(engine.request(&workflow_id, StartWorkflowRequest::default()))
+        .await;
+
+    let fetch = || async {
+        engine
+            .queries
+            .get_replay_activation(Request::new(GetReplayActivationRequest {
+                namespace: NAMESPACE.to_string(),
+                workflow_id: workflow_id.clone(),
+                execution_id: String::new(),
+            }))
+            .await
+            .expect("replay activation")
+            .into_inner()
+            .activation
+            .expect("an activation")
+    };
+
+    // Fetched before any worker took it: the run stays waiting for one.
+    let before = fetch().await;
+    assert!(before.stream_entry_id.is_empty());
+    assert!(before.claim_term.is_none());
+
+    let polled = engine
+        .service
+        .poll_workflow_execution(Request::new(PollWorkflowExecutionRequest {
+            task_queue: engine.task_queue.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity: WORKER.to_string(),
+            poll_timeout: secs(1),
+            supported_step_ids: vec![StepIdScheme::Kernel as i32],
+            ..Default::default()
+        }))
+        .await
+        .expect("poll")
+        .into_inner();
+    assert_eq!(polled.execution_id, run.execution_id, "still there to poll");
+    assert!(!polled.stream_entry_id.is_empty());
+
+    let replay = fetch().await;
+    assert_eq!(replay.workflow_id, polled.workflow_id);
+    assert_eq!(replay.execution_id, polled.execution_id);
+    assert_eq!(replay.client_workflow_id, polled.client_workflow_id);
+    assert_eq!(replay.workflow_type, polled.workflow_type);
+    assert_eq!(replay.task_queue, polled.task_queue);
+    assert_eq!(replay.attempt, polled.attempt);
+    assert_eq!(replay.input, polled.input);
+    assert_eq!(replay.journal, polled.journal);
+    assert_eq!(replay.started_event_id, polled.started_event_id);
+    assert_eq!(replay.workflow_start_time, polled.workflow_start_time);
+    // Bound by the poll, and read back as bound.
+    assert_eq!(replay.step_ids, polled.step_ids);
+    assert_ne!(replay.step_ids, 0, "the poll bound a scheme");
+    assert_eq!(replay.history_lineage, polled.history_lineage);
+    assert!(replay.stream_entry_id.is_empty());
+    assert!(replay.claim_term.is_none());
 
     engine.cleanup().await;
 }
