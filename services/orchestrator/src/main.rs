@@ -773,6 +773,40 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         shard_ownership = Some(ownership);
     }
 
+    // A single engine (no clustering) names its claims too, by an id of its
+    // own for this run, and heartbeats it. An engine killed while it was
+    // handing activations out left them claimed by workers that never got
+    // them, and nothing released those claims but the claim timeout, five
+    // minutes in production: the workers were alive, so the release of a dead
+    // worker's claims did not apply, and the release of a dead engine's only
+    // ran with clustering. With this, the run that follows releases them, or
+    // any other engine on the database does, as soon as this run's heartbeat
+    // has gone stale. Its row is marked `solo`, which is never in a cluster's
+    // live set. ORCHER_SOLO_CLAIM_RELEASE=false turns it off.
+    let solo_node: Option<(String, i64, i64)> = if cluster_node.is_none()
+        && std::env::var("ORCHER_SOLO_CLAIM_RELEASE")
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true)
+    {
+        let heartbeat_secs: i64 = std::env::var("ORCHER_SOLO_HEARTBEAT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|n: &i64| *n > 0)
+            .unwrap_or(1);
+        Some((
+            format!("solo-{}", uuid::Uuid::new_v4()),
+            heartbeat_secs * 3,
+            heartbeat_secs,
+        ))
+    } else {
+        None
+    };
+    // The engine every claim made here is recorded against, if any.
+    let claim_node: Option<String> = cluster_node
+        .as_ref()
+        .or(solo_node.as_ref())
+        .map(|(node_id, _, _)| node_id.clone());
+
     // Initialize execution repositories for Service polling
     let workflow_execution_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
     workflow_execution_repo.set_activation_in_flight_bound(activation_in_flight_bound(
@@ -785,7 +819,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     workflow_execution_repo.set_journal_holder_hold(journal_holder_hold);
     // Every claim names the engine that made it, so that if this engine dies
     // the others can release what it left claimed.
-    if let Some((node_id, _, _)) = &cluster_node {
+    if let Some(node_id) = &claim_node {
         workflow_execution_repo.set_claim_node(node_id);
     }
     let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
@@ -1716,7 +1750,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         let mut store =
             orcher_storage::repositories::domains::matching::PgMatchingStore::new(pool.clone());
         // Each claim names this engine, for the release of a dead one's claims.
-        if let Some((node_id, _, _)) = &cluster_node {
+        if let Some(node_id) = &claim_node {
             store = store.with_node(node_id.clone());
         }
         let store = std::sync::Arc::new(store);
@@ -1833,6 +1867,77 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         info!(
             stale_after_secs,
             grace_secs, "cluster: a dead member's outstanding claims are released"
+        );
+    }
+
+    // A single engine: heartbeat this run, and release what a run that
+    // stopped heartbeating left claimed. The grace is one heartbeat, as in a
+    // cluster: a worker that did get an activation from the run that died
+    // completes it through this one meanwhile, and is not made to repeat it.
+    if let Some((node_id, stale_after_secs, heartbeat_secs)) = &solo_node {
+        use orcher_storage::repositories::domains::cluster::ClusterMembershipRepository;
+        let membership = Arc::new(ClusterMembershipRepository::new(pool.clone()));
+        let mut release = orcher_core::engine::dispatch::DeadNodeClaims::new(
+            node_id.clone(),
+            membership.clone(),
+            workflow_execution_repo.clone(),
+            polling_manager.clone(),
+            *stale_after_secs,
+            *heartbeat_secs,
+            config.polling.claim_timeout_secs as i64,
+        );
+        if let Some(store) = &pg_matching_store {
+            release = release.with_tasks(
+                store.clone(),
+                task_execution_repo.clone(),
+                task_polling_manager.clone(),
+            );
+        }
+        let release = Arc::new(release);
+        let node_id = node_id.clone();
+        let every = Duration::from_secs(*heartbeat_secs as u64);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let solo_loop = engine_loops.spawn("engine run heartbeat", async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        // Recorded first, so no engine takes this run for dead
+                        // while it sweeps; a sweep only on a tick that recorded.
+                        let recorded = match membership.heartbeat(&node_id).await {
+                            Ok(true) => true,
+                            Ok(false) => membership.upsert_solo_member(&node_id).await.is_ok(),
+                            Err(e) => {
+                                warn!(error = %e, "Could not record this engine run's heartbeat");
+                                false
+                            }
+                        };
+                        if !recorded {
+                            continue;
+                        }
+                        // Bounded by the tick, so a slow database delays the
+                        // next heartbeat by at most that.
+                        match tokio::time::timeout(every, release.sweep()).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => warn!(
+                                error = %e,
+                                "Could not release what a stopped engine run left claimed"
+                            ),
+                            Err(_) => warn!(
+                                "Releasing what a stopped engine run left claimed took too \
+                                 long; the next tick tries again"
+                            ),
+                        }
+                    }
+                    _ = stop_rx.changed() => break,
+                }
+            }
+        });
+        membership_stop = Some((stop_tx, solo_loop));
+        info!(
+            stale_after_secs,
+            heartbeat_secs, "What an engine run that stops heartbeating left claimed is released"
         );
     }
 
