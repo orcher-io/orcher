@@ -33,12 +33,11 @@
 #
 # Example: 8 workers should test with 400-800+ workflows
 #
-# BENCHMARK SCRIPT:
-# -----------------
-# Use with the auto-scaling benchmark script:
-#   ./scripts/benchmark.sh --workers 1,2,4,8 --auto-scale
-#
-# This automatically scales workflows proportionally with worker count.
+# BENCHMARK SUITE:
+# ----------------
+# Throughput and scaling across workers are measured by the benchmark suite
+# in sdk-core's bench/ (its scaling-1, scaling-2 and scaling-4 scenarios),
+# which replaced scripts/benchmark.sh.
 #
 # ============================================================================
 
