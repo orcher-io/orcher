@@ -237,26 +237,49 @@ impl PgMatchingStore {
     }
 }
 
+/// The statement that puts `task` in its partition, ready. Idempotent on
+/// `task_id`.
+fn enqueue_query(
+    task: &MatchTask,
+) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(
+        r#"
+        INSERT INTO matching_partitions
+            (task_id, namespace, task_queue, workflow_id, payload, status, organization_id)
+        VALUES ($1, $2, $3, $4, $5, 'ready', $6)
+        ON CONFLICT (task_id) DO NOTHING
+        "#,
+    )
+    .bind(task.task_id)
+    .bind(&task.namespace)
+    .bind(&task.task_queue)
+    .bind(task.workflow_id)
+    .bind(&task.payload)
+    .bind(task.organization_id)
+}
+
+/// Put `task` in its partition inside `tx`, for a dispatch written on the
+/// matching store's own database: the task is ready for a poller the moment
+/// the transaction that schedules it commits, with no transfer through the
+/// outbox in between.
+pub async fn enqueue_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task: &MatchTask,
+) -> OrcherResult<()> {
+    enqueue_query(task)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| OrcherError::internal(format!("matching enqueue failed: {e}")))?;
+    Ok(())
+}
+
 #[async_trait]
 impl MatchingStore for PgMatchingStore {
     async fn enqueue(&self, task: &MatchTask) -> OrcherResult<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO matching_partitions
-                (task_id, namespace, task_queue, workflow_id, payload, status, organization_id)
-            VALUES ($1, $2, $3, $4, $5, 'ready', $6)
-            ON CONFLICT (task_id) DO NOTHING
-            "#,
-        )
-        .bind(task.task_id)
-        .bind(&task.namespace)
-        .bind(&task.task_queue)
-        .bind(task.workflow_id)
-        .bind(&task.payload)
-        .bind(task.organization_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| OrcherError::internal(format!("matching enqueue failed: {e}")))?;
+        enqueue_query(task)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("matching enqueue failed: {e}")))?;
         Ok(())
     }
 

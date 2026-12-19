@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use orcher_common::OrcherResult;
 use uuid::Uuid;
 
-pub use repository::PgMatchingStore;
+pub use repository::{enqueue_in_tx, PgMatchingStore};
 
 /// A task ready for delivery, held in (or claimed from) a matching partition.
 #[derive(Debug, Clone)]

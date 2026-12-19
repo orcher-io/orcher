@@ -1728,7 +1728,16 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // Its reclaimer returns the rows whose lease ran out before their task
         // was taken.
         polling_manager.set_matching_store(matching_store);
+        // With no shard databases every workflow is written to this database,
+        // the matching store's own: a dispatch goes into its partition in the
+        // transaction that schedules it, ready for a poller at once. With
+        // shard databases it is written on its shard, and the per-shard outbox
+        // processors transfer it.
+        if shard_pools.is_empty() {
+            workflow_coordinator.set_dispatch_into_matching();
+        }
         info!(
+            direct = shard_pools.is_empty(),
             "matching layer enabled: DispatchTask delivery via (namespace, task_queue) partitions"
         );
     }
