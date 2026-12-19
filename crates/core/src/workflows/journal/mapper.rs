@@ -129,6 +129,9 @@ impl JournalMapper {
             "UpdateAccepted" => EntryType::UpdateAccepted,
             "UpdateCompleted" => EntryType::UpdateCompleted,
 
+            // Patch markers.
+            super::PATCH_RECORDED => EntryType::PatchRecorded,
+
             // Unknown entry type
             unknown => {
                 warn!(entry_type = %unknown, "Unknown journal entry type, using Unspecified");
@@ -182,6 +185,12 @@ impl JournalMapper {
             "EventReceived" => self.map_event_received(payload)?,
 
             super::STEP_COMPLETED => Self::map_step_completed(payload),
+
+            super::PATCH_RECORDED => Some(Attributes::PatchRecorded(
+                orcher_proto::orcher::v1::PatchRecordedEventAttributes {
+                    patch_id: payload["patch_id"].as_str().unwrap_or_default().to_string(),
+                },
+            )),
 
             _ => {
                 debug!(entry_type = %event_type, "No attribute mapping for entry type");

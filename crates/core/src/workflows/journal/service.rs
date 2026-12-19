@@ -983,6 +983,29 @@ impl JournalService {
             .is_some())
     }
 
+    /// Append PatchRecorded for `patch_id` unless this execution's journal
+    /// already holds that marker. Returns whether it was appended, so a
+    /// completion delivered again records its marker once.
+    pub async fn append_patch_recorded_once(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        patch_id: &str,
+    ) -> OrcherResult<bool> {
+        let entry = JournalEntry::new(
+            workflow_id.to_string(),
+            execution_id.to_string(),
+            0,
+            super::PATCH_RECORDED.to_string(),
+            serde_json::json!({ "patch_id": patch_id }),
+        );
+        Ok(self
+            .repository
+            .append_next_once(entry, &[super::PATCH_RECORDED], "patch_id", patch_id)
+            .await?
+            .is_some())
+    }
+
     /// Append TimerCanceled event
     ///
     /// # Arguments
