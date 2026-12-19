@@ -523,3 +523,105 @@ async fn a_sample_checks_that_many_runs() {
     assert_eq!(started.selected, 2);
     assert_eq!(check_of(&engine, &task_queue).await.runs.len(), 2);
 }
+
+/// The release service starts a check and reports it, and promoting the
+/// release makes it the queue's current release.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn the_release_service_checks_and_promotes_a_release() {
+    use orcher_core::grpc::services::ReleaseServiceImpl;
+    use orcher_proto::orcher::v1::release_service_server::ReleaseService as _;
+    use orcher_proto::orcher::v1::{
+        GetCurrentReleaseRequest, GetReleaseCheckRequest, ReleaseRunVerdict,
+        SetCurrentReleaseRequest, StartReleaseCheckRequest,
+    };
+
+    let pool = pool().await;
+    let engine = engine(&pool).await;
+    let releases = ReleaseServiceImpl::new(engine.repo.clone());
+    let task_queue = queue();
+    let (_, clean) = run(&pool, &task_queue, Some(OLD)).await;
+    let (_, bad) = run(&pool, &task_queue, Some(OLD)).await;
+
+    let started = releases
+        .start_release_check(Request::new(StartReleaseCheckRequest {
+            namespace: NAMESPACE.to_string(),
+            task_queue: task_queue.clone(),
+            version_id: NEW.to_string(),
+            sample: 0,
+        }))
+        .await
+        .expect("start a check")
+        .into_inner();
+    assert_eq!(started.runs, 2);
+
+    for _ in 0..2 {
+        let activation = poll(&engine, &task_queue, NEW, true).await;
+        let verdict = if activation.execution_id == clean {
+            replays(&[])
+        } else {
+            diverged()
+        };
+        answer(&engine, &activation, verdict).await;
+    }
+
+    let check = releases
+        .get_release_check(Request::new(GetReleaseCheckRequest {
+            namespace: NAMESPACE.to_string(),
+            task_queue: task_queue.clone(),
+            version_id: NEW.to_string(),
+        }))
+        .await
+        .expect("read the check")
+        .into_inner()
+        .check
+        .expect("a check");
+    assert_eq!(check.check_id, started.check_id);
+    assert!(check.complete);
+    assert!(!check.safe, "a run diverged");
+    assert_eq!(check.divergences.len(), 1);
+    assert_eq!(
+        check.divergences[0].example_execution_ids,
+        vec![bad.clone()]
+    );
+    let verdict = |id: &str| {
+        check
+            .runs
+            .iter()
+            .find(|run| run.execution_id == id)
+            .unwrap()
+            .verdict()
+    };
+    assert_eq!(verdict(&clean), ReleaseRunVerdict::Replays);
+    assert_eq!(verdict(&bad), ReleaseRunVerdict::Diverged);
+
+    let promoted = releases
+        .set_current_release(Request::new(SetCurrentReleaseRequest {
+            namespace: NAMESPACE.to_string(),
+            task_queue: task_queue.clone(),
+            version_id: NEW.to_string(),
+        }))
+        .await
+        .expect("promote")
+        .into_inner();
+    assert_eq!(promoted.version_id, NEW);
+    let current = releases
+        .get_current_release(Request::new(GetCurrentReleaseRequest {
+            namespace: NAMESPACE.to_string(),
+            task_queue: task_queue.clone(),
+        }))
+        .await
+        .expect("read the current release")
+        .into_inner();
+    assert_eq!(current.version_id, NEW);
+
+    let missing = releases
+        .get_release_check(Request::new(GetReleaseCheckRequest {
+            namespace: NAMESPACE.to_string(),
+            task_queue,
+            version_id: "never-checked".to_string(),
+        }))
+        .await
+        .expect_err("no check");
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+}

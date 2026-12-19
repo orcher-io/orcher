@@ -16,6 +16,9 @@ pub mod actor;
 /// Namespace service for CRUD management of namespaces
 pub mod namespace;
 
+/// Release service: current releases and release checks
+pub mod release;
+
 /// Query service for searching and querying workflow executions
 /// Note: Using ORCHER terminology - "Execution Journal" not "History"
 pub mod query;
@@ -35,5 +38,6 @@ pub use actor::ActorServiceImpl;
 pub use execution::ExecutionService;
 pub use namespace::NamespaceServiceImpl;
 pub use query::QueryService;
+pub use release::ReleaseServiceImpl;
 pub use worker::WorkerServiceImpl;
 pub use workflow::WorkflowService;
