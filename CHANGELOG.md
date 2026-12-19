@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.12](https://github.com/orcher-io/orcher/compare/v0.7.11...v0.7.12) (2026-12-19)
+
+
+### Features
+
+* hand a queue's waiting tasks out by priority ([#166](https://github.com/orcher-io/orcher/issues/166)) ([f1058b9](https://github.com/orcher-io/orcher/commit/f1058b92ca7c6f07f6a7d8b268ad817d93340d11))
+* record the step results a checkpoint carries ([#161](https://github.com/orcher-io/orcher/issues/161)) ([fc34b59](https://github.com/orcher-io/orcher/commit/fc34b597b592246804c1bab79cec39da8c02d024))
+* serve a run's replay activation from the query service ([#168](https://github.com/orcher-io/orcher/issues/168)) ([79b971d](https://github.com/orcher-io/orcher/commit/79b971d43b6b8ebe1ca4d87725c880ea94d6a0a8))
+
 ## [0.7.11](https://github.com/orcher-io/orcher/compare/v0.7.10...v0.7.11) (2026-12-18)
 
 
