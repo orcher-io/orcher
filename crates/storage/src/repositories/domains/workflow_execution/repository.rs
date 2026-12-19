@@ -8,7 +8,7 @@
 use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_common::{error::OrcherError, types::identifiers::ExecutionId, OrcherResult};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -4509,138 +4509,45 @@ impl WorkflowExecutionRepository {
     }
 
     /// Release a claim on a workflow execution
+    ///
+    /// One statement on whichever shard pool holds the row. It used to read
+    /// the row before and after the update only to log both, three round
+    /// trips for every finished run. A run no pool holds is still reported
+    /// as not found.
     pub async fn release_claim(&self, execution_id: &str) -> OrcherResult<()> {
-        debug!(execution_id = %execution_id, "RELEASE_CLAIM: Starting release");
-
-        // Keyed by the globally-unique execution_id, not the routing id: scan shard
-        // pools to find the one holding the row, then run every statement on it.
-        let mut owner_pool: Option<&PgPool> = None;
-        let mut before_state = None;
+        // Keyed by the globally-unique execution_id, not the routing id: try
+        // each shard pool until one holds the row.
         for pool in self.scan_pools() {
-            let row = sqlx::query(
+            let released = sqlx::query(
                 r#"
-                SELECT execution_id, workflow_name, status, claimed_by, claimed_at, claim_timeout_at, task_queue, namespace
-                FROM workflow_executions
+                UPDATE workflow_executions
+                SET claimed_by = NULL,
+                    claimed_at = NULL,
+                    claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
+                    claimed_on_node = NULL,
+                    updated_at = NOW()
                 WHERE execution_id = $1
                 "#,
             )
             .bind(execution_id)
-            .fetch_optional(pool)
+            .execute(pool)
             .await
             .map_err(|e| {
-                warn!(error = %e, "Failed to query execution before release");
-                OrcherError::internal(format!("Failed to query execution: {}", e))
+                warn!(error = %e, "Failed to release claim");
+                OrcherError::internal(format!("Failed to release claim: {}", e))
             })?;
-            if let Some(row) = row {
-                owner_pool = Some(pool);
-                before_state = Some(row);
-                break;
-            }
-        }
-        let pool = match owner_pool {
-            Some(p) => p,
-            None => {
-                warn!(execution_id = %execution_id, "RELEASE_CLAIM: Execution not found in database!");
-                return Err(OrcherError::not_found(
-                    "workflow_execution",
-                    execution_id.to_string(),
-                ));
-            }
-        };
-
-        if let Some(row) = before_state {
-            let workflow_name: String = row.try_get("workflow_name").unwrap_or_default();
-            let status: String = row.try_get("status").unwrap_or_default();
-            let claimed_by: Option<String> = row.try_get("claimed_by").ok().flatten();
-            let task_queue: String = row.try_get("task_queue").unwrap_or_default();
-            let namespace: String = row.try_get("namespace").unwrap_or_default();
-
-            debug!(
-                execution_id = %execution_id,
-                workflow_name = %workflow_name,
-                status = %status,
-                claimed_by = ?claimed_by,
-                task_queue = %task_queue,
-                namespace = %namespace,
-                "RELEASE_CLAIM: BEFORE state"
-            );
-        } else {
-            warn!(execution_id = %execution_id, "RELEASE_CLAIM: Execution not found in database!");
-            return Err(OrcherError::not_found(
-                "workflow_execution",
-                execution_id.to_string(),
-            ));
-        }
-
-        let result = sqlx::query(
-            r#"
-            UPDATE workflow_executions
-            SET claimed_by = NULL,
-                claimed_at = NULL,
-                claim_timeout_at = NULL,
-                claim_renewed_at = NULL,
-                claimed_on_node = NULL,
-                updated_at = NOW()
-            WHERE execution_id = $1
-            "#,
-        )
-        .bind(execution_id)
-        .execute(pool)
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "Failed to release claim");
-            OrcherError::internal(format!("Failed to release claim: {}", e))
-        })?;
-
-        if result.rows_affected() == 0 {
-            warn!(execution_id = %execution_id, "RELEASE_CLAIM: No rows affected!");
-            return Err(OrcherError::not_found(
-                "workflow_execution",
-                execution_id.to_string(),
-            ));
-        }
-
-        // Verify the release by checking the state after
-        let after_state = sqlx::query(
-            r#"
-            SELECT execution_id, workflow_name, status, claimed_by, claimed_at, claim_timeout_at
-            FROM workflow_executions
-            WHERE execution_id = $1
-            "#,
-        )
-        .bind(execution_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "Failed to verify release");
-            OrcherError::internal(format!("Failed to verify release: {}", e))
-        })?;
-
-        if let Some(row) = after_state {
-            let claimed_by: Option<String> = row.try_get("claimed_by").ok().flatten();
-            let claimed_at: Option<Timestamptz> = row.try_get("claimed_at").ok().flatten();
-            let claim_timeout_at: Option<Timestamptz> =
-                row.try_get("claim_timeout_at").ok().flatten();
-
-            debug!(
-                execution_id = %execution_id,
-                claimed_by = ?claimed_by,
-                claimed_at = ?claimed_at,
-                claim_timeout_at = ?claim_timeout_at,
-                "RELEASE_CLAIM: AFTER state - claim released successfully"
-            );
-
-            // Validate that fields are actually NULL
-            if claimed_by.is_some() || claimed_at.is_some() || claim_timeout_at.is_some() {
-                warn!(
-                    execution_id = %execution_id,
-                    "RELEASE_CLAIM: WARNING - Some claim fields are still set!"
-                );
+            if released.rows_affected() > 0 {
+                debug!(execution_id = %execution_id, "RELEASE_CLAIM: Complete");
+                return Ok(());
             }
         }
 
-        debug!(execution_id = %execution_id, rows_affected = result.rows_affected(), "RELEASE_CLAIM: Complete");
-        Ok(())
+        warn!(execution_id = %execution_id, "RELEASE_CLAIM: Execution not found in database!");
+        Err(OrcherError::not_found(
+            "workflow_execution",
+            execution_id.to_string(),
+        ))
     }
 
     /// Release stale claims (from crashed services)

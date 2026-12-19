@@ -550,6 +550,17 @@ impl WorkflowCoordinator {
             }
         };
 
+        // What the row holds of the state, to tell an update that changes the
+        // row from one that only changes the cached state.
+        let row_of = |state: &WorkflowExecutionState| {
+            (
+                state.status.to_string(),
+                state.current_step.clone(),
+                state.completed_steps.len(),
+            )
+        };
+        let row_before = row_of(&state);
+
         // Apply update
         update_fn(&mut state)?;
 
@@ -557,9 +568,15 @@ impl WorkflowCoordinator {
         state.version += 1;
         state.last_updated = Timestamptz::now();
 
-        // Update workflow execution record
-        sqlx::query(
-            r#"
+        // Update workflow execution record, if the update changed what it
+        // holds. Bookkeeping that only the cached state keeps, such as the
+        // list of pending timers, leaves the row alone: rewritten with the
+        // same values it cost a write to every index of the table and a WAL
+        // flush, and wrote the cached status over whatever the row had come
+        // to hold since.
+        if row_of(&state) != row_before {
+            sqlx::query(
+                r#"
             UPDATE workflow_executions
             SET
                 status = $2,
@@ -568,18 +585,19 @@ impl WorkflowCoordinator {
                 updated_at = $5
             WHERE id = $1
             "#,
-        )
-        .bind(workflow_id)
-        .bind(state.status.to_string())
-        .bind(&state.current_step)
-        .bind(state.completed_steps.len() as i32)
-        .bind(state.last_updated)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| OrcherError::Internal {
-            message: format!("Failed to update workflow execution: {}", e),
-            source: None,
-        })?;
+            )
+            .bind(workflow_id)
+            .bind(state.status.to_string())
+            .bind(&state.current_step)
+            .bind(state.completed_steps.len() as i32)
+            .bind(state.last_updated)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| OrcherError::Internal {
+                message: format!("Failed to update workflow execution: {}", e),
+                source: None,
+            })?;
+        }
 
         // Cached before the commit releases the lock, so the next update of
         // this workflow reads what this one wrote — but distrusted until the
