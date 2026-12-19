@@ -798,6 +798,10 @@ impl CommandProcessor {
                 .await
             }
             Ok(CommandType::UpsertLabels) => self.handle_upsert_labels(execution_id, command).await,
+            Ok(CommandType::RecordPatch) => {
+                self.handle_record_patch(workflow_id, execution_id, command)
+                    .await
+            }
             Ok(CommandType::Unspecified) | Err(_) => {
                 warn!(
                     workflow_id = %workflow_id,
@@ -815,6 +819,48 @@ impl CommandProcessor {
                 )))
             }
         }
+    }
+
+    /// Records a patch marker: journals it, once, among the completion's other
+    /// commands in the order the worker sent them, so a step after it is
+    /// never journaled without it, and labels the run `orcher.patch.<id>`.
+    async fn handle_record_patch(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        command: &Command,
+    ) -> OrcherResult<()> {
+        let patch_id = match command.attributes.as_ref() {
+            Some(orcher_proto::orcher::v1::command::Attributes::RecordPatch(patch)) => {
+                patch.patch_id.as_str()
+            }
+            _ => {
+                return Err(OrcherError::invalid_input(
+                    "Missing record_patch attributes",
+                ))
+            }
+        };
+        if patch_id.is_empty() {
+            return Err(OrcherError::invalid_input(
+                "A patch marker needs a patch id",
+            ));
+        }
+        let appended = self
+            .journal_service
+            .append_patch_recorded_once(workflow_id, execution_id, patch_id)
+            .await?;
+        let label = serde_json::json!({ crate::workflows::journal::patch_label(patch_id): "true" });
+        self.workflow_execution_repository
+            .update_labels(execution_id, &label)
+            .await?;
+        debug!(
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
+            patch_id = %patch_id,
+            appended,
+            "Recorded patch marker"
+        );
+        Ok(())
     }
 
     /// Handle UpsertLabels command — merge new attributes into existing ones
