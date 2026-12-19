@@ -290,3 +290,36 @@ async fn a_timer_not_cancelled_fires_once() {
 
     engine.cleanup(id, &execution_id).await;
 }
+
+/// Scheduling a timer writes the timer's row and its journal entry, not the
+/// run's row: the run's list of pending timers is bookkeeping its cached
+/// state keeps, and rewriting the row with the values it already held cost
+/// a write to every index of the table.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn starting_a_timer_leaves_the_runs_row_alone() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.run().await;
+    // The row's version: any update of it, whatever it sets, writes a new
+    // one with a new xmin.
+    let version = || async {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM workflow_executions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&engine.pool)
+            .await
+            .expect("read the run's row")
+    };
+    let before = version().await;
+
+    engine
+        .send(id, &execution_id, start_timer("nap", 3_600))
+        .await;
+    assert_eq!(engine.row_status(id, "nap").await, "pending");
+    assert_eq!(
+        version().await,
+        before,
+        "scheduling a timer rewrote the run's row"
+    );
+
+    engine.cleanup(id, &execution_id).await;
+}
