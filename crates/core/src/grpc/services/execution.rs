@@ -2849,10 +2849,28 @@ impl ExecutionService {
         let eager_tasks =
             if !processing_result.scheduled_tasks.is_empty() && !req.identity.is_empty() {
                 if let Some(ref workflow) = workflow_info {
+                    // Capacity is registered under the identity that polled
+                    // the activation, which holds the claim: a worker's
+                    // pollers poll under their own identities and complete
+                    // under the worker's, so looking up the completing
+                    // identity found no capacity and no task was ever handed
+                    // back. As for returning the permit, prefer the claim
+                    // holder and fall back to the completing identity.
+                    let capacity_identity = workflow
+                        .claimed_by
+                        .as_deref()
+                        .filter(|holder| {
+                            !holder.is_empty()
+                                && self
+                                    .capacity_registry
+                                    .get(&workflow.task_queue, &req.namespace, holder)
+                                    .is_some()
+                        })
+                        .unwrap_or(&req.identity);
                     let selected = self.eager_dispatch.select_tasks(
                         &processing_result.scheduled_tasks,
                         &workflow.workflow_name,
-                        &req.identity,
+                        capacity_identity,
                         &workflow.task_queue,
                         &req.namespace,
                     );
