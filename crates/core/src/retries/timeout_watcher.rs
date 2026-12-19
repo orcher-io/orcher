@@ -586,36 +586,46 @@ impl TimeoutWatcher {
             ORDER BY COALESCE(t.last_heartbeat_at, t.started_at)
             LIMIT $5
             "#;
-        let mut stale: Vec<TaskExecutionRow> = Vec::new();
+        let mut count = 0;
         for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
-                .bind(&organizations)
-                .bind(&namespaces)
-                .bind(&instances)
-                .bind(lapse_secs as f64)
-                .bind(self.config.batch_size as i64)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!(
-                        "Failed to read the tasks of lapsed worker processes: {e}"
-                    ))
-                })?;
-            stale.extend(batch);
-        }
-        let count = stale.len();
-        for row in stale {
-            let task = TaskExecution::from(row);
-            info!(
-                task_id = %task.task_id,
-                attempt = task.attempt_number,
-                "Timing out a task whose worker process stopped being seen"
-            );
-            if let Err(e) = self.handle_timeout(task, "Heartbeat").await {
-                error!(
-                    "Failed to time out a task of a lapsed worker process: {}",
-                    e
-                );
+            // A process can be running more attempts than one batch holds,
+            // and once released it is not looked at again: take them all.
+            loop {
+                let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+                    .bind(&organizations)
+                    .bind(&namespaces)
+                    .bind(&instances)
+                    .bind(lapse_secs as f64)
+                    .bind(self.config.batch_size as i64)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to read the tasks of lapsed worker processes: {e}"
+                        ))
+                    })?;
+                let full = batch.len() >= self.config.batch_size;
+                let mut timed_out = 0;
+                for row in batch {
+                    let task = TaskExecution::from(row);
+                    info!(
+                        task_id = %task.task_id,
+                        attempt = task.attempt_number,
+                        "Timing out a task whose worker process stopped being seen"
+                    );
+                    match self.handle_timeout(task, "Heartbeat").await {
+                        Ok(()) => timed_out += 1,
+                        Err(e) => error!(
+                            "Failed to time out a task of a lapsed worker process: {}",
+                            e
+                        ),
+                    }
+                }
+                count += timed_out;
+                // A batch that timed nothing out would be read again as it is.
+                if !full || timed_out == 0 {
+                    break;
+                }
             }
         }
         Ok(count)
@@ -673,36 +683,44 @@ impl TimeoutWatcher {
             ORDER BY COALESCE(t.last_heartbeat_at, t.started_at)
             LIMIT $5
             "#;
-        let mut stale: Vec<TaskExecutionRow> = Vec::new();
+        let mut count = 0;
         for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
-                .bind(&organizations)
-                .bind(&namespaces)
-                .bind(&instances)
-                .bind(&silent)
-                .bind(self.config.batch_size as i64)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!(
-                        "Failed to read the tasks of disconnected worker processes: {e}"
-                    ))
-                })?;
-            stale.extend(batch);
-        }
-        let count = stale.len();
-        for row in stale {
-            let task = TaskExecution::from(row);
-            info!(
-                task_id = %task.task_id,
-                attempt = task.attempt_number,
-                "Timing out a task whose worker process dropped its connection"
-            );
-            if let Err(e) = self.handle_timeout(task, "Heartbeat").await {
-                error!(
-                    "Failed to time out a task of a disconnected worker process: {}",
-                    e
-                );
+            // As for a lapsed process: every attempt, not just one batch.
+            loop {
+                let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+                    .bind(&organizations)
+                    .bind(&namespaces)
+                    .bind(&instances)
+                    .bind(&silent)
+                    .bind(self.config.batch_size as i64)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to read the tasks of disconnected worker processes: {e}"
+                        ))
+                    })?;
+                let full = batch.len() >= self.config.batch_size;
+                let mut timed_out = 0;
+                for row in batch {
+                    let task = TaskExecution::from(row);
+                    info!(
+                        task_id = %task.task_id,
+                        attempt = task.attempt_number,
+                        "Timing out a task whose worker process dropped its connection"
+                    );
+                    match self.handle_timeout(task, "Heartbeat").await {
+                        Ok(()) => timed_out += 1,
+                        Err(e) => error!(
+                            "Failed to time out a task of a disconnected worker process: {}",
+                            e
+                        ),
+                    }
+                }
+                count += timed_out;
+                if !full || timed_out == 0 {
+                    break;
+                }
             }
         }
         Ok(count)

@@ -1324,3 +1324,124 @@ async fn a_task_claimed_by_a_worker_that_died_before_starting_it_goes_to_another
     );
     cleanup(&pool, &[id], &[&dead, &other]).await;
 }
+
+/// `count` tasks of the workflow `id`, each started by `process` `started_secs_ago`,
+/// under the default heartbeat timeout of a worker that heartbeats on its own,
+/// and not heartbeated since.
+async fn running_tasks(
+    pool: &PgPool,
+    id: Uuid,
+    execution_id: &str,
+    task_queue: &str,
+    process: &Process,
+    count: usize,
+    started_secs_ago: f64,
+) {
+    let repo = TaskExecutionRepository::new(pool.clone());
+    for i in 0..count {
+        let task = repo
+            .create_scheduled(
+                format!("step_{i}"),
+                "Step".to_string(),
+                WorkflowId::from_uuid(id),
+                ExecutionId::from_uuid(Uuid::parse_str(execution_id).unwrap()),
+                task_queue.to_string(),
+                NAMESPACE.to_string(),
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("schedule the task");
+        sqlx::query(
+            "UPDATE task_executions SET status = 'started', worker_instance_id = $2, \
+             auto_heartbeat_timeout_secs = 30, \
+             started_at = NOW() - make_interval(secs => $3) WHERE id = $1",
+        )
+        .bind(task.id.as_uuid())
+        .bind(&process.instance)
+        .bind(started_secs_ago)
+        .execute(pool)
+        .await
+        .expect("start the task");
+    }
+}
+
+async fn still_running(pool: &PgPool, id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_executions WHERE workflow_id = $1 AND status = 'started'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("count running attempts")
+}
+
+/// A dead worker that was running more task attempts than one sweep's batch
+/// holds has every one of them timed out at once, whether it was found by its
+/// dropped connection or by its lapse. The sweep that finds a process gone
+/// does not look at it again, so an attempt left over waited out its own
+/// heartbeat or start-to-close timeout: under a burst, a killed worker's
+/// 101st running step resumed some 18 seconds later instead of 5.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn every_task_a_dead_worker_was_running_is_timed_out_not_just_one_batch() {
+    use orcher_common::types::time::Timestamptz;
+    use orcher_storage::repositories::domains::worker::LapsedInstance;
+
+    let pool = pool().await;
+    let watcher = TimeoutWatcher::new(
+        pool.clone(),
+        TimeoutWatcherConfig {
+            grace_period_secs: 0,
+            batch_size: 2,
+            ..TimeoutWatcherConfig::default()
+        },
+    );
+    let gone = |p: &Process| LapsedInstance {
+        organization_id: Uuid::nil(),
+        namespace: NAMESPACE.to_string(),
+        worker_instance_id: p.instance.clone(),
+        last_seen: Timestamptz::now(),
+    };
+
+    // Found by its dropped connection, two seconds ago.
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let disconnected = process(None);
+    running_tasks(&pool, id, &execution_id, &task_queue, &disconnected, 5, 5.0).await;
+    let timed_out = watcher
+        .time_out_tasks_of_disconnected_workers(&[(gone(&disconnected), 2.0)])
+        .await
+        .expect("time out the disconnected worker's tasks");
+    assert_eq!(timed_out, 5);
+    assert_eq!(still_running(&pool, id).await, 0);
+
+    // Found by its lapse: past the lapse and half the heartbeat timeout.
+    let task_queue = queue();
+    let (lapsed_id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let lapsed = process(None);
+    running_tasks(
+        &pool,
+        lapsed_id,
+        &execution_id,
+        &task_queue,
+        &lapsed,
+        5,
+        20.0,
+    )
+    .await;
+    let timed_out = watcher
+        .time_out_tasks_of_lapsed_workers(&[gone(&lapsed)], 3)
+        .await
+        .expect("time out the lapsed worker's tasks");
+    assert_eq!(timed_out, 5);
+    assert_eq!(still_running(&pool, lapsed_id).await, 0);
+
+    cleanup(&pool, &[id, lapsed_id], &[&disconnected, &lapsed]).await;
+}
