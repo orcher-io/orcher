@@ -4,6 +4,7 @@
 /// Note: Using ORCHER terminology - "Service" not "Worker"
 pub mod execution;
 mod task_completions;
+mod wake_rounds;
 
 /// Workflow service for client workflow management API
 /// Note: Using ORCHER terminology - "Service" not "Worker", "Event" not "Signal"

@@ -976,3 +976,80 @@ async fn a_completion_whose_caller_goes_away_still_wakes_the_workflow() {
 
     Engine::new().await.cleanup(&[id]).await;
 }
+
+/// A fan-out's tasks finishing together each wake their workflow. The
+/// wake-ups now share rounds instead of each updating the workflow's row in
+/// turn; every completion still returns only once a wake-up that covers it
+/// has run, so the workflow is released by the time the last one answers,
+/// and one finishing after a poller took the workflow again releases it
+/// again.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn completions_finishing_together_wake_the_workflow_and_a_later_one_wakes_it_again() {
+    use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
+
+    const TASKS: usize = 24;
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("fan-out-wakes").await;
+    let mut tokens = Vec::new();
+    for i in 0..=TASKS {
+        tokens.push(started_attempt(&engine, id, &execution_id, &format!("tool_{i}"), 1).await);
+    }
+    let last = tokens.pop().unwrap();
+    let Engine { pool, service, .. } = engine;
+
+    // Served, so completions take the path a worker's do.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let address = listener.local_addr().unwrap();
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .expect("incoming");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service.into_server())
+            .serve_with_incoming(incoming),
+    );
+    let client = ExecutionServiceClient::connect(format!("http://{address}"))
+        .await
+        .expect("connect");
+
+    let calls: Vec<_> = tokens
+        .iter()
+        .map(|token| {
+            let mut client = client.clone();
+            let request = completion(token, "result");
+            tokio::spawn(async move { client.complete_task_execution(request).await })
+        })
+        .collect();
+    for call in calls {
+        call.await.unwrap().expect("complete the task");
+    }
+    for token in &tokens {
+        assert_eq!(attempt_status(&pool, token).await.0, "completed");
+    }
+    for i in 0..TASKS {
+        assert_eq!(
+            task_completed_count(&pool, id, &format!("tool_{i}")).await,
+            1,
+            "tool_{i} is recorded once"
+        );
+    }
+    assert!(
+        woken(&pool, id).await,
+        "the workflow is released once its completions have answered"
+    );
+
+    reclaim(&pool, id).await;
+    let mut client = client.clone();
+    client
+        .complete_task_execution(completion(&last, "result"))
+        .await
+        .expect("complete the last task");
+    assert!(
+        woken(&pool, id).await,
+        "a completion after the workflow was taken again releases it again"
+    );
+
+    Engine::new().await.cleanup(&[id]).await;
+}

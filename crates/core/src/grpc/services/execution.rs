@@ -128,6 +128,8 @@ pub struct ExecutionService {
 
     /// Task completions of one execution, applied together.
     task_completions: super::task_completions::TaskCompletions,
+    /// Wake-ups of each execution whose round is running.
+    wake_rounds: super::wake_rounds::WakeRounds,
 
     /// Command processor for handling workflow commands
     command_processor: Arc<CommandProcessor>,
@@ -722,6 +724,7 @@ impl ExecutionService {
             owner_forwarder: None,
             require_activation_token: false,
             task_completions: Default::default(),
+            wake_rounds: Default::default(),
             worker_shutdowns,
             worker_liveness: Arc::new(crate::worker::WorkerLiveness::new()),
             default_heartbeat_timeout_secs: Some(DEFAULT_HEARTBEAT_TIMEOUT_SECS),
@@ -6547,7 +6550,56 @@ impl ExecutionService {
     ///
     /// Callers that already hold a `WorkflowExecution` can skip the extra DB round-trip by
     /// calling this directly. `requeue_workflow_for_continuation` delegates here after fetching.
+    ///
+    /// Wake-ups of one execution asked for together run in shared rounds
+    /// (see [`WakeRounds`](super::wake_rounds::WakeRounds)): each releases the
+    /// claim or records the wake-up from the row as it is then, so a round
+    /// that starts after a wake-up was asked for covers it. A fan-out's
+    /// completions used to queue on the workflow row's lock, one update each.
     async fn requeue_workflow_for_continuation_inner(
+        &self,
+        workflow_id: Uuid,
+        execution_id: &str,
+        namespace: &str,
+        task_queue: &str,
+    ) -> OrcherResult<()> {
+        let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) else {
+            return self
+                .wake_for_continuation(workflow_id, execution_id, namespace, task_queue)
+                .await;
+        };
+        let (execution, namespace, task_queue) = (
+            Arc::<str>::from(execution_id),
+            Arc::<str>::from(namespace),
+            Arc::<str>::from(task_queue),
+        );
+        let key = execution.clone();
+        self.wake_rounds
+            .wake(&key, move || {
+                let this = this.clone();
+                let (execution, namespace, task_queue) =
+                    (execution.clone(), namespace.clone(), task_queue.clone());
+                async move {
+                    if let Err(e) = this
+                        .wake_for_continuation(workflow_id, &execution, &namespace, &task_queue)
+                        .await
+                    {
+                        error!(
+                            workflow_id = %workflow_id,
+                            error = %e,
+                            "Failed to re-queue workflow for continuation (non-fatal, polling fallback will work)"
+                        );
+                    }
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    /// One wake-up of the execution, as
+    /// [`requeue_workflow_for_continuation_inner`](Self::requeue_workflow_for_continuation_inner)
+    /// runs it.
+    async fn wake_for_continuation(
         &self,
         workflow_id: Uuid,
         execution_id: &str,
