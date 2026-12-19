@@ -125,9 +125,13 @@ impl OutboxRepository {
             INSERT INTO outbox_queue (
                 task_id, organization_id, workflow_id, task_type, payload, idempotency_key,
                 status, created_at, attempt_count, max_retries, backoff_multiplier,
-                shard_id
+                shard_id, completed_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            -- A row written already completed (a dispatch delivered in the
+            -- transaction that writes it) is stamped completed now, so
+            -- retention removes it like any other.
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                    CASE WHEN $7 = 'completed' THEN NOW() END)
             ON CONFLICT (idempotency_key) DO NOTHING
             RETURNING task_id
             "#,

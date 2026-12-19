@@ -541,3 +541,73 @@ async fn a_tasks_maximum_attempts_counts_its_attempts_and_0_is_unlimited() {
     retries.abort();
     cleanup(&pool, &ids).await;
 }
+
+/// With dispatches put into matching when they are scheduled, a scheduled
+/// task is in its partition as soon as the activation that scheduled it is
+/// answered, with no outbox processor running to transfer it: its outbox row
+/// is written completed, and a poll hands it out at once. Its retry, which
+/// the retry dispatcher dispatches, goes the same way.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_dispatch_is_in_its_partition_when_it_is_scheduled() {
+    let pool = pool().await;
+    let store = Arc::new(PgMatchingStore::new(pool.clone()));
+    let (service, coordinator) = engine(&pool, Some(store)).await;
+    coordinator.set_dispatch_into_matching();
+    let retries = TaskRetryDispatcher::new(TaskRetryScheduler::new(pool.clone()), coordinator)
+        .with_interval(Duration::from_millis(100))
+        .start();
+
+    // On a session's queue, so it is not returned eagerly.
+    let session_queue = format!("{}__session__{WORKER}", queue("direct-matching"));
+    let (eager, id) = scheduled(
+        &pool,
+        &service,
+        &queue("direct-matching"),
+        vec![schedule("direct_0", &session_queue)],
+    )
+    .await;
+    assert!(eager.is_empty());
+
+    let (ready, outbox_completed): (i64, bool) = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM matching_partitions \
+             WHERE workflow_id = $1 AND task_queue = $2 AND status = 'ready'), \
+           (SELECT bool_and(status = 'completed' AND completed_at IS NOT NULL) \
+              FROM outbox_queue WHERE workflow_id = $1 AND task_type = 'dispatch_task')",
+    )
+    .bind(id)
+    .bind(&session_queue)
+    .fetch_one(&pool)
+    .await
+    .expect("read the dispatch");
+    assert_eq!(ready, 1, "the dispatch is not in its partition");
+    assert!(
+        outbox_completed,
+        "the dispatch's outbox row was left to transfer"
+    );
+
+    let first = polled(&service, &session_queue).await;
+    assert_eq!(first.task_id, "direct_0");
+    assert_eq!(handed_out_as(&first), (1, 1));
+
+    fail(&service, &first).await;
+    let retry = polled(&service, &session_queue).await;
+    assert_eq!(retry.task_id, "direct_0");
+    assert_eq!(
+        handed_out_as(&retry),
+        (2, 2),
+        "the retry went into matching too"
+    );
+
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM matching_partitions WHERE workflow_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("count partition rows");
+    assert_eq!(left, 0, "a delivered task's partition row was left behind");
+
+    retries.abort();
+    cleanup(&pool, &[id]).await;
+}

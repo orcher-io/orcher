@@ -1,7 +1,7 @@
 //! Workflow task coordinator — claims, executes, and completes workflow tasks.
 
 use crate::engine::queues::{
-    OutboxQueue, OutboxTask, OutboxTaskType, TimerQueue, TimerTask, TimerTaskType,
+    OutboxQueue, OutboxTask, OutboxTaskType, TaskStatus, TimerQueue, TimerTask, TimerTaskType,
 };
 use crate::engine::state::{
     CacheConfig, CacheInvalidator, CacheStats, EventType, InvalidatorConfig, LockConfig,
@@ -185,6 +185,11 @@ pub struct WorkflowCoordinator {
     /// waits for the processor's next poll (up to its polling interval).
     outbox_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
 
+    /// Whether a task dispatch is put in its matching partition by the
+    /// transaction that schedules it; see
+    /// [`set_dispatch_into_matching`](Self::set_dispatch_into_matching).
+    dispatch_into_matching: Arc<std::sync::atomic::AtomicBool>,
+
     /// Shard-ownership fencing (set once at startup when clustering is enabled).
     /// When present, per-shard state transitions are committed only if this node
     /// still holds the shard's generation. Absent (single-node / clustering off) →
@@ -267,6 +272,7 @@ impl WorkflowCoordinator {
             task_dispatch_service: std::sync::OnceLock::new(),
             timer_wake: std::sync::OnceLock::new(),
             outbox_wake: std::sync::OnceLock::new(),
+            dispatch_into_matching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shard_ownership: std::sync::OnceLock::new(),
             shard_router: std::sync::OnceLock::new(),
             outbox_retention_days: std::sync::OnceLock::new(),
@@ -1027,7 +1033,7 @@ impl WorkflowCoordinator {
         let mut tx = self.begin_for(workflow_id).await?;
         let task = self.outbox_task(workflow_id, task_type, &payload);
         let task_id = task.task_id;
-        self.outbox.create_task(&mut tx, task).await?;
+        self.write_dispatch(&mut tx, task).await?;
 
         debug!(
             workflow_id = %workflow_id,
@@ -1108,8 +1114,7 @@ impl WorkflowCoordinator {
         let payload = Self::task_dispatch_payload(task);
         let outbox_task = self.outbox_task(workflow_id, OutboxTaskType::DispatchTask, &payload);
         Ok(self
-            .outbox
-            .create_task_if_new(tx, outbox_task)
+            .write_dispatch(tx, outbox_task)
             .await?
             .map(|outbox_id| TaskDispatch {
                 workflow_id,
@@ -1250,8 +1255,12 @@ impl WorkflowCoordinator {
         // The dispatch row is committed: have the outbox processor move it to
         // the task pollers now instead of on its next poll. `notify_one` keeps
         // the signal if the processor is mid-cycle, as for the timer wake.
-        if let Some(wake) = self.outbox_wake.get() {
-            wake.notify_one();
+        // Unless it is already in its matching partition, where the pollers
+        // woken below take it.
+        if !self.dispatches_into_matching(task_type) {
+            if let Some(wake) = self.outbox_wake.get() {
+                wake.notify_one();
+            }
         }
 
         // Write user-facing log. After the commit: it goes through the pool,
@@ -1624,6 +1633,68 @@ impl WorkflowCoordinator {
         let _ = self.outbox_wake.set(wake);
     }
 
+    /// Put each task dispatch in its matching partition in the transaction
+    /// that schedules it (called once at startup), rather than leaving it in
+    /// the outbox for the outbox processor to transfer.
+    ///
+    /// Only for an engine whose matching store is on the database every
+    /// workflow is written to, which is the case when there are no shard
+    /// databases: the partition row must commit with the task's. The transfer
+    /// took the processor's wake-up, a claim of the outbox row and a commit of
+    /// its completion, one dispatch at a time per workflow, and the pollers
+    /// woken at the dispatch found nothing until it was done. The outbox row
+    /// is still written, for the idempotency key that keeps an attempt from
+    /// being dispatched twice, but written completed.
+    pub fn set_dispatch_into_matching(&self) {
+        self.dispatch_into_matching
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn dispatches_into_matching(&self, task_type: OutboxTaskType) -> bool {
+        task_type == OutboxTaskType::DispatchTask
+            && self
+                .dispatch_into_matching
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Write `task`'s outbox row inside `tx`, unless one with its idempotency
+    /// key exists; and, for a dispatch delivered through matching, put it in
+    /// its partition too, the outbox row written completed. Returns the new
+    /// row's id, or `None` when the dispatch already existed.
+    async fn write_dispatch(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        mut task: OutboxTask,
+    ) -> OrcherResult<Option<Uuid>> {
+        let into_matching = self.dispatches_into_matching(task.task_type);
+        let text = |key: &str| {
+            task.payload
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let match_task =
+            into_matching.then(
+                || orcher_storage::repositories::domains::matching::MatchTask {
+                    task_id: task.task_id,
+                    namespace: text("namespace"),
+                    task_queue: text("task_queue"),
+                    workflow_id: task.workflow_id,
+                    payload: task.payload.clone(),
+                    organization_id: task.organization_id,
+                },
+            );
+        if into_matching {
+            task.status = TaskStatus::Completed;
+        }
+        let created = self.outbox.create_task_if_new(tx, task).await?;
+        if let (Some(_), Some(match_task)) = (created, match_task) {
+            orcher_storage::repositories::domains::matching::enqueue_in_tx(tx, &match_task).await?;
+        }
+        Ok(created)
+    }
+
     /// Enable shard-ownership fencing on the write path (called once at startup by
     /// the orchestrator when clustering is enabled). Until set, writes are unguarded.
     pub fn set_shard_ownership(&self, ownership: Arc<orcher_cluster::ShardOwnership>) {
@@ -1734,6 +1805,7 @@ impl Clone for WorkflowCoordinator {
                 }
                 lock
             },
+            dispatch_into_matching: self.dispatch_into_matching.clone(),
             shard_ownership: {
                 let lock = std::sync::OnceLock::new();
                 if let Some(own) = self.shard_ownership.get() {
