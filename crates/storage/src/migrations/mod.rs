@@ -523,6 +523,10 @@ pub mod sql {
         /// by walking every unfinished task in the deployment.
         pub const V105_OPEN_TASK_LOOKUP_BY_TASK: &str =
             include_str!("sql/postgres/V105__open_task_lookup_by_task.sql");
+        /// V107 — a task's attempts indexed by workflow and task; six
+        /// indexes on task_executions that no query needs dropped.
+        pub const V107_TASK_EXECUTIONS_INDEX_DIET: &str =
+            include_str!("sql/postgres/V107__task_executions_index_diet.sql");
     }
 }
 
