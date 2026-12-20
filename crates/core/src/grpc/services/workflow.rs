@@ -484,6 +484,7 @@ fn read_start_request(
         start_delay,
         schedule_config,
         workflow_id_reuse_policy,
+        priority,
     } = req;
 
     if workflow_type.is_empty() {
@@ -544,6 +545,12 @@ fn read_start_request(
     };
 
     let start_delay = start_delay_of(start_delay.as_ref())?;
+    let priority = crate::workflows::stored_priority(priority).ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "priority is {priority}; the highest is {}",
+            crate::workflows::MAX_PRIORITY
+        ))
+    })?;
 
     let cron_expression = schedule_config
         .as_ref()
@@ -579,6 +586,7 @@ fn read_start_request(
                     run_timeout.as_ref(),
                     task_timeout.as_ref(),
                 ),
+                priority,
             },
             reuse_policy,
         },
@@ -653,6 +661,7 @@ fn start_request_of_event(req: &SendEventWithStartWorkflowRequest) -> StartWorkf
         annotations,
         labels,
         request_id,
+        priority,
     } = req;
     StartWorkflowRequest {
         workflow_id: workflow_id.clone(),
@@ -673,6 +682,7 @@ fn start_request_of_event(req: &SendEventWithStartWorkflowRequest) -> StartWorkf
         // An event-with-start starts the id only when no run of it is open,
         // and a closed one is always reused.
         workflow_id_reuse_policy: 0,
+        priority: *priority,
     }
 }
 
@@ -2914,6 +2924,36 @@ fn cleanup_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start's priority is the run's, up to the highest a run may have; one
+    /// past it is refused rather than cut down, and an event-with-start
+    /// carries its own.
+    #[test]
+    fn a_start_carries_its_priority_and_one_past_the_highest_is_refused() {
+        let start = |priority: u32| StartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            priority,
+            ..Default::default()
+        };
+        let limits = PayloadLimits::default();
+        let read = read_start_request(start(42), &limits).expect("read the start");
+        assert_eq!(read.start.run.priority, 42);
+        let max = crate::workflows::MAX_PRIORITY as u32;
+        assert!(read_start_request(start(max), &limits).is_ok());
+        let refused = read_start_request(start(max + 1), &limits)
+            .err()
+            .expect("refused");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+        let event = SendEventWithStartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            priority: 9,
+            ..Default::default()
+        };
+        assert_eq!(start_request_of_event(&event).priority, 9);
+    }
 
     /// A timed-out workflow is finished: a client waiting on its result is
     /// answered at once, with the status and the reason.

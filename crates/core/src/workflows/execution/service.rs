@@ -188,6 +188,21 @@ pub struct RunStart {
     /// made. `None` for a start that gave none, and for a child or a
     /// schedule's run, which are started by the engine, not by a request.
     pub request_id: Option<String>,
+    /// The run's dispatch priority, 0 (the default, the lowest) to
+    /// [`MAX_PRIORITY`]; higher first. Its activations are handed out ahead
+    /// of lower-priority ones on its queue, and its tasks and children take
+    /// it unless they ask for their own.
+    pub priority: i32,
+}
+
+/// The highest dispatch priority a run or task may ask for: the range a run's
+/// row allows (V003's `workflow_exec_priority_check`).
+pub const MAX_PRIORITY: i32 = 100;
+
+/// A requested dispatch priority as a run's or task's row stores it, or
+/// `None` for one past [`MAX_PRIORITY`].
+pub fn stored_priority(priority: u32) -> Option<i32> {
+    i32::try_from(priority).ok().filter(|p| *p <= MAX_PRIORITY)
 }
 
 /// A top-level start: the run, and whether it may take a workflow id an
@@ -499,6 +514,7 @@ impl WorkflowExecutionService {
             annotations,
             start_delay,
             request_id,
+            priority,
         } = start;
 
         let holds_workflow_id = workflow_id.is_some();
@@ -523,7 +539,8 @@ impl WorkflowExecutionService {
             // Workflow-level retry is opt-in: a start without a retry policy
             // is not retried. An explicit policy's `maximum_attempts` has been
             // converted to the retry count by `convert_retry_policy`.
-            .max_retries(max_retries.unwrap_or(0));
+            .max_retries(max_retries.unwrap_or(0))
+            .priority(*priority);
         if let Some(wf_id) = workflow_id {
             builder = builder.workflow_id(wf_id.clone());
         }
@@ -1369,12 +1386,12 @@ impl WorkflowExecutionService {
         // parent is the one issuing this command, so its row not being there
         // is transient or a bug, and either way the child must not be created
         // belonging to no one.
-        let organization_id = self
+        let parent = self
             .execution_repository
             .find_by_execution_id(parent_execution_id)
             .await?
-            .ok_or_else(|| OrcherError::not_found("parent execution", parent_execution_id))?
-            .organization_id;
+            .ok_or_else(|| OrcherError::not_found("parent execution", parent_execution_id))?;
+        let organization_id = parent.organization_id;
 
         // Destructured whole, so a setting added to ChildRunSettings is a
         // compile error here until it reaches the run.
@@ -1384,6 +1401,7 @@ impl WorkflowExecutionService {
             labels,
             annotations,
             timeouts,
+            priority,
         } = settings;
         let start = RunStart {
             workflow_name: child_workflow_type.to_string(),
@@ -1410,6 +1428,9 @@ impl WorkflowExecutionService {
             // made once by its parent's command, not by a request.
             start_delay: None,
             request_id: None,
+            // The child's own priority if its start command asked for one,
+            // else its parent's.
+            priority: priority.unwrap_or(parent.priority),
         };
         let execution = match self
             .start_workflow_with_id(

@@ -613,11 +613,17 @@ impl TaskExecutionRepository {
                          WHERE execution_id = $5::text)
                     END,
                     -- The command's priority; a retry, scheduled with none,
-                    -- keeps the attempt before it's (V098).
-                    COALESCE($21, (SELECT p.priority FROM task_executions p
-                                   WHERE p.task_id = $2 AND p.attempt_number = $8 - 1
-                                     AND p.execution_id = $5
-                                   LIMIT 1), 0))
+                    -- keeps the attempt before it's (V098). A command that
+                    -- asks for none (0) takes its workflow's, as a child
+                    -- workflow does.
+                    COALESCE(NULLIF($21, 0),
+                             (SELECT p.priority FROM task_executions p
+                              WHERE p.task_id = $2 AND p.attempt_number = $8 - 1
+                                AND p.execution_id = $5
+                              LIMIT 1),
+                             (SELECT w.priority FROM workflow_executions w
+                              WHERE w.execution_id = $5::text),
+                             0))
             ON CONFLICT (execution_id, task_id, attempt_number) WHERE scheduled_by_command
             DO NOTHING
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,

@@ -161,14 +161,8 @@ impl WorkflowService {
             "Received workflow execution request"
         );
 
-        // Refused rather than ignored: the engine has no way to honour either,
-        // and a caller who set one would otherwise believe it took effect.
-        if request.priority.is_some() {
-            return Err(ServerError::validation(
-                "priority is not supported: runs are handed to workers in the order they \
-                 become ready",
-            ));
-        }
+        // Refused rather than ignored: the engine has no way to honour it, and
+        // a caller who set one would otherwise believe it took effect.
         if request.workflow_version != "latest" {
             return Err(ServerError::validation(
                 "workflowVersion is not chosen at start: a run is bound to the release of \
@@ -185,6 +179,15 @@ impl WorkflowService {
                 "Orchestrator is unavailable; the workflow was not submitted. \
                  Ensure the orchestrator is running and try again.",
             ));
+        };
+
+        // The engine refuses one past its highest; a negative one is refused
+        // here, as no priority is below 0.
+        let priority = match request.priority {
+            None => 0,
+            Some(priority) => u32::try_from(priority).map_err(|_| {
+                ServerError::validation(format!("priority is {priority}; the lowest is 0"))
+            })?,
         };
 
         let input = serde_json::to_vec(&request.parameters)
@@ -207,6 +210,7 @@ impl WorkflowService {
                 // A repeat with the same key answers the run the first one
                 // started.
                 request_id: request.idempotency_key.clone().unwrap_or_default(),
+                priority,
                 ..Default::default()
             })
             .await

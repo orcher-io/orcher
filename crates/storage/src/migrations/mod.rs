@@ -508,10 +508,14 @@ pub mod sql {
         /// V100 — release checks: a check of a release on a queue, and the
         /// verdict on each open run it replays.
         pub const V100_RELEASE_CHECKS: &str = include_str!("sql/postgres/V100__release_checks.sql");
-        /// V101 — activation refusals: the latest refusal of a run's
+        /// V101 — actor operations waiting for a worker are handed out by
+        /// priority, then age.
+        pub const V101_ACTOR_OPERATION_PRIORITY: &str =
+            include_str!("sql/postgres/V101__actor_operation_priority.sql");
+        /// V102 — activation refusals: the latest refusal of a run's
         /// activation by workers whose code does not replay its history.
-        pub const V101_ACTIVATION_REFUSALS: &str =
-            include_str!("sql/postgres/V101__activation_refusals.sql");
+        pub const V102_ACTIVATION_REFUSALS: &str =
+            include_str!("sql/postgres/V102__activation_refusals.sql");
     }
 }
 

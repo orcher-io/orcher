@@ -1,7 +1,7 @@
 //! Activation refusals: a worker whose code does not replay a run's history
 //! hands the activation back instead of failing the run, and the run is
 //! offered again with backoff. The latest refusal is kept beside the run
-//! (V101), so the run shows as blocked rather than idle, with where its code
+//! (V102), so the run shows as blocked rather than idle, with where its code
 //! disagrees with the history and which worker and release said so.
 //!
 //! A refusal stands only while the run has not moved since it was recorded:

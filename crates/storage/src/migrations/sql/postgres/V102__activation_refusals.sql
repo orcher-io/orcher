@@ -1,4 +1,4 @@
--- V101: activation refusals
+-- V102: activation refusals
 --
 -- A worker whose code does not replay a run's history hands the activation
 -- back instead of failing the run, and the run is offered again with backoff

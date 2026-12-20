@@ -36,7 +36,8 @@ pub mod repository;
 mod pending_requeue_race_tests;
 
 pub use logs::{
-    init_async_log_writer, LogWriterConfig, WorkflowExecutionLog, WorkflowExecutionLogsRepository,
+    async_log_writer_installed, init_async_log_writer, LogWriterConfig, WorkflowExecutionLog,
+    WorkflowExecutionLogsRepository,
 };
 pub use repository::{
     is_start_request_held, is_workflow_id_held, release_claim_to_resume_on, start_dispatch_payload,

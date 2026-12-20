@@ -2966,14 +2966,18 @@ impl ExecutionService {
             && req.eager_task_slots > 0
         {
             if let Some(ref workflow) = workflow_info {
-                let selected: Vec<_> = processing_result
+                // Highest priority first, in the order scheduled within one,
+                // so a worker with fewer slots than tasks takes the ones a
+                // poll would have handed out first; the rest wait for one.
+                let mut selected: Vec<_> = processing_result
                     .scheduled_tasks
                     .iter()
                     .filter(|task| {
                         task.task_queue == workflow.task_queue && task.namespace == req.namespace
                     })
-                    .take(req.eager_task_slots as usize)
                     .collect();
+                selected.sort_by_key(|task| std::cmp::Reverse(task.priority));
+                selected.truncate(req.eager_task_slots as usize);
 
                 if !selected.is_empty() {
                     debug!(
@@ -4645,7 +4649,33 @@ impl ExecutionServiceTrait for ExecutionService {
             last_error: None,
         };
 
-        if let Err(e) = self.execution_log_repository.store_entry(&entry).await {
+        // Fetch workflow info once — shared by the row's write, the requeue
+        // and eager dispatch pattern learning, to avoid a second find_by_id
+        // call inside requeue_workflow_for_continuation.
+        let workflow_info = self
+            .workflow_execution_repository
+            .find_by_id(workflow_id_uuid)
+            .await
+            .ok()
+            .flatten();
+
+        // A run whose journal holds its step results replays from the
+        // journal, where this result was committed with the completion: its
+        // row goes in the next batch of rows, rather than in a commit of its
+        // own before the workflow is woken, and the workflow's completion
+        // restores it from the journal should the batch be lost. Any other
+        // run, or one not found, replays from this row: it is written now.
+        let stored = if workflow_info
+            .as_ref()
+            .is_some_and(|wf| wf.step_results_journaled)
+        {
+            self.execution_log_repository
+                .store_completed_soon(entry)
+                .await
+        } else {
+            self.execution_log_repository.store_entry(&entry).await
+        };
+        if let Err(e) = stored {
             error!(
                 error = %e,
                 workflow_id = %workflow_id,
@@ -4681,15 +4711,6 @@ impl ExecutionServiceTrait for ExecutionService {
         // NOTE: Notification is NOT sent here. It fires inside requeue_workflow_for_continuation()
         // AFTER the claim is released. Notifying before claim release is harmful — pollers wake,
         // find nothing (claim still held), and sleep for the full poll timeout.
-
-        // Fetch workflow info once — shared by both requeue and eager dispatch pattern learning
-        // to avoid a second find_by_id call inside requeue_workflow_for_continuation.
-        let workflow_info = self
-            .workflow_execution_repository
-            .find_by_id(workflow_id_uuid)
-            .await
-            .ok()
-            .flatten();
 
         // Workflow Resume Mechanism: Check if all tasks complete and re-queue workflow
         // This is the critical missing piece that enables workflow continuation after tasks finish

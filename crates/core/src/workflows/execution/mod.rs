@@ -12,6 +12,7 @@ pub use child_outcome::{
 };
 pub use child_reconciler::{ChildReconciler, ChildReconcilerConfig, SweepReport};
 pub use service::{
-    limit_secs, string_map, BatchStartOutcome, CancelOutcome, RunStart, RunTimeouts, StartOutcome,
-    WorkflowExecutionService, WorkflowIdReusePolicy, WorkflowStart,
+    limit_secs, stored_priority, string_map, BatchStartOutcome, CancelOutcome, RunStart,
+    RunTimeouts, StartOutcome, WorkflowExecutionService, WorkflowIdReusePolicy, WorkflowStart,
+    MAX_PRIORITY,
 };
