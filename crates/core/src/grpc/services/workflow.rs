@@ -1067,6 +1067,8 @@ impl WorkflowServiceTrait for WorkflowService {
             started_at,
             completed_at,
             outcome: None,
+            // Filled by the activation-refusal work (orcher #189).
+            refusal: None,
         };
 
         // Set outcome based on status
