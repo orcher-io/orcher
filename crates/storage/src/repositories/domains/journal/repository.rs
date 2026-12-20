@@ -325,6 +325,67 @@ impl JournalRepository {
             .map_err(|e| Self::append_failed(&entry, e))
     }
 
+    /// Append `entries`, all of one execution, in order, inside a caller's
+    /// transaction on the workflow's pool: one event id allocation and one
+    /// insert, however many entries, where [`append_next_on`](Self::append_next_on)
+    /// takes two statements an entry. The entries take consecutive event ids
+    /// after the execution's last, and commit, or not, with the caller's
+    /// other writes; the per-execution lock is held until that transaction
+    /// ends. Returns the event ids given, in the entries' order.
+    pub async fn append_all_next_on(
+        conn: &mut sqlx::PgConnection,
+        entries: &[JournalEntry],
+    ) -> OrcherResult<Vec<i64>> {
+        let Some(first) = entries.first() else {
+            return Ok(Vec::new());
+        };
+        debug_assert!(
+            entries.iter().all(|e| e.workflow_id == first.workflow_id
+                && e.execution_id == first.execution_id),
+            "entries of one execution"
+        );
+        let next = sqlx::query_scalar::<_, i64>("SELECT get_next_event_id($1, $2)")
+            .bind(&first.workflow_id)
+            .bind(&first.execution_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| Self::append_failed(first, e))?;
+        let event_ids: Vec<i64> = (next..next + entries.len() as i64).collect();
+        let organization_ids: Vec<Option<uuid::Uuid>> =
+            entries.iter().map(|e| e.organization_id).collect();
+        let event_types: Vec<&str> = entries.iter().map(|e| e.event_type.as_str()).collect();
+        let timestamps: Vec<Timestamptz> = entries.iter().map(|e| e.timestamp).collect();
+        let payloads: Vec<&serde_json::Value> = entries.iter().map(|e| &e.payload).collect();
+        let versions: Vec<i32> = entries.iter().map(|e| e.version).collect();
+        let task_ids: Vec<i64> = entries.iter().map(|e| e.task_id).collect();
+        sqlx::query(
+            r#"
+            INSERT INTO workflow_execution_journal (
+                organization_id, workflow_id, execution_id, event_id, event_type,
+                timestamp, payload, version, task_id
+            )
+            SELECT o, $2, $3, e, t, ts, p, v, k
+            FROM UNNEST(
+                $1::uuid[], $4::bigint[], $5::text[], $6::timestamptz[], $7::jsonb[],
+                $8::int[], $9::bigint[]
+            ) AS u(o, e, t, ts, p, v, k)
+            "#,
+        )
+        .bind(&organization_ids)
+        .bind(&first.workflow_id)
+        .bind(&first.execution_id)
+        .bind(&event_ids)
+        .bind(&event_types)
+        .bind(&timestamps)
+        .bind(&payloads)
+        .bind(&versions)
+        .bind(&task_ids)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Self::append_failed(first, e))?;
+        Ok(event_ids)
+    }
+
     /// Allocate the next event id for `entry`'s execution and insert it
     /// there, on `conn`. The lock `get_next_event_id` takes is held until the
     /// transaction `conn` is in ends.

@@ -532,23 +532,25 @@ pub async fn handle_schedule_tasks_with_result(
 
     // The entries last, so the execution's journal lock, which every
     // completion of its tasks takes too, is held only from here to the commit.
-    for (plan, task) in plans.iter().zip(&scheduled) {
-        if task.is_none() {
-            continue;
-        }
-        let attrs = plan.attrs;
-        orcher_storage::repositories::domains::journal::JournalRepository::append_next_on(
-            &mut tx,
+    // One insert for them all, however wide the fan-out.
+    let entries: Vec<_> = plans
+        .iter()
+        .zip(&scheduled)
+        .filter(|(_, task)| task.is_some())
+        .map(|(plan, _)| {
             orcher_storage::schema::types::journal::JournalEntry::new(
                 workflow_id.to_string(),
                 execution_id.to_string(),
                 0,
                 "TaskScheduled".to_string(),
-                task_scheduled_payload(attrs),
-            ),
-        )
-        .await?;
-    }
+                task_scheduled_payload(plan.attrs),
+            )
+        })
+        .collect();
+    orcher_storage::repositories::domains::journal::JournalRepository::append_all_next_on(
+        &mut tx, &entries,
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to commit scheduled tasks: {}", e)))?;
