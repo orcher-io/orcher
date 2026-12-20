@@ -26,7 +26,9 @@ pub mod shutdowns;
 pub mod instances;
 
 // Re-export main types for convenience
-pub use instances::{LapsedInstance, SeenInstance, WorkerInstanceRepository};
+pub use instances::{
+    LapsedInstance, PollKind, QueuePoller, SeenInstance, SeenPoller, WorkerInstanceRepository,
+};
 pub use repository::WorkerRepository;
 pub use shutdowns::{
     ttl_for, ShutdownLimits, WorkerShutdown, WorkerShutdownRepository, MAX_NOTICE_BYTES,

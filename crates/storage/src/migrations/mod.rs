@@ -512,6 +512,9 @@ pub mod sql {
         /// priority, then age.
         pub const V101_ACTOR_OPERATION_PRIORITY: &str =
             include_str!("sql/postgres/V101__actor_operation_priority.sql");
+        /// V103 — which worker processes poll each task queue, and when last.
+        pub const V103_TASK_QUEUE_POLLERS: &str =
+            include_str!("sql/postgres/V103__task_queue_pollers.sql");
         /// V105 — find a task's unfinished attempt by workflow and task, not
         /// by walking every unfinished task in the deployment.
         pub const V105_OPEN_TASK_LOOKUP_BY_TASK: &str =

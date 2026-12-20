@@ -25,6 +25,35 @@ use uuid::Uuid;
 
 pub use repository::{enqueue_in_tx, PgMatchingStore};
 
+/// The most waiting items a backlog count reads on one database; past it the
+/// count says only that there are at least this many.
+pub const BACKLOG_COUNT_CAP: i64 = 10_000;
+
+/// What waits on a task queue: how many, and since when the oldest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueBacklog {
+    /// How many wait, up to [`BACKLOG_COUNT_CAP`] per database read.
+    pub waiting: i64,
+    /// Whether a database held more than the cap, so `waiting` is a floor.
+    pub capped: bool,
+    /// The oldest one's stamp: a task's creation, a run's submission.
+    pub oldest: Option<orcher_common::types::time::Timestamptz>,
+}
+
+impl QueueBacklog {
+    /// `self` and `other` together, as read from two databases.
+    pub fn and(self, other: QueueBacklog) -> QueueBacklog {
+        QueueBacklog {
+            waiting: self.waiting + other.waiting,
+            capped: self.capped || other.capped,
+            oldest: match (self.oldest, other.oldest) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+}
+
 /// A task ready for delivery, held in (or claimed from) a matching partition.
 #[derive(Debug, Clone)]
 pub struct MatchTask {

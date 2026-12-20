@@ -93,7 +93,7 @@ use crate::migrations::sql::postgres::{
     V094_ACTIVATION_CLAIM_RENEWAL, V095_ACTOR_READY_OPERATIONS, V096_HOT_TABLE_INDEX_DIET,
     V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW, V098_TASK_DISPATCH_PRIORITY,
     V099_LONG_JOURNALS_READ_ONE_ENTRY, V100_RELEASE_CHECKS, V101_ACTOR_OPERATION_PRIORITY,
-    V105_OPEN_TASK_LOOKUP_BY_TASK,
+    V103_TASK_QUEUE_POLLERS, V105_OPEN_TASK_LOOKUP_BY_TASK,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -872,6 +872,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 101,
             description: "actor_operation_priority",
             sql: V101_ACTOR_OPERATION_PRIORITY,
+        },
+        MigrationDef {
+            version: 103,
+            description: "task_queue_pollers",
+            sql: V103_TASK_QUEUE_POLLERS,
         },
         MigrationDef {
             version: 105,
