@@ -130,6 +130,11 @@ pub fn workflow_routes() -> Router<AppState> {
             "/executions/:id/logs",
             get(handlers::workflows::get_execution_logs),
         )
+        // What a running execution waits on
+        .route(
+            "/executions/:id/pending",
+            get(handlers::workflows::get_execution_pending),
+        )
         // Execution journal (event-sourced history)
         .route(
             "/executions/:id/journal",

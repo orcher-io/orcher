@@ -453,3 +453,69 @@ mod tests {
         assert!(!ExecutionStatus::Completed.is_active());
     }
 }
+
+/// What a run is waiting on: its timers that have not fired and its tasks
+/// that have not finished. Both lists are empty for a run that has finished.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionPendingResponse {
+    /// Execution ID
+    pub execution_id: String,
+
+    /// Current execution status
+    pub status: ExecutionStatus,
+
+    /// Timers still to fire, soonest first
+    pub timers: Vec<PendingTimer>,
+
+    /// Tasks waiting for a worker or running on one, oldest first
+    pub tasks: Vec<PendingTask>,
+}
+
+/// A timer of a run that has not fired yet
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTimer {
+    /// What the timer is for: `fire_timer` (a timer the workflow started),
+    /// `timeout_step`, `timeout_task`, `retry_step` or `schedule_to_start_timeout`
+    pub kind: String,
+
+    /// The name the workflow gave the timer, if it has one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// When it fires
+    pub fires_at: Timestamptz,
+}
+
+/// A task of a run that has not finished
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTask {
+    /// The task's id within its workflow
+    pub task_id: String,
+
+    /// Task type
+    pub task_type: String,
+
+    /// The queue it waits on, or was taken from
+    pub task_queue: String,
+
+    /// `scheduled` (waiting for a worker) or `started` (a worker has it)
+    pub status: String,
+
+    /// Attempt number, 1 for the first
+    pub attempt: i32,
+
+    /// When this attempt was scheduled
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<Timestamptz>,
+
+    /// When a worker took it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamptz>,
+
+    /// The worker that took it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_identity: Option<String>,
+}

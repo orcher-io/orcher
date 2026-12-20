@@ -20,13 +20,15 @@
 
 use crate::api::rest::v1::models::workflows::{
     CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse,
-    ExecutionCountsResponse, ExecutionProgress, ExecutionResultResponse, ExecutionStatistics,
-    ExecutionStatus, ExecutionStatusResponse, ExecutionSummary, ListExecutionsResponse, LogEntry,
-    LogLevel, ResetExecutionRequest, ResetExecutionResponse,
+    ExecutionCountsResponse, ExecutionPendingResponse, ExecutionProgress, ExecutionResultResponse,
+    ExecutionStatistics, ExecutionStatus, ExecutionStatusResponse, ExecutionSummary,
+    ListExecutionsResponse, LogEntry, LogLevel, PendingTask, PendingTimer, ResetExecutionRequest,
+    ResetExecutionResponse,
 };
 use crate::error::{Result, ServerError};
 use crate::grpc::clients::workflow::WorkflowServiceClient;
 use orcher_common::types::time::Timestamptz;
+use orcher_storage::repositories::domains::coordination::TimerRepository;
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
 };
@@ -63,6 +65,9 @@ pub struct WorkflowService {
     /// Repository for execution logs
     logs_repository: Arc<WorkflowExecutionLogsRepository>,
 
+    /// The engine's timers, to say what a run waits on
+    timer_repository: Arc<TimerRepository>,
+
     /// Modern workflow service gRPC client
     workflow_client: Option<Arc<WorkflowServiceClient>>,
 }
@@ -83,11 +88,13 @@ impl WorkflowService {
     pub fn new(
         execution_repository: Arc<WorkflowExecutionRepository>,
         logs_repository: Arc<WorkflowExecutionLogsRepository>,
+        timer_repository: Arc<TimerRepository>,
         workflow_client: Arc<WorkflowServiceClient>,
     ) -> Self {
         Self {
             execution_repository,
             logs_repository,
+            timer_repository,
             workflow_client: Some(workflow_client),
         }
     }
@@ -106,10 +113,12 @@ impl WorkflowService {
     pub fn new_stub(
         execution_repository: Arc<WorkflowExecutionRepository>,
         logs_repository: Arc<WorkflowExecutionLogsRepository>,
+        timer_repository: Arc<TimerRepository>,
     ) -> Self {
         Self {
             execution_repository,
             logs_repository,
+            timer_repository,
             workflow_client: None,
         }
     }
@@ -289,6 +298,80 @@ impl WorkflowService {
         let execution = self.owned_execution(execution_id).await?;
 
         Ok(Self::entity_to_status_response(&execution))
+    }
+
+    /// What a run is waiting on: its timers that have not fired, soonest
+    /// first, and its tasks that have not finished, oldest first. A run that
+    /// has finished waits on nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the execution is not found or not the caller's, or
+    /// if its timers or tasks cannot be read. Its tasks need the engine: with
+    /// no connection to it, the answer is 503.
+    pub async fn get_execution_pending(
+        &self,
+        execution_id: &str,
+    ) -> Result<ExecutionPendingResponse> {
+        debug!(execution_id = %execution_id, "Getting what an execution waits on");
+
+        let execution = self.owned_execution(execution_id).await?;
+        let status = Self::parse_status(&execution.status);
+        let finished = status.is_terminal();
+        let mut pending = ExecutionPendingResponse {
+            execution_id: execution.execution_id.clone(),
+            status,
+            timers: Vec::new(),
+            tasks: Vec::new(),
+        };
+        if finished {
+            return Ok(pending);
+        }
+
+        let timers = self
+            .timer_repository
+            .list_workflow_timers(execution.id.as_uuid(), false)
+            .await
+            .map_err(|e| ServerError::internal(format!("Failed to read timers: {e}")))?;
+        pending.timers = timers
+            .into_iter()
+            .map(|timer| PendingTimer {
+                kind: timer.task_type.to_string(),
+                name: timer
+                    .payload
+                    .get("timer_name")
+                    .and_then(|name| name.as_str())
+                    .map(str::to_string),
+                fires_at: timer.fire_at,
+            })
+            .collect();
+
+        let client = self.workflow_client.as_ref().ok_or_else(|| {
+            ServerError::ServiceUnavailable(
+                "A run's tasks need the engine, and this server has no connection to it"
+                    .to_string(),
+            )
+        })?;
+        let tasks = client
+            .task_executions(&execution.execution_id, &execution.namespace)
+            .await
+            .map_err(ServerError::from)?;
+        pending.tasks = tasks
+            .into_iter()
+            .filter(|task| task.status == "scheduled" || task.status == "started")
+            .map(|task| PendingTask {
+                task_id: task.task_id,
+                task_type: task.task_type,
+                task_queue: task.task_queue,
+                status: task.status,
+                attempt: task.attempt,
+                scheduled_at: task.scheduled_at.and_then(timestamp),
+                started_at: task.started_at.and_then(timestamp),
+                service_identity: Some(task.service_identity).filter(|s| !s.is_empty()),
+            })
+            .collect();
+
+        Ok(pending)
     }
 
     /// Get execution result
@@ -1120,6 +1203,12 @@ fn reset_error(status: &tonic::Status) -> ServerError {
     }
 }
 
+/// A protobuf timestamp as the REST API's
+fn timestamp(at: prost_types::Timestamp) -> Option<Timestamptz> {
+    chrono::DateTime::from_timestamp(at.seconds, u32::try_from(at.nanos).ok()?)
+        .map(Timestamptz::from)
+}
+
 #[cfg(test)]
 mod tests {
     /// Stored statuses are counted under the name the list gives them, so the
@@ -1279,5 +1368,20 @@ mod tests {
         let tags = serde_json::Value::Null;
         let parsed = WorkflowService::parse_tags(&tags);
         assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn a_protobuf_timestamp_keeps_its_instant() {
+        let at = prost_types::Timestamp {
+            seconds: 1_766_224_780,
+            nanos: 807_319_000,
+        };
+        let converted = super::timestamp(at).expect("a valid timestamp");
+        assert_eq!(converted.to_string(), "2025-12-20T09:59:40.807319Z");
+        assert!(super::timestamp(prost_types::Timestamp {
+            seconds: 0,
+            nanos: -1
+        })
+        .is_none());
     }
 }
