@@ -614,6 +614,8 @@ impl WorkflowService {
     ///
     /// * `workflow_name` - Optional filter by workflow name
     /// * `status` - Optional filter by execution status
+    /// * `namespace` - Optional filter by namespace
+    /// * `task_queue` - Optional filter by task queue
     /// * `search` - Optional text the workflow name, workflow id or execution id contains
     /// * `tags` - Optional filter by tags
     /// * `limit` - Maximum number of results per page
@@ -628,6 +630,7 @@ impl WorkflowService {
         workflow_name: Option<String>,
         status: Option<ExecutionStatus>,
         namespace: Option<String>,
+        task_queue: Option<String>,
         search: Option<String>,
         tags: HashMap<String, String>,
         limit: u32,
@@ -638,6 +641,7 @@ impl WorkflowService {
             workflow_name = ?workflow_name,
             status = ?status,
             ?namespace,
+            ?task_queue,
             limit = limit,
             offset = offset,
             "Listing executions"
@@ -648,7 +652,7 @@ impl WorkflowService {
             workflow_name,
             workflow_version: None,
             namespace,
-            task_queue: None,
+            task_queue,
             status: status.map(|s| Self::status_to_string(&s)),
             user_id: None,
             // Only this caller's executions.

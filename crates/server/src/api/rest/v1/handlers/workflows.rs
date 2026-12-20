@@ -39,6 +39,9 @@ pub struct ListExecutionsQuery {
     /// Filter by namespace
     pub namespace: Option<String>,
 
+    /// Only runs on this task queue: what a worker polling it can pick up
+    pub task_queue: Option<String>,
+
     /// Only runs whose workflow name, workflow id or execution id contains
     /// this text, ignoring case
     pub search: Option<String>,
@@ -433,7 +436,7 @@ pub async fn reset_execution(
 ///
 /// # Request
 ///
-/// GET /api/v1/executions?workflowName=order-processor&status=RUNNING&limit=50&offset=0
+/// GET /api/v1/executions?workflowName=order-processor&status=RUNNING&taskQueue=orders&limit=50&offset=0
 ///
 /// # Response
 ///
@@ -504,6 +507,7 @@ pub async fn list_executions(
             query.workflow_name,
             status,
             query.namespace,
+            query.task_queue.filter(|queue| !queue.is_empty()),
             query.search.filter(|text| !text.is_empty()),
             HashMap::new(),
             query.limit,
