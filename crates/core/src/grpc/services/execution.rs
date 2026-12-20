@@ -48,7 +48,9 @@ use orcher_storage::schema::types::execution::WorkflowExecution;
 // Import storage repositories
 use orcher_storage::repositories::domains::journal::JournalRepository;
 use orcher_storage::repositories::domains::worker::PollKind;
-use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
+use orcher_storage::repositories::domains::workflow_execution::{
+    Refusal, WorkflowExecutionRepository,
+};
 
 // Import PollingManager for efficient long-polling
 use crate::engine::dispatch::{PollingManager, TaskPollingManager};
@@ -1761,6 +1763,7 @@ impl ExecutionService {
         execution_id: &str,
         token: Option<Result<crate::grpc::activation_token::ActivationToken, Status>>,
         completer: Completer<'_>,
+        refusal: Option<Refusal>,
     ) -> Result<(), Status> {
         let (namespace, identity) = (completer.namespace, completer.identity);
         let admission = self
@@ -1779,7 +1782,25 @@ impl ExecutionService {
                 ..
             } => {
                 let task_queue = fence.task_queue().to_string();
-                let released = fence.abandon(activation).await.map_err(|e| {
+                let released = match &refusal {
+                    // Recorded with the release, so the run shows as blocked
+                    // for as long as workers refuse it.
+                    Some(refusal) => {
+                        warn!(
+                            workflow_id = %workflow_id,
+                            execution_id = %execution_id,
+                            activation,
+                            identity = %identity,
+                            version_id = refusal.version_id.as_deref().unwrap_or_default(),
+                            kind = %refusal.kind,
+                            step_id = refusal.step_id.as_deref().unwrap_or_default(),
+                            "Worker refused the activation: its code does not replay the run's history"
+                        );
+                        fence.refused(activation, refusal).await
+                    }
+                    None => fence.abandon(activation).await,
+                }
+                .map_err(|e| {
                     Status::unavailable(format!("Failed to release the activation: {e}"))
                 })?;
                 if let Some(resume) = released {
@@ -3381,6 +3402,7 @@ impl ExecutionServiceTrait for ExecutionService {
                         organization_id,
                         namespace: &req.namespace,
                     },
+                    None,
                 )
                 .await
             {
@@ -5792,6 +5814,20 @@ impl ExecutionServiceTrait for ExecutionService {
         }
 
         let token = crate::grpc::activation_token::decode(&req.task_token);
+        let refusal = req.refused.take().map(|divergence| Refusal {
+            worker_identity: req.identity.clone(),
+            version_id: Some(std::mem::take(&mut req.version_id)).filter(|v| !v.is_empty()),
+            kind: if divergence.kind.is_empty() {
+                "non-determinism".to_string()
+            } else {
+                divergence.kind
+            },
+            step_id: Some(divergence.step_id).filter(|s| !s.is_empty()),
+            entry_id: Some(divergence.entry_id).filter(|e| *e > 0),
+            description: divergence.description,
+            expected: Some(divergence.expected).filter(|s| !s.is_empty()),
+            actual: Some(divergence.actual).filter(|s| !s.is_empty()),
+        });
         self.release_activation(
             &req.workflow_id,
             &req.execution_id,
@@ -5801,6 +5837,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 organization_id: caller,
                 namespace: &req.namespace,
             },
+            refusal,
         )
         .await?;
         Ok(Response::new(ReleaseWorkflowExecutionResponse {}))

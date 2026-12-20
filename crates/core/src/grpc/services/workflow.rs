@@ -1067,9 +1067,17 @@ impl WorkflowServiceTrait for WorkflowService {
             started_at,
             completed_at,
             outcome: None,
-            // Filled by the activation-refusal work (orcher #189).
             refusal: None,
         };
+        // A run that is open may be blocked: workers refusing its activations.
+        if status == ProtoWorkflowStatus::Running {
+            response.refusal = self
+                .workflow_execution_repository
+                .activation_refusal(&execution)
+                .await
+                .map_err(|e| Status::unavailable(format!("Failed to read the run's refusal: {e}")))?
+                .map(super::refusal::to_proto);
+        }
 
         // Set outcome based on status
         if status == ProtoWorkflowStatus::Completed {
