@@ -36,8 +36,8 @@ pub use base::{
 
 // Re-export ExecutionLog repository types
 pub use execution_log::{
-    ExecutionLogEntry, ExecutionLogFilter, ExecutionLogRepository, ExecutionLogStatus,
-    ExecutionStepType, PostgresExecutionLogRepository, WorkflowExecutionStats,
+    init_step_log_writer, ExecutionLogEntry, ExecutionLogFilter, ExecutionLogRepository,
+    ExecutionLogStatus, ExecutionStepType, PostgresExecutionLogRepository, WorkflowExecutionStats,
 };
 
 #[cfg(test)]

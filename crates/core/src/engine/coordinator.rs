@@ -1515,6 +1515,43 @@ impl WorkflowCoordinator {
         // run's too unless runs are spread over several databases; then the
         // lookup and the write are two statements on two databases.
         let run_pool = self.pool_for(workflow_id);
+        // Where log lines go to the async writer, this one does too: looked
+        // up, then queued for its next multi-row insert, rather than a
+        // commit of its own on the way to the step's completion.
+        if orcher_storage::repositories::domains::workflow_execution::async_log_writer_installed() {
+            let execution_id: Option<String> =
+                sqlx::query_scalar("SELECT execution_id FROM workflow_executions WHERE id = $1")
+                    .bind(workflow_id)
+                    .fetch_optional(run_pool)
+                    .await
+                    .map_err(failed)?;
+            let Some(execution_id) = execution_id else {
+                debug!(
+                    workflow_id = %workflow_id,
+                    "Execution log skipped: no matching workflow_executions row"
+                );
+                return Ok(());
+            };
+            let mut log = orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionLog::new(
+                execution_id,
+                level.to_string(),
+                message,
+            )
+            .with_metadata(metadata)
+            .with_source(source.to_string());
+            if let Some(step) = step {
+                log = log.with_step(step);
+            }
+            if let Some(task_id) = task_id {
+                log = log.with_task_id(task_id);
+            }
+            orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionLogsRepository::new(
+                (*self.pool).clone(),
+            )
+            .add_log(&log)
+            .await?;
+            return Ok(());
+        }
         let written = if std::ptr::eq(run_pool, &*self.pool) {
             sqlx::query(
                 r#"

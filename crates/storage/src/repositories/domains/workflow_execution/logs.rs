@@ -784,6 +784,12 @@ impl AsyncLogWriter {
     }
 }
 
+/// Whether this process hands workflow-execution logs to the async writer
+/// ([`init_async_log_writer`]) rather than writing each one as it comes.
+pub fn async_log_writer_installed() -> bool {
+    ASYNC_LOG_WRITER.get().is_some()
+}
+
 /// Initialize the process-wide async workflow-log writer. Idempotent: only the
 /// first call installs a writer (subsequent calls are ignored). Spawns a
 /// background task that coalesces enqueued logs into multi-row inserts.
