@@ -533,6 +533,10 @@ pub mod sql {
         /// indexes on task_executions that no query needs dropped.
         pub const V107_TASK_EXECUTIONS_INDEX_DIET: &str =
             include_str!("sql/postgres/V107__task_executions_index_diet.sql");
+        /// V109 — a queue's ready work indexed by fairness key, for claims
+        /// that take turns between keys.
+        pub const V109_CLAIM_BY_FAIRNESS_KEY: &str =
+            include_str!("sql/postgres/V109__claim_by_fairness_key.sql");
     }
 }
 

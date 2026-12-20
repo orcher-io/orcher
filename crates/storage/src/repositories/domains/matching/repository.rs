@@ -25,7 +25,13 @@ pub struct PgMatchingStore {
     guard: StarvationGuard,
     /// The fairness gate its claims consult; open until the engine sets it.
     handout_gate: crate::repositories::handout_gate::GateSlot,
+    /// Turns between fairness keys on each queue with a backlog.
+    fair_turns: std::sync::Arc<crate::repositories::fair_turns::FairTurns>,
 }
+
+/// A matching row's fairness key, as `idx_matching_ready_by_key` (V109)
+/// indexes it: the task's own, else its organization's, else empty.
+const MATCH_KEY: &str = "COALESCE(mp.payload->>'fairness_key', mp.organization_id::text, '')";
 
 /// A matching row's dispatch priority, as `idx_matching_ready_priority`
 /// (V098) orders by it.
@@ -39,6 +45,7 @@ impl PgMatchingStore {
             node: None,
             guard: StarvationGuard::default(),
             handout_gate: Default::default(),
+            fair_turns: Default::default(),
         }
     }
 
@@ -385,6 +392,7 @@ impl PgMatchingStore {
     /// The claim of [`MatchingStore::claim`]: of the highest priority's
     /// tasks, or with `oldest_tier`, of the tier whose oldest task is the
     /// queue's oldest.
+    #[allow(clippy::too_many_arguments)]
     async fn claim_in(
         &self,
         namespace: &str,
@@ -393,6 +401,7 @@ impl PgMatchingStore {
         lease: Duration,
         organization_id: Option<Uuid>,
         oldest_tier_only: bool,
+        key: Option<&str>,
     ) -> OrcherResult<Option<MatchTask>> {
         // Claim the partition's ready task of the highest priority, the oldest of
         // them (V098), atomically leasing it. The
@@ -429,6 +438,15 @@ impl PgMatchingStore {
         // The keys whose in-flight cap or handout rate is spent: their tasks
         // wait their turn. Empty when nothing is capped.
         let blocked = self.handout_gate.blocked(organization_id, namespace);
+        // On a key's turn, that key's tasks alone; otherwise any key's but
+        // the blocked ones.
+        let (key_filter, keys) = match key {
+            Some(key) => (
+                format!("{MATCH_KEY} = ($7::text[])[1]"),
+                vec![key.to_string()],
+            ),
+            None => (format!("{MATCH_KEY} <> ALL($7::text[])"), blocked),
+        };
         let sql = format!(
             r#"
             UPDATE matching_partitions m
@@ -441,8 +459,7 @@ impl PgMatchingStore {
                 SELECT mp.task_id FROM matching_partitions mp
                 WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
                   AND {organization}
-                  AND COALESCE(mp.payload->>'fairness_key', mp.organization_id::text, '')
-                      <> ALL($7::text[])
+                  AND {key_filter}
                   {tier}
                 ORDER BY COALESCE((mp.payload->>'priority')::integer, 0) DESC, mp.created_at
                 FOR UPDATE OF mp SKIP LOCKED
@@ -471,7 +488,7 @@ impl PgMatchingStore {
             .bind(lease_secs)
             .bind(self.node.as_deref())
             .bind(organization_id)
-            .bind(&blocked)
+            .bind(&keys)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| OrcherError::internal(format!("matching claim failed: {e}")))?;
@@ -493,14 +510,99 @@ impl PgMatchingStore {
                 .get("fairness_weight")
                 .and_then(|w| w.as_f64())
                 .map(|w| w as f32);
-            self.handout_gate.handed_out(
-                task.organization_id,
-                &task.namespace,
-                &crate::repositories::handout_gate::effective_key(key, task.organization_id),
-                weight,
-            );
+            let key = crate::repositories::handout_gate::effective_key(key, task.organization_id);
+            self.handout_gate
+                .handed_out(task.organization_id, &task.namespace, &key, weight);
+            self.fair_turns
+                .served(organization_id, namespace, task_queue, &key, weight);
         }
         Ok(task)
+    }
+
+    /// The keys to try, in turn order, for a claim on this queue, reading
+    /// the keys with ready tasks again when the list is old; `None` when
+    /// fewer than two have any, for the queue's plain order (#12).
+    async fn fair_order(
+        &self,
+        namespace: &str,
+        task_queue: &str,
+        organization_id: Option<Uuid>,
+    ) -> Option<Vec<String>> {
+        if self
+            .fair_turns
+            .stale(organization_id, namespace, task_queue)
+        {
+            match self
+                .ready_keys(namespace, task_queue, organization_id)
+                .await
+            {
+                Ok(keys) => self
+                    .fair_turns
+                    .set_keys(organization_id, namespace, task_queue, keys),
+                // The plain order still serves every key; turns resume once
+                // the keys can be read.
+                Err(e) => {
+                    tracing::warn!(error = %e, task_queue, namespace, "Failed to read the queue's keys");
+                    return None;
+                }
+            }
+        }
+        let blocked = self.handout_gate.blocked(organization_id, namespace);
+        self.fair_turns
+            .order(organization_id, namespace, task_queue, &blocked)
+    }
+
+    /// The fairness keys with ready tasks on this queue, with the highest
+    /// priority each has ready: a walk of `idx_matching_ready_by_key`
+    /// (V109) that reads one row per key, not the backlog. A poll for an
+    /// organization sees its own tasks' keys only.
+    pub async fn ready_keys(
+        &self,
+        namespace: &str,
+        task_queue: &str,
+        organization_id: Option<Uuid>,
+    ) -> OrcherResult<Vec<(String, i32)>> {
+        let organization = match organization_id {
+            Some(_) => "AND mp.organization_id = $3",
+            None => "AND $3::uuid IS NULL",
+        };
+        let ready = "mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'";
+        let priority = "COALESCE((mp.payload->>'priority')::integer, 0)";
+        let sql = format!(
+            r#"
+            WITH RECURSIVE keys(key) AS (
+                (SELECT {MATCH_KEY} FROM matching_partitions mp
+                 WHERE {ready} {organization}
+                 ORDER BY {MATCH_KEY} LIMIT 1)
+                UNION ALL
+                SELECT (SELECT {MATCH_KEY} FROM matching_partitions mp
+                        WHERE {ready} {organization} AND {MATCH_KEY} > keys.key
+                        ORDER BY {MATCH_KEY} LIMIT 1)
+                FROM keys WHERE keys.key IS NOT NULL
+            )
+            SELECT k.key,
+                   (SELECT {priority} FROM matching_partitions mp
+                    WHERE {ready} {organization} AND {MATCH_KEY} = k.key
+                    ORDER BY {priority} DESC LIMIT 1)
+            FROM keys k WHERE k.key IS NOT NULL
+            LIMIT $4
+            "#
+        );
+        let rows: Vec<(String, Option<i32>)> = sqlx::query_as(&sql)
+            .persistent(false)
+            .bind(namespace)
+            .bind(task_queue)
+            .bind(organization_id)
+            .bind(crate::repositories::fair_turns::MAX_KEYS)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(|(key, priority)| (key, priority.unwrap_or(0)))
+            .collect())
     }
 }
 
@@ -527,14 +629,55 @@ impl MatchingStore for PgMatchingStore {
         // nothing this poll may take, the claim is made as any other.
         if self.guard.oldest_first() {
             if let Some(task) = self
-                .claim_in(namespace, task_queue, owner, lease, organization_id, true)
+                .claim_in(
+                    namespace,
+                    task_queue,
+                    owner,
+                    lease,
+                    organization_id,
+                    true,
+                    None,
+                )
                 .await?
             {
                 return Ok(Some(task));
             }
         }
-        self.claim_in(namespace, task_queue, owner, lease, organization_id, false)
+        // Where several keys have ready tasks, each in turn; then the
+        // queue's plain order, which finds a key the list hasn't seen yet.
+        if let Some(keys) = self
+            .fair_order(namespace, task_queue, organization_id)
             .await
+        {
+            for key in keys {
+                if let Some(task) = self
+                    .claim_in(
+                        namespace,
+                        task_queue,
+                        owner,
+                        lease,
+                        organization_id,
+                        false,
+                        Some(&key),
+                    )
+                    .await?
+                {
+                    return Ok(Some(task));
+                }
+                self.fair_turns
+                    .found_none(organization_id, namespace, task_queue, &key);
+            }
+        }
+        self.claim_in(
+            namespace,
+            task_queue,
+            owner,
+            lease,
+            organization_id,
+            false,
+            None,
+        )
+        .await
     }
     async fn ack(&self, task_id: Uuid) -> OrcherResult<()> {
         sqlx::query("DELETE FROM matching_partitions WHERE task_id = $1")

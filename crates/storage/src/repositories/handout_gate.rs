@@ -7,10 +7,11 @@
 //! it handed out. The claims here take it as a [`HandoutGate`]; the engine's
 //! implementation is `orcher_core::fairness::FairnessGate`.
 //!
-//! A claim excludes the blocked keys in its statement. Until claims walk a
-//! queue by key (fairness step 3), a claim behind many rows of a blocked key
-//! reads past them; with no caps set nothing is blocked and the statement
-//! reads as before.
+//! A claim on a key's turn ([`crate::repositories::fair_turns`]) leaves the
+//! blocked keys out of the turns. A claim in the queue's plain order, made
+//! when one key has ready work or none of the keys tried had any, excludes
+//! them in its statement and reads past their rows; with no caps set
+//! nothing is blocked and the statement reads as before.
 
 use std::fmt::Debug;
 use std::sync::{Arc, OnceLock};
