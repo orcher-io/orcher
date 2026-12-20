@@ -83,6 +83,7 @@ fn run_start(task_queue: &str) -> orcher_core::workflows::RunStart {
         start_delay: None,
         request_id: None,
         priority: 0,
+        fairness: Default::default(),
     }
 }
 

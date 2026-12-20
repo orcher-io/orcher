@@ -23,6 +23,8 @@ pub struct PgMatchingStore {
     /// Which claims take the oldest priority tier's task; see
     /// [`crate::repositories::starvation`].
     guard: StarvationGuard,
+    /// The fairness gate its claims consult; open until the engine sets it.
+    handout_gate: crate::repositories::handout_gate::GateSlot,
 }
 
 /// A matching row's dispatch priority, as `idx_matching_ready_priority`
@@ -36,6 +38,7 @@ impl PgMatchingStore {
             pool,
             node: None,
             guard: StarvationGuard::default(),
+            handout_gate: Default::default(),
         }
     }
 
@@ -86,6 +89,16 @@ impl PgMatchingStore {
             capped: waiting > super::BACKLOG_COUNT_CAP,
             oldest,
         })
+    }
+
+    /// Consult `gate` on every claim from now on: a task whose fairness key
+    /// it blocks waits, and every task claimed is counted by it. Shared by
+    /// the store's clones.
+    pub fn set_handout_gate(
+        &self,
+        gate: std::sync::Arc<dyn crate::repositories::handout_gate::HandoutGate>,
+    ) {
+        self.handout_gate.set(gate);
     }
 
     /// Record `node` as the engine making every claim through this store.
@@ -413,6 +426,9 @@ impl PgMatchingStore {
         } else {
             String::new()
         };
+        // The keys whose in-flight cap or handout rate is spent: their tasks
+        // wait their turn. Empty when nothing is capped.
+        let blocked = self.handout_gate.blocked(organization_id, namespace);
         let sql = format!(
             r#"
             UPDATE matching_partitions m
@@ -425,6 +441,8 @@ impl PgMatchingStore {
                 SELECT mp.task_id FROM matching_partitions mp
                 WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
                   AND {organization}
+                  AND COALESCE(mp.payload->>'fairness_key', mp.organization_id::text, '')
+                      <> ALL($7::text[])
                   {tier}
                 ORDER BY COALESCE((mp.payload->>'priority')::integer, 0) DESC, mp.created_at
                 FOR UPDATE OF mp SKIP LOCKED
@@ -453,11 +471,12 @@ impl PgMatchingStore {
             .bind(lease_secs)
             .bind(self.node.as_deref())
             .bind(organization_id)
+            .bind(&blocked)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| OrcherError::internal(format!("matching claim failed: {e}")))?;
 
-        Ok(row.map(
+        let task = row.map(
             |(task_id, namespace, task_queue, workflow_id, payload, organization_id)| MatchTask {
                 task_id,
                 namespace,
@@ -466,7 +485,22 @@ impl PgMatchingStore {
                 payload,
                 organization_id,
             },
-        ))
+        );
+        if let Some(task) = &task {
+            let key = task.payload.get("fairness_key").and_then(|k| k.as_str());
+            let weight = task
+                .payload
+                .get("fairness_weight")
+                .and_then(|w| w.as_f64())
+                .map(|w| w as f32);
+            self.handout_gate.handed_out(
+                task.organization_id,
+                &task.namespace,
+                &crate::repositories::handout_gate::effective_key(key, task.organization_id),
+                weight,
+            );
+        }
+        Ok(task)
     }
 }
 

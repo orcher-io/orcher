@@ -98,6 +98,8 @@ fn create_test_task_execution(
         created_at: now,
         updated_at: now,
         priority: 0,
+        fairness_key: None,
+        fairness_weight: None,
     }
 }
 

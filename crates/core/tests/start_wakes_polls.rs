@@ -135,6 +135,7 @@ async fn a_new_run_wakes_a_waiting_poll() {
                 start_delay: None,
                 request_id: None,
                 priority: 0,
+                fairness: Default::default(),
             },
             None,
             None,

@@ -29,6 +29,9 @@ pub mod execution_log;
 /// The starvation guard on claims that hand work out by priority
 pub mod starvation;
 
+/// The fairness gate every claim consults
+pub mod handout_gate;
+
 // Re-export commonly used base types
 pub use base::{
     crud::CrudOperations,

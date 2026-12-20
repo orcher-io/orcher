@@ -237,6 +237,12 @@ struct WorkflowExecutionRow {
 
     // Execution metadata
     priority: i32,
+    // The fairness key and weight (V104). Absent from queries that name
+    // their columns.
+    #[sqlx(default)]
+    fairness_key: Option<String>,
+    #[sqlx(default)]
+    fairness_weight: Option<f32>,
     timeout_secs: Option<i32>,
     // The run and task timeouts (V065). Absent from queries that name their
     // columns.
@@ -365,6 +371,8 @@ impl From<WorkflowExecutionRow> for WorkflowExecution {
             average_step_duration_ms: row.average_step_duration_ms,
             idempotency_key: row.idempotency_key,
             priority: row.priority,
+            fairness_key: row.fairness_key,
+            fairness_weight: row.fairness_weight,
             timeout_secs: row.timeout_secs,
             run_timeout_secs: row.run_timeout_secs,
             task_timeout_secs: row.task_timeout_secs,
@@ -621,6 +629,8 @@ pub struct WorkflowExecutionRepository {
     /// Which claims take from the priority tier holding the queue's oldest
     /// run; see [`crate::repositories::starvation`].
     starvation_guard: crate::repositories::starvation::StarvationGuard,
+    /// The fairness gate its claims consult; open until the engine sets it.
+    handout_gate: crate::repositories::handout_gate::GateSlot,
 }
 
 /// The rows a claim on queue `$3` in namespace `$4` may take, as
@@ -1399,9 +1409,11 @@ async fn insert_new_run(
             step_id_scheme, history_lineage, activated_without_scheme,
             -- Whether its history holds its step results, also carried by a
             -- reset: the copied history holds them only if the old run's did.
-            step_results_journaled
+            step_results_journaled,
+            -- The fairness key and weight (V104), carried by every successor.
+            fairness_key, fairness_weight
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44)
         RETURNING "#, crate::repositories::columns::workflow_executions!(), r#"
         "#),
     )
@@ -1448,6 +1460,8 @@ async fn insert_new_run(
     .bind(&execution.history_lineage)
     .bind(execution.activated_without_scheme)
     .bind(execution.step_results_journaled)
+    .bind(&execution.fairness_key)
+    .bind(execution.fairness_weight)
     .fetch_one(&mut **tx)
     .await
     .map_err(|e| {
@@ -1550,6 +1564,7 @@ impl WorkflowExecutionRepository {
             write_fence: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_node: std::sync::Arc::new(std::sync::OnceLock::new()),
             starvation_guard: Default::default(),
+            handout_gate: Default::default(),
         }
     }
 
@@ -1557,6 +1572,16 @@ impl WorkflowExecutionRepository {
     /// call is ignored. Wired once at startup after the router is built.
     pub fn set_shard_resolver(&self, resolver: std::sync::Arc<dyn ShardPoolResolver>) {
         let _ = self.shard_resolver.set(resolver);
+    }
+
+    /// Consult `gate` on every claim from now on: a run whose fairness key
+    /// it blocks waits, and every run claimed is counted by it. Shared by the
+    /// repository's clones.
+    pub fn set_handout_gate(
+        &self,
+        gate: std::sync::Arc<dyn crate::repositories::handout_gate::HandoutGate>,
+    ) {
+        self.handout_gate.set(gate);
     }
 
     /// Restrict this repository's workflow claims to the shards `scope` reports.
@@ -1672,9 +1697,11 @@ impl WorkflowExecutionRepository {
                 -- the history copied to it, keyed by the step ids it was
                 -- written with.
                 step_id_scheme, history_lineage, activated_without_scheme,
-                step_results_journaled
+                step_results_journaled,
+                -- The fairness key and weight (V104).
+                fairness_key, fairness_weight
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41)
             RETURNING "#, crate::repositories::columns::workflow_executions!(), r#"
             "#),
         )
@@ -1717,6 +1744,8 @@ impl WorkflowExecutionRepository {
         .bind(&execution.history_lineage)
         .bind(execution.activated_without_scheme)
         .bind(execution.step_results_journaled)
+        .bind(&execution.fairness_key)
+        .bind(execution.fairness_weight)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -4330,6 +4359,40 @@ impl WorkflowExecutionRepository {
         Ok(rows)
     }
 
+    /// How many activations are out with workers now, by organization,
+    /// namespace and fairness key, on every pool: the runs claimed and not
+    /// yet answered. A run parked after its activation completed holds
+    /// nothing. Read by the fairness gate's refresh (#12); the rows read are
+    /// the in-flight ones only, through V106's partial index.
+    pub async fn in_flight_by_key(&self) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
+        let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
+            std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace,
+                       COALESCE(fairness_key, organization_id::text, ''), COUNT(*)
+                FROM workflow_executions
+                WHERE claimed_by IS NOT NULL
+                  AND activation_seq > COALESCE(completed_activation, 0)
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to count the activations in flight: {e}"))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((organization, namespace, key), count)| (organization, namespace, key, count))
+            .collect())
+    }
+
     /// The runs a worker polling `task_queue` in `namespace` could claim now,
     /// for `organization_id` (any organization when `None`), on every pool:
     /// how many, up to [`BACKLOG_COUNT_CAP`](crate::repositories::domains::matching::BACKLOG_COUNT_CAP)
@@ -4455,6 +4518,9 @@ impl WorkflowExecutionRepository {
         );
 
         let claim_timeout = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // The keys whose in-flight cap or handout rate is spent: their runs
+        // wait their turn. Empty when nothing is capped.
+        let blocked = self.handout_gate.blocked(organization_id, namespace);
 
         // The workflow queue is partitioned across shard pools (a workflow's row lives on
         // its shard). Scan pools in turn and claim the next available workflow from the
@@ -4501,6 +4567,7 @@ impl WorkflowExecutionRepository {
                   -- to the worker process that keeps its journal.
                   AND {holder}
                   AND {shard}
+                  AND {open_key} <> ALL($13::text[])
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 LIMIT 1
@@ -4566,7 +4633,8 @@ impl WorkflowExecutionRepository {
                 step_ids = step_id_predicate("$12"),
                 bind_step_ids = step_id_binding("$12", "we."),
                 fence_free = fence_free("we"),
-                organization = organization_predicate(organization_id, "$13"),
+                organization = organization_predicate(organization_id, "$14"),
+                open_key = crate::repositories::handout_gate::effective_key_sql(""),
                 holder = holder_predicate("workflow_executions", "$11"),
                 tier = starvation_tier(oldest_tier_only),
             );
@@ -4587,7 +4655,8 @@ impl WorkflowExecutionRepository {
                         .bind(version_id)
                         .bind(self.claim_node())
                         .bind(worker_instance_id)
-                        .bind(step_ids);
+                        .bind(step_ids)
+                        .bind(&blocked);
                     match organization_id {
                         Some(organization_id) => row.bind(organization_id),
                         None => row,
@@ -4605,6 +4674,15 @@ impl WorkflowExecutionRepository {
                     OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
                 })?;
                 if let Some(execution_row) = row {
+                    self.handout_gate.handed_out(
+                        execution_row.organization_id,
+                        &execution_row.namespace,
+                        &crate::repositories::handout_gate::effective_key(
+                            execution_row.fairness_key.as_deref(),
+                            execution_row.organization_id,
+                        ),
+                        execution_row.fairness_weight,
+                    );
                     debug!(
                         execution_id = %execution_row.execution_id,
                         workflow_name = %execution_row.workflow_name,
@@ -5461,6 +5539,8 @@ impl WorkflowExecutionRepository {
         } else {
             &[false]
         };
+        // As for a single claim: a blocked key's runs wait their turn.
+        let blocked = self.handout_gate.blocked(organization_id, namespace);
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
         for &oldest_tier_only in turns {
             let sql = format!(
@@ -5484,6 +5564,7 @@ impl WorkflowExecutionRepository {
                   -- A batch is claimed for this engine's buffer, not for a
                   -- worker process, so it takes no run held for one.
                   AND {holder}
+                  AND {open_key} <> ALL($11::text[])
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 OFFSET $6
@@ -5550,7 +5631,8 @@ impl WorkflowExecutionRepository {
                 step_ids = step_id_predicate("$9"),
                 bind_step_ids = step_id_binding("$9", "we."),
                 fence_free = fence_free("we"),
-                organization = organization_predicate(organization_id, "$11"),
+                organization = organization_predicate(organization_id, "$12"),
+                open_key = crate::repositories::handout_gate::effective_key_sql(""),
                 holder = holder_predicate("workflow_executions", "NULL::text"),
                 tier = starvation_tier(oldest_tier_only),
             );
@@ -5576,7 +5658,8 @@ impl WorkflowExecutionRepository {
                         .bind(version_id)
                         .bind(self.claim_node())
                         .bind(step_ids)
-                        .bind(worker_instance_id);
+                        .bind(worker_instance_id)
+                        .bind(&blocked);
                     match organization_id {
                         Some(organization_id) => batch.bind(organization_id),
                         None => batch,
@@ -5602,6 +5685,17 @@ impl WorkflowExecutionRepository {
             }
         }
 
+        for row in &rows {
+            self.handout_gate.handed_out(
+                row.organization_id,
+                &row.namespace,
+                &crate::repositories::handout_gate::effective_key(
+                    row.fairness_key.as_deref(),
+                    row.organization_id,
+                ),
+                row.fairness_weight,
+            );
+        }
         let claimed_count = rows.len();
 
         if claimed_count > 0 {
@@ -5722,6 +5816,13 @@ impl WorkflowExecutionRepository {
         use orcher_common::types::time::Timestamptz;
 
         let claim_timeout_at = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // The keys blocked anywhere in the organization: a claim by id does
+        // not know the run's namespace until it has it.
+        let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
+            .handout_gate
+            .blocked_anywhere(organization_id)
+            .into_iter()
+            .unzip();
 
         debug!(
             execution_id = %execution_id,
@@ -5771,6 +5872,10 @@ impl WorkflowExecutionRepository {
               AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
               AND {due}
               AND ($6::uuid IS NULL OR organization_id = $6)
+              -- Not a run of a key whose cap or rate is spent: it stays on
+              -- its queue and waits its turn there.
+              AND (namespace, {open_key}) NOT IN (
+                  SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key))
               -- Targeted claims take the same routing rule as the scanning ones.
               -- A continuation is handed to a specific worker, so a mismatch is
               -- unlikely rather than impossible; guarding it keeps the rule true
@@ -5788,6 +5893,7 @@ impl WorkflowExecutionRepository {
             "#
             ),
             due = START_DUE,
+            open_key = crate::repositories::handout_gate::effective_key_sql(""),
             release = release_predicate(
                 "$4",
                 "workflow_executions.namespace",
@@ -5809,6 +5915,8 @@ impl WorkflowExecutionRepository {
                 .bind(organization_id)
                 .bind(worker_instance_id)
                 .bind(step_ids)
+                .bind(&blocked_namespaces)
+                .bind(&blocked_keys)
                 .fetch_optional(pool)
                 .await
                 .map_err(|e| {
@@ -5820,6 +5928,15 @@ impl WorkflowExecutionRepository {
                     OrcherError::internal(format!("Failed to claim execution by ID: {}", e))
                 })?;
             if let Some(row) = row {
+                self.handout_gate.handed_out(
+                    row.organization_id,
+                    &row.namespace,
+                    &crate::repositories::handout_gate::effective_key(
+                        row.fairness_key.as_deref(),
+                        row.organization_id,
+                    ),
+                    row.fairness_weight,
+                );
                 execution = Some(row.into());
                 break;
             }

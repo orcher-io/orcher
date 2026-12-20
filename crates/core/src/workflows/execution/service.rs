@@ -193,6 +193,10 @@ pub struct RunStart {
     /// of lower-priority ones on its queue, and its tasks and children take
     /// it unless they ask for their own.
     pub priority: i32,
+    /// The key the run's work is shared out by, and its weight; the defaults
+    /// (the organization, 1) when unset. Its tasks and children take them
+    /// unless they set their own.
+    pub fairness: crate::fairness::StoredFairness,
 }
 
 /// The highest dispatch priority a run or task may ask for: the range a run's
@@ -515,6 +519,7 @@ impl WorkflowExecutionService {
             start_delay,
             request_id,
             priority,
+            fairness,
         } = start;
 
         let holds_workflow_id = workflow_id.is_some();
@@ -540,7 +545,9 @@ impl WorkflowExecutionService {
             // is not retried. An explicit policy's `maximum_attempts` has been
             // converted to the retry count by `convert_retry_policy`.
             .max_retries(max_retries.unwrap_or(0))
-            .priority(*priority);
+            .priority(*priority)
+            .fairness_key(fairness.key.clone())
+            .fairness_weight(fairness.weight);
         if let Some(wf_id) = workflow_id {
             builder = builder.workflow_id(wf_id.clone());
         }
@@ -1402,6 +1409,7 @@ impl WorkflowExecutionService {
             annotations,
             timeouts,
             priority,
+            fairness,
         } = settings;
         let start = RunStart {
             workflow_name: child_workflow_type.to_string(),
@@ -1431,6 +1439,12 @@ impl WorkflowExecutionService {
             // The child's own priority if its start command asked for one,
             // else its parent's.
             priority: priority.unwrap_or(parent.priority),
+            // The child's own key and weight where its start command set
+            // them, else its parent's.
+            fairness: fairness.or(&crate::fairness::StoredFairness {
+                key: parent.fairness_key.clone(),
+                weight: parent.fairness_weight,
+            }),
         };
         let execution = match self
             .start_workflow_with_id(

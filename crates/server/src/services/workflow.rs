@@ -220,6 +220,9 @@ impl WorkflowService {
                 // started.
                 request_id: request.idempotency_key.clone().unwrap_or_default(),
                 priority,
+                // Checked by the engine, which refuses one out of range.
+                fairness_key: request.fairness_key.clone().unwrap_or_default(),
+                fairness_weight: request.fairness_weight.unwrap_or(0.0),
                 ..Default::default()
             })
             .await

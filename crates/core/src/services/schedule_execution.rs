@@ -159,6 +159,7 @@ pub fn schedule_template(run: &RunStart) -> serde_json::Value {
         // not a request's.
         request_id: _,
         priority,
+        fairness,
     } = run;
     let RunTimeouts {
         execution_secs,
@@ -186,6 +187,11 @@ pub fn schedule_template(run: &RunStart) -> serde_json::Value {
     set("run_timeout_secs", run_secs.map(Into::into));
     set("task_timeout_secs", task_secs.map(Into::into));
     set("priority", (*priority != 0).then(|| (*priority).into()));
+    set("fairness_key", fairness.key.clone().map(Into::into));
+    set(
+        "fairness_weight",
+        fairness.weight.map(|w| f64::from(w).into()),
+    );
     template
 }
 
@@ -228,6 +234,16 @@ fn run_start_of_template(template: &serde_json::Value, workflow_id: String) -> R
         priority: int("priority")
             .unwrap_or(0)
             .clamp(0, crate::workflows::MAX_PRIORITY),
+        // Checked as a start's are should the template have been written by
+        // hand; one out of range is the default.
+        fairness: crate::fairness::StoredFairness::of_request(
+            &text("fairness_key", ""),
+            template
+                .get("fairness_weight")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
+        )
+        .unwrap_or_default(),
     }
 }
 
@@ -273,6 +289,10 @@ mod tests {
             start_delay: None,
             request_id: None,
             priority: 7,
+            fairness: crate::fairness::StoredFairness {
+                key: Some("tenant-a".to_string()),
+                weight: Some(2.0),
+            },
         };
         assert_eq!(
             run_start_of_template(&schedule_template(&run), "fired".to_string()),

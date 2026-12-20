@@ -489,6 +489,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Who this engine is in the cluster, how stale a member has to be to be
     // out of it, and the heartbeat interval. Set only when clustering is on.
     let mut cluster_node: Option<(String, i64, i64)> = None;
+    // How many engines share each fairness key's room: the live members with
+    // clustering on, this one alone without it.
+    let mut live_engines: orcher_core::fairness::refresh::LiveEngines = Arc::new(|| 1);
     // Releases the claims of engines that died, from the membership loop.
     // Filled in once the polling manager it offers the work to exists; until
     // then the loop has nothing to run.
@@ -760,6 +763,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             }
         });
         membership_stop = Some((stop_tx, membership_loop));
+
+        {
+            let view = cluster.clone();
+            live_engines = Arc::new(move || {
+                use orcher_cluster::Membership;
+                view.live_nodes().len().max(1)
+            });
+        }
 
         // Same cluster view that drives fencing, so a node claims from exactly the
         // shards it acquires rather than two derivations that can disagree.
@@ -1555,6 +1566,22 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         Some(forwarder) => execution_service.with_owner_forwarder(forwarder),
         None => execution_service,
     };
+    // One fairness gate for every handout path (#12): the queues' claims ask
+    // it in their repositories, direct handout here. It reads the
+    // namespaces' caps every few seconds, and while any caps a key, what
+    // each key has out a few times a second.
+    let fairness_gate = Arc::new(orcher_core::fairness::FairnessGate::new());
+    workflow_execution_repo.set_handout_gate(fairness_gate.clone());
+    let execution_service = execution_service.with_fairness_gate(fairness_gate.clone());
+    let _fairness_refresh = orcher_core::fairness::refresh::spawn(
+        fairness_gate.clone(),
+        orcher_core::fairness::refresh::GateSources {
+            pool: pool.clone(),
+            executions: workflow_execution_repo.clone(),
+            tasks: task_execution_repo.clone(),
+            live_engines: live_engines.clone(),
+        },
+    );
     // A worker's polls reach any replica, so each one listens for the workers
     // shut down through the others.
     let _worker_shutdown_listener = execution_service.start_worker_shutdown_listener();
@@ -1762,6 +1789,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         if let Some(node_id) = &claim_node {
             store = store.with_node(node_id.clone());
         }
+        // Its claims ask the fairness gate, as the workflow claims do.
+        store.set_handout_gate(fairness_gate.clone());
         let store = std::sync::Arc::new(store);
         pg_matching_store = Some(store.clone());
         let matching_store: std::sync::Arc<

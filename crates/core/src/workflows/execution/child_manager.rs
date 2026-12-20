@@ -33,6 +33,9 @@ pub struct ChildRunSettings {
     /// The dispatch priority the child's start command asked for; `None`
     /// (0 in the command) takes its parent's.
     pub priority: Option<i32>,
+    /// The fairness key and weight the child's start command set; what it
+    /// leaves unset is its parent's.
+    pub fairness: crate::fairness::StoredFairness,
 }
 
 /// Child workflow manager for orchestrating child workflow lifecycle

@@ -58,6 +58,8 @@ pub async fn handle_start_child_workflow(
         annotations,
         labels,
         priority,
+        fairness_key,
+        fairness_weight,
     } = attrs;
 
     // Convert parent close policy from proto enum to ORCHER type
@@ -100,6 +102,15 @@ pub async fn handle_start_child_workflow(
         })?),
     };
 
+    // Empty and 0 ask for none: the child takes its parent's.
+    let fairness = crate::fairness::StoredFairness::of_request(fairness_key, *fairness_weight)
+        .map_err(|e| {
+            OrcherError::invalid_input(format!(
+                "child workflow '{}' ({}): {}",
+                child_workflow_id, workflow_type, e
+            ))
+        })?;
+
     // The child's retry policy, converted exactly as a top-level start's is.
     // It used to be ignored, so every child ran with no retries whatever its
     // parent asked for.
@@ -134,6 +145,7 @@ pub async fn handle_start_child_workflow(
                     task_timeout.as_ref(),
                 ),
                 priority,
+                fairness,
             },
         )
         .await?;

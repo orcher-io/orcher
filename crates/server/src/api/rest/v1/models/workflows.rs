@@ -45,6 +45,16 @@ pub struct ExecuteWorkflowRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
 
+    /// The key the run's work is shared out by among keys competing for the
+    /// same workers; the run's organization when unset. At most 255 bytes.
+    /// Its tasks and child workflows take it unless they set their own
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fairness_key: Option<String>,
+
+    /// The key's weight, above 0 and at most 1000; 1 when unset
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fairness_weight: Option<f32>,
+
     /// Optional idempotency key: a repeat of a start with the same key
     /// answers the run the first one started
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -33,6 +33,9 @@ pub mod chronicle;
 pub mod engine;
 /// Event sourcing infrastructure.
 pub mod events;
+
+/// Fairness between keys competing for the same workers
+pub mod fairness;
 /// Runtime feature flags.
 pub mod feature_flags;
 /// gRPC service implementations.

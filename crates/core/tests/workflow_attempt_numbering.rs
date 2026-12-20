@@ -237,6 +237,7 @@ async fn a_first_run_is_attempt_1_and_its_retry_attempt_2() {
                 start_delay: None,
                 request_id: None,
                 priority: 0,
+                fairness: Default::default(),
             },
             None,
             None,
