@@ -310,10 +310,10 @@ impl WorkflowExecution {
         parameters: serde_json::Value,
     ) -> Self {
         let now = Timestamptz::now();
-        let execution_id = Uuid::new_v4();
+        let execution_id = orcher_common::types::identifiers::new_record_id();
 
         Self {
-            id: ExecutionId::from_uuid(Uuid::new_v4()),
+            id: ExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
             execution_id: execution_id.to_string(),
@@ -637,10 +637,10 @@ impl WorkflowExecutionBuilder {
         let now = Timestamptz::now();
         let execution_id = self
             .execution_id
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+            .unwrap_or_else(|| orcher_common::types::identifiers::new_record_id().to_string());
 
         WorkflowExecution {
-            id: ExecutionId::from_uuid(Uuid::new_v4()),
+            id: ExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
             execution_id,
@@ -829,7 +829,7 @@ impl TaskExecution {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: TaskExecutionId::new_v4(),
+            id: TaskExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id: None,
             task_id,
             task_type,
@@ -882,7 +882,7 @@ impl TaskExecution {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: TaskExecutionId::new_v4(),
+            id: TaskExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id: Some(organization_id),
             task_id,
             task_type,

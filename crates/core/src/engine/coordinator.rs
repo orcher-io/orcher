@@ -316,7 +316,7 @@ impl WorkflowCoordinator {
         namespace: String,
         input: Option<Value>,
     ) -> OrcherResult<Uuid> {
-        let workflow_id = Uuid::new_v4();
+        let workflow_id = orcher_common::types::identifiers::new_record_id();
 
         info!(
             workflow_id = %workflow_id,
@@ -838,7 +838,7 @@ impl WorkflowCoordinator {
             "Scheduling timer"
         );
 
-        let timer_id = Uuid::new_v4();
+        let timer_id = orcher_common::types::identifiers::new_record_id();
 
         // Begin transaction
         let mut tx =
@@ -1225,7 +1225,7 @@ impl WorkflowCoordinator {
             .unwrap_or(1);
 
         let mut task = OutboxTask::new(workflow_id, task_type, payload.clone(), None);
-        task.task_id = Uuid::new_v4();
+        task.task_id = orcher_common::types::identifiers::new_record_id();
         // The organization the work belongs to. A worker acting for an
         // organization claims only its own organization's dispatches, from the
         // outbox and from the matching partitions alike; one left unstamped

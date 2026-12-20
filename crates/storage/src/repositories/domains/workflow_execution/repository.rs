@@ -1489,7 +1489,7 @@ async fn insert_new_run(
     let created: WorkflowExecution = execution_row.into();
 
     // 2. Its first dispatch.
-    let task_id = Uuid::new_v4();
+    let task_id = orcher_common::types::identifiers::new_record_id();
     let task_id = sqlx::query_scalar::<_, Uuid>(
         r#"
         INSERT INTO outbox_queue (
