@@ -5,8 +5,9 @@
 
 use crate::api::rest::v1::models::workflows::{
     CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse,
-    ExecutionCountsResponse, ExecutionResultResponse, ExecutionStatusResponse,
-    ListExecutionsResponse, LogEntry, ResetExecutionRequest, ResetExecutionResponse,
+    ExecutionCountsResponse, ExecutionPendingResponse, ExecutionResultResponse,
+    ExecutionStatusResponse, ListExecutionsResponse, LogEntry, ResetExecutionRequest,
+    ResetExecutionResponse,
 };
 use crate::error::Result;
 use crate::state::AppState;
@@ -225,6 +226,52 @@ pub async fn get_execution_status(
     let response = state
         .workflow_service()
         .get_execution_status(&execution_id)
+        .await?;
+
+    Ok(Json(response))
+}
+
+/// What a run is waiting on
+///
+/// The timers of the run that have not fired, soonest first, and its tasks
+/// that have not finished, oldest first: what a running run is held up by.
+/// A run that has finished waits on nothing, and both lists are empty.
+///
+/// # Request
+///
+/// GET /`api/v1/executions/{execution_id}/pending`
+///
+/// # Response
+///
+/// ```json
+/// {
+///   "executionId": "550e8400-e29b-41d4-a716-446655440000",
+///   "status": "RUNNING",
+///   "timers": [
+///     { "kind": "fire_timer", "name": "timer-0", "firesAt": "2024-01-15T12:30:00Z" }
+///   ],
+///   "tasks": [
+///     {
+///       "taskId": "task-1", "taskType": "charge", "taskQueue": "payments",
+///       "status": "scheduled", "attempt": 2, "scheduledAt": "2024-01-15T10:30:05Z"
+///     }
+///   ]
+/// }
+/// ```
+///
+/// # Errors
+///
+/// - 404 Not Found - Execution not found
+/// - 503 Service Unavailable - No connection to the engine, which holds the tasks
+pub async fn get_execution_pending(
+    State(state): State<AppState>,
+    Path(execution_id): Path<String>,
+) -> Result<Json<ExecutionPendingResponse>> {
+    debug!(execution_id = %execution_id, "Getting what an execution waits on");
+
+    let response = state
+        .workflow_service()
+        .get_execution_pending(&execution_id)
         .await?;
 
     Ok(Json(response))
