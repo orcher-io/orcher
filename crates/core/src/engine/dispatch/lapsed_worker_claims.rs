@@ -362,7 +362,19 @@ impl LapsedWorkerClaims {
         let began = Instant::now();
         let since = self.lock().since;
         let seen = self.liveness.take_seen(since);
-        match self.instances.record_seen(&seen).await {
+        let pollers = self.liveness.take_pollers(since);
+        let recorded = match self.instances.record_seen(&seen).await {
+            // The queues are for display only: a failed write of them is
+            // logged and left for the next record, and holds nothing back.
+            Ok(()) => {
+                if let Err(e) = self.instances.record_pollers(&pollers).await {
+                    debug!(error = %e, "Could not record the task queue pollers seen");
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        match recorded {
             Ok(()) => {
                 let mut recording = self.lock();
                 recording.since = began;

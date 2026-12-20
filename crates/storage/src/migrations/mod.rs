@@ -512,6 +512,9 @@ pub mod sql {
         /// priority, then age.
         pub const V101_ACTOR_OPERATION_PRIORITY: &str =
             include_str!("sql/postgres/V101__actor_operation_priority.sql");
+        /// V103 — which worker processes poll each task queue, and when last.
+        pub const V103_TASK_QUEUE_POLLERS: &str =
+            include_str!("sql/postgres/V103__task_queue_pollers.sql");
     }
 }
 
