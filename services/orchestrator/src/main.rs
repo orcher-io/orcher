@@ -1671,6 +1671,20 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         info!("Delayed starts are handed out as they come due");
     }
 
+    // Quotas at admission (#12): every start asks the namespace's limits
+    // before its run is written. They are read every few seconds; while a
+    // namespace caps its open runs, its held starts are released as runs make
+    // room, and its open runs counted, twice a second.
+    let _admission_refresh = orcher_core::admission::refresh::spawn(
+        workflow_execution_service.admission(),
+        orcher_core::admission::refresh::AdmissionSources {
+            pool: pool.clone(),
+            executions: workflow_execution_repo.clone(),
+            polling: polling_manager.clone(),
+            live_engines: live_engines.clone(),
+        },
+    );
+
     // Route the failure-driven retry (handle_task_failure → schedule_retry) to the
     // workflow's shard so a rescheduled attempt co-locates rather than stranding.
     if let Some(resolver) = &shard_resolver {

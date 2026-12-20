@@ -374,6 +374,11 @@ pub struct WorkflowExecutionService {
     /// Notified when a delayed run is started here, so that the engine's
     /// `DelayedStarts` looks again at when the next one is due.
     delayed_start_wake: Arc<tokio::sync::Notify>,
+
+    /// What every start asks before its run is written: the namespace's
+    /// quotas at admission (#12). No limits until the engine keeps it
+    /// current (`crate::admission::refresh`).
+    admission: Arc<crate::admission::AdmissionControl>,
 }
 
 impl WorkflowExecutionService {
@@ -405,6 +410,40 @@ impl WorkflowExecutionService {
             task_dispatch: std::sync::OnceLock::new(),
             queued_task_cancellation: std::sync::OnceLock::new(),
             delayed_start_wake: Arc::new(tokio::sync::Notify::new()),
+            admission: Arc::new(crate::admission::AdmissionControl::new()),
+        }
+    }
+
+    /// What every start asks before its run is written: give it to
+    /// `crate::admission::refresh` to keep it current.
+    pub fn admission(&self) -> Arc<crate::admission::AdmissionControl> {
+        self.admission.clone()
+    }
+
+    /// Whether `start` may go now under its namespace's quotas, and how; a
+    /// start refused is an error to retry after the time it gives. A child
+    /// (`child`) is never refused, only delayed or held.
+    fn admit(
+        &self,
+        start: &RunStart,
+        organization_id: Option<Uuid>,
+        child: bool,
+    ) -> OrcherResult<crate::admission::Admission> {
+        match self
+            .admission
+            .admit(organization_id, &start.namespace, child)
+        {
+            crate::admission::Admission::Refuse { retry_after, limit } => {
+                Err(OrcherError::RateLimit {
+                    message: format!(
+                        "namespace '{}' is over its {limit} quota; retry after {:.1}s",
+                        start.namespace,
+                        retry_after.as_secs_f64()
+                    ),
+                    retry_after_secs: Some(retry_after.as_secs_f64().ceil().max(1.0) as u64),
+                })
+            }
+            admission => Ok(admission),
         }
     }
 
@@ -501,6 +540,7 @@ impl WorkflowExecutionService {
         parent_execution_id: Option<String>,
         root_execution_id: Option<String>,
         organization_id: Option<Uuid>,
+        admission: crate::admission::Admission,
     ) -> WorkflowExecution {
         // Destructured whole, so a setting added to RunStart is a compile
         // error here until it is stored.
@@ -588,11 +628,29 @@ impl WorkflowExecutionService {
         // claim takes it while it awaits its start, and the delayed-start
         // release lets it go then (`DelayedStarts`). It starts when it is
         // due, and its clocks with it.
+        //
+        // A start over its namespace's rate is given its slot under it as a
+        // delay, if that is later than the delay it asked for.
+        let start_delay = match admission {
+            crate::admission::Admission::After(slot) => {
+                Some(start_delay.unwrap_or_default().max(slot))
+            }
+            _ => *start_delay,
+        };
         if let Some(delay) = start_delay.filter(|delay| !delay.is_zero()) {
             let due = execution.submitted_at + delay;
             execution.start_after = Some(due);
             execution.awaiting_start = true;
             execution.started_at = Some(due);
+        }
+        // A start over its namespace's open-run cap is held: awaiting its
+        // start with no due time, so neither a claim nor the delayed-start
+        // release takes it, until the cap has room and the admission release
+        // lets it go (`crate::admission::refresh`). Its clocks start then.
+        if admission == crate::admission::Admission::Hold {
+            execution.start_after = None;
+            execution.awaiting_start = true;
+            execution.started_at = None;
         }
         // The limits the caller asked for. `None` means no limit, which is
         // what the watchers treat as "never expires" — so an unset limit and a
@@ -630,12 +688,14 @@ impl WorkflowExecutionService {
             Some(execution_id.clone())
         };
 
+        let admission = self.admit(&start, organization_id, parent_execution_id.is_some())?;
         let execution = self.new_run(
             &start,
             execution_id.clone(),
             parent_execution_id.clone(),
             root_execution_id,
             organization_id,
+            admission,
         );
         let task_queue = start.task_queue.as_str();
         let namespace = start.namespace.as_str();
@@ -1071,16 +1131,18 @@ impl WorkflowExecutionService {
                 .zip(&repeated)
                 .filter(|(_, repeat)| repeat.is_none())
                 .map(|(start, _)| {
+                    let admission = self.admit(&start.run, organization_id, false)?;
                     let execution_id = Uuid::new_v4().to_string();
-                    self.new_run(
+                    Ok(self.new_run(
                         &start.run,
                         execution_id.clone(),
                         None,
                         Some(execution_id),
                         organization_id,
-                    )
+                        admission,
+                    ))
                 })
-                .collect();
+                .collect::<OrcherResult<_>>()?;
 
             match self
                 .execution_repository
@@ -1473,12 +1535,15 @@ impl WorkflowExecutionService {
                      in namespace '{namespace}'"
                 );
                 let root_execution_id = self.get_root_execution_id(parent_execution_id).await?;
+                // A record of the refusal, never handed out: it takes
+                // nothing of the namespace's quotas.
                 let mut refused = self.new_run(
                     &start,
                     execution_id.to_string(),
                     Some(parent_execution_id.to_string()),
                     root_execution_id,
                     organization_id,
+                    crate::admission::Admission::Now,
                 );
                 refused.holds_workflow_id = false;
                 warn!(

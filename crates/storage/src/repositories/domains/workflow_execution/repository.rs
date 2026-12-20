@@ -701,6 +701,59 @@ fn activation_slots_for(max_connections: u32) -> usize {
 /// milliseconds to seconds; a minute is far beyond any healthy one.
 pub const DEFAULT_IN_FLIGHT_BOUND_SECS: i64 = 60;
 
+/// The statement counting a namespace's open runs not awaiting their start,
+/// and its held runs, each up to `$3`.
+fn open_and_held_sql(organization_id: Option<Uuid>) -> String {
+    let organization = match organization_id {
+        Some(_) => "organization_id = $1",
+        None => "organization_id IS NULL AND $1::uuid IS NULL",
+    };
+    format!(
+        "SELECT \
+           (SELECT COUNT(*) FROM (SELECT 1 FROM workflow_executions \
+              WHERE {organization} AND namespace = $2 \
+                AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+                AND NOT awaiting_start LIMIT $3) o)::bigint, \
+           (SELECT COUNT(*) FROM (SELECT 1 FROM workflow_executions \
+              WHERE {organization} AND namespace = $2 \
+                AND awaiting_start AND start_after IS NULL LIMIT $3) h)::bigint"
+    )
+}
+
+async fn open_and_held_on(
+    pool: &PgPool,
+    organization_id: Option<Uuid>,
+    namespace: &str,
+    up_to: i64,
+) -> OrcherResult<(i64, i64)> {
+    sqlx::query_as(&open_and_held_sql(organization_id))
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(up_to)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to count the namespace's open runs: {e}"))
+        })
+}
+
+async fn open_and_held_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: Option<Uuid>,
+    namespace: &str,
+    up_to: i64,
+) -> OrcherResult<(i64, i64)> {
+    sqlx::query_as(&open_and_held_sql(organization_id))
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(up_to)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to count the namespace's open runs: {e}"))
+        })
+}
+
 /// SQL predicate: the run is not waiting out a start delay (V069), so a claim
 /// may hand it out. Every statement that hands out an activation —
 /// `claim_next_from`, `claim_batch_with_offset`, `claim_execution_by_id_from`
@@ -2475,6 +2528,136 @@ impl WorkflowExecutionRepository {
             };
         }
         Ok(next)
+    }
+
+    /// How many of `organization_id`'s runs in `namespace` are open and not
+    /// awaiting their start, and how many are held for admission, on every
+    /// pool: each counted only up to `up_to`, which is all a quota needs to
+    /// know, so the count costs no more than the cap however many runs there
+    /// are (`idx_workflow_executions_open_by_namespace`,
+    /// `idx_workflow_executions_held_for_admission`, V110).
+    pub async fn open_and_held(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        up_to: i64,
+    ) -> OrcherResult<(i64, i64)> {
+        let mut open = 0i64;
+        let mut held = 0i64;
+        for pool in self.scan_pools() {
+            let (o, h) = open_and_held_on(pool, organization_id, namespace, up_to).await?;
+            open += o;
+            held += h;
+        }
+        Ok((open.min(up_to), held.min(up_to)))
+    }
+
+    /// Release `organization_id`'s runs in `namespace` held for admission,
+    /// oldest first, as far as its open runs leave room under `max_open`.
+    ///
+    /// Each pool's release takes an advisory lock on the namespace and counts
+    /// its open runs again under it, so two engines releasing at once do not
+    /// both spend the same room. A released run's clocks start now: its
+    /// execution deadline moves on by the time it was held, as a delayed
+    /// start's is fixed from when it is due. Held runs closed meanwhile
+    /// (cancelled or terminated) are let go without taking room. The caller
+    /// wakes the queues the returned runs are on.
+    pub async fn release_held(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        max_open: i64,
+    ) -> OrcherResult<Vec<DueStart>> {
+        let pools = self.scan_pools();
+        // What the other pools hold open; this pool's is counted under the lock.
+        let mut open_by_pool = Vec::with_capacity(pools.len());
+        for pool in &pools {
+            open_by_pool.push(
+                open_and_held_on(pool, organization_id, namespace, max_open)
+                    .await?
+                    .0,
+            );
+        }
+        let organization = match organization_id {
+            Some(_) => "organization_id = $1",
+            None => "organization_id IS NULL AND $1::uuid IS NULL",
+        };
+        let held =
+            format!("{organization} AND namespace = $2 AND awaiting_start AND start_after IS NULL");
+        let mut released = Vec::new();
+        for (i, pool) in pools.iter().enumerate() {
+            let mut tx = pool.begin().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to begin the release of held starts: {e}"))
+            })?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended(\
+                 'orcher.admission:' || COALESCE($1::text, '') || ':' || $2, 0))",
+            )
+            .bind(organization_id)
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to lock the namespace's admissions: {e}"))
+            })?;
+            // Closed while held: no longer awaiting anything.
+            sqlx::query(&format!(
+                "UPDATE workflow_executions SET awaiting_start = FALSE, updated_at = NOW() \
+                 WHERE {held} AND status NOT IN ('pending', 'queued', 'running', 'retrying', 'waiting')"
+            ))
+            .bind(organization_id)
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to let closed held starts go: {e}")))?;
+            let elsewhere: i64 = open_by_pool
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, open)| *open)
+                .sum();
+            let (here, _) = open_and_held_in(&mut tx, organization_id, namespace, max_open).await?;
+            let room = max_open - elsewhere - here;
+            if room > 0 {
+                let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+                    r#"
+                    UPDATE workflow_executions we
+                    SET awaiting_start = FALSE,
+                        start_after = NOW(),
+                        execution_deadline = we.execution_deadline + (NOW() - we.submitted_at),
+                        updated_at = NOW()
+                    WHERE we.id IN (
+                        SELECT id FROM workflow_executions
+                        WHERE {held}
+                        ORDER BY submitted_at
+                        LIMIT $3
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING we.execution_id, we.namespace, we.task_queue
+                    "#
+                ))
+                .bind(organization_id)
+                .bind(namespace)
+                .bind(room)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to release held starts: {e}"))
+                })?;
+                released.extend(
+                    rows.into_iter()
+                        .map(|(execution_id, namespace, task_queue)| DueStart {
+                            execution_id,
+                            namespace,
+                            task_queue,
+                        }),
+                );
+            }
+            tx.commit().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to commit the release of held starts: {e}"))
+            })?;
+        }
+        Ok(released)
     }
 
     /// The latest run started under `workflow_id` in `organization_id`'s

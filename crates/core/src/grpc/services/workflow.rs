@@ -954,6 +954,9 @@ impl WorkflowServiceTrait for WorkflowService {
             )
             .await
             .map_err(|e| {
+                if let Some(status) = over_quota(&e) {
+                    return status;
+                }
                 error!(error = %e, "Failed to start workflow");
                 Status::internal(format!("Failed to start workflow: {}", e))
             })?;
@@ -2033,6 +2036,9 @@ impl WorkflowServiceTrait for WorkflowService {
                     // A repeat of this request got there first; the next
                     // pass answers with its run.
                     Err(e) if is_start_request_held(&e) && pass < PASSES => continue,
+                    Err(e) if over_quota(&e).is_some() => {
+                        return Err(over_quota(&e).expect("checked"));
+                    }
                     Err(e) if is_workflow_id_held(&e) => {
                         // Another run holds the id. Running, it is where the event
                         // goes, next pass; open but not running (a failure waiting
@@ -2844,6 +2850,9 @@ impl WorkflowServiceTrait for WorkflowService {
             .batch_start_workflows(starts, organization_id)
             .await
             .map_err(|e| {
+                if let Some(status) = over_quota(&e) {
+                    return status;
+                }
                 if is_workflow_id_held(&e) {
                     // The batch is all or nothing, and one of its ids was
                     // taken by a start racing it; nothing was started.
@@ -2928,6 +2937,31 @@ fn cleanup_deadline(
         .checked_add(limit)
         .map(Some)
         .ok_or_else(|| Status::invalid_argument("cleanup_timeout is too large"))
+}
+
+/// A start refused for its namespace's quota (#12, fairness step 4), as
+/// `RESOURCE_EXHAUSTED` with the whole seconds to retry after in its
+/// `retry-after` metadata, which the REST API answers as a 429 with a
+/// `Retry-After` header. `None` for any other error.
+fn over_quota(e: &orcher_common::error::OrcherError) -> Option<Status> {
+    let orcher_common::error::OrcherError::RateLimit {
+        message,
+        retry_after_secs,
+    } = e
+    else {
+        return None;
+    };
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    if let Some(secs) = retry_after_secs {
+        if let Ok(value) = secs.to_string().parse() {
+            metadata.insert("retry-after", value);
+        }
+    }
+    Some(Status::with_metadata(
+        tonic::Code::ResourceExhausted,
+        message.clone(),
+        metadata,
+    ))
 }
 
 #[cfg(test)]

@@ -83,6 +83,15 @@ pub enum ServerError {
     #[error("Not implemented: {0}")]
     NotImplemented(String),
 
+    /// Refused for a quota (a namespace's start rate or open-run cap): the
+    /// caller may try again after `retry_after_secs`, which the response
+    /// carries as its `Retry-After` header.
+    #[error("Too many requests: {message}")]
+    TooManyRequests {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
+
     /// `OrcherError` wrapper
     #[error("Orcher error: {0}")]
     Orcher(#[from] OrcherError),
@@ -198,6 +207,18 @@ impl ServerError {
             Code::AlreadyExists | Code::Aborted => Self::Conflict(message),
             Code::PermissionDenied => Self::Forbidden(message),
             Code::Unauthenticated => Self::Unauthorized(message),
+            // A quota refusal says when to retry; other exhaustion, such as
+            // an engine shutting down, is the service being unavailable.
+            Code::ResourceExhausted if status.metadata().contains_key(RETRY_AFTER_METADATA) => {
+                Self::TooManyRequests {
+                    message,
+                    retry_after_secs: status
+                        .metadata()
+                        .get(RETRY_AFTER_METADATA)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse().ok()),
+                }
+            }
             Code::Unavailable | Code::ResourceExhausted => Self::ServiceUnavailable(message),
             Code::Unimplemented => Self::NotImplemented(message),
             _ => Self::Grpc(Box::new(status)),
@@ -226,6 +247,7 @@ impl ServerError {
             | Self::BadRequest(_)
             | Self::ServiceUnavailable(_)
             | Self::NotImplemented(_)
+            | Self::TooManyRequests { .. }
             | Self::JsonRejection(_) => self.to_string(),
             _ => match self.status_code() {
                 StatusCode::BAD_GATEWAY => "Upstream service error".to_string(),
@@ -253,6 +275,7 @@ impl ServerError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Orcher(e) => match e {
                 OrcherError::NotFound { .. } => StatusCode::NOT_FOUND,
                 OrcherError::Validation { .. } => StatusCode::BAD_REQUEST,
@@ -283,6 +306,7 @@ impl ServerError {
             Self::BadRequest(_) => "BAD_REQUEST",
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
             Self::NotImplemented(_) => "NOT_IMPLEMENTED",
+            Self::TooManyRequests { .. } => "TOO_MANY_REQUESTS",
             Self::Orcher(e) => match e {
                 OrcherError::NotFound { .. } => "NOT_FOUND",
                 OrcherError::Validation { .. } => "VALIDATION_ERROR",
@@ -458,13 +482,48 @@ impl IntoResponse for ServerError {
             },
         };
 
-        (status, Json(error_response)).into_response()
+        let mut response = (status, Json(error_response)).into_response();
+        if let Self::TooManyRequests {
+            retry_after_secs: Some(secs),
+            ..
+        } = self
+        {
+            if let Ok(value) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }
+
+/// The gRPC metadata a quota refusal carries: whole seconds to retry after.
+pub const RETRY_AFTER_METADATA: &str = "retry-after";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start refused for a quota is a 429 that says when to retry; other
+    /// resource exhaustion stays a 503.
+    #[test]
+    fn a_quota_refusal_is_a_429_with_retry_after() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(RETRY_AFTER_METADATA, "3".parse().unwrap());
+        let refused = ServerError::from_status(tonic::Status::with_metadata(
+            tonic::Code::ResourceExhausted,
+            "namespace 'n' is over its open runs quota",
+            metadata,
+        ));
+        assert_eq!(refused.status_code(), StatusCode::TOO_MANY_REQUESTS);
+        let response = refused.into_response();
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "3");
+
+        let exhausted =
+            ServerError::from_status(tonic::Status::resource_exhausted("shutting down"));
+        assert_eq!(exhausted.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     /// The engine has no login: an authentication failure says how to send a
     /// credential, never where to post an email and a password.

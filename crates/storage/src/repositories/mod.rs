@@ -30,6 +30,7 @@ pub mod execution_log;
 pub mod starvation;
 
 /// The fairness gate every claim consults
+pub mod admission;
 pub mod fair_turns;
 pub mod handout_gate;
 
