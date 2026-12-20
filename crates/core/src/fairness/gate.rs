@@ -14,7 +14,7 @@
 //! second, how much work every key of a capped namespace has out
 //! ([`refresh`](FairnessGate::refresh)): the activations claimed and not yet
 //! answered, and the task attempts running, through a partial index over just
-//! those rows (V105). Until its next read it may hand out its share of each
+//! those rows (V106). Until its next read it may hand out its share of each
 //! key's remaining room: the room divided by the live engines. Every engine
 //! starts each interval from the same count, so together they stay within the
 //! cap, give or take one piece per engine, and nothing is lost when an engine

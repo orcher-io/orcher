@@ -4361,7 +4361,7 @@ impl WorkflowExecutionRepository {
     /// namespace and fairness key, on every pool: the runs claimed and not
     /// yet answered. A run parked after its activation completed holds
     /// nothing. Read by the fairness gate's refresh (#12); the rows read are
-    /// the in-flight ones only, through V105's partial index.
+    /// the in-flight ones only, through V106's partial index.
     pub async fn in_flight_by_key(&self) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
         let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
             std::collections::HashMap::new();

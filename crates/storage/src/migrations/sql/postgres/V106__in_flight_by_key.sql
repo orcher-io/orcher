@@ -1,5 +1,5 @@
 -- orcher: outside a transaction
--- V105: count the work out with workers by fairness key
+-- V106: count the work out with workers by fairness key
 --
 -- The fairness gate (#12) reads, a few times a second on every engine that
 -- caps a key, how much work each key has out with workers: the activations
