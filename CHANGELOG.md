@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.7.12](https://github.com/orcher-io/orcher/compare/v0.7.11...v0.7.12) (2026-12-20)
+
+
+### Features
+
+* hand a queue's waiting tasks out by priority ([#166](https://github.com/orcher-io/orcher/issues/166)) ([f1058b9](https://github.com/orcher-io/orcher/commit/f1058b92ca7c6f07f6a7d8b268ad817d93340d11))
+* hand back eager tasks up to the slots the worker offers ([#185](https://github.com/orcher-io/orcher/issues/185)) ([91adf5c](https://github.com/orcher-io/orcher/commit/91adf5c5910f360489c3bc14a821b532e656247e))
+* journal patch markers and label the run with each ([#179](https://github.com/orcher-io/orcher/issues/179)) ([9fc1c75](https://github.com/orcher-io/orcher/commit/9fc1c7599ff7f362afb5ff76e050f4379a14e4c9))
+* priority on starts, children and actor operations, with a starvation guard ([#191](https://github.com/orcher-io/orcher/issues/191)) ([a883b3b](https://github.com/orcher-io/orcher/commit/a883b3b67ab262cb468a3b1474bdff7e6885edaf))
+* record the step results a checkpoint carries ([#161](https://github.com/orcher-io/orcher/issues/161)) ([fc34b59](https://github.com/orcher-io/orcher/commit/fc34b597b592246804c1bab79cec39da8c02d024))
+* say over REST what a running execution waits on ([#194](https://github.com/orcher-io/orcher/issues/194)) ([04a508f](https://github.com/orcher-io/orcher/commit/04a508f6d314d765e08e4dd7cec68a04b7b94093))
+* serve a run's replay activation from the query service ([#168](https://github.com/orcher-io/orcher/issues/168)) ([79b971d](https://github.com/orcher-io/orcher/commit/79b971d43b6b8ebe1ca4d87725c880ea94d6a0a8))
+* show a run that workers refuse as blocked, with why ([#189](https://github.com/orcher-io/orcher/issues/189)) ([09d2388](https://github.com/orcher-io/orcher/commit/09d2388804116d3fd342568e9a4fdbbc9e8cebb4))
+* show who polls a task queue and what waits on it ([#195](https://github.com/orcher-io/orcher/issues/195)) ([da8908c](https://github.com/orcher-io/orcher/commit/da8908cdd0b95d7e4a8ab6ac44fd3fb50f9e7cf6))
+
+
+### Bug Fixes
+
+* keep a task's priority on the retry the engine schedules ([#178](https://github.com/orcher-io/orcher/issues/178)) ([e9e3af4](https://github.com/orcher-io/orcher/commit/e9e3af49ba31968df9d7b7c1c3809028b7f00273))
+
+
+### Changes
+
+* remove the unused tenancy module ([#188](https://github.com/orcher-io/orcher/issues/188)) ([e0bca13](https://github.com/orcher-io/orcher/commit/e0bca137739bb5ec3bce37492157fb4197c03655))
+
 ## [0.7.11](https://github.com/orcher-io/orcher/compare/v0.7.10...v0.7.11) (2026-12-18)
 
 
