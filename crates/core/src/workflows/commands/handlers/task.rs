@@ -3,6 +3,7 @@
 use orcher_common::types::time::Timestamptz;
 use orcher_common::{error::OrcherError, OrcherResult};
 use orcher_proto::orcher::v1::{command, Command, StepType};
+use orcher_storage::repositories::domains::journal::JournalRepository;
 use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
@@ -10,6 +11,7 @@ use orcher_storage::repositories::domains::workflow_execution::logs::{
 use orcher_storage::repositories::{
     ExecutionLogEntry, ExecutionLogRepository, ExecutionLogStatus, ExecutionStepType,
 };
+use orcher_storage::schema::types::journal::JournalEntry;
 use orcher_storage::schema::types::TaskExecution;
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
@@ -118,8 +120,10 @@ pub async fn handle_schedule_task(
     // row's uniqueness (V049), so a repeated command cannot run a finished
     // task a second time.
     let Some(task_execution) = record_and_dispatch(
+        journal_service,
         task_execution_repository,
         coordinator,
+        (workflow_id, execution_id),
         workflow_id_uuid,
         execution_id_uuid,
         namespace,
@@ -147,20 +151,6 @@ pub async fn handle_schedule_task(
         task_execution_id = %task_execution.id,
         "SCHEDULE_TASK: Task execution record and its dispatch committed"
     );
-
-    // Append TaskScheduled journal entry
-    journal_service
-        .append_task_scheduled(
-            workflow_id,
-            execution_id,
-            &attrs.task_id,
-            &attrs.task_type,
-            serde_json::json!({
-                "task_queue": attrs.task_queue,
-                "input": format!("{} bytes", attrs.input.len()),
-            }),
-        )
-        .await?;
 
     debug!(
         workflow_id = %workflow_id,
@@ -294,8 +284,10 @@ pub async fn handle_schedule_task_with_result(
     // uniqueness (V049), so a repeated command cannot run a finished task a
     // second time.
     let Some(task_execution) = record_and_dispatch(
+        journal_service,
         task_execution_repository,
         coordinator,
+        (workflow_id, execution_id),
         workflow_id_uuid,
         execution_id_uuid,
         namespace,
@@ -324,20 +316,6 @@ pub async fn handle_schedule_task_with_result(
         task_queue = %attrs.task_queue,
         "SCHEDULE_TASK_WITH_RESULT: Task execution record and its dispatch committed"
     );
-
-    // Append TaskScheduled journal entry
-    journal_service
-        .append_task_scheduled(
-            workflow_id,
-            execution_id,
-            &attrs.task_id,
-            &attrs.task_type,
-            serde_json::json!({
-                "task_queue": attrs.task_queue,
-                "input": format!("{} bytes", attrs.input.len()),
-            }),
-        )
-        .await?;
 
     // Write user-facing log
     write_scheduled_log(logs_repository, execution_id, attrs).await;
@@ -703,8 +681,10 @@ async fn already_in_flight(
 /// outbox to write to, and the row is recorded alone, as it always was.
 #[allow(clippy::too_many_arguments)]
 async fn record_and_dispatch(
+    journal_service: &Arc<JournalService>,
     task_execution_repository: &Arc<TaskExecutionRepository>,
     coordinator: &Option<Arc<WorkflowCoordinator>>,
+    (journal_workflow_id, journal_execution_id): (&str, &str),
     workflow_id: Uuid,
     execution_id: Uuid,
     namespace: &str,
@@ -725,7 +705,6 @@ async fn record_and_dispatch(
     };
     let wf = orcher_common::types::identifiers::WorkflowId::from_uuid(workflow_id);
     let exec = orcher_common::types::identifiers::ExecutionId::from_uuid(execution_id);
-
     let Some(coord) = coordinator else {
         warn!(
             workflow_id = %workflow_id,
@@ -733,7 +712,7 @@ async fn record_and_dispatch(
             task_id = %attrs.task_id,
             "SCHEDULE_TASK: WorkflowCoordinator not available - task not queued"
         );
-        return task_execution_repository
+        let task_execution = task_execution_repository
             .create_scheduled_once(
                 attrs.task_id.clone(),
                 attrs.task_type.clone(),
@@ -752,7 +731,19 @@ async fn record_and_dispatch(
                 task_priority(attrs),
             )
             .await
-            .map_err(record_failed);
+            .map_err(record_failed)?;
+        // Nothing dispatches it here, so nothing completes it before this.
+        if task_execution.is_some() {
+            journal_service
+                .append_entry(
+                    journal_workflow_id,
+                    journal_execution_id,
+                    "TaskScheduled",
+                    task_scheduled_payload(attrs),
+                )
+                .await?;
+        }
+        return Ok(task_execution);
     };
 
     // Nothing else may take a connection while this transaction holds one:
@@ -786,6 +777,22 @@ async fn record_and_dispatch(
     let dispatch = coord
         .dispatch_first_attempt_in_tx(&mut tx, &task_execution)
         .await?;
+    // The task's TaskScheduled entry is journaled with its row and dispatch,
+    // never after them: once dispatched, the task can run, complete and have
+    // its completion journaled before a later append took an event id, and a
+    // replay would then read the task's result before the task
+    // (orcher-io/orcher#210).
+    let scheduled = JournalEntry::new(
+        journal_workflow_id.to_string(),
+        journal_execution_id.to_string(),
+        0,
+        "TaskScheduled".to_string(),
+        task_scheduled_payload(attrs),
+    );
+    // Last, as in `handle_schedule_tasks_with_result`, so the execution's
+    // journal lock, which every completion of its tasks takes too, is held
+    // only from here to the commit.
+    JournalRepository::append_next_on(&mut tx, scheduled).await?;
     tx.commit()
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to commit scheduled task: {}", e)))?;
