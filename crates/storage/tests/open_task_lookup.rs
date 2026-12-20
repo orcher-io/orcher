@@ -75,3 +75,62 @@ async fn an_open_attempt_check_seeks_the_task_itself() {
         "the check filters the task out of a wider scan:\n{plan}"
     );
 }
+
+/// A task's attempts are found by workflow and task with both in the index
+/// condition (V107), and no index on the table leads with task_id, which
+/// every workflow repeats.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_tasks_attempts_are_found_by_workflow_and_task() {
+    let pool = pool().await;
+    let leading_task_id: Vec<String> = sqlx::query_scalar(
+        "SELECT i.relname::text \
+         FROM pg_index x \
+         JOIN pg_class i ON i.oid = x.indexrelid \
+         JOIN pg_class t ON t.oid = x.indrelid \
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.indkey[0] \
+         WHERE t.relname = 'task_executions' AND a.attname = 'task_id'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the table's indexes");
+    assert!(
+        leading_task_id.is_empty(),
+        "an index on task_executions leads with task_id: {leading_task_id:?}"
+    );
+
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::query("SET plan_cache_mode = force_generic_plan")
+        .execute(&mut *conn)
+        .await
+        .expect("plan generically");
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .expect("plan through an index");
+    sqlx::query(
+        "PREPARE attempts(uuid, text) AS \
+         SELECT status FROM task_executions \
+          WHERE workflow_id = $1 AND task_id = $2 ORDER BY attempt_number",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("prepare the lookup");
+    let plan: Vec<String> =
+        sqlx::query_scalar("EXPLAIN EXECUTE attempts('00000000-0000-0000-0000-000000000000', 't')")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("explain the lookup");
+    let _ = sqlx::query("DEALLOCATE attempts").execute(&mut *conn).await;
+    let plan = plan.join("\n");
+
+    assert!(
+        plan.contains("idx_task_executions_workflow_task"),
+        "the lookup does not use the workflow-and-task index:\n{plan}"
+    );
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("Index Cond") && line.contains("task_id")),
+        "the lookup filters the task out of the workflow's rows:\n{plan}"
+    );
+}
