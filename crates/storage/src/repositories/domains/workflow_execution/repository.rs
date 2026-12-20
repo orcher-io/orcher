@@ -631,6 +631,9 @@ pub struct WorkflowExecutionRepository {
     starvation_guard: crate::repositories::starvation::StarvationGuard,
     /// The fairness gate its claims consult; open until the engine sets it.
     handout_gate: crate::repositories::handout_gate::GateSlot,
+    /// Turns between fairness keys on each queue with a backlog, shared by
+    /// the repository's clones.
+    fair_turns: std::sync::Arc<crate::repositories::fair_turns::FairTurns>,
 }
 
 /// The rows a claim on queue `$3` in namespace `$4` may take, as
@@ -639,6 +642,18 @@ pub struct WorkflowExecutionRepository {
 const CLAIMABLE_ON_QUEUE: &str = "t.task_queue = $3 AND t.namespace = $4 \
      AND t.status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
      AND t.claimed_at IS NULL AND t.cancelled_at IS NULL AND NOT t.awaiting_start";
+
+/// The clause choosing which keys' runs a claim may take: one key's, on its
+/// turn, bound as the one element of `$13`; or any key's but the blocked
+/// ones in `$13`, in the queue's plain order.
+fn key_filter(one_key: bool) -> String {
+    let key = crate::repositories::handout_gate::effective_key_sql("");
+    if one_key {
+        format!("{key} = ($13::text[])[1]")
+    } else {
+        format!("{key} <> ALL($13::text[])")
+    }
+}
 
 /// The clause narrowing a claim to the priority tier holding its queue's
 /// oldest claimable run, for the claims the starvation guard picks; empty for
@@ -1565,6 +1580,7 @@ impl WorkflowExecutionRepository {
             claim_node: std::sync::Arc::new(std::sync::OnceLock::new()),
             starvation_guard: Default::default(),
             handout_gate: Default::default(),
+            fair_turns: Default::default(),
         }
     }
 
@@ -4535,10 +4551,26 @@ impl WorkflowExecutionRepository {
         } else {
             &[false]
         };
+        // Which keys to try, in turn, when several have ready work on this
+        // queue; `None` for the queue's plain order.
+        let fair_order = self
+            .fair_order(task_queue, namespace, organization_id, &blocked)
+            .await;
         for &oldest_tier_only in turns {
-            let sql = format!(
-                concat!(
-                    r#"
+            // A guard turn takes the oldest tier in the queue's plain order;
+            // any other tries the keys in turn, then the plain order, which
+            // finds work of a key the list hasn't seen yet.
+            let mut tries: Vec<Option<String>> = Vec::new();
+            if !oldest_tier_only {
+                if let Some(keys) = &fair_order {
+                    tries.extend(keys.iter().cloned().map(Some));
+                }
+            }
+            tries.push(None);
+            for key in tries {
+                let sql = format!(
+                    concat!(
+                        r#"
             WITH next_execution AS (
                 SELECT id
                 FROM workflow_executions
@@ -4567,7 +4599,7 @@ impl WorkflowExecutionRepository {
                   -- to the worker process that keeps its journal.
                   AND {holder}
                   AND {shard}
-                  AND {open_key} <> ALL($13::text[])
+                  AND {key_filter}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 LIMIT 1
@@ -4623,78 +4655,191 @@ impl WorkflowExecutionRepository {
             WHERE we.id = ne.id
               AND {fence_free}
             RETURNING "#,
-                    crate::repositories::columns::workflow_executions!("we"),
-                    r#"
+                        crate::repositories::columns::workflow_executions!("we"),
+                        r#"
             "#
-                ),
-                shard = shard_predicate("workflow_executions", 5),
-                due = START_DUE,
-                release = release_predicate("$9", "$4", "$3"),
-                step_ids = step_id_predicate("$12"),
-                bind_step_ids = step_id_binding("$12", "we."),
-                fence_free = fence_free("we"),
-                organization = organization_predicate(organization_id, "$14"),
-                open_key = crate::repositories::handout_gate::effective_key_sql(""),
-                holder = holder_predicate("workflow_executions", "$11"),
-                tier = starvation_tier(oldest_tier_only),
-            );
-            for pool in self.scan_pools() {
-                let mut conn = pool.acquire().await.map_err(|e| {
-                    OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
-                })?;
-                let row = retry_on_stale_plan!("workflow claim", conn => {
-                    let row = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
-                        .bind(identity)
-                        .bind(claim_timeout)
-                        .bind(task_queue)
-                        .bind(namespace)
-                        .bind(los.clone())
-                        .bind(his.clone())
-                        .bind(min)
-                        .bind(max)
-                        .bind(version_id)
-                        .bind(self.claim_node())
-                        .bind(worker_instance_id)
-                        .bind(step_ids)
-                        .bind(&blocked);
-                    match organization_id {
-                        Some(organization_id) => row.bind(organization_id),
-                        None => row,
-                    }
-                    .fetch_optional(&mut *conn)
-                    .await
-                })
-                .map_err(|e| {
-                    warn!(
-                        error = %e,
-                        task_queue = %task_queue,
-                        namespace = %namespace,
-                        "Failed to claim workflow execution"
-                    );
-                    OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
-                })?;
-                if let Some(execution_row) = row {
-                    self.handout_gate.handed_out(
-                        execution_row.organization_id,
-                        &execution_row.namespace,
-                        &crate::repositories::handout_gate::effective_key(
+                    ),
+                    shard = shard_predicate("workflow_executions", 5),
+                    due = START_DUE,
+                    release = release_predicate("$9", "$4", "$3"),
+                    step_ids = step_id_predicate("$12"),
+                    bind_step_ids = step_id_binding("$12", "we."),
+                    fence_free = fence_free("we"),
+                    organization = organization_predicate(organization_id, "$14"),
+                    key_filter = key_filter(key.is_some()),
+                    holder = holder_predicate("workflow_executions", "$11"),
+                    tier = starvation_tier(oldest_tier_only),
+                );
+                // A key's turn binds the key alone; the plain order, the keys
+                // it must pass over.
+                let keys = match &key {
+                    Some(key) => vec![key.clone()],
+                    None => blocked.clone(),
+                };
+                for pool in self.scan_pools() {
+                    let mut conn = pool.acquire().await.map_err(|e| {
+                        OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
+                    })?;
+                    let row = retry_on_stale_plan!("workflow claim", conn => {
+                        let row = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+                            .bind(identity)
+                            .bind(claim_timeout)
+                            .bind(task_queue)
+                            .bind(namespace)
+                            .bind(los.clone())
+                            .bind(his.clone())
+                            .bind(min)
+                            .bind(max)
+                            .bind(version_id)
+                            .bind(self.claim_node())
+                            .bind(worker_instance_id)
+                            .bind(step_ids)
+                            .bind(&keys);
+                        match organization_id {
+                            Some(organization_id) => row.bind(organization_id),
+                            None => row,
+                        }
+                        .fetch_optional(&mut *conn)
+                        .await
+                    })
+                    .map_err(|e| {
+                        warn!(
+                            error = %e,
+                            task_queue = %task_queue,
+                            namespace = %namespace,
+                            "Failed to claim workflow execution"
+                        );
+                        OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
+                    })?;
+                    if let Some(execution_row) = row {
+                        let claimed_key = crate::repositories::handout_gate::effective_key(
                             execution_row.fairness_key.as_deref(),
                             execution_row.organization_id,
-                        ),
-                        execution_row.fairness_weight,
-                    );
-                    debug!(
-                        execution_id = %execution_row.execution_id,
-                        workflow_name = %execution_row.workflow_name,
-                        claimed_by = %identity,
-                        "Claimed next workflow execution"
-                    );
-                    return Ok(Some(execution_row.into()));
+                        );
+                        self.handout_gate.handed_out(
+                            execution_row.organization_id,
+                            &execution_row.namespace,
+                            &claimed_key,
+                            execution_row.fairness_weight,
+                        );
+                        self.fair_turns.served(
+                            organization_id,
+                            namespace,
+                            task_queue,
+                            &claimed_key,
+                            execution_row.fairness_weight,
+                        );
+                        debug!(
+                            execution_id = %execution_row.execution_id,
+                            workflow_name = %execution_row.workflow_name,
+                            claimed_by = %identity,
+                            "Claimed next workflow execution"
+                        );
+                        return Ok(Some(execution_row.into()));
+                    }
+                }
+                if let Some(key) = &key {
+                    self.fair_turns
+                        .found_none(organization_id, namespace, task_queue, key);
                 }
             }
         }
 
         Ok(None)
+    }
+
+    /// The keys to try, in turn order, for a claim on this queue, reading
+    /// the keys with ready work again when the list is old; `None` when
+    /// fewer than two have any, for the queue's plain order (#12).
+    async fn fair_order(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+        blocked: &[String],
+    ) -> Option<Vec<String>> {
+        if self
+            .fair_turns
+            .stale(organization_id, namespace, task_queue)
+        {
+            match self
+                .ready_keys(task_queue, namespace, organization_id)
+                .await
+            {
+                Ok(keys) => self
+                    .fair_turns
+                    .set_keys(organization_id, namespace, task_queue, keys),
+                // The plain order still serves every key; turns resume once
+                // the keys can be read.
+                Err(e) => {
+                    warn!(error = %e, task_queue, namespace, "Failed to read the queue's keys");
+                    return None;
+                }
+            }
+        }
+        self.fair_turns
+            .order(organization_id, namespace, task_queue, blocked)
+    }
+
+    /// The fairness keys with claimable runs on this queue, with the highest
+    /// priority each has ready, on every pool: a walk of
+    /// `idx_workflow_executions_claim_by_key` (V109) that reads one row per key, not
+    /// the backlog.
+    pub async fn ready_keys(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+    ) -> OrcherResult<Vec<(String, i32)>> {
+        let key = crate::repositories::handout_gate::effective_key_sql("t.");
+        // The queue's claimable runs, numbered for this statement: the
+        // queue $1, the namespace $2.
+        let claimable = CLAIMABLE_ON_QUEUE.replace("$3", "$1").replace("$4", "$2");
+        let organization = match organization_id {
+            Some(_) => "AND t.organization_id = $3",
+            None => "AND $3::uuid IS NULL",
+        };
+        let sql = format!(
+            r#"
+            WITH RECURSIVE keys(key) AS (
+                (SELECT {key} FROM workflow_executions t
+                 WHERE {claimable} {organization}
+                 ORDER BY {key} LIMIT 1)
+                UNION ALL
+                SELECT (SELECT {key} FROM workflow_executions t
+                        WHERE {claimable} {organization} AND {key} > keys.key
+                        ORDER BY {key} LIMIT 1)
+                FROM keys WHERE keys.key IS NOT NULL
+            )
+            SELECT k.key,
+                   (SELECT t.priority FROM workflow_executions t
+                    WHERE {claimable} {organization} AND {key} = k.key
+                    ORDER BY t.priority DESC LIMIT 1)
+            FROM keys k WHERE k.key IS NOT NULL
+            LIMIT $4
+            "#,
+        );
+        let mut found: std::collections::BTreeMap<String, i32> = Default::default();
+        for pool in self.scan_pools() {
+            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(&sql)
+                .bind(task_queue)
+                .bind(namespace)
+                .bind(organization_id)
+                .bind(crate::repositories::fair_turns::MAX_KEYS)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
+                })?;
+            for (key, priority) in rows {
+                let priority = priority.unwrap_or(0);
+                found
+                    .entry(key)
+                    .and_modify(|p| *p = (*p).max(priority))
+                    .or_insert(priority);
+            }
+        }
+        Ok(found.into_iter().collect())
     }
 
     /// Release a claim on a workflow execution
