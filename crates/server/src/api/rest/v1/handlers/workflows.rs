@@ -39,6 +39,9 @@ pub struct ListExecutionsQuery {
     /// Filter by namespace
     pub namespace: Option<String>,
 
+    /// Only runs on this task queue: what a worker polling it can pick up
+    pub task_queue: Option<String>,
+
     /// Only runs whose workflow name, workflow id or execution id contains
     /// this text, ignoring case
     pub search: Option<String>,
@@ -69,6 +72,12 @@ pub struct CountExecutionsQuery {
 
     /// Filter by namespace
     pub namespace: Option<String>,
+
+    /// Only runs on this task queue
+    pub task_queue: Option<String>,
+
+    /// `workflow` adds the counts per workflow type (`byWorkflow`)
+    pub group_by: Option<String>,
 
     /// Only runs whose workflow name, workflow id or execution id contains
     /// this text, ignoring case
@@ -433,7 +442,7 @@ pub async fn reset_execution(
 ///
 /// # Request
 ///
-/// GET /api/v1/executions?workflowName=order-processor&status=RUNNING&limit=50&offset=0
+/// GET /api/v1/executions?workflowName=order-processor&status=RUNNING&taskQueue=orders&limit=50&offset=0
 ///
 /// # Response
 ///
@@ -504,6 +513,7 @@ pub async fn list_executions(
             query.workflow_name,
             status,
             query.namespace,
+            query.task_queue.filter(|queue| !queue.is_empty()),
             query.search.filter(|text| !text.is_empty()),
             HashMap::new(),
             query.limit,
@@ -519,7 +529,7 @@ pub async fn list_executions(
 ///
 /// # Request
 ///
-/// GET /api/v1/executions/counts?namespace=default&search=order&since=2024-01-15T00:00:00Z
+/// GET /api/v1/executions/counts?namespace=default&taskQueue=orders&search=order&since=2024-01-15T00:00:00Z&groupBy=workflow
 ///
 /// # Response
 ///
@@ -527,7 +537,9 @@ pub async fn list_executions(
 /// { "total": 120, "byStatus": { "COMPLETED": 100, "FAILED": 12, "RUNNING": 8 } }
 /// ```
 ///
-/// A status no matching execution has is left out of `byStatus`.
+/// A status no matching execution has is left out of `byStatus`. With
+/// `groupBy=workflow` the response also has `byWorkflow`, the same counts per
+/// workflow type: `{ "order": { "total": 100, "byStatus": { ... } } }`.
 pub async fn count_executions(
     State(state): State<AppState>,
     Query(query): Query<CountExecutionsQuery>,
@@ -536,13 +548,24 @@ pub async fn count_executions(
         .since
         .as_ref()
         .and_then(|s| orcher_common::types::time::Timestamptz::parse_rfc3339(s).ok());
+    let by_workflow = match query.group_by.as_deref() {
+        None | Some("") => false,
+        Some("workflow") => true,
+        Some(other) => {
+            return Err(crate::error::ServerError::validation(format!(
+                "groupBy must be \"workflow\", not \"{other}\""
+            )))
+        }
+    };
     let response = state
         .workflow_service()
         .count_executions(
             query.workflow_name,
             query.namespace,
+            query.task_queue.filter(|queue| !queue.is_empty()),
             query.search.filter(|text| !text.is_empty()),
             submitted_after,
+            by_workflow,
         )
         .await?;
     Ok(Json(response))

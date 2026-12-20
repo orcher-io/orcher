@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.13](https://github.com/orcher-io/orcher/compare/v0.7.12...v0.7.13) (2026-12-20)
+
+
+### Features
+
+* one fairness gate for every handout path, with per-key caps ([#197](https://github.com/orcher-io/orcher/issues/197)) ([1fc8b94](https://github.com/orcher-io/orcher/commit/1fc8b9460c94e7c30d969d4dc3898774668bcec1))
+
 ## [0.7.12](https://github.com/orcher-io/orcher/compare/v0.7.11...v0.7.12) (2026-12-20)
 
 

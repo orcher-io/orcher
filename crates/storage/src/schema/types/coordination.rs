@@ -143,7 +143,7 @@ impl OutboxTask {
         idempotency_key: Option<String>,
     ) -> Self {
         Self {
-            task_id: Uuid::new_v4(),
+            task_id: orcher_common::types::identifiers::new_record_id(),
             organization_id: None,
             workflow_id,
             task_type,
@@ -173,7 +173,7 @@ impl OutboxTask {
         idempotency_key: Option<String>,
     ) -> Self {
         Self {
-            task_id: Uuid::new_v4(),
+            task_id: orcher_common::types::identifiers::new_record_id(),
             organization_id: Some(organization_id),
             workflow_id,
             task_type,
@@ -288,7 +288,7 @@ impl TimerTask {
         fire_at: Timestamptz,
     ) -> Self {
         Self {
-            task_id: Uuid::new_v4(),
+            task_id: orcher_common::types::identifiers::new_record_id(),
             organization_id: None,
             workflow_id,
             task_type,
@@ -313,7 +313,7 @@ impl TimerTask {
         fire_at: Timestamptz,
     ) -> Self {
         Self {
-            task_id: Uuid::new_v4(),
+            task_id: orcher_common::types::identifiers::new_record_id(),
             organization_id: Some(organization_id),
             workflow_id,
             task_type,
@@ -428,7 +428,7 @@ impl DeadLetterTask {
         error_details: serde_json::Value,
     ) -> Self {
         Self {
-            dlq_id: Uuid::new_v4(),
+            dlq_id: orcher_common::types::identifiers::new_record_id(),
             organization_id: None,
             original_task_id,
             original_task_type,
@@ -454,7 +454,7 @@ impl DeadLetterTask {
         error_details: serde_json::Value,
     ) -> Self {
         Self {
-            dlq_id: Uuid::new_v4(),
+            dlq_id: orcher_common::types::identifiers::new_record_id(),
             organization_id: Some(organization_id),
             original_task_id,
             original_task_type,

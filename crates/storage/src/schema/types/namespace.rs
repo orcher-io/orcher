@@ -31,7 +31,7 @@ impl Namespace {
     pub fn new(name: String, retention_period_days: i32) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: Uuid::new_v4(),
+            id: orcher_common::types::identifiers::new_record_id(),
             name,
             description: String::new(),
             status: "active".to_string(),

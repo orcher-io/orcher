@@ -15,7 +15,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.7.12"
+version = "0.7.13"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["ORCHER Contributors"]
@@ -43,7 +43,7 @@ jiff = { version = "0.2", features = ["serde"] }
 cron = "0.12"
 
 # Identifiers and utilities
-uuid = { version = "1.6", features = ["v4", "serde"] }
+uuid = { version = "1.6", features = ["v4", "v7", "serde"] }
 rand = "0.8"
 hex = "0.4"
 

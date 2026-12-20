@@ -23,7 +23,7 @@ use crate::api::rest::v1::models::workflows::{
     ExecuteWorkflowResponse, ExecutionCountsResponse, ExecutionPendingResponse, ExecutionProgress,
     ExecutionResultResponse, ExecutionStatistics, ExecutionStatus, ExecutionStatusResponse,
     ExecutionSummary, ListExecutionsResponse, LogEntry, LogLevel, PendingTask, PendingTimer,
-    ResetExecutionRequest, ResetExecutionResponse,
+    ResetExecutionRequest, ResetExecutionResponse, WorkflowTypeCounts,
 };
 use crate::error::{Result, ServerError};
 use crate::grpc::clients::workflow::WorkflowServiceClient;
@@ -614,6 +614,8 @@ impl WorkflowService {
     ///
     /// * `workflow_name` - Optional filter by workflow name
     /// * `status` - Optional filter by execution status
+    /// * `namespace` - Optional filter by namespace
+    /// * `task_queue` - Optional filter by task queue
     /// * `search` - Optional text the workflow name, workflow id or execution id contains
     /// * `tags` - Optional filter by tags
     /// * `limit` - Maximum number of results per page
@@ -628,6 +630,7 @@ impl WorkflowService {
         workflow_name: Option<String>,
         status: Option<ExecutionStatus>,
         namespace: Option<String>,
+        task_queue: Option<String>,
         search: Option<String>,
         tags: HashMap<String, String>,
         limit: u32,
@@ -638,6 +641,7 @@ impl WorkflowService {
             workflow_name = ?workflow_name,
             status = ?status,
             ?namespace,
+            ?task_queue,
             limit = limit,
             offset = offset,
             "Listing executions"
@@ -648,7 +652,7 @@ impl WorkflowService {
             workflow_name,
             workflow_version: None,
             namespace,
-            task_queue: None,
+            task_queue,
             status: status.map(|s| Self::status_to_string(&s)),
             user_id: None,
             // Only this caller's executions.
@@ -749,30 +753,76 @@ impl WorkflowService {
     /// The same filters as [`Self::list_executions`], less status and paging,
     /// scoped to the caller's organization the same way. Stored statuses are
     /// folded into the list's (`claimed` and `retrying` count as running).
+    #[allow(clippy::too_many_arguments)]
     pub async fn count_executions(
         &self,
         workflow_name: Option<String>,
         namespace: Option<String>,
+        task_queue: Option<String>,
         search: Option<String>,
         submitted_after: Option<Timestamptz>,
+        by_workflow: bool,
     ) -> Result<ExecutionCountsResponse> {
         let filters = ListExecutionsFilters {
             workflow_name,
             namespace,
+            task_queue,
             search,
             submitted_after,
             organization_id: orcher_core::grpc::tenant::current_organization(),
             ..Default::default()
         };
+        if !by_workflow {
+            let stored = self
+                .execution_repository
+                .count_by_status(filters)
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to count executions by status");
+                    ServerError::internal(format!("Failed to count executions: {e}"))
+                })?;
+            return Ok(Self::fold_status_counts(stored));
+        }
+
+        // One query, split by workflow type; the overall counts are their sum
         let stored = self
             .execution_repository
-            .count_by_status(filters)
+            .count_by_workflow_and_status(filters)
             .await
             .map_err(|e| {
-                error!(error = %e, "Failed to count executions by status");
+                error!(error = %e, "Failed to count executions by workflow type");
                 ServerError::internal(format!("Failed to count executions: {e}"))
             })?;
-        Ok(Self::fold_status_counts(stored))
+        let mut per_type: std::collections::BTreeMap<String, Vec<(String, i64)>> =
+            Default::default();
+        for (workflow_type, status, n) in &stored {
+            per_type
+                .entry(workflow_type.clone())
+                .or_default()
+                .push((status.clone(), *n));
+        }
+        let mut overall = Self::fold_status_counts(
+            stored
+                .into_iter()
+                .map(|(_, status, n)| (status, n))
+                .collect(),
+        );
+        overall.by_workflow = Some(
+            per_type
+                .into_iter()
+                .map(|(workflow_type, rows)| {
+                    let counts = Self::fold_status_counts(rows);
+                    (
+                        workflow_type,
+                        WorkflowTypeCounts {
+                            total: counts.total,
+                            by_status: counts.by_status,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        Ok(overall)
     }
 
     /// Stored-status counts as the list names statuses, with their total
@@ -788,7 +838,11 @@ impl WorkflowService {
             *by_status.entry(key).or_insert(0) += n;
             total += n;
         }
-        ExecutionCountsResponse { total, by_status }
+        ExecutionCountsResponse {
+            total,
+            by_status,
+            by_workflow: None,
+        }
     }
 
     /// Get execution logs

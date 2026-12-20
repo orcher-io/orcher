@@ -537,6 +537,10 @@ pub mod sql {
         /// of unfinished tasks by workflow and task, which nothing reads, dropped.
         pub const V108_KEYED_TASK_LOOKUPS: &str =
             include_str!("sql/postgres/V108__keyed_task_lookups.sql");
+        /// V109 — a queue's ready work indexed by fairness key, for claims
+        /// that take turns between keys.
+        pub const V109_CLAIM_BY_FAIRNESS_KEY: &str =
+            include_str!("sql/postgres/V109__claim_by_fairness_key.sql");
     }
 }
 
