@@ -1417,6 +1417,8 @@ impl From<TaskExecutionRow> for TaskExecution {
             created_at: row.created_at,
             updated_at: row.updated_at,
             priority: row.priority,
+            fairness_key: None,
+            fairness_weight: None,
         }
     }
 }

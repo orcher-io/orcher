@@ -1,0 +1,151 @@
+//! The fairness gate every claim consults (#12).
+//!
+//! Work reaches a worker by a claim of a queue (a run's activation, a ready
+//! task, an actor operation) or by direct handout with a completion. Each
+//! path asks one gate, kept by the engine, which keys may be handed no more
+//! work now (their in-flight cap or handout rate is spent), and tells it what
+//! it handed out. The claims here take it as a [`HandoutGate`]; the engine's
+//! implementation is `orcher_core::fairness::FairnessGate`.
+//!
+//! A claim excludes the blocked keys in its statement. Until claims walk a
+//! queue by key (fairness step 3), a claim behind many rows of a blocked key
+//! reads past them; with no caps set nothing is blocked and the statement
+//! reads as before.
+
+use std::fmt::Debug;
+use std::sync::{Arc, OnceLock};
+use uuid::Uuid;
+
+/// The SQL expression for the key a row's work is counted under: its own,
+/// else its organization's, else the empty key. `alias` qualifies the
+/// columns, with its dot (`"t."`), or is empty.
+pub fn effective_key_sql(alias: &str) -> String {
+    format!("COALESCE({alias}fairness_key, {alias}organization_id::text, '')")
+}
+
+/// The key a row's work is counted under, as [`effective_key_sql`] reads it.
+pub fn effective_key(key: Option<&str>, organization_id: Option<Uuid>) -> String {
+    match key {
+        Some(key) => key.to_string(),
+        None => organization_id.map(|o| o.to_string()).unwrap_or_default(),
+    }
+}
+
+/// What every claim asks before it hands work out, and tells after.
+pub trait HandoutGate: Send + Sync + Debug {
+    /// The keys in `organization_id`'s `namespace` that may be handed no
+    /// more work now. Empty when nothing is capped.
+    fn blocked(&self, organization_id: Option<Uuid>, namespace: &str) -> Vec<String>;
+
+    /// The blocked keys in every namespace of `organization_id` (every
+    /// organization's for `None`), as `(namespace, key)`: for a claim by id,
+    /// which learns the namespace only from the row it claims.
+    fn blocked_anywhere(&self, organization_id: Option<Uuid>) -> Vec<(String, String)>;
+
+    /// One piece of work of `key`, at `weight`, was handed out.
+    fn handed_out(&self, organization_id: Option<Uuid>, namespace: &str, key: &str, weight: f32);
+}
+
+/// A store's gate, set once the engine has built it; none means every key is
+/// open, as in a store built for a test or a tool.
+#[derive(Debug, Clone, Default)]
+pub struct GateSlot(Arc<OnceLock<Arc<dyn HandoutGate>>>);
+
+impl GateSlot {
+    /// Consult `gate` from now on. A second gate is ignored.
+    pub fn set(&self, gate: Arc<dyn HandoutGate>) {
+        let _ = self.0.set(gate);
+    }
+
+    /// The blocked keys, or none without a gate.
+    pub fn blocked(&self, organization_id: Option<Uuid>, namespace: &str) -> Vec<String> {
+        self.0
+            .get()
+            .map(|gate| gate.blocked(organization_id, namespace))
+            .unwrap_or_default()
+    }
+
+    /// The blocked keys anywhere in the organization, or none without a gate.
+    pub fn blocked_anywhere(&self, organization_id: Option<Uuid>) -> Vec<(String, String)> {
+        self.0
+            .get()
+            .map(|gate| gate.blocked_anywhere(organization_id))
+            .unwrap_or_default()
+    }
+
+    /// Tell the gate, if there is one, of a handout.
+    pub fn handed_out(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        key: &str,
+        weight: Option<f32>,
+    ) {
+        if let Some(gate) = self.0.get() {
+            gate.handed_out(
+                organization_id,
+                namespace,
+                key,
+                weight.filter(|w| *w > 0.0).unwrap_or(1.0),
+            );
+        }
+    }
+}
+
+/// The namespace setting for how much work of one key may be out with
+/// workers at once, at weight 1. Unset: no cap.
+pub const MAX_IN_FLIGHT_SETTING: &str = "fairness.max_in_flight_per_key";
+
+/// The namespace setting for how many pieces of work of one key may be
+/// handed out a second, at weight 1. Unset: no cap.
+pub const MAX_PER_SECOND_SETTING: &str = "fairness.max_handouts_per_second_per_key";
+
+/// The caps a namespace sets on each of its fairness keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NamespaceCaps {
+    /// Work of one key out with workers at once, at weight 1.
+    pub max_in_flight: Option<u32>,
+    /// Handouts of one key a second, at weight 1.
+    pub max_per_second: Option<f64>,
+}
+
+/// A namespace's two settings as stored, by organization and name.
+type CapsRow = (Option<Uuid>, String, Option<String>, Option<String>);
+
+/// Every namespace that caps its keys, as `(organization, namespace, caps)`,
+/// from the settings in its `data`. A setting that is not a positive number
+/// is no cap.
+pub async fn namespace_caps(
+    pool: &sqlx::PgPool,
+) -> crate::OrcherResult<Vec<(Option<Uuid>, String, NamespaceCaps)>> {
+    let rows: Vec<CapsRow> = sqlx::query_as(
+        r#"
+        SELECT organization_id, name::text, data->>$1, data->>$2
+        FROM namespaces
+        WHERE deleted_at IS NULL AND (data ? $1 OR data ? $2)
+        "#,
+    )
+    .bind(MAX_IN_FLIGHT_SETTING)
+    .bind(MAX_PER_SECOND_SETTING)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| {
+        orcher_common::error::OrcherError::internal(format!(
+            "Failed to read the namespaces' fairness caps: {e}"
+        ))
+    })?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(organization, namespace, in_flight, per_second)| {
+            let caps = NamespaceCaps {
+                max_in_flight: in_flight
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|v| *v > 0),
+                max_per_second: per_second
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0),
+            };
+            (caps != NamespaceCaps::default()).then_some((organization, namespace, caps))
+        })
+        .collect())
+}

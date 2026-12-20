@@ -515,6 +515,12 @@ pub mod sql {
         /// V103 — which worker processes poll each task queue, and when last.
         pub const V103_TASK_QUEUE_POLLERS: &str =
             include_str!("sql/postgres/V103__task_queue_pollers.sql");
+        /// V104 — the key a run's work is shared out by, and its weight, on
+        /// runs and their tasks.
+        pub const V104_FAIRNESS_KEYS: &str = include_str!("sql/postgres/V104__fairness_keys.sql");
+        /// V105 — count the work out with workers by fairness key.
+        pub const V105_IN_FLIGHT_BY_KEY: &str =
+            include_str!("sql/postgres/V105__in_flight_by_key.sql");
     }
 }
 

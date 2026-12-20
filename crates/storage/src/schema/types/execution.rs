@@ -45,6 +45,13 @@ pub struct TaskExecution {
     /// the default. A retry keeps its first attempt's.
     #[serde(default)]
     pub priority: i32,
+    /// The fairness key its workflow's work is shared out by (V104); `None`
+    /// for the organization. Read by the statements that select it.
+    #[serde(default)]
+    pub fairness_key: Option<String>,
+    /// The key's weight; `None` for 1.
+    #[serde(default)]
+    pub fairness_weight: Option<f32>,
 }
 
 impl orcher_common::types::dispatch::EagerDispatchable for TaskExecution {
@@ -129,6 +136,14 @@ pub struct WorkflowExecution {
     pub idempotency_key: Option<String>,
     /// 0-100, higher = higher priority
     pub priority: i32,
+    /// The key the run's work is shared out by, among keys competing for the
+    /// same workers (V104); `None` for the run's organization. Its tasks and
+    /// children take it unless they set their own.
+    #[serde(default)]
+    pub fairness_key: Option<String>,
+    /// The key's weight, above 0 and at most 1000; `None` for 1.
+    #[serde(default)]
+    pub fairness_weight: Option<f32>,
     /// The execution timeout the workflow was started with, in seconds. It
     /// bounds the whole chain of runs, and is enforced through
     /// [`execution_deadline`](Self::execution_deadline). `None` = no deadline.
@@ -328,6 +343,8 @@ impl WorkflowExecution {
             average_step_duration_ms: None,
             idempotency_key: None,
             priority: 0,
+            fairness_key: None,
+            fairness_weight: None,
             timeout_secs: None,
             execution_deadline: None,
             run_timeout_secs: None,
@@ -483,6 +500,8 @@ pub struct WorkflowExecutionBuilder {
     parameters: Option<serde_json::Value>,
     idempotency_key: Option<String>,
     priority: Option<i32>,
+    fairness_key: Option<String>,
+    fairness_weight: Option<f32>,
     timeout_secs: Option<i32>,
     max_retries: Option<i32>,
     retry_policy: Option<serde_json::Value>,
@@ -544,6 +563,18 @@ impl WorkflowExecutionBuilder {
 
     pub fn priority(mut self, priority: i32) -> Self {
         self.priority = Some(priority);
+        self
+    }
+
+    /// The key the run's work is shared out by; `None` for its organization.
+    pub fn fairness_key(mut self, key: Option<String>) -> Self {
+        self.fairness_key = key;
+        self
+    }
+
+    /// The key's weight; `None` for 1.
+    pub fn fairness_weight(mut self, weight: Option<f32>) -> Self {
+        self.fairness_weight = weight;
         self
     }
 
@@ -646,6 +677,8 @@ impl WorkflowExecutionBuilder {
             average_step_duration_ms: None,
             idempotency_key: self.idempotency_key,
             priority: self.priority.unwrap_or(0),
+            fairness_key: self.fairness_key,
+            fairness_weight: self.fairness_weight,
             timeout_secs: self.timeout_secs,
             execution_deadline: None,
             run_timeout_secs: None,
@@ -827,6 +860,8 @@ impl TaskExecution {
             created_at: now,
             updated_at: now,
             priority: 0,
+            fairness_key: None,
+            fairness_weight: None,
         }
     }
 
@@ -878,6 +913,8 @@ impl TaskExecution {
             created_at: now,
             updated_at: now,
             priority: 0,
+            fairness_key: None,
+            fairness_weight: None,
         }
     }
 

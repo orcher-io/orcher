@@ -70,6 +70,12 @@ struct TaskExecutionRow {
     /// Read by the statements that select it; 0 from those that do not.
     #[sqlx(default)]
     priority: i32,
+    /// Read by the statements that select them; `None` from those that do
+    /// not (V104).
+    #[sqlx(default)]
+    fairness_key: Option<String>,
+    #[sqlx(default)]
+    fairness_weight: Option<f32>,
 }
 
 impl From<TaskExecutionRow> for TaskExecution {
@@ -106,6 +112,8 @@ impl From<TaskExecutionRow> for TaskExecution {
             created_at: row.created_at,
             updated_at: row.updated_at,
             priority: row.priority,
+            fairness_key: row.fairness_key,
+            fairness_weight: row.fairness_weight,
         }
     }
 }
@@ -590,7 +598,7 @@ impl TaskExecutionRepository {
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
                 created_at, updated_at, shard_id, scheduled_by_command, organization_id,
-                scheduled_through_entry, priority
+                scheduled_through_entry, priority, fairness_key, fairness_weight
             )
             -- A task belongs to its workflow's organization. Recorded here, it
             -- is what the task's dispatch is stamped with, so the claims that
@@ -623,7 +631,13 @@ impl TaskExecutionRepository {
                               LIMIT 1),
                              (SELECT w.priority FROM workflow_executions w
                               WHERE w.execution_id = $5::text),
-                             0))
+                             0),
+                    -- Its workflow's fairness key and weight: everything a
+                    -- run schedules is shared out under its key (V104).
+                    (SELECT w.fairness_key FROM workflow_executions w
+                     WHERE w.execution_id = $5::text),
+                    (SELECT w.fairness_weight FROM workflow_executions w
+                     WHERE w.execution_id = $5::text))
             ON CONFLICT (execution_id, task_id, attempt_number) WHERE scheduled_by_command
             DO NOTHING
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
@@ -632,7 +646,8 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority,
+                      fairness_key, fairness_weight
             "#,
         )
         .bind(id)
@@ -677,6 +692,37 @@ impl TaskExecutionRepository {
         }
 
         Ok(row.map(Into::into))
+    }
+
+    /// How many task attempts are running now, by organization, namespace
+    /// and fairness key, on every pool. Read by the fairness gate's refresh
+    /// (#12) through V105's partial index.
+    pub async fn in_flight_by_key(&self) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
+        let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
+            std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace,
+                       COALESCE(fairness_key, organization_id::text, ''), COUNT(*)
+                FROM task_executions
+                WHERE status = 'started'
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to count the tasks in flight: {e}"))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((organization, namespace, key), count)| (organization, namespace, key, count))
+            .collect())
     }
 
     /// Mark task execution as started (service claimed), by a worker that does

@@ -77,6 +77,8 @@ async fn create_test_workflow(
         average_step_duration_ms: None,
         idempotency_key: None,
         priority: 0,
+        fairness_key: None,
+        fairness_weight: None,
         timeout_secs: None,
         execution_deadline: None,
         run_timeout_secs: None,

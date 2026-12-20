@@ -177,6 +177,10 @@ pub struct ExecutionService {
     /// Eager dispatch integration for predictive task return optimization
     eager_dispatch: Arc<orcher_dispatch::EagerDispatchIntegration>,
 
+    /// The fairness gate direct handout asks before it hands a task back
+    /// with a completion; the queues' claims ask it in the repositories.
+    fairness_gate: Arc<crate::fairness::FairnessGate>,
+
     /// Shared completion channel map for get_workflow_result waiters.
     /// Keyed by execution_id. Sends the outcome when workflow completes/fails,
     /// allowing waiters to return results without re-querying the database.
@@ -805,6 +809,7 @@ impl ExecutionService {
             capacity_registry,
             default_worker_capacity: 100, // Default to 100 concurrent tasks per worker
             eager_dispatch,
+            fairness_gate: Arc::new(crate::fairness::FairnessGate::new()),
             workflow_completion_notifier: None,
             pending_queries: None,
             pending_updates: None,
@@ -912,6 +917,13 @@ impl ExecutionService {
         pending_updates: crate::grpc::services::update_dispatch::PendingUpdateRegistry,
     ) -> Self {
         self.pending_updates = Some(pending_updates);
+        self
+    }
+
+    /// Ask `gate` before handing a task back with a completion: one of a
+    /// key it blocks goes to the queue and waits its turn there.
+    pub fn with_fairness_gate(mut self, gate: Arc<crate::fairness::FairnessGate>) -> Self {
+        self.fairness_gate = gate;
         self
     }
 
@@ -2983,6 +2995,23 @@ impl ExecutionService {
                             task_id = %task.task_id,
                             input_bytes = size,
                             "Eager task left to a poll: no room for it in the answer"
+                        );
+                        continue;
+                    }
+                    // A key whose cap or rate is spent: the task waits on
+                    // its queue, as any other of the key's work does.
+                    if !self.fairness_gate.try_admit(
+                        task.organization_id,
+                        &task.namespace,
+                        &crate::fairness::effective_key(
+                            task.fairness_key.as_deref(),
+                            task.organization_id,
+                        ),
+                        crate::fairness::effective_weight(task.fairness_weight),
+                    ) {
+                        debug!(
+                            task_id = %task.task_id,
+                            "Eager task left to a poll: its fairness key is at its cap"
                         );
                         continue;
                     }

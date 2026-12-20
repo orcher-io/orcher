@@ -1160,6 +1160,10 @@ impl WorkflowCoordinator {
             // What the claims hand a queue's dispatches out by, highest first
             // (V098), and what the poll tells the worker.
             "priority": task.priority,
+            // The key the claims count the task under, and its weight
+            // (V104); absent for the organization's and 1.
+            "fairness_key": task.fairness_key,
+            "fairness_weight": task.fairness_weight,
         })
     }
 

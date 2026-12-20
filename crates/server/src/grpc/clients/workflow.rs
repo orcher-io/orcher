@@ -570,6 +570,8 @@ impl WorkflowServiceClient {
             labels: std::collections::HashMap::new(),
             request_id: Uuid::new_v4().to_string(),
             priority: 0,
+            fairness_key: String::new(),
+            fairness_weight: 0.0,
         };
 
         let mut client = self.client.clone();

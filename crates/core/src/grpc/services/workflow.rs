@@ -485,6 +485,8 @@ fn read_start_request(
         schedule_config,
         workflow_id_reuse_policy,
         priority,
+        fairness_key,
+        fairness_weight,
     } = req;
 
     if workflow_type.is_empty() {
@@ -551,6 +553,8 @@ fn read_start_request(
             crate::workflows::MAX_PRIORITY
         ))
     })?;
+    let fairness = crate::fairness::StoredFairness::of_request(&fairness_key, fairness_weight)
+        .map_err(Status::invalid_argument)?;
 
     let cron_expression = schedule_config
         .as_ref()
@@ -587,6 +591,7 @@ fn read_start_request(
                     task_timeout.as_ref(),
                 ),
                 priority,
+                fairness,
             },
             reuse_policy,
         },
@@ -662,6 +667,8 @@ fn start_request_of_event(req: &SendEventWithStartWorkflowRequest) -> StartWorkf
         labels,
         request_id,
         priority,
+        fairness_key,
+        fairness_weight,
     } = req;
     StartWorkflowRequest {
         workflow_id: workflow_id.clone(),
@@ -683,6 +690,8 @@ fn start_request_of_event(req: &SendEventWithStartWorkflowRequest) -> StartWorkf
         // and a closed one is always reused.
         workflow_id_reuse_policy: 0,
         priority: *priority,
+        fairness_key: fairness_key.clone(),
+        fairness_weight: *fairness_weight,
     }
 }
 
@@ -2945,6 +2954,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(start_request_of_event(&event).priority, 9);
+    }
+
+    /// A start's fairness key and weight reach the run, empty and 0 are the
+    /// defaults, and one out of range is refused; an event-with-start carries
+    /// them.
+    #[test]
+    fn a_start_carries_its_fairness_key_and_weight() {
+        let start = |key: &str, weight: f32| StartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            fairness_key: key.to_string(),
+            fairness_weight: weight,
+            ..Default::default()
+        };
+        let limits = PayloadLimits::default();
+        let read = read_start_request(start("tenant-a", 2.0), &limits).expect("read the start");
+        assert_eq!(read.start.run.fairness.key.as_deref(), Some("tenant-a"));
+        assert_eq!(read.start.run.fairness.weight, Some(2.0));
+        let default = read_start_request(start("", 0.0), &limits).expect("read the start");
+        assert_eq!(default.start.run.fairness, Default::default());
+        for refused in [
+            start(&"k".repeat(crate::fairness::MAX_KEY_BYTES + 1), 1.0),
+            start("k", -1.0),
+            start("k", crate::fairness::MAX_WEIGHT * 2.0),
+        ] {
+            let refused = read_start_request(refused, &limits).err().expect("refused");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        }
+
+        let event = SendEventWithStartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            fairness_key: "tenant-b".to_string(),
+            fairness_weight: 0.5,
+            ..Default::default()
+        };
+        let carried = start_request_of_event(&event);
+        assert_eq!(carried.fairness_key, "tenant-b");
+        assert_eq!(carried.fairness_weight, 0.5);
     }
 
     /// A timed-out workflow is finished: a client waiting on its result is
