@@ -134,6 +134,7 @@ async fn a_new_run_wakes_a_waiting_poll() {
                 annotations: None,
                 start_delay: None,
                 request_id: None,
+                priority: 0,
             },
             None,
             None,

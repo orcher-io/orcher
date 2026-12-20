@@ -26,6 +26,9 @@ pub mod domains;
 /// ExecutionLog repository (v2.2 durable execution)
 pub mod execution_log;
 
+/// The starvation guard on claims that hand work out by priority
+pub mod starvation;
+
 // Re-export commonly used base types
 pub use base::{
     crud::CrudOperations,

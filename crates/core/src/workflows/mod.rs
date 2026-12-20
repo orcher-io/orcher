@@ -9,6 +9,7 @@ pub mod retry;
 
 // Re-export main types for backward compatibility
 pub use commands::{CommandProcessingResult, CommandProcessor};
+pub use execution::{stored_priority, MAX_PRIORITY};
 pub use execution::{
     BatchStartOutcome, CancelOutcome, ChildOutcome, ChildOutcomeDelivery, ChildReconciler,
     ChildReconcilerConfig, ChildRunSettings, ChildWorkflowManager, RunStart, RunTimeouts,

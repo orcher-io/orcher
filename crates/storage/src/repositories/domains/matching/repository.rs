@@ -9,6 +9,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{MatchTask, MatchingStore};
+use crate::repositories::starvation::{oldest_tier, StarvationGuard};
 
 /// Postgres-backed matching store over the `matching_partitions` table on the
 /// coordination database.
@@ -19,12 +20,23 @@ pub struct PgMatchingStore {
     /// so that if it dies its survivors can find the ones it left undelivered.
     /// `None` without clustering.
     node: Option<String>,
+    /// Which claims take the oldest priority tier's task; see
+    /// [`crate::repositories::starvation`].
+    guard: StarvationGuard,
 }
+
+/// A matching row's dispatch priority, as `idx_matching_ready_priority`
+/// (V098) orders by it.
+const MATCH_PRIORITY: &str = "COALESCE((t.payload->>'priority')::integer, 0)";
 
 impl PgMatchingStore {
     /// A store over `pool` (the coordination database pool).
     pub fn new(pool: PgPool) -> Self {
-        Self { pool, node: None }
+        Self {
+            pool,
+            node: None,
+            guard: StarvationGuard::default(),
+        }
     }
 
     /// Record `node` as the engine making every claim through this store.
@@ -307,23 +319,18 @@ pub async fn enqueue_in_tx(
     Ok(())
 }
 
-#[async_trait]
-impl MatchingStore for PgMatchingStore {
-    async fn enqueue(&self, task: &MatchTask) -> OrcherResult<()> {
-        enqueue_query(task)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| OrcherError::internal(format!("matching enqueue failed: {e}")))?;
-        Ok(())
-    }
-
-    async fn claim(
+impl PgMatchingStore {
+    /// The claim of [`MatchingStore::claim`]: of the highest priority's
+    /// tasks, or with `oldest_tier`, of the tier whose oldest task is the
+    /// queue's oldest.
+    async fn claim_in(
         &self,
         namespace: &str,
         task_queue: &str,
         owner: &str,
         lease: Duration,
         organization_id: Option<Uuid>,
+        oldest_tier_only: bool,
     ) -> OrcherResult<Option<MatchTask>> {
         // Claim the partition's ready task of the highest priority, the oldest of
         // them (V098), atomically leasing it. The
@@ -343,6 +350,20 @@ impl MatchingStore for PgMatchingStore {
             }
             None => "$6::uuid IS NULL",
         };
+        let tier = if oldest_tier_only {
+            format!(
+                "AND COALESCE((mp.payload->>'priority')::integer, 0) = {}",
+                oldest_tier(
+                    "matching_partitions",
+                    "t",
+                    MATCH_PRIORITY,
+                    "t.created_at",
+                    "t.namespace = $1 AND t.task_queue = $2 AND t.status = 'ready'",
+                )
+            )
+        } else {
+            String::new()
+        };
         let sql = format!(
             r#"
             UPDATE matching_partitions m
@@ -355,6 +376,7 @@ impl MatchingStore for PgMatchingStore {
                 SELECT mp.task_id FROM matching_partitions mp
                 WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
                   AND {organization}
+                  {tier}
                 ORDER BY COALESCE((mp.payload->>'priority')::integer, 0) DESC, mp.created_at
                 FOR UPDATE OF mp SKIP LOCKED
                 LIMIT 1
@@ -397,7 +419,40 @@ impl MatchingStore for PgMatchingStore {
             },
         ))
     }
+}
 
+#[async_trait]
+impl MatchingStore for PgMatchingStore {
+    async fn enqueue(&self, task: &MatchTask) -> OrcherResult<()> {
+        enqueue_query(task)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("matching enqueue failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn claim(
+        &self,
+        namespace: &str,
+        task_queue: &str,
+        owner: &str,
+        lease: Duration,
+        organization_id: Option<Uuid>,
+    ) -> OrcherResult<Option<MatchTask>> {
+        // One claim in N takes from the tier holding the queue's oldest
+        // task, so lower priorities are never starved; when that tier has
+        // nothing this poll may take, the claim is made as any other.
+        if self.guard.oldest_first() {
+            if let Some(task) = self
+                .claim_in(namespace, task_queue, owner, lease, organization_id, true)
+                .await?
+            {
+                return Ok(Some(task));
+            }
+        }
+        self.claim_in(namespace, task_queue, owner, lease, organization_id, false)
+            .await
+    }
     async fn ack(&self, task_id: Uuid) -> OrcherResult<()> {
         sqlx::query("DELETE FROM matching_partitions WHERE task_id = $1")
             // Planned on every call, as the claim is, for the same reason.
