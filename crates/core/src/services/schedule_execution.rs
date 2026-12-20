@@ -158,6 +158,7 @@ pub fn schedule_template(run: &RunStart) -> serde_json::Value {
         // repeated cron start idempotent; each firing's run is the engine's,
         // not a request's.
         request_id: _,
+        priority,
     } = run;
     let RunTimeouts {
         execution_secs,
@@ -184,6 +185,7 @@ pub fn schedule_template(run: &RunStart) -> serde_json::Value {
     set("execution_timeout_secs", execution_secs.map(Into::into));
     set("run_timeout_secs", run_secs.map(Into::into));
     set("task_timeout_secs", task_secs.map(Into::into));
+    set("priority", (*priority != 0).then(|| (*priority).into()));
     template
 }
 
@@ -222,6 +224,10 @@ fn run_start_of_template(template: &serde_json::Value, workflow_id: String) -> R
         annotations: value("annotations"),
         start_delay: None,
         request_id: None,
+        // Kept in range should the template have been written by hand.
+        priority: int("priority")
+            .unwrap_or(0)
+            .clamp(0, crate::workflows::MAX_PRIORITY),
     }
 }
 
@@ -266,6 +272,7 @@ mod tests {
             annotations: Some(serde_json::json!({"owner": "finance-ops"})),
             start_delay: None,
             request_id: None,
+            priority: 7,
         };
         assert_eq!(
             run_start_of_template(&schedule_template(&run), "fired".to_string()),

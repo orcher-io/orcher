@@ -275,6 +275,7 @@ async fn a_runs_log_reads_in_write_order_and_says_it_started_once() {
                 annotations: None,
                 start_delay: None,
                 request_id: None,
+                priority: 0,
             },
             None,
             None,

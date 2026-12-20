@@ -38,6 +38,8 @@ pub struct ReadyOperationRow {
     pub execution_id: String,
     /// The invoke's metadata.
     pub metadata: HashMap<String, String>,
+    /// Its dispatch priority; higher first.
+    pub priority: i32,
 }
 
 type Row = (
@@ -52,19 +54,26 @@ type Row = (
     i32,
     String,
     serde_json::Value,
+    i32,
 );
 
 /// Reads and writes the actor operations waiting for a worker.
 #[derive(Debug, Clone)]
 pub struct ActorReadyOperationRepository {
     pool: PgPool,
+    /// Which claims take the oldest operations whatever their priority; see
+    /// [`crate::repositories::starvation`].
+    guard: crate::repositories::starvation::StarvationGuard,
 }
 
 impl ActorReadyOperationRepository {
     /// A repository on `pool`, which must be the primary database: every
     /// engine reads and writes the same rows.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            guard: Default::default(),
+        }
     }
 
     /// Offer `operation` to workers, and wake every engine's waiting polls.
@@ -79,8 +88,8 @@ impl ActorReadyOperationRepository {
             WITH offered AS (
                 INSERT INTO actor_ready_operations
                     (operation_id, owner_node, organization_id, actor_name, operation, key,
-                     payload, mode, execution_id, metadata)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                     payload, mode, execution_id, metadata, priority)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12)
                 RETURNING 1
             )
             SELECT pg_notify($11, '') FROM offered
@@ -97,13 +106,15 @@ impl ActorReadyOperationRepository {
         .bind(&operation.execution_id)
         .bind(metadata)
         .bind(ACTOR_READY_CHANNEL)
+        .bind(operation.priority)
         .execute(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to offer an actor operation: {e}")))?;
         Ok(())
     }
 
-    /// Claim, oldest first, up to `limit` operations of the given handlers
+    /// Claim, highest priority first and oldest first within one, up to
+    /// `limit` operations of the given handlers
     /// that a worker of `organization_id` may be handed, admitted by one of
     /// `live_owners`.
     ///
@@ -122,7 +133,17 @@ impl ActorReadyOperationRepository {
         }
         let actors: Vec<&str> = handlers.iter().map(|(a, _)| a.as_str()).collect();
         let operations: Vec<&str> = handlers.iter().map(|(_, o)| o.as_str()).collect();
-        let mut rows: Vec<Row> = sqlx::query_as(
+        // One claim in N takes the oldest operations whatever their priority,
+        // so lower priorities are never starved. The rows are only those
+        // waiting for a worker, a handful per handler, so ordering them by age
+        // alone costs no more than by priority.
+        let oldest_first = self.guard.oldest_first();
+        let order = if oldest_first {
+            "seq"
+        } else {
+            "priority DESC, seq"
+        };
+        let sql = format!(
             r#"
             DELETE FROM actor_ready_operations
             WHERE operation_id IN (
@@ -133,24 +154,29 @@ impl ActorReadyOperationRepository {
                       SELECT a, o FROM unnest($2::text[], $3::text[]) AS h(a, o)
                   )
                   AND (cardinality($4::text[]) = 0 OR owner_node = ANY($4))
-                ORDER BY seq
+                ORDER BY {order}
                 LIMIT $5
                 FOR UPDATE SKIP LOCKED
             )
             RETURNING seq, operation_id, owner_node, organization_id, actor_name, operation,
-                      key, payload, mode, execution_id, metadata
-            "#,
-        )
-        .bind(organization_id)
-        .bind(&actors)
-        .bind(&operations)
-        .bind(live_owners)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
+                      key, payload, mode, execution_id, metadata, priority
+            "#
+        );
+        let mut rows: Vec<Row> = sqlx::query_as(&sql)
+            .bind(organization_id)
+            .bind(&actors)
+            .bind(&operations)
+            .bind(live_owners)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
         // RETURNING keeps no order.
-        rows.sort_by_key(|row| row.0);
+        if oldest_first {
+            rows.sort_by_key(|row| row.0);
+        } else {
+            rows.sort_by_key(|row| (std::cmp::Reverse(row.11), row.0));
+        }
         Ok(rows
             .into_iter()
             .map(
@@ -166,6 +192,7 @@ impl ActorReadyOperationRepository {
                     mode,
                     execution_id,
                     metadata,
+                    priority,
                 )| ReadyOperationRow {
                     operation_id,
                     owner_node,
@@ -177,6 +204,7 @@ impl ActorReadyOperationRepository {
                     mode,
                     execution_id,
                     metadata: serde_json::from_value(metadata).unwrap_or_default(),
+                    priority,
                 },
             )
             .collect())

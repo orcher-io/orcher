@@ -544,6 +544,7 @@ impl WorkflowServiceClient {
             annotations: std::collections::HashMap::new(),
             labels: std::collections::HashMap::new(),
             request_id: Uuid::new_v4().to_string(),
+            priority: 0,
         };
 
         let mut client = self.client.clone();

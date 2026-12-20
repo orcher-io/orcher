@@ -2946,14 +2946,18 @@ impl ExecutionService {
             && req.eager_task_slots > 0
         {
             if let Some(ref workflow) = workflow_info {
-                let selected: Vec<_> = processing_result
+                // Highest priority first, in the order scheduled within one,
+                // so a worker with fewer slots than tasks takes the ones a
+                // poll would have handed out first; the rest wait for one.
+                let mut selected: Vec<_> = processing_result
                     .scheduled_tasks
                     .iter()
                     .filter(|task| {
                         task.task_queue == workflow.task_queue && task.namespace == req.namespace
                     })
-                    .take(req.eager_task_slots as usize)
                     .collect();
+                selected.sort_by_key(|task| std::cmp::Reverse(task.priority));
+                selected.truncate(req.eager_task_slots as usize);
 
                 if !selected.is_empty() {
                     debug!(

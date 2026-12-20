@@ -599,6 +599,7 @@ async fn operations_of_an_engine_that_left_are_not_handed_out() {
             mode: OperationMode::Exclusive as i32,
             execution_id: Uuid::new_v4().to_string(),
             metadata: Default::default(),
+            priority: 0,
         })
         .await
         .expect("offer");

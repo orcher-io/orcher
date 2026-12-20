@@ -508,6 +508,10 @@ pub mod sql {
         /// V100 — release checks: a check of a release on a queue, and the
         /// verdict on each open run it replays.
         pub const V100_RELEASE_CHECKS: &str = include_str!("sql/postgres/V100__release_checks.sql");
+        /// V101 — actor operations waiting for a worker are handed out by
+        /// priority, then age.
+        pub const V101_ACTOR_OPERATION_PRIORITY: &str =
+            include_str!("sql/postgres/V101__actor_operation_priority.sql");
         /// V103 — which worker processes poll each task queue, and when last.
         pub const V103_TASK_QUEUE_POLLERS: &str =
             include_str!("sql/postgres/V103__task_queue_pollers.sql");
