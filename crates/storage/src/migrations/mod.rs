@@ -508,6 +508,10 @@ pub mod sql {
         /// V100 — release checks: a check of a release on a queue, and the
         /// verdict on each open run it replays.
         pub const V100_RELEASE_CHECKS: &str = include_str!("sql/postgres/V100__release_checks.sql");
+        /// V103 — find a task's unfinished attempt by workflow and task, not
+        /// by walking every unfinished task in the deployment.
+        pub const V103_OPEN_TASK_LOOKUP_BY_TASK: &str =
+            include_str!("sql/postgres/V103__open_task_lookup_by_task.sql");
     }
 }
 

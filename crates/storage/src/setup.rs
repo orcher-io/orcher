@@ -92,7 +92,7 @@ use crate::migrations::sql::postgres::{
     V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY, V093_ACTOR_HANDLER_REGISTRATIONS,
     V094_ACTIVATION_CLAIM_RENEWAL, V095_ACTOR_READY_OPERATIONS, V096_HOT_TABLE_INDEX_DIET,
     V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW, V098_TASK_DISPATCH_PRIORITY,
-    V099_LONG_JOURNALS_READ_ONE_ENTRY, V100_RELEASE_CHECKS,
+    V099_LONG_JOURNALS_READ_ONE_ENTRY, V100_RELEASE_CHECKS, V103_OPEN_TASK_LOOKUP_BY_TASK,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -866,6 +866,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 100,
             description: "release_checks",
             sql: V100_RELEASE_CHECKS,
+        },
+        MigrationDef {
+            version: 103,
+            description: "open_task_lookup_by_task",
+            sql: V103_OPEN_TASK_LOOKUP_BY_TASK,
         },
     ]
 }
