@@ -849,6 +849,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             orcher_storage::repositories::domains::workflow_execution::LogWriterConfig::default(),
         );
     }
+    // Completed tasks' execution log rows, for runs that replay from their
+    // journal, go in multi-row writes rather than a commit each on the way
+    // to waking the workflow. Opt out with ORCHER_BATCHED_STEP_LOG=0.
+    let batched_step_log = std::env::var("ORCHER_BATCHED_STEP_LOG")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
+        .unwrap_or(true);
+    if batched_step_log {
+        orcher_storage::repositories::init_step_log_writer(pool.clone());
+    }
     info!(
         component = "repositories",
         "Execution repositories initialized for Service polling (including ExecutionLogRepository, TaskExecutionRepository, and CoordinationRepository)"

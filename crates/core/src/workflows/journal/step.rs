@@ -87,6 +87,34 @@ impl From<&ExecutionLogEntry> for SettledStep {
 }
 
 impl SettledStep {
+    /// The execution log row a task's completion writes for this step, of
+    /// run `workflow_id`, as far as the step records it (not the task's
+    /// input, nor when it started); `None` for a step that is not a
+    /// completed task.
+    pub fn completed_task_row(&self, workflow_id: uuid::Uuid) -> Option<ExecutionLogEntry> {
+        if self.step_type != ExecutionStepType::Task || self.status != ExecutionLogStatus::Completed
+        {
+            return None;
+        }
+        Some(ExecutionLogEntry {
+            workflow_id,
+            step_name: self.step_name.clone(),
+            step_type: self.step_type,
+            execution_attempt: self.execution_attempt,
+            status: self.status,
+            input: None,
+            result: self.result.clone(),
+            error_message: None,
+            error_details: None,
+            created_at: self.completed_at.unwrap_or_else(Timestamptz::now),
+            started_at: None,
+            completed_at: self.completed_at,
+            duration_ms: self.duration_ms,
+            retry_count: (self.execution_attempt - 1).max(0),
+            last_error: None,
+        })
+    }
+
     /// Whether the step has settled in a way its workflow can read: a result,
     /// a failure that says what failed, or a cancellation. Internal entries
     /// of the execution log (`event:…`) are not steps.

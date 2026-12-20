@@ -46,6 +46,26 @@ pub async fn handle_complete_workflow(
         })
         .ok_or_else(|| OrcherError::invalid_input("Missing CompleteWorkflow attributes"))?;
 
+    // A completed task's row can still be queued to be written, here or on
+    // another engine, or lost with one that crashed before writing it; its
+    // result is in the journal either way. The rows are put back from there
+    // first, so the counts below and the run's step list are whole.
+    if let Err(e) = restore_completed_task_rows(
+        journal_service,
+        execution_log_repository,
+        workflow_id,
+        execution_id,
+    )
+    .await
+    {
+        warn!(
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
+            error = %e,
+            "Failed to restore completed task rows from the journal (non-fatal)"
+        );
+    }
+
     // Step counts are derived from the execution_log (read-only compute). A
     // failure here is non-fatal — default to zeros and still finalize the row.
     let (total_steps, completed_steps, failed_steps, retried_steps) =
@@ -583,6 +603,39 @@ pub async fn handle_restart_fresh(
 // ================================================================================================
 // HELPER FUNCTIONS
 // ================================================================================================
+
+/// Write the execution log row of each completed task whose `StepCompleted`
+/// entry the run's journal holds and whose row is not there; rows that are
+/// there stay as they are.
+async fn restore_completed_task_rows(
+    journal_service: &Arc<JournalService>,
+    execution_log_repository: &Arc<dyn ExecutionLogRepository>,
+    workflow_id: &str,
+    execution_id: &str,
+) -> OrcherResult<()> {
+    let workflow_uuid = Uuid::parse_str(workflow_id)
+        .map_err(|e| OrcherError::invalid_input(format!("Invalid workflow_id UUID: {}", e)))?;
+    let rows: Vec<_> = journal_service
+        .get_journal(workflow_id, execution_id)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.event_type == crate::workflows::journal::STEP_COMPLETED)
+        .filter_map(|entry| {
+            serde_json::from_value::<crate::workflows::journal::SettledStep>(entry.payload).ok()
+        })
+        .filter_map(|step| step.completed_task_row(workflow_uuid))
+        .collect();
+    let restored = execution_log_repository.store_missing(&rows).await?;
+    if restored > 0 {
+        info!(
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
+            restored,
+            "Restored completed task rows from the journal"
+        );
+    }
+    Ok(())
+}
 
 /// Compute step counts from the execution_log table (read-only).
 /// Returns `(total, completed, failed, retried)`; the caller persists them as
