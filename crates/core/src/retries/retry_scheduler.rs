@@ -303,7 +303,8 @@ impl TaskRetryScheduler {
         );
 
         // Create new scheduled task execution with incremented attempt number
-        let new_task_id = TaskExecutionId::new_v4();
+        let new_task_id =
+            TaskExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id());
 
         let result = sqlx::query_as::<_, TaskExecutionRow>(
             r#"

@@ -543,7 +543,7 @@ fn read_start_request(
     } else if let Some(ref request_id) = request_id {
         workflow_id_of_request(&namespace, request_id)
     } else {
-        uuid::Uuid::new_v4().to_string()
+        orcher_common::types::identifiers::new_record_id().to_string()
     };
 
     let start_delay = start_delay_of(start_delay.as_ref())?;
@@ -1574,7 +1574,7 @@ impl WorkflowServiceTrait for WorkflowService {
         // --- Perform the reset ---
 
         // The run that replaces it, with the same workflow identity.
-        let new_execution_id = uuid::Uuid::new_v4().to_string();
+        let new_execution_id = orcher_common::types::identifiers::new_record_id().to_string();
 
         let mut new_execution =
             orcher_storage::schema::types::execution::WorkflowExecution::builder()
@@ -1654,7 +1654,9 @@ impl WorkflowServiceTrait for WorkflowService {
         new_execution.holds_workflow_id = execution.holds_workflow_id;
         new_execution.id = orcher_common::types::identifiers::ExecutionId::from_uuid(
             self.workflow_execution_repository
-                .id_beside(execution.id.as_uuid(), |_| uuid::Uuid::new_v4()),
+                .id_beside(execution.id.as_uuid(), |_| {
+                    orcher_common::types::identifiers::new_record_id()
+                }),
         );
 
         // One transaction ends the old run, seeds the new one's journal,

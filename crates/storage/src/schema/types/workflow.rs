@@ -68,7 +68,7 @@ impl Workflow {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: WorkflowId::new_v4(),
+            id: WorkflowId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id,
             name,
             description: None,

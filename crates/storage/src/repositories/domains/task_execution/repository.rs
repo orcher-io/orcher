@@ -581,7 +581,7 @@ impl TaskExecutionRepository {
             task_id, workflow_id, attempt_number
         );
 
-        let id = Uuid::new_v4();
+        let id = orcher_common::types::identifiers::new_record_id();
         let now = Timestamptz::now();
         let headers = headers.unwrap_or_else(|| serde_json::json!({}));
         let metadata = metadata.unwrap_or_else(|| serde_json::json!({}));

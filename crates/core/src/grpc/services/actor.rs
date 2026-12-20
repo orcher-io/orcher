@@ -650,7 +650,7 @@ impl ActorService for ActorServiceImpl {
             }
         }
 
-        let execution_id = Uuid::new_v4().to_string();
+        let execution_id = orcher_common::types::identifiers::new_record_id().to_string();
 
         info!(
             "InvokeOperation: actor={}, key={}, operation={}, execution_id={}",

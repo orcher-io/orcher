@@ -98,7 +98,7 @@ impl Worker {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: WorkerId::new_v4(),
+            id: WorkerId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id,
             worker_id,
             name,
