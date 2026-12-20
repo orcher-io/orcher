@@ -34,11 +34,23 @@ pub type Continuation = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 /// wake-up that is retried on a transient error.
 pub const WAKE_GRACE_SECS: i64 = 10;
 
-/// How far back past the previous sweep each sweep reads again, for an outcome
-/// whose journal entry was stamped before it committed.
-const WAKE_OVERLAP_SECS: i64 = 30;
+/// How long after its timestamp an outcome may still commit and be found: an
+/// outcome's timestamp is its transaction's start. The late pass reads this
+/// far behind the fresh one, so that such an outcome, not yet visible when the
+/// fresh pass read past its time, is read once more.
+const WAKE_LATE_SECS: i64 = 30;
 
-/// Parked executions one wake-up sweep considers at most; the next tick goes on.
+/// The longest stretch of the journal one sweep query reads, so that a sweep
+/// that is behind, such as the first after a start, reads in small queries.
+const WAKE_SLICE_SECS: u64 = 10;
+
+/// Sweep queries each pass runs in one tick at most, past the slices of a
+/// whole lookback: room for stretches read again after a cut-off. A pass
+/// further behind goes on from there next tick.
+const WAKE_EXTRA_QUERIES_PER_PASS: usize = 16;
+
+/// Parked executions one sweep query considers at most; the same stretch is
+/// read again for the rest.
 const WAKE_BATCH: i64 = 200;
 
 /// Matching rows returned to their partition in one tick at most.
@@ -49,8 +61,24 @@ struct WakeSweep {
     /// How far back the first sweep reads: an outcome older than a claim
     /// timeout has had its workflow's claim time out and be reclaimed anyway.
     lookback_secs: i64,
-    /// Up to where the previous sweep read.
-    read_up_to: std::sync::Mutex<Option<Timestamptz>>,
+    /// Where each pass goes on reading; unset until the first sweep.
+    cursors: std::sync::Mutex<Option<WakeCursors>>,
+}
+
+/// Where the two passes of the wake-up sweep go on reading the journal.
+///
+/// Each pass reads from its cursor up to its end and moves its cursor there,
+/// so every outcome is read once by each pass, whatever the load: the cost of
+/// a sweep follows the outcomes recorded since the last one, not the size of
+/// the journal or how long the engine has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WakeCursors {
+    /// Up to `WAKE_GRACE_SECS` ago: finds a lost wake-up as soon as the
+    /// ordinary one has had its time.
+    fresh: Timestamptz,
+    /// `WAKE_LATE_SECS` behind the fresh pass: finds one whose outcome
+    /// committed after the fresh pass read past its timestamp.
+    late: Timestamptz,
 }
 
 impl Reclaimer {
@@ -75,7 +103,7 @@ impl Reclaimer {
         self.wake_sweep = Some(WakeSweep {
             continuation,
             lookback_secs: claim_timeout_secs,
-            read_up_to: std::sync::Mutex::new(None),
+            cursors: std::sync::Mutex::new(None),
         });
         self
     }
@@ -226,36 +254,81 @@ impl Reclaimer {
 }
 
 impl Reclaimer {
+    /// Run the wake-up sweep once, as a tick does, when it is enabled.
+    pub async fn wake_parked_once(&self) -> OrcherResult<()> {
+        match self.wake_sweep {
+            Some(ref sweep) => self.wake_parked(sweep).await,
+            None => Ok(()),
+        }
+    }
+
     async fn wake_parked(&self, sweep: &WakeSweep) -> OrcherResult<()> {
         let now = Timestamptz::now();
-        let since = {
-            let read_up_to = sweep
-                .read_up_to
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match *read_up_to {
-                Some(t) => t - std::time::Duration::from_secs(WAKE_OVERLAP_SECS as u64),
-                None => now - std::time::Duration::from_secs(sweep.lookback_secs.max(0) as u64),
+        let fresh_end = now - Duration::from_secs(WAKE_GRACE_SECS as u64);
+        let late_end = fresh_end - Duration::from_secs(WAKE_LATE_SECS as u64);
+        let lookback = Duration::from_secs(sweep.lookback_secs.max(0) as u64);
+        // An outcome older than the lookback had its workflow's claim time
+        // out, so a pass never reads further back than that, however long it
+        // fell behind: what one tick reads stays bounded.
+        let oldest = now - lookback;
+        let mut cursors = sweep
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map(|c| WakeCursors {
+                fresh: c.fresh.max(oldest),
+                late: c.late.max(oldest),
+            })
+            .unwrap_or(WakeCursors {
+                fresh: oldest,
+                late: oldest.max(late_end),
+            });
+        let queries =
+            lookback.as_secs().div_ceil(WAKE_SLICE_SECS) as usize + WAKE_EXTRA_QUERIES_PER_PASS;
+        let fresh = self
+            .wake_pass(sweep, &mut cursors.fresh, fresh_end, queries)
+            .await;
+        let late = self
+            .wake_pass(sweep, &mut cursors.late, late_end, queries)
+            .await;
+        // What was read stays read, even when a query failed: the failed
+        // stretch is read again next tick, from where its pass stopped.
+        *sweep
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cursors);
+        fresh.and(late)
+    }
+
+    /// Read from `cursor` up to `end`, a slice at a time, waking what each
+    /// slice finds and moving `cursor` past every slice read whole.
+    async fn wake_pass(
+        &self,
+        sweep: &WakeSweep,
+        cursor: &mut Timestamptz,
+        end: Timestamptz,
+        queries: usize,
+    ) -> OrcherResult<()> {
+        for _ in 0..queries {
+            if *cursor >= end {
+                break;
             }
-        };
-        let (woken, more) = self
-            .execution_repo
-            .wake_parked_with_unconsumed_outcomes(since, WAKE_GRACE_SECS, WAKE_BATCH)
-            .await?;
-        // Only once the whole window was read: a failed sweep, or one cut off
-        // at the batch, is read again from where it started.
-        if !more {
-            *sweep
-                .read_up_to
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(now - std::time::Duration::from_secs(WAKE_GRACE_SECS as u64));
-        }
-        for claim in &woken {
-            (sweep.continuation)(&claim.task_queue, &claim.namespace, &claim.execution_id);
-            self.notifier
-                .notify_work_available(&claim.task_queue, &claim.namespace)
-                .await;
+            let until = (*cursor + Duration::from_secs(WAKE_SLICE_SECS)).min(end);
+            let (woken, more) = self
+                .execution_repo
+                .wake_parked_with_unconsumed_outcomes(*cursor, until, WAKE_GRACE_SECS, WAKE_BATCH)
+                .await?;
+            for claim in &woken {
+                (sweep.continuation)(&claim.task_queue, &claim.namespace, &claim.execution_id);
+                self.notifier
+                    .notify_work_available(&claim.task_queue, &claim.namespace)
+                    .await;
+            }
+            // Cut off at the batch: the same slice again, where the executions
+            // released this time are no longer parked.
+            if !more {
+                *cursor = until;
+            }
         }
         Ok(())
     }

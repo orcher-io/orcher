@@ -6151,8 +6151,8 @@ impl WorkflowExecutionRepository {
     /// error. This finds those executions and releases them through
     /// [`release_claim_to_resume_on`], as the lost wake-up would have.
     ///
-    /// Read from the outcomes journaled between `since` and `grace_secs` ago,
-    /// through the journal's time index, rather than from every parked
+    /// Read from the outcomes journaled from `since` up to `until`, through
+    /// the journal's time index, rather than from every parked
     /// execution: a deployment can have hundreds of thousands parked, and only
     /// the few with a recent outcome can be waiting on a lost wake-up. An
     /// outcome counts when the activation that parked the execution did not
@@ -6166,22 +6166,24 @@ impl WorkflowExecutionRepository {
     /// failure whose retry is waiting does not wake the workflow, and another
     /// task still open does not hold it back. Timer, child and event outcomes
     /// count as they are.
-    /// `grace_secs`
-    /// leaves the ordinary wake-up, which follows its outcome by milliseconds,
-    /// time to happen first.
+    /// An outcome
+    /// counts only once it is `grace_secs` old, which leaves the ordinary
+    /// wake-up, following its outcome by milliseconds, time to happen first;
+    /// the caller keeps `until` at least that old.
     ///
     /// Safe on every replica at once: the release re-checks that the
     /// execution is still parked on the claim it had, so each is released —
     /// and returned for a continuation — by one caller.
     ///
-    /// At most `limit` candidates are taken, so that a sweep after an outage,
-    /// reading a whole claim timeout's outcomes, does not hold up the rest of
-    /// the reclaimer's tick with one release per candidate. The `bool` is true
-    /// when the limit was reached: the caller reads the same window again,
-    /// where the executions released this time are no longer parked.
+    /// At most `limit` candidates are taken, so that a window holding many
+    /// lost wake-ups does not hold up the rest of the reclaimer's tick with
+    /// one release per candidate. The `bool` is true when the limit was
+    /// reached: the caller reads the same window again, where the executions
+    /// released this time are no longer parked.
     pub async fn wake_parked_with_unconsumed_outcomes(
         &self,
         since: Timestamptz,
+        until: Timestamptz,
         grace_secs: i64,
         limit: i64,
     ) -> OrcherResult<(Vec<ReleasedClaim>, bool)> {
@@ -6199,7 +6201,7 @@ impl WorkflowExecutionRepository {
                     SELECT DISTINCT j.execution_id
                     FROM workflow_execution_journal j
                     WHERE j.timestamp >= $1
-                      AND j.timestamp < NOW() - make_interval(secs => $2)
+                      AND j.timestamp < $5
                       AND j.event_type = ANY($3)
                 ) recent
                 JOIN workflow_executions we ON we.execution_id = recent.execution_id
@@ -6235,6 +6237,7 @@ impl WorkflowExecutionRepository {
             .bind(grace_secs as f64)
             .bind(WAKING_OUTCOMES)
             .bind(remaining)
+            .bind(until)
             .fetch_all(pool)
             .await
             .map_err(|e| {
