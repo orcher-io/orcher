@@ -512,6 +512,10 @@ pub mod sql {
         /// priority, then age.
         pub const V101_ACTOR_OPERATION_PRIORITY: &str =
             include_str!("sql/postgres/V101__actor_operation_priority.sql");
+        /// V102 — activation refusals: the latest refusal of a run's
+        /// activation by workers whose code does not replay its history.
+        pub const V102_ACTIVATION_REFUSALS: &str =
+            include_str!("sql/postgres/V102__activation_refusals.sql");
         /// V103 — which worker processes poll each task queue, and when last.
         pub const V103_TASK_QUEUE_POLLERS: &str =
             include_str!("sql/postgres/V103__task_queue_pollers.sql");
@@ -525,6 +529,10 @@ pub mod sql {
         /// V106 — count the work out with workers by fairness key.
         pub const V106_IN_FLIGHT_BY_KEY: &str =
             include_str!("sql/postgres/V106__in_flight_by_key.sql");
+        /// V107 — a task's attempts indexed by workflow and task; six
+        /// indexes on task_executions that no query needs dropped.
+        pub const V107_TASK_EXECUTIONS_INDEX_DIET: &str =
+            include_str!("sql/postgres/V107__task_executions_index_diet.sql");
     }
 }
 

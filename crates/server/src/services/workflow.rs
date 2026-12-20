@@ -19,11 +19,11 @@
 //! - Manages workflow execution lifecycle with database persistence
 
 use crate::api::rest::v1::models::workflows::{
-    CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse,
-    ExecutionCountsResponse, ExecutionPendingResponse, ExecutionProgress, ExecutionResultResponse,
-    ExecutionStatistics, ExecutionStatus, ExecutionStatusResponse, ExecutionSummary,
-    ListExecutionsResponse, LogEntry, LogLevel, PendingTask, PendingTimer, ResetExecutionRequest,
-    ResetExecutionResponse,
+    ActivationRefusal, CancelExecutionResponse, Divergence, ExecuteWorkflowRequest,
+    ExecuteWorkflowResponse, ExecutionCountsResponse, ExecutionPendingResponse, ExecutionProgress,
+    ExecutionResultResponse, ExecutionStatistics, ExecutionStatus, ExecutionStatusResponse,
+    ExecutionSummary, ListExecutionsResponse, LogEntry, LogLevel, PendingTask, PendingTimer,
+    ResetExecutionRequest, ResetExecutionResponse,
 };
 use crate::error::{Result, ServerError};
 use crate::grpc::clients::workflow::WorkflowServiceClient;
@@ -33,7 +33,7 @@ use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
 };
 use orcher_storage::repositories::domains::workflow_execution::repository::{
-    ListExecutionsFilters, WorkflowExecutionRepository,
+    ActivationRefusal as StoredRefusal, ListExecutionsFilters, WorkflowExecutionRepository,
 };
 use orcher_storage::schema::types::execution::WorkflowExecution;
 use std::collections::HashMap;
@@ -303,8 +303,15 @@ impl WorkflowService {
         debug!(execution_id = %execution_id, "Getting execution status");
 
         let execution = self.owned_execution(execution_id).await?;
+        let refusal = self
+            .execution_repository
+            .activation_refusal(&execution)
+            .await
+            .map_err(|e| ServerError::internal(format!("Failed to read the run's refusal: {e}")))?;
 
-        Ok(Self::entity_to_status_response(&execution))
+        let mut response = Self::entity_to_status_response(&execution);
+        response.refusal = refusal.map(Self::refusal_to_api_model);
+        Ok(response)
     }
 
     /// What a run is waiting on: its timers that have not fired, soonest
@@ -706,9 +713,25 @@ impl WorkflowService {
         };
 
         // Convert to summaries
+        // Each open run with the refusal that stands on it. The page is still
+        // answered if they cannot be read; they are left out, and why logged.
+        let mut refusals = self
+            .execution_repository
+            .activation_refusals(&filtered_executions)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "Could not read the page's activation refusals");
+                Default::default()
+            });
         let summaries: Vec<ExecutionSummary> = filtered_executions
             .iter()
-            .map(Self::entity_to_summary)
+            .map(|execution| {
+                let mut summary = Self::entity_to_summary(execution);
+                summary.refusal = refusals
+                    .remove(&execution.execution_id)
+                    .map(Self::refusal_to_api_model);
+                summary
+            })
             .collect();
 
         let count = summaries.len() as u32;
@@ -1040,6 +1063,7 @@ impl WorkflowService {
             completed_at: entity.completed_at,
             progress: entity.progress.as_ref().map(Self::parse_progress),
             error: entity.error.clone(),
+            refusal: None,
             tags: Self::parse_tags(&entity.tags),
         }
     }
@@ -1074,7 +1098,27 @@ impl WorkflowService {
             duration_ms: entity.duration_ms.map(|d| d as u64),
             namespace: Some(entity.namespace.clone()),
             task_queue: Some(entity.task_queue.clone()),
+            refusal: None,
             tags: Self::parse_tags(&entity.tags),
+        }
+    }
+
+    /// A run's standing refusal, as the REST API shows it.
+    fn refusal_to_api_model(refusal: StoredRefusal) -> ActivationRefusal {
+        ActivationRefusal {
+            divergence: Divergence {
+                kind: refusal.kind,
+                step_id: refusal.step_id,
+                entry_id: refusal.entry_id,
+                description: refusal.description,
+                expected: refusal.expected,
+                actual: refusal.actual,
+            },
+            attempts: refusal.attempts.max(0) as u32,
+            first_refused_at: refusal.first_refused_at,
+            last_refused_at: refusal.last_refused_at,
+            worker_identity: refusal.worker_identity,
+            version_id: refusal.version_id,
         }
     }
 

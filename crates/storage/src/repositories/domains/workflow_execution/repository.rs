@@ -17,6 +17,8 @@ use crate::sharding::pool_routing::ShardPoolResolver;
 use crate::sharding::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope, WriteFence};
 use crate::stale_plan::retry_on_stale_plan;
 
+mod activation_refusals;
+pub use activation_refusals::{ActivationRefusal, Refusal};
 mod release_checks;
 pub use release_checks::{
     ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReplayJudgement, VerifyLease,
