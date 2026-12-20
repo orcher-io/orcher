@@ -36,6 +36,12 @@ pub struct PollExecutionRequest {
     /// it may be sent only the entries after those it was sent before.
     #[serde(default)]
     pub history_cached: bool,
+    /// The runs the worker holds live, when it takes only those
+    /// (`PollWorkflowExecutionRequest.only_held_runs`): the poll is handed
+    /// only an activation of one of them, and every other run stays queued.
+    /// `None`, the default, takes any run; an empty list takes none.
+    #[serde(default)]
+    pub only_execution_ids: Option<Vec<String>>,
 }
 
 impl PollExecutionRequest {
@@ -55,12 +61,20 @@ impl PollExecutionRequest {
             worker_instance_id: None,
             step_ids: Vec::new(),
             history_cached: false,
+            only_execution_ids: None,
         }
     }
 
     /// Whether the worker process keeps run journals between activations.
     pub fn with_history_cached(mut self, history_cached: bool) -> Self {
         self.history_cached = history_cached;
+        self
+    }
+
+    /// Takes only activations of the runs `execution_ids`, when given; see
+    /// [`only_execution_ids`](Self::only_execution_ids).
+    pub fn with_only_execution_ids(mut self, execution_ids: Option<Vec<String>>) -> Self {
+        self.only_execution_ids = execution_ids;
         self
     }
 
