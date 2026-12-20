@@ -3329,11 +3329,12 @@ impl ExecutionServiceTrait for ExecutionService {
         .with_history_cached(req.history_cached)
         // A worker with every live-run place taken asks only for the runs it
         // holds; the rest wait for a worker with room (orcher-io/orcher#208).
-        .with_only_execution_ids(
-            req.only_held_runs
-                .as_ref()
-                .map(|held| held.execution_ids.clone()),
-        );
+        .with_only_held_runs(req.only_held_runs.as_ref().map(|held| {
+            orcher_common::types::dispatch::polling::HeldRuns {
+                execution_ids: held.execution_ids.clone(),
+                or_journal_up_to: held.or_journal_up_to,
+            }
+        }));
 
         // Take a permit before polling, so work is only dispatched to a worker
         // with capacity. The guard holds it across the wait below and gives it

@@ -16,7 +16,7 @@ use tracing::{debug, error, info, trace, warn};
 use super::converter::Converter;
 use super::waiters::WaitersRegistry;
 use orcher_common::types::dispatch::polling::{
-    PollExecutionRequest, PollExecutionResponse, QueueStats,
+    HeldRuns, PollExecutionRequest, PollExecutionResponse, QueueStats,
 };
 use orcher_dispatch::polling::claimer::Claimer;
 use orcher_dispatch::polling::notifier::Notifier;
@@ -551,7 +551,7 @@ impl PollingManager {
         if self.is_shut_down(request) {
             return Ok(None);
         }
-        if let Some(held) = &request.only_execution_ids {
+        if let Some(held) = &request.only_held_runs {
             return self.poll_held(request, held, gone).await;
         }
         let prefetch_enabled = self.prefetch_buffer.is_some();
@@ -937,7 +937,7 @@ impl PollingManager {
     async fn poll_held(
         &self,
         request: &PollExecutionRequest,
-        held: &[String],
+        held: &HeldRuns,
         mut gone: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> OrcherResult<Option<PollExecutionResponse>> {
         let notify = self
@@ -964,11 +964,12 @@ impl PollingManager {
                 return Ok(None);
             }
             first = false;
-            if !held.is_empty() {
+            if held.takes_any() {
                 let claimed = self
                     .claimer
                     .claim_one_of(
-                        held,
+                        &held.execution_ids,
+                        held.or_journal_up_to,
                         &request.task_queue,
                         &request.namespace,
                         &request.identity,

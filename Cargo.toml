@@ -165,7 +165,7 @@ debug = false
 strip = true  # Strip symbols for smaller binaries
 
 # Until orcher-proto is released with PollWorkflowExecutionRequest.only_held_runs
-# (orcher-io/protos, branch orcher/poll-held-runs). Replaced by the released
-# version before this merges.
+# (orcher-io/protos#82) and HeldRuns.or_journal_up_to (orcher-io/protos#84).
+# Replaced by the released version before this merges.
 [patch.crates-io]
-orcher-proto = { git = "https://github.com/orcher-io/protos", rev = "cc4cfc048387764afc91ff082a7eab49478efa27" }
+orcher-proto = { git = "https://github.com/orcher-io/protos", rev = "72aba18619639fcfa9ec4df1038e67ade1c3decb" }

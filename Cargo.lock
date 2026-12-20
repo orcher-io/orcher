@@ -2612,7 +2612,7 @@ dependencies = [
 [[package]]
 name = "orcher-proto"
 version = "0.27.0"
-source = "git+https://github.com/orcher-io/protos?rev=cc4cfc048387764afc91ff082a7eab49478efa27#cc4cfc048387764afc91ff082a7eab49478efa27"
+source = "git+https://github.com/orcher-io/protos?rev=72aba18619639fcfa9ec4df1038e67ade1c3decb#72aba18619639fcfa9ec4df1038e67ade1c3decb"
 dependencies = [
  "prost 0.13.5",
  "prost-types 0.13.5",

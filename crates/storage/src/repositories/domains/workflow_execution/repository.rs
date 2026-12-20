@@ -727,16 +727,26 @@ fn holder_predicate(t: &str, instance: &str) -> String {
 /// at for (`HeldRuns.execution_ids`); ids past it are not.
 pub const MAX_HELD_RUNS_PER_POLL: usize = 1000;
 
+/// The most runs not held, the longest waiting first, that such a poll looks
+/// at for one whose journal is short enough (`HeldRuns.or_journal_up_to`):
+/// each costs one index probe of the journal, so a deep backlog of long runs
+/// costs a poll no more than this many. A short run further back waits its
+/// turn in the queue, as with any other claim.
+pub const MAX_UNHELD_RUNS_LOOKED_AT: i64 = 64;
+
 /// How a claim by id picks its run.
 enum ClaimedBy<'a> {
     /// The run `execution_id`, wherever it is queued.
     Id(&'a str),
     /// The first ready, by priority and then the longest waiting, of the runs
-    /// `execution_ids` queued on `task_queue` in `namespace`.
+    /// `execution_ids` queued on `task_queue` in `namespace`; failing that,
+    /// when `or_journal_up_to` is not 0, the first ready of the others whose
+    /// journal has at most that many entries.
     OneOf {
         execution_ids: &'a [String],
         task_queue: &'a str,
         namespace: &'a str,
+        or_journal_up_to: u32,
     },
 }
 
@@ -6036,10 +6046,17 @@ impl WorkflowExecutionRepository {
     /// those without replaying their journals, and the runs it would have to
     /// replay wait for a worker with room (orcher-io/orcher#208). Ids past
     /// [`MAX_HELD_RUNS_PER_POLL`] are not looked at.
+    ///
+    /// When none of them is ready and `or_journal_up_to` is not 0, it claims
+    /// instead the first ready of the other runs on the queue whose journal
+    /// has at most that many entries, among the
+    /// [`MAX_UNHELD_RUNS_LOOKED_AT`] longest waiting: a run the worker can
+    /// replay about as cheaply as it continues one it holds.
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_one_of_from(
         &self,
         execution_ids: &[String],
+        or_journal_up_to: u32,
         task_queue: &str,
         namespace: &str,
         identity: &str,
@@ -6050,7 +6067,7 @@ impl WorkflowExecutionRepository {
         step_ids: &[i16],
     ) -> OrcherResult<Option<WorkflowExecution>> {
         let execution_ids = &execution_ids[..execution_ids.len().min(MAX_HELD_RUNS_PER_POLL)];
-        if execution_ids.is_empty() {
+        if execution_ids.is_empty() && or_journal_up_to == 0 {
             return Ok(None);
         }
         self.claim_by_ids(
@@ -6058,6 +6075,7 @@ impl WorkflowExecutionRepository {
                 execution_ids,
                 task_queue,
                 namespace,
+                or_journal_up_to,
             },
             identity,
             claim_timeout_secs,
@@ -6086,9 +6104,14 @@ impl WorkflowExecutionRepository {
         use orcher_common::types::time::Timestamptz;
         let execution_id = match &claimed {
             ClaimedBy::Id(id) => (*id).to_string(),
-            ClaimedBy::OneOf { execution_ids, .. } => {
-                format!("one of {} held runs", execution_ids.len())
-            }
+            ClaimedBy::OneOf {
+                execution_ids,
+                or_journal_up_to,
+                ..
+            } => format!(
+                "one of {} held runs, or one with at most {or_journal_up_to} entries",
+                execution_ids.len()
+            ),
         };
         let execution_id = execution_id.as_str();
 
@@ -6186,14 +6209,41 @@ impl WorkflowExecutionRepository {
                 ClaimedBy::Id(_) => "execution_id = $3".to_string(),
                 // The run picked as a scanning claim picks: by priority, then
                 // the longest waiting, skipping one another claim holds.
+                //
+                // Failing a run held, one not held that is cheap to replay:
+                // of the longest waiting, the first whose journal is short.
+                // A journal's event ids run 1, 2, ... per run, so its last
+                // is its length, read off the index as the claim reads it
+                // for `claimed_through_entry`. COALESCE looks for it only
+                // when no run held is ready.
                 ClaimedBy::OneOf { .. } => format!(
-                    "id = (SELECT id FROM workflow_executions \
-                           WHERE execution_id = ANY($3::text[]) \
-                             AND task_queue = $11 AND namespace = $12 \
-                             AND {claimable} \
-                           ORDER BY priority DESC, submitted_at \
-                           LIMIT 1 \
-                           FOR UPDATE SKIP LOCKED)"
+                    "id = COALESCE( \
+                       (SELECT id FROM workflow_executions \
+                        WHERE execution_id = ANY($3::text[]) \
+                          AND task_queue = $11 AND namespace = $12 \
+                          AND {claimable} \
+                        ORDER BY priority DESC, submitted_at \
+                        LIMIT 1 \
+                        FOR UPDATE SKIP LOCKED), \
+                       (SELECT id FROM workflow_executions \
+                        WHERE $13::bigint > 0 \
+                          AND id IN ( \
+                            SELECT id FROM workflow_executions \
+                            WHERE $13::bigint > 0 \
+                              AND task_queue = $11 AND namespace = $12 \
+                              AND execution_id <> ALL($3::text[]) \
+                              AND {claimable} \
+                            ORDER BY priority DESC, submitted_at \
+                            LIMIT {looked_at}) \
+                          AND {claimable} \
+                          AND COALESCE(( \
+                            SELECT MAX(j.event_id) FROM workflow_execution_journal j \
+                            WHERE j.execution_id = workflow_executions.execution_id), 0) \
+                              <= $13::bigint \
+                        ORDER BY priority DESC, submitted_at \
+                        LIMIT 1 \
+                        FOR UPDATE SKIP LOCKED))",
+                    looked_at = MAX_UNHELD_RUNS_LOOKED_AT,
                 ),
             },
             claimable = claimable,
@@ -6221,8 +6271,12 @@ impl WorkflowExecutionRepository {
                 ClaimedBy::OneOf {
                     task_queue,
                     namespace,
+                    or_journal_up_to,
                     ..
-                } => query.bind(*task_queue).bind(*namespace),
+                } => query
+                    .bind(*task_queue)
+                    .bind(*namespace)
+                    .bind(i64::from(*or_journal_up_to)),
             };
             let row: Option<WorkflowExecutionRow> =
                 query.fetch_optional(pool).await.map_err(|e| {

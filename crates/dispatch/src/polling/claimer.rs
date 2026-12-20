@@ -270,11 +270,14 @@ impl Claimer {
 
     /// Claims the next ready run among `execution_ids` on `task_queue` in
     /// `namespace`, leaving every other run queued: for a poll that takes
-    /// only the runs its worker holds live (orcher-io/orcher#208).
+    /// only the runs its worker holds live (orcher-io/orcher#208). Failing
+    /// one, a run whose journal has at most `or_journal_up_to` entries, when
+    /// that is not 0.
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_one_of(
         &self,
         execution_ids: &[String],
+        or_journal_up_to: u32,
         task_queue: &str,
         namespace: &str,
         identity: &str,
@@ -298,6 +301,7 @@ impl Claimer {
                 async move {
                     repo.claim_one_of_from(
                         &execution_ids,
+                        or_journal_up_to,
                         &task_queue,
                         &namespace,
                         &identity,

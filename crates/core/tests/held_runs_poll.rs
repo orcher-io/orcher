@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use orcher_common::types::dispatch::polling::PollExecutionRequest;
+use orcher_common::types::dispatch::polling::{HeldRuns, PollExecutionRequest};
 use orcher_core::engine::dispatch::PollingManager;
 use orcher_core::engine::queues::outbox::OutboxQueue;
 use orcher_core::events::EventBus;
@@ -134,8 +134,40 @@ impl Fixture {
     }
 
     fn poll(&self, held: Option<Vec<String>>, timeout: Duration) -> PollExecutionRequest {
+        self.poll_or_short(held, 0, timeout)
+    }
+
+    /// A held poll that also takes a run whose journal has at most
+    /// `or_journal_up_to` entries.
+    fn poll_or_short(
+        &self,
+        held: Option<Vec<String>>,
+        or_journal_up_to: u32,
+        timeout: Duration,
+    ) -> PollExecutionRequest {
         PollExecutionRequest::new(self.task_queue.clone(), NAMESPACE, "worker-a", timeout)
-            .with_only_execution_ids(held)
+            .with_only_held_runs(held.map(|execution_ids| HeldRuns {
+                execution_ids,
+                or_journal_up_to,
+            }))
+    }
+
+    /// Grows the run's journal to `entries` entries, as its steps would.
+    async fn grow_journal(&self, execution_id: &str, entries: i64) {
+        sqlx::query(
+            "INSERT INTO workflow_execution_journal \
+             (workflow_id, execution_id, event_id, event_type, payload) \
+             SELECT w.id::text, w.execution_id, n, 'StepCompleted', '{}' \
+             FROM workflow_executions w, generate_series( \
+                 (SELECT COALESCE(MAX(event_id), 0) + 1 FROM workflow_execution_journal \
+                  WHERE execution_id = $1), $2) AS n \
+             WHERE w.execution_id = $1",
+        )
+        .bind(execution_id)
+        .bind(entries)
+        .execute(&self.pool)
+        .await
+        .expect("grow the run's journal");
     }
 
     async fn queued(&self) -> Vec<String> {
@@ -260,4 +292,82 @@ async fn a_waiting_held_poll_is_woken_by_its_run() {
         .expect("the held run is handed out");
     assert_eq!(response.execution_id, held);
     assert_eq!(queued, vec![other]);
+}
+
+/// With no run it holds ready, a held poll that allows short journals takes
+/// the run whose journal is short, though it is not the longest waiting, and
+/// leaves the run that would be dear to replay.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_held_poll_takes_a_run_cheap_to_replay() {
+    let f = Fixture::new().await;
+    let long = f.start().await;
+    f.grow_journal(&long, 50).await;
+    let short = f.start().await;
+
+    let response = f
+        .polling
+        .poll_execution(f.poll_or_short(
+            Some(vec!["not-a-run".to_string()]),
+            10,
+            Duration::from_millis(100),
+        ))
+        .await
+        .expect("poll");
+    let queued = f.queued().await;
+    cleanup(&f.pool, &f.task_queue).await;
+
+    let response = response.expect("the run cheap to replay is handed out");
+    assert_eq!(response.execution_id, short);
+    assert_eq!(queued, vec![long], "a run dear to replay was claimed");
+}
+
+/// A run held that is ready comes before a run cheap to replay, though that
+/// one has waited longer.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_held_run_comes_before_one_cheap_to_replay() {
+    let f = Fixture::new().await;
+    let short = f.start().await;
+    let held = f.start().await;
+    f.grow_journal(&held, 50).await;
+
+    let response = f
+        .polling
+        .poll_execution(f.poll_or_short(Some(vec![held.clone()]), 10, Duration::from_millis(100)))
+        .await
+        .expect("poll");
+    let queued = f.queued().await;
+    cleanup(&f.pool, &f.task_queue).await;
+
+    let response = response.expect("the held run is handed out");
+    assert_eq!(response.execution_id, held);
+    assert_eq!(queued, vec![short]);
+}
+
+/// A held poll that allows short journals, waiting with nothing to take, is
+/// woken by a new run and takes it at once rather than leaving it for a turn.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_new_run_is_taken_by_a_waiting_held_poll() {
+    let f = Fixture::new().await;
+    let poll = {
+        let polling = f.polling.clone();
+        let request = f.poll_or_short(Some(Vec::new()), 10, RETRY_INTERVAL * 2);
+        tokio::spawn(async move { polling.poll_execution(request).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let run = f.start().await;
+    let answered = tokio::time::timeout(WOKEN_WITHIN, poll).await;
+    let queued = f.queued().await;
+    cleanup(&f.pool, &f.task_queue).await;
+
+    let response = answered
+        .expect("the held poll was not woken by the new run")
+        .expect("poll task")
+        .expect("poll")
+        .expect("the new run is handed out");
+    assert_eq!(response.execution_id, run);
+    assert!(queued.is_empty());
 }
