@@ -82,8 +82,11 @@ fn may_take(
 /// Admitted operations kept in this engine's memory.
 #[derive(Default)]
 pub struct InMemoryReadyOperations {
+    /// In the order offered.
     queue: Mutex<Vec<(Option<Uuid>, ActorOperation)>>,
     offered: Notify,
+    /// Which takes hand out the oldest operations whatever their priority.
+    guard: orcher_storage::repositories::starvation::StarvationGuard,
 }
 
 impl InMemoryReadyOperations {
@@ -127,15 +130,26 @@ impl ReadyOperations for InMemoryReadyOperations {
             {
                 let mut queue = self.queue.lock().await;
                 let mut taken = Vec::new();
-                let mut i = 0;
-                // In queue order; what this worker does not handle stays for
-                // one that does.
-                while i < queue.len() && taken.len() < max {
-                    let (invoker, operation) = &queue[i];
-                    if may_take(*invoker, operation, organization_id, handlers) {
-                        taken.push(queue.remove(i).1);
-                    } else {
-                        i += 1;
+                // Highest priority first, oldest first within one; one take
+                // in N oldest first whatever the priority, so lower
+                // priorities are never starved. What this worker does not
+                // handle stays for one that does.
+                let oldest_first = self.guard.oldest_first();
+                while taken.len() < max {
+                    let next = queue
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (invoker, operation))| {
+                            may_take(*invoker, operation, organization_id, handlers)
+                        })
+                        .min_by_key(|(i, (_, operation))| {
+                            let rank = if oldest_first { 0 } else { operation.priority };
+                            (std::cmp::Reverse(rank), *i)
+                        })
+                        .map(|(i, _)| i);
+                    match next {
+                        Some(i) => taken.push(queue.remove(i).1),
+                        None => break,
                     }
                 }
                 if !taken.is_empty() {
@@ -246,6 +260,7 @@ impl ReadyOperations for DbReadyOperations {
                 mode: operation.mode,
                 execution_id: operation.execution_id,
                 metadata: operation.metadata,
+                priority: i32::try_from(operation.priority).unwrap_or(i32::MAX),
             })
             .await
     }
@@ -284,6 +299,7 @@ impl ReadyOperations for DbReadyOperations {
                         mode: row.mode,
                         execution_id: row.execution_id,
                         metadata: row.metadata,
+                        priority: u32::try_from(row.priority).unwrap_or(0),
                     })
                     .collect());
             }
@@ -350,5 +366,42 @@ mod tests {
         assert_eq!(owner_of_operation(&Uuid::new_v4().to_string()), None);
         assert_eq!(owner_of_operation("node.not-a-uuid"), None);
         assert_eq!(owner_of_operation(&format!(".{}", Uuid::new_v4())), None);
+    }
+
+    /// Operations kept in memory are taken highest priority first, oldest
+    /// first within one, and one take in N takes the oldest whatever its
+    /// priority.
+    #[tokio::test]
+    async fn in_memory_operations_are_taken_by_priority_with_a_guard() {
+        use orcher_storage::repositories::starvation::OLDEST_FIRST_EVERY;
+        let ready = InMemoryReadyOperations::new();
+        let handlers: Handlers = [("cart".to_string(), "add".to_string())].into();
+        let operation = |id: &str, priority: u32| ActorOperation {
+            operation_id: id.to_string(),
+            actor_name: "cart".to_string(),
+            operation: "add".to_string(),
+            priority,
+            ..Default::default()
+        };
+        ready.offer(None, operation("low", 0)).await.unwrap();
+        for i in 0..2 * OLDEST_FIRST_EVERY {
+            ready
+                .offer(None, operation(&format!("high-{i}"), 5))
+                .await
+                .unwrap();
+        }
+        let mut taken = Vec::new();
+        for _ in 0..OLDEST_FIRST_EVERY {
+            let [operation] = ready
+                .take(None, &handlers, 1, Duration::from_millis(10))
+                .await
+                .unwrap()
+                .try_into()
+                .expect("one operation");
+            taken.push(operation.operation_id);
+        }
+        assert_eq!(taken[0], "high-0", "not the highest, oldest first");
+        assert_eq!(taken[1], "high-1");
+        assert_eq!(taken[OLDEST_FIRST_EVERY as usize - 1], "low");
     }
 }

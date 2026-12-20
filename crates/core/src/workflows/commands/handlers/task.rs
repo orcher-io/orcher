@@ -1062,8 +1062,8 @@ pub(crate) fn task_retry_policy(
     }))
 }
 
-/// A task's dispatch priority as its row stores it: the command's, past
-/// `i32::MAX` taken as `i32::MAX`.
+/// A task's dispatch priority as the command asks for it, past `i32::MAX`
+/// taken as `i32::MAX`. 0 asks for none: the row takes its workflow's.
 fn task_priority(attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes) -> i32 {
     i32::try_from(attrs.priority).unwrap_or(i32::MAX)
 }
