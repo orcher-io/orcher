@@ -30,6 +30,9 @@ pub struct ChildRunSettings {
     /// be started with none: its own were dropped, and its parent's are not
     /// inherited.
     pub timeouts: crate::workflows::RunTimeouts,
+    /// The dispatch priority the child's start command asked for; `None`
+    /// (0 in the command) takes its parent's.
+    pub priority: Option<i32>,
 }
 
 /// Child workflow manager for orchestrating child workflow lifecycle

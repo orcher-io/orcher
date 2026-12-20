@@ -39,8 +39,9 @@ pub struct ExecuteWorkflowRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
 
-    /// Not supported: runs are handed out in the order they become ready, so
-    /// a start that sets this is refused rather than have it ignored
+    /// Dispatch priority of the run, 0 (the default, the lowest) to 100;
+    /// higher first. Its tasks and child workflows take it unless they set
+    /// their own
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
 

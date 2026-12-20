@@ -1,4 +1,4 @@
--- V103: answer "has this task an unfinished attempt?" from the task's own entry
+-- V105: answer "has this task an unfinished attempt?" from the task's own entry
 --
 -- Every task outcome asks whether its task still has an attempt scheduled or
 -- started, to decide whether to wake the workflow (has_open_attempt):

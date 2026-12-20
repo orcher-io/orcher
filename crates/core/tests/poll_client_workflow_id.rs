@@ -187,6 +187,7 @@ async fn start(
                 annotations: None,
                 start_delay: None,
                 request_id: None,
+                priority: 0,
             },
             None,
             None,

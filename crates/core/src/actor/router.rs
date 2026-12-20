@@ -82,6 +82,9 @@ struct PendingOperation {
     /// The organization that invoked the operation, if the caller declared one
     organization_id: Option<Uuid>,
 
+    /// Its dispatch priority; higher first
+    priority: u32,
+
     /// Channel to send result back to client
     response_tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
 }
@@ -239,6 +242,7 @@ impl ActorRouter {
             mode,
             execution_id,
             metadata,
+            0,
         )
         .await
     }
@@ -257,6 +261,7 @@ impl ActorRouter {
         mode: OperationMode,
         execution_id: String,
         metadata: HashMap<String, String>,
+        priority: u32,
     ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
         debug!(
             "Invoking operation: actor={}, key={}, operation={}, mode={:?}, execution_id={}",
@@ -276,6 +281,7 @@ impl ActorRouter {
             execution_id,
             metadata,
             organization_id,
+            priority,
             response_tx,
         };
 
@@ -688,6 +694,7 @@ impl ActorRouter {
             execution_id,
             metadata,
             organization_id,
+            priority,
             response_tx,
         } = op;
 
@@ -723,6 +730,7 @@ impl ActorRouter {
                     mode: mode as i32,
                     execution_id,
                     metadata,
+                    priority,
                 },
             )
             .await;

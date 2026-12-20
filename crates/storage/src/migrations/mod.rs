@@ -508,10 +508,14 @@ pub mod sql {
         /// V100 — release checks: a check of a release on a queue, and the
         /// verdict on each open run it replays.
         pub const V100_RELEASE_CHECKS: &str = include_str!("sql/postgres/V100__release_checks.sql");
-        /// V103 — find a task's unfinished attempt by workflow and task, not
+        /// V101 — actor operations waiting for a worker are handed out by
+        /// priority, then age.
+        pub const V101_ACTOR_OPERATION_PRIORITY: &str =
+            include_str!("sql/postgres/V101__actor_operation_priority.sql");
+        /// V105 — find a task's unfinished attempt by workflow and task, not
         /// by walking every unfinished task in the deployment.
-        pub const V103_OPEN_TASK_LOOKUP_BY_TASK: &str =
-            include_str!("sql/postgres/V103__open_task_lookup_by_task.sql");
+        pub const V105_OPEN_TASK_LOOKUP_BY_TASK: &str =
+            include_str!("sql/postgres/V105__open_task_lookup_by_task.sql");
     }
 }
 

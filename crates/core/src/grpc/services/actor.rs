@@ -713,6 +713,7 @@ impl ActorService for ActorServiceImpl {
                 mode,
                 execution_id.clone(),
                 req.metadata,
+                req.priority,
             )
             .await
         {

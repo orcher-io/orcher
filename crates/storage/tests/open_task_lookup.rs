@@ -4,7 +4,7 @@
 //! Every task outcome asks it before waking the workflow. With the unfinished
 //! tasks indexed by workflow alone, the planner took the index of unfinished
 //! tasks by status and scheduled time instead, and walked every unfinished
-//! task of the deployment to find one (orcher-io/orcher#143). V103 indexes
+//! task of the deployment to find one (orcher-io/orcher#143). V105 indexes
 //! them by workflow and task; the check's generic plan must seek there.
 //!
 //! Requires PostgreSQL. Run with:
