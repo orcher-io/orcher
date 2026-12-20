@@ -46,6 +46,7 @@ thiserror = { workspace = true }
 
 # Time and identifiers
 chrono = { workspace = true }
+rand = { workspace = true }
 jiff = { workspace = true }
 # v5: deterministic ids derived from a namespace and a name (repository.rs).
 uuid = { workspace = true, features = ["v5"] }

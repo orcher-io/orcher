@@ -426,7 +426,9 @@ impl Claimer {
         Duration::from_millis(self.claim_query_timeout_ms)
     }
 
-    /// Claims up to `limit` executions in a single DB round-trip.
+    /// Claims up to `limit` executions in a single DB round-trip, each
+    /// recorded against `worker_instance_id`, the process whose poll it is
+    /// claimed for, if any.
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_batch(
         &self,
@@ -437,6 +439,7 @@ impl Claimer {
         version_id: Option<&str>,
         organization_id: Option<uuid::Uuid>,
         step_ids: &[i16],
+        worker_instance_id: Option<&str>,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         let batch_size = limit.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -468,6 +471,7 @@ impl Claimer {
                 let claim_timeout_secs = self.claim_timeout_secs;
                 let version_id = version_id.map(str::to_string);
                 let step_ids = step_ids.to_vec();
+                let worker_instance_id = worker_instance_id.map(str::to_string);
                 async move {
                     repo.claim_batch_with_offset(
                         &task_queue,
@@ -479,6 +483,7 @@ impl Claimer {
                         version_id.as_deref(),
                         organization_id,
                         &step_ids,
+                        worker_instance_id.as_deref(),
                     )
                     .await
                 }
@@ -552,6 +557,7 @@ impl Claimer {
         version_id: Option<&str>,
         organization_id: Option<uuid::Uuid>,
         step_ids: &[i16],
+        worker_instance_id: Option<&str>,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         let batch_size = limit.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -585,6 +591,7 @@ impl Claimer {
                 let claim_timeout_secs = self.claim_timeout_secs;
                 let version_id = version_id.map(str::to_string);
                 let step_ids = step_ids.to_vec();
+                let worker_instance_id = worker_instance_id.map(str::to_string);
                 async move {
                     repo.claim_batch_with_offset(
                         &task_queue,
@@ -596,6 +603,7 @@ impl Claimer {
                         version_id.as_deref(),
                         organization_id,
                         &step_ids,
+                        worker_instance_id.as_deref(),
                     )
                     .await
                 }

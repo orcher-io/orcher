@@ -161,6 +161,8 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
             "NamespaceService",
             "CreateNamespace" | "UpdateNamespace" | "DeprecateNamespace" | "DeleteNamespace",
         ) => NamespacesManage,
+        ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck") => WorkflowsRead,
+        ("ReleaseService", "SetCurrentRelease" | "StartReleaseCheck") => WorkflowsWrite,
         ("WorkerService", "RegisterWorker" | "WorkerHeartbeat" | "DeregisterWorker") => WorkersRun,
         ("ActorService", "InvokeOperation") => WorkflowsWrite,
         (
@@ -178,7 +180,7 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
     })
 }
 
-const EXECUTION_METHODS: [&str; 16] = [
+const EXECUTION_METHODS: [&str; 17] = [
     "PollWorkflowExecution",
     "PollTaskExecution",
     "PollWorkflowExecutions",
@@ -195,6 +197,7 @@ const EXECUTION_METHODS: [&str; 16] = [
     "ReleaseWorkflowExecution",
     "CheckpointWorkflowExecution",
     "ShutdownWorker",
+    "RecordReplayVerdict",
 ];
 
 const QUERY_METHODS: [&str; 9] = [

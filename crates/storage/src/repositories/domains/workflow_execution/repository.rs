@@ -17,6 +17,12 @@ use crate::sharding::pool_routing::ShardPoolResolver;
 use crate::sharding::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope, WriteFence};
 use crate::stale_plan::retry_on_stale_plan;
 
+mod release_checks;
+pub use release_checks::{
+    ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReplayJudgement, VerifyLease,
+    VERIFY_LEASE_SECS,
+};
+
 /// Claim-time release routing, shared by every path that can claim work.
 ///
 /// Two rules in one predicate:
@@ -5260,6 +5266,7 @@ impl WorkflowExecutionRepository {
             version_id,
             organization_id,
             &[],
+            None,
         )
         .await
     }
@@ -5299,6 +5306,12 @@ impl WorkflowExecutionRepository {
     ///
     /// Scoped to `organization_id` and routed by `step_ids` as
     /// [`claim_next_from`](Self::claim_next_from) is.
+    ///
+    /// `worker_instance_id` is the process whose poll the batch is claimed
+    /// for, recorded on every claim of the batch (`claimed_by_instance`), so
+    /// that if that process dies they are released with its other claims
+    /// (`release_claims_of_lapsed_workers`). Each claim moves to the process
+    /// it is handed to as it is handed out (`hand_to`).
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_batch_with_offset(
         &self,
@@ -5311,6 +5324,7 @@ impl WorkflowExecutionRepository {
         version_id: Option<&str>,
         organization_id: Option<Uuid>,
         step_ids: &[i16],
+        worker_instance_id: Option<&str>,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         use orcher_common::types::time::Timestamptz;
 
@@ -5374,10 +5388,13 @@ impl WorkflowExecutionRepository {
                 -- takes it: if the engine dies first, nobody else knows the
                 -- claims are there, and only this says whose they were.
                 claimed_on_node = $8,
-                -- Held by this engine, not by the process whose poll filled
-                -- the buffer: the process each execution is handed to is
-                -- recorded as it is handed over (hand_to).
-                claimed_by_instance = NULL,
+                -- The process whose poll filled the buffer. Should it die
+                -- with the batch still buffered, and no other poll come for
+                -- the queue, its claims are released with the rest of what
+                -- it held, rather than when they time out. The process each
+                -- execution is handed to is recorded as it is handed over
+                -- (hand_to).
+                claimed_by_instance = $10,
                 preferred_until = NULL,
                 -- Where in its journal this activation reads to: its last
                 -- entry now. An outcome recorded after the claim finds the
@@ -5416,7 +5433,7 @@ impl WorkflowExecutionRepository {
             step_ids = step_id_predicate("$9"),
             bind_step_ids = step_id_binding("$9", "we."),
             fence_free = fence_free("we"),
-            organization = organization_predicate(organization_id, "$10"),
+            organization = organization_predicate(organization_id, "$11"),
             holder = holder_predicate("workflow_executions", "NULL::text"),
         );
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
@@ -5438,7 +5455,8 @@ impl WorkflowExecutionRepository {
                     .bind(offset)
                     .bind(version_id)
                     .bind(self.claim_node())
-                    .bind(step_ids);
+                    .bind(step_ids)
+                    .bind(worker_instance_id);
                 match organization_id {
                     Some(organization_id) => batch.bind(organization_id),
                     None => batch,
@@ -5988,9 +6006,12 @@ impl WorkflowExecutionRepository {
     /// completed, is released: the process got the activation and never
     /// answered it. A parked execution — its activation completed and its
     /// claim kept until what it waits for arrives — is left alone: what wakes
-    /// it does not depend on the process that ran it. A claim recorded against
-    /// no process (a poll that named none, or a batch still in an engine's
-    /// prefetch buffer) is never released here.
+    /// it does not depend on the process that ran it. A batch still in an
+    /// engine's prefetch buffer is recorded against the process whose poll
+    /// claimed it, and released here with that process's other claims: left
+    /// claimed, it waited for the claim timeout whenever no other poll came
+    /// for its queue. A claim recorded against no process (a poll that named
+    /// none) is never released here.
     ///
     /// The activation is voided as it is released: `activation_seq` moves on,
     /// so if the process was not dead after all, only slow or cut off, its
@@ -6324,7 +6345,7 @@ impl WorkflowExecutionRepository {
             let released = sqlx::query(
                 "UPDATE workflow_executions \
                  SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
-                     claimed_on_node = NULL, updated_at = NOW() \
+                     claimed_on_node = NULL, claimed_by_instance = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
                    AND claimed_on_node = $4",
             )

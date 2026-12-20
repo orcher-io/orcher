@@ -2384,6 +2384,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         actor_service,
         worker_service,
         namespace_service,
+    )
+    .with_release_service(
+        orcher_core::grpc::services::release::ReleaseServiceImpl::new(
+            workflow_execution_repo.clone(),
+        ),
     );
     let grpc_manager = match loopback {
         Some(incoming) => grpc_manager.with_loopback(incoming),
@@ -2396,7 +2401,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     info!(
         protocol = "grpc",
         address = %config.server.grpc_addr,
-        services = "ExecutionService, WorkflowService, QueryService, ActorService, WorkerService, NamespaceService",
+        services = "ExecutionService, WorkflowService, QueryService, ActorService, WorkerService, NamespaceService, ReleaseService",
         max_concurrent_streams = config.server.max_concurrent_streams,
         "gRPC server started"
     );

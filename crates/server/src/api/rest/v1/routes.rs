@@ -244,6 +244,14 @@ pub fn release_routes() -> Router<AppState> {
             get(handlers::releases::list_waiting_releases),
         )
         .route(
+            "/task-queues/:task_queue/releases/:version_id/checks",
+            post(handlers::releases::start_release_check),
+        )
+        .route(
+            "/task-queues/:task_queue/releases/:version_id/check",
+            get(handlers::releases::get_release_check),
+        )
+        .route(
             "/executions/:execution_id/rebind",
             post(handlers::releases::rebind_execution),
         )

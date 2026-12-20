@@ -2611,9 +2611,9 @@ dependencies = [
 
 [[package]]
 name = "orcher-proto"
-version = "0.22.0"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72265dc102539de08e1203147d7aaec799b7836e1bc91ddc8645a7b7cb9e7745"
+checksum = "7e5535a2811a88f6d0fcca1f4045770531dbf414982655db0593200eda8aea40"
 dependencies = [
  "prost 0.13.5",
  "prost-types 0.13.5",
@@ -2676,6 +2676,7 @@ dependencies = [
  "nix",
  "orcher-common",
  "orcher-config",
+ "rand 0.8.5",
  "redis",
  "rmp-serde",
  "serde",

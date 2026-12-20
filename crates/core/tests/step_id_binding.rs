@@ -225,6 +225,7 @@ async fn the_batch_and_by_id_claims_route_and_bind_alike() {
             None,
             None,
             &[KERNEL, RUST_V0],
+            None,
         )
         .await
         .expect("batch claim");
@@ -245,6 +246,7 @@ async fn the_batch_and_by_id_claims_route_and_bind_alike() {
             None,
             None,
             &[PYTHON_V0],
+            None,
         )
         .await
         .expect("batch claim");

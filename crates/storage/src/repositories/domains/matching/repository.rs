@@ -235,6 +235,40 @@ impl PgMatchingStore {
             )
             .collect())
     }
+
+    /// Remove the rows among `task_ids` that are still claimed by one of the
+    /// worker processes `instances`, and say how many were removed.
+    ///
+    /// For rows whose task has been taken since they were claimed. A poll
+    /// removes the row of the task it marks started, once it has; a process
+    /// killed in between left the row claimed, though its task was already
+    /// running. When that attempt is timed out — retried as a new attempt with
+    /// a row of its own — the row has nothing left to deliver, but stays
+    /// claimed until its lease runs out, and then goes back to `ready` for a
+    /// poll that can only refuse it.
+    pub async fn remove_claims_of_workers(
+        &self,
+        task_ids: &[Uuid],
+        instances: &[String],
+    ) -> OrcherResult<u64> {
+        if task_ids.is_empty() || instances.is_empty() {
+            return Ok(0);
+        }
+        let removed = sqlx::query(
+            r#"
+            DELETE FROM matching_partitions
+            WHERE task_id = ANY($1)
+              AND status = 'claimed'
+              AND lease_owner = ANY($2)
+            "#,
+        )
+        .bind(task_ids)
+        .bind(instances)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("matching dead-worker removal failed: {e}")))?;
+        Ok(removed.rows_affected())
+    }
 }
 
 /// The statement that puts `task` in its partition, ready. Idempotent on

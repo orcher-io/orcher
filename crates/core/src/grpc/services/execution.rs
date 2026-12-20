@@ -12,8 +12,9 @@ use orcher_proto::orcher::v1::{
     FailWorkflowExecutionRequest, FailWorkflowExecutionResponse, PollTaskExecutionRequest,
     PollTaskExecutionResponse, PollTaskExecutionsRequest, PollTaskExecutionsResponse,
     PollWorkflowExecutionRequest, PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest,
-    PollWorkflowExecutionsResponse, RecordTaskHeartbeatRequest, RecordTaskHeartbeatResponse,
-    RecordTaskHeartbeatsRequest, RecordTaskHeartbeatsResponse, ReleaseWorkflowExecutionRequest,
+    PollWorkflowExecutionsResponse, RecordReplayVerdictRequest, RecordReplayVerdictResponse,
+    RecordTaskHeartbeatRequest, RecordTaskHeartbeatResponse, RecordTaskHeartbeatsRequest,
+    RecordTaskHeartbeatsResponse, ReleaseWorkflowExecutionRequest,
     ReleaseWorkflowExecutionResponse, RespondQueryTaskRequest, RespondQueryTaskResponse,
     RespondUpdateTaskRequest, RespondUpdateTaskResponse, ShutdownWorkerRequest,
     ShutdownWorkerResponse, TaskHeartbeatAnswer,
@@ -128,6 +129,8 @@ pub struct ExecutionService {
 
     /// Task completions of one execution, applied together.
     task_completions: super::task_completions::TaskCompletions,
+    /// Wake-ups of each execution whose round is running.
+    wake_rounds: super::wake_rounds::WakeRounds,
 
     /// Command processor for handling workflow commands
     command_processor: Arc<CommandProcessor>,
@@ -664,6 +667,93 @@ fn claim_belongs_to(holder: &str, identity: &str) -> bool {
 }
 
 impl ExecutionService {
+    /// The next verify activation for a worker of the release `req` names:
+    /// a run the release's open check covers, leased to this worker, with
+    /// its whole journal. A run that ended before its turn came is judged
+    /// `ended` and the next is tried. `None` when there is nothing to check.
+    async fn next_verify_activation(
+        &self,
+        req: &PollWorkflowExecutionRequest,
+        organization_id: Option<Uuid>,
+    ) -> Result<Option<PollWorkflowExecutionResponse>, Status> {
+        use orcher_storage::repositories::domains::workflow_execution::ReplayJudgement;
+        let internal = |e: OrcherError| {
+            error!(error = %e, "Failed to serve a verify activation");
+            Status::internal("failed to serve a verify activation")
+        };
+        // Bounded, so a check of many ended runs cannot hold a poll; the
+        // rest are judged on later polls.
+        for _ in 0..VERIFY_LEASES_PER_POLL {
+            let Some(lease) = self
+                .workflow_execution_repository
+                .lease_verify_activation(
+                    &req.task_queue,
+                    &req.namespace,
+                    &req.version_id,
+                    &req.identity,
+                    organization_id,
+                )
+                .await
+                .map_err(internal)?
+            else {
+                return Ok(None);
+            };
+            let exec = self
+                .workflow_execution_repository
+                .find_by_execution_id(&lease.execution_id)
+                .await
+                .map_err(internal)?;
+            let Some(exec) = exec.filter(|exec| !exec.has_ended()) else {
+                self.workflow_execution_repository
+                    .record_replay_verdict(&lease.lease_token, &ReplayJudgement::Ended)
+                    .await
+                    .map_err(internal)?;
+                continue;
+            };
+            let mut activation = match super::query::replay_activation(
+                &self.journal_repository,
+                Some(self.execution_log_repository.as_ref()),
+                &exec,
+            )
+            .await
+            {
+                Ok(activation) => activation,
+                Err(status) => {
+                    // Not the release's fault, and not the worker's to judge:
+                    // recorded as such, so the check does not wait on it.
+                    self.workflow_execution_repository
+                        .record_replay_verdict(
+                            &lease.lease_token,
+                            &ReplayJudgement::Failed {
+                                message: format!(
+                                    "the engine could not build the run's history: {}",
+                                    status.message()
+                                ),
+                            },
+                        )
+                        .await
+                        .map_err(internal)?;
+                    continue;
+                }
+            };
+            if let Some(last) = activation.journal.last() {
+                self.workflow_execution_repository
+                    .note_verify_position(&lease.lease_token, last.entry_id)
+                    .await
+                    .map_err(internal)?;
+            }
+            debug!(
+                execution_id = %lease.execution_id,
+                identity = %req.identity,
+                version_id = %req.version_id,
+                "Sending a verify activation"
+            );
+            activation.verify_token = lease.lease_token;
+            return Ok(Some(activation));
+        }
+        Ok(None)
+    }
+
     /// Create a new ExecutionService
     ///
     /// # Arguments
@@ -722,6 +812,7 @@ impl ExecutionService {
             owner_forwarder: None,
             require_activation_token: false,
             task_completions: Default::default(),
+            wake_rounds: Default::default(),
             worker_shutdowns,
             worker_liveness: Arc::new(crate::worker::WorkerLiveness::new()),
             default_heartbeat_timeout_secs: Some(DEFAULT_HEARTBEAT_TIMEOUT_SECS),
@@ -2976,6 +3067,36 @@ impl ExecutionService {
     }
 }
 
+/// How many runs one poll may lease looking for one still open to check.
+const VERIFY_LEASES_PER_POLL: usize = 8;
+
+/// The repository's form of a worker's verdict.
+fn replay_judgement(
+    verdict: Option<orcher_proto::orcher::v1::ReplayVerdict>,
+) -> Result<orcher_storage::repositories::domains::workflow_execution::ReplayJudgement, Status> {
+    use orcher_proto::orcher::v1::replay_verdict::Outcome;
+    use orcher_storage::repositories::domains::workflow_execution::ReplayJudgement;
+    Ok(match verdict.and_then(|verdict| verdict.outcome) {
+        Some(Outcome::Replays(clean)) => ReplayJudgement::Replays {
+            old_branch_patches: clean.old_branch_patches,
+        },
+        Some(Outcome::Diverged(diverged)) => ReplayJudgement::Diverged {
+            detail: serde_json::json!({
+                "kind": diverged.kind,
+                "stepId": diverged.step_id,
+                "entryId": diverged.entry_id,
+                "description": diverged.description,
+                "expected": diverged.expected,
+                "actual": diverged.actual,
+            }),
+        },
+        Some(Outcome::Failed(failed)) => ReplayJudgement::Failed {
+            message: failed.message,
+        },
+        None => return Err(Status::invalid_argument("verdict is required")),
+    })
+}
+
 #[tonic::async_trait]
 impl ExecutionServiceTrait for ExecutionService {
     /// Poll for workflow execution work
@@ -3075,6 +3196,17 @@ impl ExecutionServiceTrait for ExecutionService {
         // Validate namespace exists and is active
         self.validate_namespace(&req.namespace, organization_id.as_ref())
             .await?;
+
+        // A worker running a release under check is first offered the runs
+        // the check covers, one verify activation each. Nothing is claimed
+        // and no permit is taken: the worker only replays the history and
+        // answers with a verdict (RecordReplayVerdict).
+        if req.verify_activations && !req.version_id.is_empty() {
+            if let Some(activation) = self.next_verify_activation(&req, organization_id).await? {
+                poll_guard.success();
+                return Ok(Response::new(activation));
+            }
+        }
 
         // Register worker in capacity registry and acquire permit
         // This enables intelligent dispatch based on worker capacity
@@ -3392,6 +3524,7 @@ impl ExecutionServiceTrait for ExecutionService {
         );
 
         let response = PollWorkflowExecutionResponse {
+            verify_token: String::new(),
             stream_entry_id: activation_token,
             workflow_id: poll_response.workflow_id.clone(),
             execution_id: poll_response.execution_id.clone(),
@@ -5879,6 +6012,59 @@ impl ExecutionServiceTrait for ExecutionService {
         }))
     }
 
+    /// Record a worker's verdict on a verify activation: whether the release
+    /// it runs replays the run's history, and if not, where it diverges.
+    ///
+    /// The verify token is the lease the activation was sent under. A
+    /// verdict under a lease that ran out and was taken over, or one already
+    /// recorded, changes nothing and is not an error: the worker has nothing
+    /// to do differently.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        identity = %request.get_ref().identity,
+        execution_id = %request.get_ref().execution_id
+    ))]
+    async fn record_replay_verdict(
+        &self,
+        request: Request<RecordReplayVerdictRequest>,
+    ) -> Result<Response<RecordReplayVerdictResponse>, Status> {
+        authorize_op(
+            &request,
+            ServiceOperation::CompleteWorkflowStep,
+            &request.get_ref().namespace,
+        )?;
+        let req = request.into_inner();
+        if req.namespace.is_empty() {
+            return Err(Status::invalid_argument("namespace is required"));
+        }
+        if req.verify_token.is_empty() {
+            return Err(Status::invalid_argument("verify_token is required"));
+        }
+        let judgement = replay_judgement(req.verdict)?;
+        let recorded = self
+            .workflow_execution_repository
+            .record_replay_verdict(&req.verify_token, &judgement)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to record a replay verdict");
+                Status::internal("failed to record the replay verdict")
+            })?;
+        if recorded {
+            info!(
+                execution_id = %req.execution_id,
+                identity = %req.identity,
+                verdict = ?judgement,
+                "Recorded a replay verdict"
+            );
+        } else {
+            debug!(
+                execution_id = %req.execution_id,
+                "Replay verdict under a lease no longer held; dropped"
+            );
+        }
+        Ok(Response::new(RecordReplayVerdictResponse {}))
+    }
+
     /// Record that a worker is shutting down.
     ///
     /// Its open polls are answered at once with nothing and its later ones
@@ -6552,7 +6738,56 @@ impl ExecutionService {
     ///
     /// Callers that already hold a `WorkflowExecution` can skip the extra DB round-trip by
     /// calling this directly. `requeue_workflow_for_continuation` delegates here after fetching.
+    ///
+    /// Wake-ups of one execution asked for together run in shared rounds
+    /// (see [`WakeRounds`](super::wake_rounds::WakeRounds)): each releases the
+    /// claim or records the wake-up from the row as it is then, so a round
+    /// that starts after a wake-up was asked for covers it. A fan-out's
+    /// completions used to queue on the workflow row's lock, one update each.
     async fn requeue_workflow_for_continuation_inner(
+        &self,
+        workflow_id: Uuid,
+        execution_id: &str,
+        namespace: &str,
+        task_queue: &str,
+    ) -> OrcherResult<()> {
+        let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) else {
+            return self
+                .wake_for_continuation(workflow_id, execution_id, namespace, task_queue)
+                .await;
+        };
+        let (execution, namespace, task_queue) = (
+            Arc::<str>::from(execution_id),
+            Arc::<str>::from(namespace),
+            Arc::<str>::from(task_queue),
+        );
+        let key = execution.clone();
+        self.wake_rounds
+            .wake(&key, move || {
+                let this = this.clone();
+                let (execution, namespace, task_queue) =
+                    (execution.clone(), namespace.clone(), task_queue.clone());
+                async move {
+                    if let Err(e) = this
+                        .wake_for_continuation(workflow_id, &execution, &namespace, &task_queue)
+                        .await
+                    {
+                        error!(
+                            workflow_id = %workflow_id,
+                            error = %e,
+                            "Failed to re-queue workflow for continuation (non-fatal, polling fallback will work)"
+                        );
+                    }
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    /// One wake-up of the execution, as
+    /// [`requeue_workflow_for_continuation_inner`](Self::requeue_workflow_for_continuation_inner)
+    /// runs it.
+    async fn wake_for_continuation(
         &self,
         workflow_id: Uuid,
         execution_id: &str,

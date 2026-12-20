@@ -505,6 +505,9 @@ pub mod sql {
         /// earlier completion) read one entry, not every entry of the run.
         pub const V099_LONG_JOURNALS_READ_ONE_ENTRY: &str =
             include_str!("sql/postgres/V099__long_journals_read_one_entry.sql");
+        /// V100 — release checks: a check of a release on a queue, and the
+        /// verdict on each open run it replays.
+        pub const V100_RELEASE_CHECKS: &str = include_str!("sql/postgres/V100__release_checks.sql");
     }
 }
 
