@@ -200,6 +200,28 @@ fn settle_dispatch_cte() -> String {
     )
 }
 
+/// Take the attempt in the CTE `started` out of its matching partition, when
+/// it is waiting there unclaimed; see [`ATTEMPT_DISPATCH`].
+///
+/// A dispatch into the matching layer writes its outbox row completed and its
+/// partition row `ready` at once, so settling the outbox row does not stop a
+/// poll from claiming it. A task handed out eagerly left that row behind:
+/// polls then claimed thousands of rows of tasks already running or done,
+/// one at a time, while the rows of tasks still waiting sat behind them. A
+/// row a poll has already claimed is left to that poll, which finds the task
+/// started and drops it. Should the eager claim lapse, the reclaimer reopens
+/// the outbox row, and the row is moved into its partition again.
+fn unmatch_dispatch_cte() -> String {
+    format!(
+        "unmatched AS ( \
+            DELETE FROM matching_partitions m \
+            USING outbox_queue o, started s \
+            WHERE {ATTEMPT_DISPATCH} \
+              AND m.task_id = o.task_id \
+              AND m.status = 'ready')"
+    )
+}
+
 /// Minimal info returned by the eager-claim reclaimer for queue notification.
 #[derive(Debug, Clone, FromRow)]
 pub struct ReclaimedEagerTask {
@@ -816,10 +838,12 @@ impl TaskExecutionRepository {
               AND NOT {STOPPED_BY_CANCELLATION}
             RETURNING {STARTED_COLUMNS}
             ),
-            {settled}
+            {settled},
+            {unmatched}
             SELECT {STARTED_COLUMNS} FROM started
             "#,
             settled = settle_dispatch_cte(),
+            unmatched = unmatch_dispatch_cte(),
         );
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {

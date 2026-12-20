@@ -278,13 +278,25 @@ async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
 }
 
 /// The tasks `commands` schedule from an activation of a new workflow on
-/// `task_queue`, completed by the worker it was handed to: those returned
-/// eagerly with the answer, and the workflow's row id.
+/// `task_queue`, completed by the worker it was handed to, which has room for
+/// them all: those returned eagerly with the answer, and the workflow's row
+/// id.
 async fn scheduled(
     pool: &PgPool,
     service: &ExecutionService,
     task_queue: &str,
     commands: Vec<Command>,
+) -> (Vec<PollTaskExecutionResponse>, Uuid) {
+    scheduled_with_slots(pool, service, task_queue, commands, 100).await
+}
+
+/// As [`scheduled`], by a worker with `slots` task slots free.
+async fn scheduled_with_slots(
+    pool: &PgPool,
+    service: &ExecutionService,
+    task_queue: &str,
+    commands: Vec<Command>,
+    slots: u32,
 ) -> (Vec<PollTaskExecutionResponse>, Uuid) {
     let (id, _) = workflow(pool, task_queue).await;
     let activation = service
@@ -313,6 +325,7 @@ async fn scheduled(
             identity: WORKER.to_string(),
             stream_entry_id: activation.stream_entry_id.clone(),
             commands,
+            eager_task_slots: slots,
             ..Default::default()
         }))
         .await
@@ -610,4 +623,113 @@ async fn a_dispatch_is_in_its_partition_when_it_is_scheduled() {
 
     retries.abort();
     cleanup(&pool, &[id]).await;
+}
+
+/// A worker is handed back at most as many of the tasks an activation
+/// schedules as it has slots free, and none from a service that reports no
+/// slots, as every one before the field does. With dispatches put into
+/// matching, a task handed back leaves no row in its partition for a poll to
+/// claim, and the tasks past the slots wait there for one. A task whose
+/// worker died before it started is put back by the reclaimer and delivered
+/// again.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_is_handed_back_as_many_tasks_as_it_has_slots() {
+    let pool = pool().await;
+    let store = Arc::new(PgMatchingStore::new(pool.clone()));
+    let (service, coordinator) = engine(&pool, Some(store.clone())).await;
+    coordinator.set_dispatch_into_matching();
+
+    let silent_queue = queue("no-slots");
+    let (none, silent) = scheduled_with_slots(
+        &pool,
+        &service,
+        &silent_queue,
+        vec![schedule("silent_0", &silent_queue)],
+        0,
+    )
+    .await;
+    assert!(
+        none.is_empty(),
+        "a task came back to a worker with no slots"
+    );
+
+    let task_queue = queue("slots");
+    let (eager, id) = scheduled_with_slots(
+        &pool,
+        &service,
+        &task_queue,
+        (0..3)
+            .map(|i| schedule(&format!("slot_{i}"), &task_queue))
+            .collect(),
+        2,
+    )
+    .await;
+    assert_eq!(
+        eager.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+        ["slot_0", "slot_1"],
+        "not the first tasks, as many as the slots"
+    );
+    let ready: Vec<String> = sqlx::query_scalar(
+        "SELECT payload->>'task_id' FROM matching_partitions \
+          WHERE workflow_id = $1 AND status = 'ready'",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .expect("read the partition");
+    assert_eq!(
+        ready,
+        ["slot_2"],
+        "a task handed back was left in its partition, or one past the slots was not put there"
+    );
+    assert_eq!(polled(&service, &task_queue).await.task_id, "slot_2");
+    assert_eq!(polled(&service, &silent_queue).await.task_id, "silent_0");
+
+    // The worker dies holding slot_0: its claim lapses, and the reclaimer
+    // opens its dispatch again, for the outbox processor to put back in the
+    // partition.
+    sqlx::query(
+        "UPDATE task_executions SET eager_claim_expires_at = NOW() - INTERVAL '1 second' \
+          WHERE workflow_id = $1 AND task_id = 'slot_0'",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("lapse the claim");
+    TaskExecutionRepository::new(pool.clone())
+        .reclaim_expired_eager_tasks()
+        .await
+        .expect("run the eager reclaimer");
+    let (task_id, payload): (Uuid, serde_json::Value) = sqlx::query_as(
+        "SELECT task_id, payload FROM outbox_queue \
+          WHERE workflow_id = $1 AND status = 'pending' AND payload->>'task_id' = 'slot_0'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("the reclaimer left slot_0's dispatch settled");
+    store
+        .enqueue(&MatchTask {
+            task_id,
+            namespace: NAMESPACE.to_string(),
+            task_queue: task_queue.clone(),
+            workflow_id: id,
+            payload,
+            organization_id: None,
+        })
+        .await
+        .expect("transfer the dispatch");
+    let again = polled(&service, &task_queue).await;
+    assert_eq!(
+        again.task_id, "slot_0",
+        "the reclaimed task was not delivered"
+    );
+    assert_eq!(
+        handed_out_as(&again),
+        (1, 1),
+        "redelivered as another attempt"
+    );
+
+    cleanup(&pool, &[id, silent]).await;
 }
