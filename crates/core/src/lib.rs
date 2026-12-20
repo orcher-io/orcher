@@ -52,9 +52,6 @@ pub mod worker;
 /// Workflow execution, journal, commands, and retry services.
 pub mod workflows;
 
-/// Multi-tenant isolation and resource management.
-pub mod tenancy;
-
 /// Common re-exports.
 pub mod prelude {
     pub use crate::error::{CoreError, CoreResult};
