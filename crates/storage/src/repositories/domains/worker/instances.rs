@@ -29,6 +29,56 @@ pub struct SeenInstance {
     pub identity: String,
 }
 
+/// What a poll asks a task queue for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PollKind {
+    /// A workflow activation (`PollWorkflowExecution`).
+    Workflow,
+    /// A task attempt (`PollTaskExecution`).
+    Task,
+}
+
+impl PollKind {
+    /// The name stored in `task_queue_pollers.kind`, and shown.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PollKind::Workflow => "workflow",
+            PollKind::Task => "task",
+        }
+    }
+}
+
+/// A worker process an engine has seen polling a task queue (V103).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SeenPoller {
+    /// The organization its polls were made for; the nil UUID for none.
+    pub organization_id: Uuid,
+    /// The namespace they polled.
+    pub namespace: String,
+    /// The queue they polled.
+    pub task_queue: String,
+    /// What they polled it for.
+    pub kind: PollKind,
+    /// The process, as its polls name it.
+    pub worker_instance_id: String,
+    /// The identity it last polled the queue under.
+    pub identity: String,
+}
+
+/// A process recently seen polling a queue, as [`WorkerInstanceRepository::pollers_of`]
+/// reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuePoller {
+    /// What it polled the queue for: `workflow` or `task`.
+    pub kind: String,
+    /// The process.
+    pub worker_instance_id: String,
+    /// The identity it last polled under.
+    pub identity: String,
+    /// When an engine last recorded it polling, by the database's clock.
+    pub last_seen: Timestamptz,
+}
+
 /// A worker process nobody has seen polling for longer than the lapse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LapsedInstance {
@@ -191,8 +241,104 @@ impl WorkerInstanceRepository {
             .collect())
     }
 
-    /// Forget the processes not seen for more than `secs`. By then every
-    /// claim they made has timed out and been reclaimed anyway.
+    /// Record that `seen` were polling their queues now.
+    ///
+    /// Written in key order, as [`record_seen`](Self::record_seen) writes.
+    pub async fn record_pollers(&self, seen: &[SeenPoller]) -> OrcherResult<()> {
+        let mut seen = seen.to_vec();
+        seen.sort();
+        seen.dedup_by(|a, b| {
+            a.organization_id == b.organization_id
+                && a.namespace == b.namespace
+                && a.task_queue == b.task_queue
+                && a.kind == b.kind
+                && a.worker_instance_id == b.worker_instance_id
+        });
+        for chunk in seen.chunks(BATCH) {
+            let organizations: Vec<Uuid> = chunk.iter().map(|s| s.organization_id).collect();
+            let namespaces: Vec<&str> = chunk.iter().map(|s| s.namespace.as_str()).collect();
+            let queues: Vec<&str> = chunk.iter().map(|s| s.task_queue.as_str()).collect();
+            let kinds: Vec<&str> = chunk.iter().map(|s| s.kind.as_str()).collect();
+            let instances: Vec<&str> = chunk
+                .iter()
+                .map(|s| s.worker_instance_id.as_str())
+                .collect();
+            let identities: Vec<&str> = chunk.iter().map(|s| s.identity.as_str()).collect();
+            sqlx::query(
+                r#"
+                INSERT INTO task_queue_pollers
+                    (organization_id, namespace, task_queue, kind, worker_instance_id,
+                     identity, last_seen)
+                SELECT o, n, q, k, i, id, NOW()
+                FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                            $6::text[]) AS s(o, n, q, k, i, id)
+                ON CONFLICT (organization_id, namespace, task_queue, kind, worker_instance_id)
+                DO UPDATE SET last_seen = NOW(), identity = EXCLUDED.identity
+                "#,
+            )
+            .bind(&organizations)
+            .bind(&namespaces)
+            .bind(&queues)
+            .bind(&kinds)
+            .bind(&instances)
+            .bind(&identities)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to record the task queue pollers seen: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The processes recorded polling `task_queue` in `namespace` within the
+    /// last `within_secs`, most recently seen first: for `organization_id`,
+    /// or for every organization when it is `None`, as the by-queue counts of
+    /// runs read.
+    pub async fn pollers_of(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        within_secs: i64,
+    ) -> OrcherResult<Vec<QueuePoller>> {
+        let rows: Vec<(String, String, String, Timestamptz)> = sqlx::query_as(
+            r#"
+            SELECT kind, worker_instance_id, identity, last_seen
+            FROM task_queue_pollers
+            WHERE ($1::uuid IS NULL OR organization_id = $1)
+              AND namespace = $2 AND task_queue = $3
+              AND last_seen >= NOW() - make_interval(secs => $4)
+            ORDER BY last_seen DESC, kind, worker_instance_id
+            LIMIT $5
+            "#,
+        )
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(task_queue)
+        .bind(within_secs as f64)
+        .bind(BATCH as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to read the task queue's pollers: {e}"))
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(kind, worker_instance_id, identity, last_seen)| QueuePoller {
+                    kind,
+                    worker_instance_id,
+                    identity,
+                    last_seen,
+                },
+            )
+            .collect())
+    }
+
+    /// Forget the processes not seen for more than `secs`, and the queues
+    /// they were seen polling. By then every claim they made has timed out
+    /// and been reclaimed anyway.
     pub async fn forget_older_than(&self, secs: i64) -> OrcherResult<u64> {
         let forgotten = sqlx::query(
             "DELETE FROM worker_instances WHERE last_seen < NOW() - make_interval(secs => $1)",
@@ -202,6 +348,15 @@ impl WorkerInstanceRepository {
         .await
         .map_err(|e| {
             OrcherError::internal(format!("Failed to forget old worker processes: {e}"))
+        })?;
+        sqlx::query(
+            "DELETE FROM task_queue_pollers WHERE last_seen < NOW() - make_interval(secs => $1)",
+        )
+        .bind(secs as f64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to forget old task queue pollers: {e}"))
         })?;
         Ok(forgotten.rows_affected())
     }

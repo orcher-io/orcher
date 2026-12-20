@@ -18,6 +18,7 @@ pub mod registry;
 pub mod releases;
 pub mod schedules;
 pub mod system;
+pub mod task_queues;
 pub mod version;
 pub mod workers;
 pub mod workflows;

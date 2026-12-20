@@ -27,6 +27,55 @@ impl PgMatchingStore {
         Self { pool, node: None }
     }
 
+    /// The tasks ready on `task_queue` in `namespace` for a poller of
+    /// `organization_id` (any organization when `None`, as a claim for none
+    /// takes any): how many, up to [`BACKLOG_COUNT_CAP`](super::BACKLOG_COUNT_CAP),
+    /// and when the oldest was created. Read for display; a claim is not held
+    /// back by it.
+    pub async fn ready_backlog(
+        &self,
+        namespace: &str,
+        task_queue: &str,
+        organization_id: Option<Uuid>,
+    ) -> OrcherResult<super::QueueBacklog> {
+        // The organization as a claim reads it: the row's own stamp, or its
+        // workflow's for a row transferred before rows were stamped.
+        let organization = "($3::uuid IS NULL \
+             OR mp.organization_id = $3 \
+             OR (mp.organization_id IS NULL \
+                 AND EXISTS (SELECT 1 FROM workflow_executions w \
+                             WHERE w.id = mp.workflow_id AND w.organization_id = $3)))";
+        let sql = format!(
+            r#"
+                SELECT
+                    (SELECT COUNT(*) FROM (
+                        SELECT 1 FROM matching_partitions mp
+                        WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
+                          AND {organization}
+                        LIMIT $4) capped),
+                    (SELECT mp.created_at FROM matching_partitions mp
+                     WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
+                       AND {organization}
+                     ORDER BY mp.created_at
+                     LIMIT 1)
+                "#
+        );
+        let (waiting, oldest): (i64, Option<orcher_common::types::time::Timestamptz>) =
+            sqlx::query_as(&sql)
+                .bind(namespace)
+                .bind(task_queue)
+                .bind(organization_id)
+                .bind(super::BACKLOG_COUNT_CAP + 1)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("matching backlog read failed: {e}")))?;
+        Ok(super::QueueBacklog {
+            waiting: waiting.min(super::BACKLOG_COUNT_CAP),
+            capped: waiting > super::BACKLOG_COUNT_CAP,
+            oldest,
+        })
+    }
+
     /// Record `node` as the engine making every claim through this store.
     pub fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = Some(node.into());
