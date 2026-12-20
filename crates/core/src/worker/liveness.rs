@@ -43,7 +43,7 @@
 //! its process's account and waits for its claim timeout, as every claim did.
 
 use dashmap::DashMap;
-use orcher_storage::repositories::domains::worker::SeenInstance;
+use orcher_storage::repositories::domains::worker::{PollKind, SeenInstance, SeenPoller};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +67,25 @@ pub struct Key {
     organization_id: Uuid,
     namespace: String,
     instance: String,
+}
+
+/// A process polling one queue for one kind of work.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QueueKey {
+    process: Key,
+    task_queue: String,
+    kind: PollKind,
+}
+
+/// A process's polls of one queue.
+#[derive(Debug)]
+struct QueueSighting {
+    /// Its polls of the queue open on this engine now.
+    open: usize,
+    /// When one of them last began or ended here.
+    last: Instant,
+    /// The identity it last polled the queue under.
+    identity: String,
 }
 
 #[derive(Debug)]
@@ -115,6 +134,8 @@ pub struct Disconnected {
 #[derive(Debug, Default)]
 pub struct WorkerLiveness {
     seen: DashMap<Key, Sighting>,
+    /// The queues each process polls here, for the task queue endpoint.
+    queues: DashMap<QueueKey, QueueSighting>,
     /// The processes seen over each open connection, when connections are
     /// watched.
     connections: DashMap<SocketAddr, HashSet<Key>>,
@@ -133,11 +154,16 @@ pub struct WorkerLiveness {
 pub struct PollPresence {
     liveness: Arc<WorkerLiveness>,
     key: Key,
+    queue: QueueKey,
 }
 
 impl Drop for PollPresence {
     fn drop(&mut self) {
         if let Some(mut sighting) = self.liveness.seen.get_mut(&self.key) {
+            sighting.open = sighting.open.saturating_sub(1);
+            sighting.last = Instant::now();
+        }
+        if let Some(mut sighting) = self.liveness.queues.get_mut(&self.queue) {
             sighting.open = sighting.open.saturating_sub(1);
             sighting.last = Instant::now();
         }
@@ -151,8 +177,9 @@ impl WorkerLiveness {
     }
 
     /// Count a poll from `worker_instance_id`, made for `organization_id` in
-    /// `namespace` under `identity`, until the returned presence is dropped.
-    /// `None` for a poll that names no process this engine tracks.
+    /// `namespace` under `identity`, of `task_queue` for `kind` of work, until
+    /// the returned presence is dropped. `None` for a poll that names no
+    /// process this engine tracks.
     ///
     /// `connection` is the peer address the poll came over, if it came over a
     /// connection the server watches.
@@ -160,6 +187,8 @@ impl WorkerLiveness {
         self: &Arc<Self>,
         organization_id: Option<Uuid>,
         namespace: &str,
+        task_queue: &str,
+        kind: PollKind,
         worker_instance_id: &str,
         identity: &str,
         connection: Option<SocketAddr>,
@@ -171,9 +200,30 @@ impl WorkerLiveness {
             instance: instance.to_string(),
         };
         self.see(&key, identity, connection, true);
+        let queue = QueueKey {
+            process: key.clone(),
+            task_queue: task_queue.to_string(),
+            kind,
+        };
+        {
+            let mut sighting = self
+                .queues
+                .entry(queue.clone())
+                .or_insert_with(|| QueueSighting {
+                    open: 0,
+                    last: Instant::now(),
+                    identity: String::new(),
+                });
+            sighting.open += 1;
+            sighting.last = Instant::now();
+            if sighting.identity != identity {
+                sighting.identity = identity.to_string();
+            }
+        }
         Some(PollPresence {
             liveness: Arc::clone(self),
             key,
+            queue,
         })
     }
 
@@ -341,6 +391,29 @@ impl WorkerLiveness {
         seen
     }
 
+    /// The queues processes were seen polling since `since`: with a poll of
+    /// it open now, or with one that began or ended since. As in
+    /// [`take_seen`](Self::take_seen), one seen only before `since` was
+    /// reported then, and is forgotten here.
+    pub fn take_pollers(&self, since: Instant) -> Vec<SeenPoller> {
+        let mut seen = Vec::new();
+        self.queues.retain(|key, sighting| {
+            let current = sighting.open > 0 || sighting.last >= since;
+            if current {
+                seen.push(SeenPoller {
+                    organization_id: key.process.organization_id,
+                    namespace: key.process.namespace.clone(),
+                    task_queue: key.task_queue.clone(),
+                    kind: key.kind,
+                    worker_instance_id: key.process.instance.clone(),
+                    identity: sighting.identity.clone(),
+                });
+            }
+            current
+        });
+        seen
+    }
+
     /// How many processes are tracked, for tests and metrics.
     pub fn len(&self) -> usize {
         self.seen.len()
@@ -357,11 +430,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_queue_is_reported_with_its_poller_while_polled_and_once_after() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        let start = Instant::now();
+        let workflow = liveness.polling(None, "default", "e2e", PollKind::Workflow, "p", "w", None);
+        let _task = liveness.polling(None, "default", "e2e", PollKind::Task, "p", "w", None);
+        let mut seen = liveness.take_pollers(start);
+        seen.sort();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].task_queue, "e2e");
+        assert_eq!(seen[0].kind, PollKind::Workflow);
+        assert_eq!(seen[1].kind, PollKind::Task);
+
+        // The workflow poll ends: reported once more, then forgotten; the
+        // task poll is still open, so it stays.
+        drop(workflow);
+        let after = Instant::now();
+        assert_eq!(liveness.take_pollers(start).len(), 2);
+        let later = liveness.take_pollers(after + Duration::from_secs(1));
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].kind, PollKind::Task);
+    }
+
+    #[test]
     fn a_poll_counts_while_open_and_once_after() {
         let liveness = Arc::new(WorkerLiveness::new());
         let start = Instant::now();
         let presence = liveness
-            .polling(None, "default", "process-a", "worker-a", None)
+            .polling(
+                None,
+                "default",
+                "q",
+                PollKind::Workflow,
+                "process-a",
+                "worker-a",
+                None,
+            )
             .expect("a named process is tracked");
         let later = Instant::now();
         // Open, so seen whatever the window.
@@ -380,10 +484,34 @@ mod tests {
         let liveness = Arc::new(WorkerLiveness::new());
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let _p1 = liveness.polling(Some(a), "default", "same", "w", None);
-        let _p2 = liveness.polling(Some(b), "default", "same", "w", None);
-        let _p3 = liveness.polling(Some(a), "other", "same", "w", None);
-        let _p4 = liveness.polling(Some(a), "default", "same", "w", None);
+        let _p1 = liveness.polling(
+            Some(a),
+            "default",
+            "q",
+            PollKind::Workflow,
+            "same",
+            "w",
+            None,
+        );
+        let _p2 = liveness.polling(
+            Some(b),
+            "default",
+            "q",
+            PollKind::Workflow,
+            "same",
+            "w",
+            None,
+        );
+        let _p3 = liveness.polling(Some(a), "other", "q", PollKind::Workflow, "same", "w", None);
+        let _p4 = liveness.polling(
+            Some(a),
+            "default",
+            "q",
+            PollKind::Workflow,
+            "same",
+            "w",
+            None,
+        );
         let mut seen = liveness.take_seen(Instant::now());
         seen.sort();
         assert_eq!(seen.len(), 3);
@@ -392,10 +520,12 @@ mod tests {
     #[test]
     fn a_poll_naming_no_process_or_an_oversized_one_is_not_tracked() {
         let liveness = Arc::new(WorkerLiveness::new());
-        assert!(liveness.polling(None, "default", "", "w", None).is_none());
+        assert!(liveness
+            .polling(None, "default", "q", PollKind::Workflow, "", "w", None)
+            .is_none());
         let long = "x".repeat(MAX_INSTANCE_ID_BYTES + 1);
         assert!(liveness
-            .polling(None, "default", &long, "w", None)
+            .polling(None, "default", "q", PollKind::Workflow, &long, "w", None)
             .is_none());
         assert!(liveness.is_empty());
     }
@@ -425,7 +555,15 @@ mod tests {
     fn a_process_whose_last_connection_closes_is_disconnected() {
         let liveness = Arc::new(WorkerLiveness::new());
         liveness.watch_connections();
-        let poll = liveness.polling(None, "default", "process-a", "worker-a", peer(1));
+        let poll = liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        );
         liveness.sighted(None, "default", "process-a", "worker-a", peer(2));
         assert!(liveness.disconnected(Duration::ZERO).is_empty());
 
@@ -456,11 +594,27 @@ mod tests {
     fn a_process_seen_again_is_not_disconnected() {
         let liveness = Arc::new(WorkerLiveness::new());
         liveness.watch_connections();
-        drop(liveness.polling(None, "default", "process-a", "worker-a", peer(1)));
+        drop(liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        ));
         liveness.connection_closed(peer(1).unwrap());
         assert_eq!(liveness.disconnected(Duration::ZERO).len(), 1);
 
-        let _poll = liveness.polling(None, "default", "process-a", "worker-a", peer(3));
+        let _poll = liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(3),
+        );
         assert!(liveness.disconnected(Duration::ZERO).is_empty());
         assert_eq!(liveness.take_seen(Instant::now()).len(), 1);
     }
@@ -468,7 +622,15 @@ mod tests {
     #[test]
     fn connections_are_ignored_unless_watched() {
         let liveness = Arc::new(WorkerLiveness::new());
-        drop(liveness.polling(None, "default", "process-a", "worker-a", peer(1)));
+        drop(liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        ));
         liveness.connection_closed(peer(1).unwrap());
         assert!(liveness.disconnected(Duration::ZERO).is_empty());
     }
@@ -478,8 +640,24 @@ mod tests {
         let liveness = Arc::new(WorkerLiveness::new());
         liveness.watch_connections();
         let a = Uuid::new_v4();
-        drop(liveness.polling(Some(a), "default", "same", "w", peer(1)));
-        drop(liveness.polling(None, "default", "same", "w", peer(2)));
+        drop(liveness.polling(
+            Some(a),
+            "default",
+            "q",
+            PollKind::Workflow,
+            "same",
+            "w",
+            peer(1),
+        ));
+        drop(liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "same",
+            "w",
+            peer(2),
+        ));
         liveness.connection_closed(peer(1).unwrap());
         let gone = liveness.disconnected(Duration::ZERO);
         assert_eq!(gone.len(), 1);

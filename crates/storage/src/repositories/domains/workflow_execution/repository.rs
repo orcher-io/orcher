@@ -4330,6 +4330,67 @@ impl WorkflowExecutionRepository {
         Ok(rows)
     }
 
+    /// The runs a worker polling `task_queue` in `namespace` could claim now,
+    /// for `organization_id` (any organization when `None`), on every pool:
+    /// how many, up to [`BACKLOG_COUNT_CAP`](crate::repositories::domains::matching::BACKLOG_COUNT_CAP)
+    /// on each, and the oldest one's submission. There is no stamp for when a
+    /// run last became claimable, so a run claimable again after a timer
+    /// reads as old as its submission.
+    pub async fn claimable_backlog(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<uuid::Uuid>,
+    ) -> OrcherResult<crate::repositories::domains::matching::QueueBacklog> {
+        use crate::repositories::domains::matching::{QueueBacklog, BACKLOG_COUNT_CAP};
+        let claimable = "t.task_queue = $1 AND t.namespace = $2 \
+             AND ($3::uuid IS NULL OR t.organization_id = $3) \
+             AND t.status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+             AND t.claimed_at IS NULL AND t.cancelled_at IS NULL AND NOT t.awaiting_start";
+        // The oldest is the oldest of each priority tier's first row: the
+        // claim index orders a queue by priority, then submission, so a walk
+        // down the tiers reads one row per tier rather than the whole backlog.
+        let sql = format!(
+            r#"
+            WITH RECURSIVE tiers(priority) AS (
+                (SELECT t.priority FROM workflow_executions t WHERE {claimable}
+                 ORDER BY t.priority DESC LIMIT 1)
+                UNION ALL
+                SELECT (SELECT t.priority FROM workflow_executions t
+                        WHERE {claimable} AND t.priority < tiers.priority
+                        ORDER BY t.priority DESC LIMIT 1)
+                FROM tiers WHERE tiers.priority IS NOT NULL
+            )
+            SELECT
+                (SELECT COUNT(*) FROM (
+                    SELECT 1 FROM workflow_executions t WHERE {claimable} LIMIT $4) capped),
+                (SELECT MIN((SELECT t.submitted_at FROM workflow_executions t
+                             WHERE {claimable} AND t.priority = tiers.priority
+                             ORDER BY t.submitted_at LIMIT 1))
+                 FROM tiers WHERE tiers.priority IS NOT NULL)
+            "#
+        );
+        let mut backlog = QueueBacklog::default();
+        for pool in self.scan_pools() {
+            let (waiting, oldest): (i64, Option<Timestamptz>) = sqlx::query_as(&sql)
+                .bind(task_queue)
+                .bind(namespace)
+                .bind(organization_id)
+                .bind(BACKLOG_COUNT_CAP + 1)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to read the queue's claimable runs: {e}"))
+                })?;
+            backlog = backlog.and(QueueBacklog {
+                waiting: waiting.min(BACKLOG_COUNT_CAP),
+                capped: waiting > BACKLOG_COUNT_CAP,
+                oldest,
+            });
+        }
+        Ok(backlog)
+    }
+
     /// `version_id` is the code release of the claiming worker, or `None` when it
     /// declares none. It binds the execution on **first** claim only — see the
     /// COALESCE below.

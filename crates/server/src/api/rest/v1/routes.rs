@@ -130,6 +130,11 @@ pub fn workflow_routes() -> Router<AppState> {
             "/executions/:id/logs",
             get(handlers::workflows::get_execution_logs),
         )
+        // What a running execution waits on
+        .route(
+            "/executions/:id/pending",
+            get(handlers::workflows::get_execution_pending),
+        )
         // Execution journal (event-sourced history)
         .route(
             "/executions/:id/journal",
@@ -220,9 +225,14 @@ pub fn registry_routes() -> Router<AppState> {
         .route("/registry/health", get(handlers::registry::health_check))
 }
 
-/// Worker management routes
+/// Worker management routes, and who polls a task queue
 pub fn worker_routes() -> Router<AppState> {
-    Router::new().route("/workers", get(handlers::workers::list_workers))
+    Router::new()
+        .route("/workers", get(handlers::workers::list_workers))
+        .route(
+            "/task-queues/:task_queue",
+            get(handlers::task_queues::get_task_queue),
+        )
 }
 
 /// Release management routes.

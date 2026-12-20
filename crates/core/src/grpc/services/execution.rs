@@ -47,6 +47,7 @@ use orcher_storage::schema::types::execution::WorkflowExecution;
 
 // Import storage repositories
 use orcher_storage::repositories::domains::journal::JournalRepository;
+use orcher_storage::repositories::domains::worker::PollKind;
 use orcher_storage::repositories::domains::workflow_execution::{
     Refusal, WorkflowExecutionRepository,
 };
@@ -3191,6 +3192,8 @@ impl ExecutionServiceTrait for ExecutionService {
         let _presence = self.worker_liveness.polling(
             organization_id,
             &req.namespace,
+            &req.task_queue,
+            PollKind::Workflow,
             &req.worker_instance_id,
             &req.identity,
             connection,
@@ -4232,6 +4235,8 @@ impl ExecutionServiceTrait for ExecutionService {
         let _presence = self.worker_liveness.polling(
             org_id,
             &req.namespace,
+            &req.task_queue,
+            PollKind::Task,
             &req.worker_instance_id,
             &req.identity,
             connection,

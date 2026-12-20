@@ -147,6 +147,7 @@ same authentication as its gRPC API:
 | `GET /api/v1/executions` | List workflow executions |
 | `GET /api/v1/executions/:id/status` | Get execution status |
 | `GET /api/v1/executions/:id/journal` | Get execution journal |
+| `GET /api/v1/executions/:id/pending` | What a running execution waits on: its timers that have not fired and its unfinished tasks |
 | `POST /api/v1/executions/:id/cancel` | Cancel execution |
 | `POST /api/v1/executions/:id/reset` | Reset an execution to a journal entry (0.7.1 and later) |
 | `GET /api/v1/namespaces` | List namespaces |

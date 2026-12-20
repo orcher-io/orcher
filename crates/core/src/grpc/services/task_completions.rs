@@ -197,9 +197,15 @@ async fn apply_together<R>(
         .map_err(|e| OrcherError::internal(format!("Failed to acquire journal lock: {}", e)))?;
 
     let mut outcomes = Vec::with_capacity(batch.len());
+    let mut appends = BatchAppends::default();
     for (completion, _) in batch {
-        outcomes.push(apply_one(&mut tx, completion).await?);
+        outcomes.push(apply_one(&mut tx, completion, &mut appends).await?);
     }
+    orcher_storage::repositories::domains::journal::JournalRepository::append_all_next_on(
+        &mut tx,
+        &appends.entries,
+    )
+    .await?;
 
     tx.commit().await.map_err(|e| {
         OrcherError::internal(format!("Failed to commit task completion batch: {}", e))
@@ -207,10 +213,24 @@ async fn apply_together<R>(
     Ok(outcomes)
 }
 
+/// The journal entries a batch's completions append, written together once
+/// every completion has been applied: one insert for the batch, not two
+/// statements per entry.
+#[derive(Default)]
+struct BatchAppends {
+    entries: Vec<orcher_storage::schema::types::journal::JournalEntry>,
+    /// The tasks completed earlier in this batch, with the result and attempt
+    /// recorded for each: not in the journal yet, so a later report of the
+    /// same task in the batch finds them here.
+    completed: HashMap<String, (Vec<u8>, i32)>,
+}
+
 /// One completion, inside the batch's transaction, under the journal lock.
+/// Its entries go to `appends`, for the batch to write.
 async fn apply_one(
     tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
     completion: &TaskCompletion,
+    appends: &mut BatchAppends,
 ) -> OrcherResult<CompletionOutcome> {
     let TaskCompletion {
         task_execution_id,
@@ -283,32 +303,57 @@ async fn apply_one(
     // only for rows scheduled by command, so this stays reachable.)
     // The result is the task's StepCompleted entry's; a TaskCompleted
     // written before those entries carries it itself.
-    type Journaled = (Option<String>, Option<i32>, Option<serde_json::Value>);
-    let journaled: Option<Journaled> = sqlx::query_as(
-        r#"
-        SELECT tc.payload->>'result', (tc.payload->>'execution_attempt')::int,
-               (SELECT sc.payload->'result'
-                FROM workflow_execution_journal sc
-                WHERE sc.workflow_id = $1 AND sc.execution_id = $2
-                  AND sc.event_type = 'StepCompleted'
-                  AND sc.payload->>'step_name' = $3
-                LIMIT 1)
-        FROM workflow_execution_journal tc
-        WHERE tc.workflow_id = $1 AND tc.execution_id = $2
-          AND tc.event_type = 'TaskCompleted'
-          AND tc.payload->>'task_id' = $3
-        ORDER BY tc.event_id
-        LIMIT 1
-        "#,
-    )
-    .bind(workflow_id)
-    .bind(execution_id)
-    .bind(task_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| OrcherError::internal(format!("Failed to check completion idempotency: {}", e)))?;
-    if let Some((journaled_result, journaled_attempt, step_result)) = journaled {
-        let from_step = step_result.map(|result| serde_json::to_vec(&result).unwrap_or_default());
+    // The same holds for a report of a task completed earlier in this batch,
+    // whose entries are not written yet.
+    //
+    // The step's StepCompleted entry is read here too: its result for a
+    // duplicate, and whether it is there at all otherwise, since a step
+    // settles once and the first outcome recorded stands.
+    type Journaled = (
+        Option<String>,
+        Option<i32>,
+        Option<serde_json::Value>,
+        bool,
+        bool,
+    );
+    let (journaled_result, journaled_attempt, step_result, task_journaled, step_settled): Journaled =
+        sqlx::query_as(
+            r#"
+            SELECT tc.result, tc.attempt, sc.result, tc.found IS NOT NULL, sc.found IS NOT NULL
+            FROM (SELECT 1) one
+            LEFT JOIN LATERAL (
+                SELECT payload->>'result' AS result,
+                       (payload->>'execution_attempt')::int AS attempt,
+                       true AS found
+                FROM workflow_execution_journal
+                WHERE workflow_id = $1 AND execution_id = $2
+                  AND event_type = 'TaskCompleted'
+                  AND payload->>'task_id' = $3
+                ORDER BY event_id
+                LIMIT 1
+            ) tc ON true
+            LEFT JOIN LATERAL (
+                SELECT payload->'result' AS result, true AS found
+                FROM workflow_execution_journal
+                WHERE workflow_id = $1 AND execution_id = $2
+                  AND event_type = 'StepCompleted'
+                  AND payload->>'step_name' = $3
+                LIMIT 1
+            ) sc ON true
+            "#,
+        )
+        .bind(workflow_id)
+        .bind(execution_id)
+        .bind(task_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to check completion idempotency: {}", e))
+        })?;
+    let earlier = if task_journaled {
+        let from_step = step_result
+            .as_ref()
+            .map(|result| serde_json::to_vec(result).unwrap_or_default());
         let recorded = journaled_result
             .map(|encoded| {
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).map_err(
@@ -320,6 +365,11 @@ async fn apply_one(
             .transpose()?
             .or(from_step)
             .unwrap_or_default();
+        Some((recorded, journaled_attempt.unwrap_or(*execution_attempt)))
+    } else {
+        appends.completed.get(task_id).cloned()
+    };
+    if let Some((recorded, attempt)) = earlier {
         sqlx::query("UPDATE task_executions SET result = $2 WHERE id = $1")
             .bind(task_execution_id)
             .bind(&recorded)
@@ -335,7 +385,7 @@ async fn apply_one(
         );
         return Ok(CompletionOutcome::AlreadyCompleted {
             result: recorded,
-            attempt: journaled_attempt.unwrap_or(*execution_attempt),
+            attempt,
         });
     }
 
@@ -344,7 +394,7 @@ async fn apply_one(
     //    processor completes it as soon as the executor returns. Rows left in
     //    'processing' are handled by cleanup_stuck_tasks.
 
-    // 3. Append the TaskCompleted entry. The result goes in the task's
+    // 3. The TaskCompleted entry. The result goes in the task's
     //    StepCompleted entry, appended below, and only there: it is what the
     //    workflow reads.
     let attributes = serde_json::json!({
@@ -353,32 +403,45 @@ async fn apply_one(
         "duration_ms": duration_ms,
         "completed_at": Timestamptz::now().to_rfc3339(),
     });
-    orcher_storage::repositories::domains::journal::JournalRepository::append_next_on(
-        tx,
-        orcher_storage::schema::types::journal::JournalEntry::new(
+    appends
+        .entries
+        .push(orcher_storage::schema::types::journal::JournalEntry::new(
             workflow_id.clone(),
             execution_id.clone(),
             0,
             "TaskCompleted".to_string(),
             attributes,
-        ),
-    )
-    .await?;
+        ));
 
-    // 4. The step's result, as its workflow reads it, with the rest.
-    crate::workflows::journal::SettledStep {
-        step_name: task_id.clone(),
-        step_type: ExecutionStepType::Task,
-        status: ExecutionLogStatus::Completed,
-        execution_attempt: *execution_attempt,
-        result: Some(crate::workflows::journal::result_value(result)),
-        error_message: None,
-        error_details: None,
-        completed_at: Some(now),
-        duration_ms: *duration_ms,
+    // 4. The step's result, as its workflow reads it, with the rest, unless
+    //    the step has settled already.
+    let step_value = crate::workflows::journal::result_value(result);
+    if !step_settled {
+        appends.entries.push(
+            crate::workflows::journal::SettledStep {
+                step_name: task_id.clone(),
+                step_type: ExecutionStepType::Task,
+                status: ExecutionLogStatus::Completed,
+                execution_attempt: *execution_attempt,
+                result: Some(step_value.clone()),
+                error_message: None,
+                error_details: None,
+                completed_at: Some(now),
+                duration_ms: *duration_ms,
+            }
+            .journal_entry(workflow_id, execution_id),
+        );
     }
-    .append_on(tx, workflow_id, execution_id)
-    .await?;
+    // What a later report of the task in this batch is answered with: the
+    // step's result as the journal will hold it.
+    let recorded = match step_result {
+        Some(settled) => serde_json::to_vec(&settled).unwrap_or_default(),
+        None if step_settled => Vec::new(),
+        None => serde_json::to_vec(&step_value).unwrap_or_default(),
+    };
+    appends
+        .completed
+        .insert(task_id.clone(), (recorded, *execution_attempt));
 
     Ok(CompletionOutcome::Applied)
 }
@@ -591,6 +654,77 @@ mod tests {
             2,
             "nothing journaled for the repeat or the late report"
         );
+
+        clean_up(&pool, id, &execution_id).await;
+    }
+
+    /// A task run twice, as a second row after a failover re-drive, and both
+    /// reports applied in one batch: the journal gets one TaskCompleted and one
+    /// StepCompleted, written together after every entry the execution had,
+    /// and the second report is answered with the first one's result.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn a_task_completed_twice_in_one_batch_is_journaled_once() {
+        let pool = pool().await;
+        let (id, execution_id, rows) = workflow_with_started_tasks(&pool, 2).await;
+        let second_row = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO task_executions (id, task_id, task_type, workflow_id, execution_id, \
+             task_queue, namespace, attempt_number, status, scheduled_at, started_at) \
+             VALUES ($1, 'task-0', 'work', $2, $3::uuid, 'completions-tasks', 'default', 1, \
+             'started', NOW(), NOW())",
+        )
+        .bind(second_row)
+        .bind(id)
+        .bind(&execution_id)
+        .execute(&pool)
+        .await
+        .expect("insert the re-driven row");
+        sqlx::query(
+            "INSERT INTO workflow_execution_journal \
+             (workflow_id, execution_id, event_id, event_type, payload) \
+             VALUES ($1, $2, 1, 'WorkflowExecutionStarted', '{}')",
+        )
+        .bind(id.to_string())
+        .bind(&execution_id)
+        .execute(&pool)
+        .await
+        .expect("journal the start");
+
+        let mut again = completion(id, &execution_id, second_row, 0);
+        again.result = b"{\"n\":\"again\"}".to_vec();
+        let batch = vec![
+            (completion(id, &execution_id, rows[0], 0), ()),
+            (again, ()),
+            (completion(id, &execution_id, rows[1], 1), ()),
+        ];
+        let outcomes = apply_together(&pool, &batch)
+            .await
+            .expect("apply the batch");
+
+        assert!(matches!(outcomes[0], CompletionOutcome::Applied));
+        match &outcomes[1] {
+            CompletionOutcome::AlreadyCompleted { result, attempt } => {
+                assert_eq!(result, b"{\"n\":0}", "the first report's result");
+                assert_eq!(*attempt, 1);
+            }
+            other => panic!("the second report of task-0 was {other:?}"),
+        }
+        assert!(matches!(outcomes[2], CompletionOutcome::Applied));
+        let completed = entries(&pool, &execution_id, "TaskCompleted").await;
+        let settled = entries(&pool, &execution_id, "StepCompleted").await;
+        assert_eq!(
+            completed,
+            vec![2, 4],
+            "one TaskCompleted per task, in order"
+        );
+        assert_eq!(settled, vec![3, 5], "one StepCompleted per task, in order");
+        let second: String = sqlx::query_scalar("SELECT status FROM task_executions WHERE id = $1")
+            .bind(second_row)
+            .fetch_one(&pool)
+            .await
+            .expect("read the re-driven row");
+        assert_eq!(second, "completed", "the re-driven row is finished too");
 
         clean_up(&pool, id, &execution_id).await;
     }

@@ -516,6 +516,9 @@ pub mod sql {
         /// activation by workers whose code does not replay its history.
         pub const V102_ACTIVATION_REFUSALS: &str =
             include_str!("sql/postgres/V102__activation_refusals.sql");
+        /// V103 — which worker processes poll each task queue, and when last.
+        pub const V103_TASK_QUEUE_POLLERS: &str =
+            include_str!("sql/postgres/V103__task_queue_pollers.sql");
     }
 }
 
