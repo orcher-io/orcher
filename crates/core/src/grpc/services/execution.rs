@@ -2935,72 +2935,77 @@ impl ExecutionService {
             }
         }
 
-        // Eager Task Return via predictive eager dispatch
-        // Uses EagerDispatchIntegration for capacity-aware, prediction-enhanced task selection
-        let eager_tasks =
-            if !processing_result.scheduled_tasks.is_empty() && !req.identity.is_empty() {
-                if let Some(ref workflow) = workflow_info {
-                    let selected = self.eager_dispatch.select_tasks(
-                        &processing_result.scheduled_tasks,
-                        &workflow.workflow_name,
-                        &req.identity,
-                        &workflow.task_queue,
-                        &req.namespace,
+        // Eager task return: tasks this step scheduled on the queue the run's
+        // activation came from go back with the answer, as many as the worker
+        // says it has free task slots for (eager_task_slots), so it starts
+        // them without waiting for a poll. A worker that names no slots gets
+        // none: the engine does not guess a worker's room, which it could only
+        // learn from polls this replica may never have seen.
+        let eager_tasks = if !processing_result.scheduled_tasks.is_empty()
+            && req.eager_task_slots > 0
+        {
+            if let Some(ref workflow) = workflow_info {
+                let selected: Vec<_> = processing_result
+                    .scheduled_tasks
+                    .iter()
+                    .filter(|task| {
+                        task.task_queue == workflow.task_queue && task.namespace == req.namespace
+                    })
+                    .take(req.eager_task_slots as usize)
+                    .collect();
+
+                if !selected.is_empty() {
+                    debug!(
+                        workflow_id = %req.workflow_id,
+                        execution_id = %req.execution_id,
+                        identity = %req.identity,
+                        eager_task_count = selected.len(),
+                        eager_task_slots = req.eager_task_slots,
+                        total_scheduled = processing_result.scheduled_tasks.len(),
+                        "Returning tasks with the workflow completion"
                     );
-
-                    if !selected.is_empty() {
-                        info!(
-                            workflow_id = %req.workflow_id,
-                            execution_id = %req.execution_id,
-                            identity = %req.identity,
-                            eager_task_count = selected.len(),
-                            total_scheduled = processing_result.scheduled_tasks.len(),
-                            "EAGER_DISPATCH: Returning {} tasks via predictive dispatch",
-                            selected.len()
-                        );
-                    }
-
-                    let mut eager_responses = Vec::new();
-                    // Room left in the answer for tasks, with headroom for the
-                    // fields around each. A task that does not fit is not
-                    // claimed here; a poll hands it out instead.
-                    let mut room = receive_limit.saturating_sub(EAGER_ANSWER_HEADROOM);
-                    for eager_task in selected {
-                        let size = eager_task.task.input.as_ref().map_or(0, Vec::len)
-                            + EAGER_ANSWER_HEADROOM;
-                        if size > room {
-                            debug!(
-                                task_id = %eager_task.task.task_id,
-                                input_bytes = size,
-                                "Eager task left to a poll: no room for it in the answer"
-                            );
-                            continue;
-                        }
-                        room -= size;
-                        if let Some(resp) = self
-                            .build_eager_response_for_task(
-                                &eager_task.task,
-                                &req.identity,
-                                std::time::Duration::from_secs(10),
-                                self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
-                            )
-                            .await
-                        {
-                            // Named by the run's own row, already read: an
-                            // eager task skips the poll that names the others.
-                            eager_responses.push(PollTaskExecutionResponse {
-                                client_workflow_id: workflow.client_workflow_id().to_string(),
-                                ..resp
-                            });
-                        }
-                    }
-                    eager_responses
-                } else {
-                    vec![]
                 }
+
+                let mut eager_responses = Vec::new();
+                // Room left in the answer for tasks, with headroom for the
+                // fields around each. A task that does not fit is not
+                // claimed here; a poll hands it out instead.
+                let mut room = receive_limit.saturating_sub(EAGER_ANSWER_HEADROOM);
+                for task in selected {
+                    let size = task.input.as_ref().map_or(0, Vec::len) + EAGER_ANSWER_HEADROOM;
+                    if size > room {
+                        debug!(
+                            task_id = %task.task_id,
+                            input_bytes = size,
+                            "Eager task left to a poll: no room for it in the answer"
+                        );
+                        continue;
+                    }
+                    room -= size;
+                    if let Some(resp) = self
+                        .build_eager_response_for_task(
+                            task,
+                            &req.identity,
+                            std::time::Duration::from_secs(10),
+                            self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
+                        )
+                        .await
+                    {
+                        // Named by the run's own row, already read: an
+                        // eager task skips the poll that names the others.
+                        eager_responses.push(PollTaskExecutionResponse {
+                            client_workflow_id: workflow.client_workflow_id().to_string(),
+                            ..resp
+                        });
+                    }
+                }
+                eager_responses
             } else {
                 vec![]
-            };
+            }
+        } else {
+            vec![]
+        };
 
         // A failure's fate is decided once, here, as it is recorded: retried
         // after a backoff, or final. Only a final failure is an outcome.

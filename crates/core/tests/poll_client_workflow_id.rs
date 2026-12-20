@@ -244,6 +244,8 @@ async fn answer(
             identity: WORKER.to_string(),
             stream_entry_id: activation.stream_entry_id.clone(),
             commands,
+            // Room for every task, so those on the workflow's queue come back.
+            eager_task_slots: 100,
             ..Default::default()
         }))
         .await
