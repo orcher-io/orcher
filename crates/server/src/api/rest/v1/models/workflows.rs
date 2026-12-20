@@ -127,9 +127,59 @@ pub struct ExecutionStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 
+    /// Set while workers refuse the run's activations because their code
+    /// does not replay its history: the run is blocked, not idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<ActivationRefusal>,
+
     /// Execution tags
     #[serde(default)]
     pub tags: HashMap<String, String>,
+}
+
+/// Workers are refusing a run's activations: their code does not replay its
+/// history, so each hands the activation back instead of failing the run,
+/// which is offered again with backoff until code that replays it takes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationRefusal {
+    /// Where the code first disagrees with the history, as the worker that
+    /// refused last found it.
+    pub divergence: Divergence,
+    /// Refusals since the run last moved.
+    pub attempts: u32,
+    /// The first of them.
+    pub first_refused_at: Timestamptz,
+    /// The latest.
+    pub last_refused_at: Timestamptz,
+    /// The worker that refused last.
+    pub worker_identity: String,
+    /// The release that worker declared, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+}
+
+/// Where workflow code first disagrees with a run's history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Divergence {
+    /// What differs: "task type", "order of steps", ...; "non-determinism"
+    /// when the SDK reported it itself.
+    pub kind: String,
+    /// The step it is at, when it is at one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// The journal entry it was found at, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<i64>,
+    /// For a person to read.
+    pub description: String,
+    /// What the history recorded, where it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// What the code issued, where it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
 }
 
 /// Response containing execution result
@@ -284,6 +334,11 @@ pub struct ExecutionSummary {
     /// Task queue
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_queue: Option<String>,
+
+    /// Set while workers refuse the run's activations; see
+    /// [`ExecutionStatusResponse::refusal`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<ActivationRefusal>,
 
     /// Execution tags
     #[serde(default)]

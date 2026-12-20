@@ -25,7 +25,7 @@ use orcher_storage::repositories::ExecutionLogRepository;
 use orcher_storage::schema::types::execution::WorkflowExecution;
 use orcher_storage::traits::domain::CoordinationRepositoryTrait;
 use std::sync::Arc;
-use tracing::{debug, error, info, instrument};
+use tracing::{debug, error, info, instrument, warn};
 
 /// QueryService gRPC implementation
 ///
@@ -164,6 +164,33 @@ impl QueryService {
             namespace: execution.namespace,
             ..Default::default()
         }
+    }
+
+    /// `executions` as ListWorkflows and SearchWorkflows report them, each
+    /// open run with the refusal that stands on it. A page is still answered
+    /// if the refusals cannot be read: they are left out, and the reason
+    /// logged.
+    async fn execution_infos(
+        &self,
+        executions: Vec<WorkflowExecution>,
+    ) -> Vec<WorkflowExecutionInfo> {
+        let mut refusals = self
+            .workflow_execution_repository
+            .activation_refusals(&executions)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "Could not read the page's activation refusals");
+                Default::default()
+            });
+        executions
+            .into_iter()
+            .map(|execution| {
+                let refusal = refusals.remove(&execution.execution_id);
+                let mut info = Self::execution_info(execution);
+                info.refusal = refusal.map(super::refusal::to_proto);
+                info
+            })
+            .collect()
     }
 
     /// Convert JSONB labels to proto map<string, string>
@@ -490,8 +517,7 @@ impl QueryServiceTrait for QueryService {
         };
 
         // Convert to proto format
-        let execution_infos: Vec<WorkflowExecutionInfo> =
-            executions.into_iter().map(Self::execution_info).collect();
+        let execution_infos = self.execution_infos(executions).await;
 
         info!(
             count = execution_infos.len(),
@@ -576,8 +602,7 @@ impl QueryServiceTrait for QueryService {
             vec![]
         };
 
-        let execution_infos: Vec<WorkflowExecutionInfo> =
-            executions.into_iter().map(Self::execution_info).collect();
+        let execution_infos = self.execution_infos(executions).await;
 
         info!(
             count = execution_infos.len(),
@@ -743,7 +768,13 @@ impl QueryServiceTrait for QueryService {
         .ok_or_else(|| Status::not_found("Execution not found"))?;
 
         let workflow_row_id = execution.id.as_uuid();
-        let execution_info = Self::execution_info(execution);
+        let refusal = self
+            .workflow_execution_repository
+            .activation_refusal(&execution)
+            .await
+            .map_err(|e| Status::unavailable(format!("Failed to read the run's refusal: {e}")))?;
+        let mut execution_info = Self::execution_info(execution);
+        execution_info.refusal = refusal.map(super::refusal::to_proto);
 
         let pending_tasks = self
             .task_execution_repository

@@ -20,6 +20,9 @@ pub mod namespace;
 /// Release service: current releases and release checks
 pub mod release;
 
+/// A run's standing activation refusal, as clients read it
+pub(crate) mod refusal;
+
 /// Query service for searching and querying workflow executions
 /// Note: Using ORCHER terminology - "Execution Journal" not "History"
 pub mod query;
