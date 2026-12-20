@@ -2172,8 +2172,9 @@ impl TaskExecutionRepository {
     /// running.
     ///
     /// What a task's outcome needs to decide whether to wake its workflow,
-    /// answered from `idx_task_executions_open` (V077), which holds only
-    /// unfinished tasks: its cost does not grow with the workflow's length.
+    /// answered from `idx_task_executions_open_by_task` (V105), which holds
+    /// only unfinished tasks, by workflow and task: one seek, whatever the
+    /// workflow's length or how much else is in flight.
     pub async fn has_open_attempt(
         &self,
         workflow_id: WorkflowId,
