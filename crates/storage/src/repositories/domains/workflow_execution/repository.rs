@@ -1155,7 +1155,7 @@ impl ActivationFence {
                                        SELECT 1 FROM task_executions t
                                        WHERE t.workflow_id = w.id
                                          AND t.task_id = j.payload->>'task_id'
-                                         AND t.status IN ('scheduled', 'started')))))
+                                         AND (t.status IN ('scheduled', 'started')) IS TRUE))))
                     AS pending_requeue
                 FROM workflow_executions w
                 WHERE w.execution_id = $1
@@ -6468,7 +6468,7 @@ impl WorkflowExecutionRepository {
                                  SELECT 1 FROM task_executions t
                                  WHERE t.workflow_id = we.id
                                    AND t.task_id = j.payload->>'task_id'
-                                   AND t.status IN ('scheduled', 'started')))
+                                   AND (t.status IN ('scheduled', 'started')) IS TRUE))
                   )
                 LIMIT $4
                 "#,
