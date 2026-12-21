@@ -157,6 +157,30 @@ pub fn shard_predicate(alias: &str, first_param: usize) -> String {
     )
 }
 
+/// The shard predicate for a row that carries no shard of its own but belongs
+/// to a workflow, such as a task execution or a matching row: the row is
+/// this node's when its workflow is on one of this node's shards.
+///
+/// `workflow_id` is the SQL expression for the workflow's row id
+/// (`workflow_executions.id`). Fails open like [`shard_predicate`]: a row
+/// whose workflow has no shard, or is not there to read, passes, and only a
+/// row whose workflow is known to be on another node's shard is left out.
+pub fn workflow_shard_predicate(workflow_id: &str, first_param: usize) -> String {
+    let los = first_param;
+    let his = first_param + 1;
+    let min = first_param + 2;
+    let max = first_param + 3;
+    format!(
+        "(${los}::int[] IS NULL \
+           OR NOT EXISTS (SELECT 1 FROM workflow_executions _owner \
+                          WHERE _owner.id = {workflow_id} \
+                            AND _owner.shard_id IS NOT NULL \
+                            AND NOT (_owner.shard_id BETWEEN ${min} AND ${max} \
+                                     AND EXISTS (SELECT 1 FROM unnest(${los}::int[], ${his}::int[]) AS _r(lo, hi) \
+                                                 WHERE _owner.shard_id BETWEEN _r.lo AND _r.hi))))"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
