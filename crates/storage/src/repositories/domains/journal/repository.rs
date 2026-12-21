@@ -350,6 +350,15 @@ impl JournalRepository {
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| Self::append_failed(first, e))?;
+        // The payloads the entries refer to, recorded before the entries.
+        let refs = crate::repositories::domains::payload::run_refs(
+            entries
+                .iter()
+                .map(|e| (e.execution_id.as_str(), &e.payload)),
+        );
+        crate::repositories::domains::payload::insert_run_refs(conn, &refs)
+            .await
+            .map_err(|e| Self::append_failed(first, e))?;
         let event_ids: Vec<i64> = (next..next + entries.len() as i64).collect();
         let organization_ids: Vec<Option<uuid::Uuid>> =
             entries.iter().map(|e| e.organization_id).collect();
@@ -413,6 +422,12 @@ impl JournalRepository {
         conn: &mut sqlx::PgConnection,
         entry: &JournalEntry,
     ) -> Result<JournalEntry, sqlx::Error> {
+        // The payloads the entry refers to, recorded before the entry.
+        let refs = crate::repositories::domains::payload::run_refs([(
+            entry.execution_id.as_str(),
+            &entry.payload,
+        )]);
+        crate::repositories::domains::payload::insert_run_refs(conn, &refs).await?;
         let row = sqlx::query_as::<_, JournalEntryRow>(concat!(
             r#"
             INSERT INTO workflow_execution_journal (
@@ -508,6 +523,18 @@ impl JournalRepository {
 
             // Every entry in this group shares a pool; resolve from the first.
             let pool = self.pool_for(&entries[idxs[0]].workflow_id);
+
+            // The payloads the entries refer to, recorded before the entries.
+            let refs = crate::repositories::domains::payload::run_refs(
+                idxs.iter()
+                    .map(|&i| (entries[i].execution_id.as_str(), &entries[i].payload)),
+            );
+            if !refs.is_empty() {
+                let mut conn = pool.acquire().await.map_err(|e| {
+                    OrcherError::internal(format!("Failed to append journal entries batch: {e}"))
+                })?;
+                crate::repositories::domains::payload::record_run_refs(&mut conn, &refs).await?;
+            }
             let result = sqlx::query(
                 r#"
             INSERT INTO workflow_execution_journal (
@@ -1224,6 +1251,13 @@ impl JournalRepository {
         target_execution_id: &str,
         target_event_id: i64,
     ) -> OrcherResult<u64> {
+        // The payloads the copied history refers to, now the target's too.
+        crate::repositories::domains::payload::copy_run_refs(
+            conn,
+            source_execution_id,
+            target_execution_id,
+        )
+        .await?;
         let result = sqlx::query(
             r#"
             INSERT INTO workflow_execution_journal (

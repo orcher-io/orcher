@@ -64,18 +64,6 @@ impl Default for CoordinatorConfig {
 /// Metrics for the coordinator
 #[derive(Debug, Clone)]
 pub struct CoordinatorMetrics {
-    /// Number of workflows started
-    pub workflows_started: u64,
-
-    /// Number of workflows completed
-    pub workflows_completed: u64,
-
-    /// Number of workflows failed
-    pub workflows_failed: u64,
-
-    /// Number of steps completed
-    pub steps_completed: u64,
-
     /// Number of timers scheduled
     pub timers_scheduled: u64,
 
@@ -101,10 +89,6 @@ pub struct CoordinatorMetrics {
 impl Default for CoordinatorMetrics {
     fn default() -> Self {
         Self {
-            workflows_started: 0,
-            workflows_completed: 0,
-            workflows_failed: 0,
-            steps_completed: 0,
             timers_scheduled: 0,
             tasks_dispatched: 0,
             cache_hits: 0,
@@ -303,112 +287,8 @@ impl WorkflowCoordinator {
     }
 
     // ========================================================================
-    // Workflow Lifecycle Operations
+    // Workflow State
     // ========================================================================
-
-    /// Start a new workflow execution
-    ///
-    /// Creates a new workflow execution record and initializes its state.
-    /// This operation is atomic and durable.
-    pub async fn start_workflow(
-        &self,
-        workflow_name: String,
-        namespace: String,
-        input: Option<Value>,
-    ) -> OrcherResult<Uuid> {
-        let workflow_id = orcher_common::types::identifiers::new_record_id();
-
-        info!(
-            workflow_id = %workflow_id,
-            workflow_name = %workflow_name,
-            namespace = %namespace,
-            "Starting workflow"
-        );
-
-        // Create initial state
-        let state = WorkflowExecutionState::new(
-            workflow_id,
-            workflow_name.clone(),
-            namespace.clone(),
-            input.clone(),
-        );
-
-        // Begin transaction
-        let mut tx =
-            self.pool_for(workflow_id)
-                .begin()
-                .await
-                .map_err(|e| OrcherError::Internal {
-                    message: format!("Failed to begin transaction: {}", e),
-                    source: None,
-                })?;
-
-        // Insert workflow execution record
-        sqlx::query(
-            r#"
-            INSERT INTO workflow_executions (
-                id, execution_id, workflow_name, namespace, status,
-                parameters, submitted_at, started_at, created_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            "#,
-        )
-        .bind(workflow_id)
-        .bind(workflow_id.to_string())
-        .bind(&workflow_name)
-        .bind(&namespace)
-        .bind("running")
-        .bind(&input)
-        .bind(Timestamptz::now())
-        .bind(Timestamptz::now())
-        .bind(Timestamptz::now())
-        .bind(Timestamptz::now())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| OrcherError::Internal {
-            message: format!("Failed to insert workflow execution: {}", e),
-            source: None,
-        })?;
-
-        // Note: WorkflowStarted event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        // Commit transaction
-        tx.commit().await.map_err(|e| OrcherError::Internal {
-            message: format!("Failed to commit transaction: {}", e),
-            source: None,
-        })?;
-
-        // Cache the initial state
-        self.cache.insert(state).await?;
-
-        // Update metrics
-        let mut metrics = self.metrics.write().await;
-        metrics.workflows_started += 1;
-        drop(metrics);
-
-        info!(
-            workflow_id = %workflow_id,
-            "Workflow started successfully"
-        );
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "info",
-                format!("Workflow '{}' started", workflow_name),
-                None,
-                None,
-                Some(serde_json::json!({
-                    "workflow_name": workflow_name,
-                    "namespace": namespace,
-                })),
-            )
-            .await;
-
-        Ok(workflow_id)
-    }
 
     /// Get workflow state
     ///
@@ -639,172 +519,9 @@ impl WorkflowCoordinator {
         Ok(state)
     }
 
-    /// Complete a workflow step
-    ///
-    /// Records step completion and optionally schedules follow-up tasks.
-    pub async fn complete_step(
-        &self,
-        workflow_id: Uuid,
-        step_name: String,
-        _result: Value,
-    ) -> OrcherResult<()> {
-        info!(
-            workflow_id = %workflow_id,
-            step_name = %step_name,
-            "Completing workflow step"
-        );
-
-        self.update_state(workflow_id, |state| {
-            state.completed_steps.insert(step_name.clone());
-            state.pending_steps.remove(&step_name);
-            state.current_step = None;
-            Ok(())
-        })
-        .await?;
-
-        // Record event
-        let tx = self
-            .pool_for(workflow_id)
-            .begin()
-            .await
-            .map_err(|e| OrcherError::Internal {
-                message: format!("Failed to begin transaction: {}", e),
-                source: None,
-            })?;
-
-        // Note: StepCompleted event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        tx.commit().await.map_err(|e| OrcherError::Internal {
-            message: format!("Failed to commit transaction: {}", e),
-            source: None,
-        })?;
-
-        let mut metrics = self.metrics.write().await;
-        metrics.steps_completed += 1;
-        drop(metrics);
-
-        info!(
-            workflow_id = %workflow_id,
-            step_name = %step_name,
-            "Step completed successfully"
-        );
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "info",
-                format!("Step '{}' completed", step_name),
-                Some(step_name.clone()),
-                None,
-                None,
-            )
-            .await;
-
-        Ok(())
-    }
-
-    /// Complete a workflow (success)
-    pub async fn complete_workflow(&self, workflow_id: Uuid, result: Value) -> OrcherResult<()> {
-        info!(workflow_id = %workflow_id, "Completing workflow");
-
-        self.update_state(workflow_id, |state| {
-            state.complete(Some(result.clone()));
-            Ok(())
-        })
-        .await?;
-
-        // Note: WorkflowCompleted event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        let mut metrics = self.metrics.write().await;
-        metrics.workflows_completed += 1;
-        drop(metrics);
-
-        info!(workflow_id = %workflow_id, "Workflow completed successfully");
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "info",
-                "Workflow completed successfully".to_string(),
-                None,
-                None,
-                Some(serde_json::json!({
-                    "result": result,
-                })),
-            )
-            .await;
-
-        Ok(())
-    }
-
-    /// Fail a workflow
-    pub async fn fail_workflow(&self, workflow_id: Uuid, error: String) -> OrcherResult<()> {
-        warn!(workflow_id = %workflow_id, error = %error, "Failing workflow");
-
-        self.update_state(workflow_id, |state| {
-            state.fail(error.clone());
-            Ok(())
-        })
-        .await?;
-
-        // Note: WorkflowFailed event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        let mut metrics = self.metrics.write().await;
-        metrics.workflows_failed += 1;
-        drop(metrics);
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "error",
-                format!("Workflow failed: {}", error),
-                None,
-                None,
-                Some(serde_json::json!({
-                    "error": error,
-                })),
-            )
-            .await;
-
-        // Trigger workflow retry evaluation if scheduler is configured
-        if let Some(_scheduler) = &self.workflow_retry_scheduler {
-            debug!(
-                workflow_id = %workflow_id,
-                "Evaluating workflow for automatic retry"
-            );
-
-            // Load workflow execution record
-            // Note: We need to load the full execution record from the database
-            // This will be implemented when the workflow_execution_repository is added to coordinator
-            // For now, retry evaluation happens in ExecutionService::fail_workflow_execution
-        }
-
-        Ok(())
-    }
-
     // ========================================================================
     // Timer Operations
     // ========================================================================
-
-    /// Schedule a timer for a workflow
-    ///
-    /// Timers are durable and will fire even if the coordinator crashes.
-    pub async fn schedule_timer(
-        &self,
-        workflow_id: Uuid,
-        timer_name: String,
-        duration: SignedDuration,
-    ) -> OrcherResult<Uuid> {
-        self.schedule_timer_inner(workflow_id, timer_name, duration, false)
-            .await
-            .map(|scheduled| scheduled.expect("an unconditional schedule always creates a timer"))
-    }
 
     /// Schedule a timer unless this workflow execution already has one with
     /// this business name. Returns `None` when it did.
@@ -817,17 +534,6 @@ impl WorkflowCoordinator {
         workflow_id: Uuid,
         timer_name: String,
         duration: SignedDuration,
-    ) -> OrcherResult<Option<Uuid>> {
-        self.schedule_timer_inner(workflow_id, timer_name, duration, true)
-            .await
-    }
-
-    async fn schedule_timer_inner(
-        &self,
-        workflow_id: Uuid,
-        timer_name: String,
-        duration: SignedDuration,
-        only_if_new: bool,
     ) -> OrcherResult<Option<Uuid>> {
         let fire_at = Timestamptz::now() + duration;
 
@@ -850,11 +556,10 @@ impl WorkflowCoordinator {
                     source: None,
                 })?;
 
-        if only_if_new
-            && self
-                .timers
-                .fire_timer_exists_in_tx(&mut tx, workflow_id, &timer_name)
-                .await?
+        if self
+            .timers
+            .fire_timer_exists_in_tx(&mut tx, workflow_id, &timer_name)
+            .await?
         {
             debug!(
                 workflow_id = %workflow_id,
@@ -964,47 +669,6 @@ impl WorkflowCoordinator {
             }
         }
         Ok(cancelled)
-    }
-
-    /// Handle timer fire event
-    ///
-    /// Called by the TimerProcessor when a timer fires.
-    pub async fn handle_timer_fire(
-        &self,
-        workflow_id: Uuid,
-        timer_name: String,
-    ) -> OrcherResult<()> {
-        info!(
-            workflow_id = %workflow_id,
-            timer_name = %timer_name,
-            "Handling timer fire"
-        );
-
-        self.update_state(workflow_id, |state| {
-            state.remove_timer(&timer_name);
-            Ok(())
-        })
-        .await?;
-
-        // Record event
-        let tx = self
-            .pool_for(workflow_id)
-            .begin()
-            .await
-            .map_err(|e| OrcherError::Internal {
-                message: format!("Failed to begin transaction: {}", e),
-                source: None,
-            })?;
-
-        // Note: TimerFired event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        tx.commit().await.map_err(|e| OrcherError::Internal {
-            message: format!("Failed to commit transaction: {}", e),
-            source: None,
-        })?;
-
-        Ok(())
     }
 
     // ========================================================================
@@ -1942,8 +1606,8 @@ mod tests {
     #[test]
     fn test_coordinator_metrics_default() {
         let metrics = CoordinatorMetrics::default();
-        assert_eq!(metrics.workflows_started, 0);
-        assert_eq!(metrics.workflows_completed, 0);
+        assert_eq!(metrics.timers_scheduled, 0);
+        assert_eq!(metrics.tasks_dispatched, 0);
         assert_eq!(metrics.cache_hits, 0);
     }
 
