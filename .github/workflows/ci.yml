@@ -177,6 +177,8 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://orcher:orcher@localhost:5432/orcher_test
           DATABASE_URL: postgresql://orcher:orcher@localhost:5432/orcher_test
+          SQLX_OFFLINE: "true"
+          RUSTFLAGS: "-D warnings"
         run: |
           for n in $(seq 1 40); do
             since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
