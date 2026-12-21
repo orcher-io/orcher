@@ -149,13 +149,13 @@ impl Engine {
         sqlx::query(
             r#"
             INSERT INTO workflow_executions (
-                id, execution_id, workflow_name, workflow_version, namespace, task_queue,
-                status, parameters, context, environment, progress,
+                id, execution_id, workflow_id, workflow_name, workflow_version, namespace,
+                task_queue, status, parameters, context, environment, progress,
                 total_steps, completed_steps, failed_steps, retried_steps,
-                claimed_by, claimed_at, claim_timeout_at
+                claimed_by, claimed_at, claim_timeout_at, activation_seq
             )
-            VALUES ($1, $2, $3, '1.0.0', $4, $5, 'running', '{}', '{}', '{}', '{}',
-                    0, 0, 0, 0, $6, NOW(), NOW() + INTERVAL '5 minutes')
+            VALUES ($1, $2, $1::text, $3, '1.0.0', $4, $5, 'running', '{}', '{}', '{}', '{}',
+                    0, 0, 0, 0, $6, NOW(), NOW() + INTERVAL '5 minutes', 1)
             "#,
         )
         .bind(id)
@@ -314,6 +314,22 @@ impl Engine {
         .expect("count TimerStarted")
     }
 
+    /// Hand the execution out again, as a claim does: a new activation of
+    /// it, held by the same worker.
+    async fn next_activation(&self, id: Uuid) {
+        sqlx::query(
+            "UPDATE workflow_executions \
+             SET activation_seq = activation_seq + 1, claimed_by = $2, claimed_at = NOW(), \
+                 claim_timeout_at = NOW() + INTERVAL '5 minutes' \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(WORKER)
+        .execute(&self.pool)
+        .await
+        .expect("hand the execution out again");
+    }
+
     async fn delete_timers(&self, ids: &[Uuid]) {
         for id in ids {
             let _ = sqlx::query("DELETE FROM timer_queue WHERE workflow_id = $1")
@@ -335,7 +351,13 @@ async fn a_replayed_start_timer_schedules_nothing_new() {
     let engine = Engine::new().await;
     let (id, execution_id) = engine.claimed_workflow("timed-wait").await;
 
-    for _ in 0..3 {
+    // Each replay is an activation of its own, as the reclaimer or a
+    // wake-up hands it out: the same activation sent twice is a repeat,
+    // acknowledged without being applied again.
+    for replay in 0..3 {
+        if replay > 0 {
+            engine.next_activation(id).await;
+        }
         engine
             .complete(
                 id,
@@ -349,6 +371,7 @@ async fn a_replayed_start_timer_schedules_nothing_new() {
     assert_eq!(engine.timer_started_entries(&execution_id).await, 1);
 
     // The next round's timer is a new name and is scheduled.
+    engine.next_activation(id).await;
     engine
         .complete(
             id,
