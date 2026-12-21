@@ -1634,6 +1634,14 @@ async fn insert_new_run(
     // creating the row, so event 1 already exists — and the copied entry is the
     // one replay must see, carrying the original run's parameters. Yield to it
     // rather than failing the create; on a normal start nothing can conflict.
+    //
+    // The payloads the input refers to are recorded first, as the journal's
+    // own statements record them.
+    let refs = crate::repositories::domains::payload::run_refs([(
+        created.execution_id.as_str(),
+        &execution.parameters,
+    )]);
+    crate::repositories::domains::payload::record_run_refs(tx, &refs).await?;
     sqlx::query(
         r#"
         INSERT INTO workflow_execution_journal (

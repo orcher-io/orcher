@@ -32,6 +32,7 @@ pub struct GrpcServerManager {
     worker_service: Option<WorkerServiceImpl>,
     namespace_service: Option<NamespaceServiceImpl>,
     release_service: Option<ReleaseServiceImpl>,
+    payload_service: Option<orcher_core::payloads::PayloadServiceImpl>,
     /// In-process connections to serve beside the socket's, for the REST API.
     loopback: Option<orcher_core::grpc::loopback::LoopbackIncoming>,
 }
@@ -63,6 +64,7 @@ impl GrpcServerManager {
             worker_service: Some(worker_service),
             namespace_service: Some(namespace_service),
             release_service: None,
+            payload_service: None,
             loopback: None,
         }
     }
@@ -70,6 +72,15 @@ impl GrpcServerManager {
     /// Also serve the release service: current releases and release checks.
     pub fn with_release_service(mut self, release_service: ReleaseServiceImpl) -> Self {
         self.release_service = Some(release_service);
+        self
+    }
+
+    /// Also serve the payload service: payloads stored outside the journal.
+    pub fn with_payload_service(
+        mut self,
+        payload_service: orcher_core::payloads::PayloadServiceImpl,
+    ) -> Self {
+        self.payload_service = Some(payload_service);
         self
     }
 
@@ -190,6 +201,10 @@ impl GrpcServerManager {
         if let Some(release) = self.release_service {
             routes_builder.add_service(sized!(release.into_server()));
             service_names.push("ReleaseService");
+        }
+        if let Some(payloads) = self.payload_service {
+            routes_builder.add_service(sized!(payloads.into_server()));
+            service_names.push("PayloadService");
         }
 
         if service_names.is_empty() {
@@ -554,6 +569,7 @@ mod tests {
             worker_service: None,
             namespace_service: None,
             release_service: None,
+            payload_service: None,
             loopback: None,
         };
         manager

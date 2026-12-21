@@ -267,6 +267,23 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
         config.actor_streams.keep_chunks = chunks as u64;
     }
 
+    // External payload storage.
+    if let Ok(backend) = std::env::var("ORCHER_PAYLOAD_STORAGE_BACKEND") {
+        config.payload_storage.backend = backend.trim().to_string();
+    }
+    if let Some(bytes) = env_number("ORCHER_PAYLOAD_STORAGE_OFFLOAD_ABOVE_BYTES").filter(|n| *n > 0)
+    {
+        config.payload_storage.offload_above_bytes = bytes as u64;
+    }
+    if let Some(bytes) = env_number("ORCHER_PAYLOAD_STORAGE_MAX_PAYLOAD_BYTES").filter(|n| *n > 0) {
+        config.payload_storage.max_payload_bytes = bytes as u64;
+    }
+    if let Some(secs) =
+        env_number("ORCHER_PAYLOAD_STORAGE_UNREFERENCED_GRACE_SECS").filter(|n| *n > 0)
+    {
+        config.payload_storage.unreferenced_grace_secs = secs as u64;
+    }
+
     // The dashboard
     if let Ok(on) = std::env::var("ORCHER_UI_ENABLED") {
         config.ui.enabled = !matches!(
@@ -2570,6 +2587,38 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         orcher_core::grpc::services::release::ReleaseServiceImpl::new(
             workflow_execution_repo.clone(),
         ),
+    );
+    // External payload storage. Its references can be in any database a run
+    // or an actor state is in.
+    let payload_storage = {
+        let mut ref_pools = vec![pool.clone()];
+        ref_pools.extend(shard_pools.iter().map(|p| (**p).clone()));
+        Arc::new(
+            orcher_core::payloads::PayloadStorage::new(
+                config.payload_storage.clone(),
+                pool.clone(),
+                ref_pools,
+            )
+            .map_err(|e| anyhow::anyhow!("payload_storage: {e}"))?,
+        )
+    };
+    if payload_storage.enabled() {
+        info!(
+            backend = %config.payload_storage.backend,
+            offload_above_bytes = config.payload_storage.offload_above_bytes,
+            "External payload storage is on"
+        );
+        let mut collector_shutdown = shutdown.subscribe();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let _ = collector_shutdown.recv().await;
+            let _ = stop_tx.send(true);
+        });
+        let collector = tokio::spawn(payload_storage.clone().run_collector(stop_rx));
+        engine_loops.watch("payload_collector", collector.abort_handle());
+    }
+    let grpc_manager = grpc_manager.with_payload_service(
+        orcher_core::payloads::PayloadServiceImpl::new(payload_storage),
     );
     let grpc_manager = match loopback {
         Some(incoming) => grpc_manager.with_loopback(incoming),
