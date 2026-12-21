@@ -403,6 +403,7 @@ impl ExecutionServiceClient {
                 .and_then(|h| h.into_string().ok())
                 .unwrap_or_else(|| "unknown".to_string()),
             result: result_bytes,
+            ..Default::default()
         };
 
         let mut client = self.client.clone();
@@ -528,6 +529,7 @@ impl ExecutionServiceClient {
                 details: vec![],
                 non_retryable: false,
             }),
+            ..Default::default()
         };
 
         let mut client = self.client.clone();

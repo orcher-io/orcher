@@ -407,6 +407,7 @@ async fn an_old_workers_long_task_is_not_timed_out() {
             namespace: NAMESPACE.to_string(),
             identity: WORKER.to_string(),
             result: b"\"done\"".to_vec(),
+            ..Default::default()
         }))
         .await
         .expect("complete the task");
@@ -456,6 +457,7 @@ async fn heartbeats_keep_the_task_past_the_default() {
             namespace: NAMESPACE.to_string(),
             identity: WORKER.to_string(),
             result: b"\"done\"".to_vec(),
+            ..Default::default()
         }))
         .await
         .expect("complete the task");
