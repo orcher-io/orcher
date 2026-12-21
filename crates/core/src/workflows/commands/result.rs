@@ -38,6 +38,10 @@ pub struct CommandProcessingResult {
 
     /// Number of commands successfully processed
     pub commands_processed: usize,
+
+    /// The scheduled tasks started for the completing worker, to go back
+    /// with its answer; see [`EagerReturn`](super::EagerReturn).
+    pub eager_started: Vec<super::EagerStart>,
 }
 
 impl CommandProcessingResult {

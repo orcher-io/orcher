@@ -903,39 +903,7 @@ impl TaskExecutionRepository {
         );
 
         let now = Timestamptz::now();
-
-        // Keyed by the globally-unique task id; scatter across shards (row on exactly one).
-        // The attempt's dispatch row is settled with it, so no poll claims a
-        // dispatch of a task already handed out; the reclaimer opens it again
-        // if it puts the task back. See [`ATTEMPT_DISPATCH`].
-        let sql = format!(
-            r#"
-            WITH started AS (
-            UPDATE task_executions t
-            SET status = 'started',
-                service_identity = $2,
-                task_token = $3,
-                started_at = $4,
-                eager_claim_expires_at = CASE
-                    WHEN start_to_close_timeout_secs IS NULL AND heartbeat_timeout_secs IS NULL
-                         AND $6::INTEGER IS NULL
-                    THEN $5
-                END,
-                auto_heartbeat_timeout_secs = CASE
-                    WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
-                END,
-                updated_at = $4
-            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
-              AND NOT {STOPPED_BY_CANCELLATION}
-            RETURNING {STARTED_COLUMNS}
-            ),
-            {settled},
-            {unmatched}
-            SELECT {STARTED_COLUMNS} FROM started
-            "#,
-            settled = settle_dispatch_cte(),
-            unmatched = unmatch_dispatch_cte(),
-        );
+        let sql = Self::mark_started_eager_sql();
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
             match sqlx::query_as::<_, TaskExecutionRow>(&sql)
@@ -970,6 +938,74 @@ impl TaskExecutionRepository {
             "Failed to mark task as eagerly started: task not found, not in 'scheduled' status, \
              or stopped by its workflow's cancellation",
         ))
+    }
+
+    /// [`mark_started_eager`](Self::mark_started_eager) inside the caller's
+    /// transaction on the task's pool, started at `started_at`: for a task
+    /// handed back with the completion that schedules it, started in the
+    /// transaction that writes it and its dispatch, so no poll ever sees the
+    /// dispatch (orcher-io/orcher#214). `None` when the task is not
+    /// `scheduled`, or its workflow's cancellation stops it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_started_eager_on(
+        conn: &mut sqlx::PgConnection,
+        id: TaskExecutionId,
+        service_identity: &str,
+        task_token: &str,
+        started_at: Timestamptz,
+        eager_claim_expires_at: Timestamptz,
+        auto_heartbeat_timeout_secs: Option<i32>,
+    ) -> OrcherResult<Option<TaskExecution>> {
+        let row = sqlx::query_as::<_, TaskExecutionRow>(&Self::mark_started_eager_sql())
+            .bind(id.as_uuid())
+            .bind(service_identity)
+            .bind(task_token)
+            .bind(started_at)
+            .bind(eager_claim_expires_at)
+            .bind(auto_heartbeat_timeout_secs)
+            .fetch_optional(conn)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to mark task as eagerly started: {}", e))
+            })?;
+        Ok(row.map(Into::into))
+    }
+
+    /// The statement of [`mark_started_eager`](Self::mark_started_eager).
+    ///
+    /// Keyed by the globally-unique task id; scatter across shards (row on
+    /// exactly one). The attempt's dispatch row is settled with it, so no poll
+    /// claims a dispatch of a task already handed out; the reclaimer opens it
+    /// again if it puts the task back. See [`ATTEMPT_DISPATCH`].
+    fn mark_started_eager_sql() -> String {
+        format!(
+            r#"
+            WITH started AS (
+            UPDATE task_executions t
+            SET status = 'started',
+                service_identity = $2,
+                task_token = $3,
+                started_at = $4,
+                eager_claim_expires_at = CASE
+                    WHEN start_to_close_timeout_secs IS NULL AND heartbeat_timeout_secs IS NULL
+                         AND $6::INTEGER IS NULL
+                    THEN $5
+                END,
+                auto_heartbeat_timeout_secs = CASE
+                    WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
+                END,
+                updated_at = $4
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
+              AND NOT {STOPPED_BY_CANCELLATION}
+            RETURNING {STARTED_COLUMNS}
+            ),
+            {settled},
+            {unmatched}
+            SELECT {STARTED_COLUMNS} FROM started
+            "#,
+            settled = settle_dispatch_cte(),
+            unmatched = unmatch_dispatch_cte(),
+        )
     }
 
     /// Reset task executions whose eager claim TTL has expired back to `'scheduled'`.

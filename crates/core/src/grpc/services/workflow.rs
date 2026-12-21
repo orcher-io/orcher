@@ -2794,6 +2794,17 @@ impl WorkflowServiceTrait for WorkflowService {
         }))
     }
 
+    /// Run streams are in the API from orcher-proto 0.29; this engine does
+    /// not keep them yet, and says so.
+    async fn read_run_stream(
+        &self,
+        _request: Request<orcher_proto::orcher::v1::ReadRunStreamRequest>,
+    ) -> Result<Response<orcher_proto::orcher::v1::ReadRunStreamResponse>, Status> {
+        Err(Status::unimplemented(
+            "run streams are not available on this engine yet",
+        ))
+    }
+
     async fn batch_start_workflow(
         &self,
         request: Request<orcher_proto::orcher::v1::BatchStartWorkflowRequest>,

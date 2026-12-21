@@ -308,6 +308,62 @@ impl ClusterMembershipRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Renew every shard in `held` (`(shard_id, generation)` pairs) in one
+    /// statement, as [`renew_shard`](Self::renew_shard) does one: returns the
+    /// shards this node still holds at those generations. Those missing from
+    /// the answer it has been fenced out of.
+    ///
+    /// One statement however many shards a node holds: renewing them one at a
+    /// time took a round trip each, and under load the hundreds a node holds
+    /// took longer than a peer waits before declaring the node dead.
+    pub async fn renew_shards(&self, node_id: &str, held: &[(i32, i64)]) -> OrcherResult<Vec<i32>> {
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (shards, generations): (Vec<i32>, Vec<i64>) = held.iter().copied().unzip();
+        sqlx::query_scalar::<_, i32>(
+            r#"
+            UPDATE cluster_shards s SET updated_at = now()
+            FROM unnest($2::int[], $3::bigint[]) AS h(shard_id, generation)
+            WHERE s.shard_id = h.shard_id AND s.generation = h.generation
+              AND s.owner_node = $1
+            RETURNING s.shard_id
+            "#,
+        )
+        .bind(node_id)
+        .bind(&shards)
+        .bind(&generations)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to renew shards: {e}")))
+    }
+
+    /// Relinquish every shard in `held` that this node still holds at the
+    /// given generation, in one statement, as
+    /// [`release_shard`](Self::release_shard) does one. Returns how many it
+    /// let go of.
+    pub async fn release_shards(&self, node_id: &str, held: &[(i32, i64)]) -> OrcherResult<u64> {
+        if held.is_empty() {
+            return Ok(0);
+        }
+        let (shards, generations): (Vec<i32>, Vec<i64>) = held.iter().copied().unzip();
+        let result = sqlx::query(
+            r#"
+            UPDATE cluster_shards s SET owner_node = NULL, updated_at = now()
+            FROM unnest($2::int[], $3::bigint[]) AS h(shard_id, generation)
+            WHERE s.shard_id = h.shard_id AND s.generation = h.generation
+              AND s.owner_node = $1
+            "#,
+        )
+        .bind(node_id)
+        .bind(&shards)
+        .bind(&generations)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to release shards: {e}")))?;
+        Ok(result.rows_affected())
+    }
+
     /// Relinquish a shard on graceful drain — but only if this node still holds it
     /// at `held_generation` (never yank it from whoever fenced us out). Leaves the
     /// generation intact so the next acquirer's bump stays monotonic.
