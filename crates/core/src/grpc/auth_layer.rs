@@ -189,12 +189,20 @@ where
                                 // What the call needs, against what the
                                 // credential grants. A method the engine does
                                 // not know needs a scope nothing has.
+                                let also = crate::auth::scope::also_granted_by(&method);
                                 match crate::auth::scope::for_grpc_method(&method) {
                                     Some(scope) if principal.scopes.allows(scope) => {}
+                                    Some(_)
+                                        if also
+                                            .is_some_and(|also| principal.scopes.allows(also)) => {}
                                     Some(scope) => {
+                                        let needed = match also {
+                                            Some(also) => format!("'{scope}' or '{also}' scope"),
+                                            None => format!("'{scope}' scope"),
+                                        };
                                         return Ok(tonic::Status::permission_denied(format!(
-                                            "The credential does not grant the '{scope}' scope \
-                                             this call needs"
+                                            "The credential does not grant the {needed} this \
+                                             call needs"
                                         ))
                                         .into_http());
                                     }

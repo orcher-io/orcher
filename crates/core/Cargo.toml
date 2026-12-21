@@ -45,6 +45,19 @@ serde_json = { workspace = true }
 # keys (auth::oidc).
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
+url = { workspace = true }
+# External payload storage in S3-compatible stores, GCS, Azure or a local
+# directory, chosen by URL. The engine's TLS everywhere else (tonic, sqlx,
+# reqwest 0.12) uses rustls with ring. object_store's "aws"/"gcp"/"azure"
+# features would add aws-lc-rs as a second rustls provider, and with two
+# providers compiled in rustls refuses to pick a default at runtime. So the
+# provider-neutral "-base" features are used with "ring", and object_store's
+# reqwest 0.13 gets rustls without a provider of its own.
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "azure-base", "reqwest", "ring", "fs"] }
+object_store_reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# ring as the process's TLS provider, installed before a cloud store builds
+# its client (reqwest 0.13 without a provider of its own requires one).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 # HTTP/API
 tower = { version = "0.4.13", features = ["full"] }

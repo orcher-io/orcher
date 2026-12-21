@@ -395,6 +395,23 @@ impl WriteBatcher {
         query.push_str(&values.join(", "));
         query.push_str(" ON CONFLICT (workflow_id, execution_id, event_id) DO NOTHING");
 
+        // The payloads the entries refer to, recorded before the entries, as
+        // the journal repository's statements record them.
+        let refs = orcher_storage::repositories::domains::payload::run_refs(
+            params
+                .iter()
+                .map(|(_, execution_id, _, _, payload, _)| (execution_id.as_str(), payload)),
+        );
+        if !refs.is_empty() {
+            let mut conn = pool.acquire().await.map_err(|e| {
+                orcher_common::error::OrcherError::internal(format!(
+                    "Failed to record payload references: {e}"
+                ))
+            })?;
+            orcher_storage::repositories::domains::payload::record_run_refs(&mut conn, &refs)
+                .await?;
+        }
+
         // Build and execute the query
         let mut sqlx_query = sqlx::query(&query);
         for (workflow_id, execution_id, event_id, event_type, payload, timestamp) in params {

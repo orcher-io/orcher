@@ -96,7 +96,7 @@ use crate::migrations::sql::postgres::{
     V102_ACTIVATION_REFUSALS, V103_TASK_QUEUE_POLLERS, V104_FAIRNESS_KEYS,
     V105_OPEN_TASK_LOOKUP_BY_TASK, V106_IN_FLIGHT_BY_KEY, V107_TASK_EXECUTIONS_INDEX_DIET,
     V108_KEYED_TASK_LOOKUPS, V109_CLAIM_BY_FAIRNESS_KEY, V110_ADMISSION_QUOTAS, V111_RUN_STREAMS,
-    V112_TASK_RATE_LIMITS,
+    V112_TASK_RATE_LIMITS, V113_PAYLOAD_STORAGE,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -930,6 +930,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 112,
             description: "task_rate_limits",
             sql: V112_TASK_RATE_LIMITS,
+        },
+        MigrationDef {
+            version: 113,
+            description: "payload_storage",
+            sql: V113_PAYLOAD_STORAGE,
         },
     ]
 }
