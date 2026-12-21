@@ -541,6 +541,10 @@ pub mod sql {
         /// that take turns between keys.
         pub const V109_CLAIM_BY_FAIRNESS_KEY: &str =
             include_str!("sql/postgres/V109__claim_by_fairness_key.sql");
+        /// V110 — count a namespace's open runs and find its held starts,
+        /// for quotas at admission.
+        pub const V110_ADMISSION_QUOTAS: &str =
+            include_str!("sql/postgres/V110__admission_quotas.sql");
     }
 }
 
