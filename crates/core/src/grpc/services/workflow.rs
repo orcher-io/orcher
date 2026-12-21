@@ -1,6 +1,7 @@
 //! Workflow management gRPC service.
 
 use crate::grpc::payload_limits::PayloadLimits;
+use crate::grpc::run_streams::RunStreamWaiters;
 use dashmap::DashMap;
 use orcher_proto::orcher::v1::{
     workflow_service_server::{WorkflowService as WorkflowServiceTrait, WorkflowServiceServer},
@@ -9,10 +10,11 @@ use orcher_proto::orcher::v1::{
     BatchTerminateWorkflowRequest, BatchTerminateWorkflowResponse, CancelWorkflowRequest,
     CancelWorkflowResponse, GetWorkflowResultRequest, GetWorkflowResultResponse,
     GetWorkflowStatusRequest, GetWorkflowStatusResponse, QueryWorkflowRequest,
-    QueryWorkflowResponse, ResetWorkflowRequest, ResetWorkflowResponse, SendEventRequest,
-    SendEventResponse, SendEventWithStartWorkflowRequest, SendEventWithStartWorkflowResponse,
-    StartWorkflowRequest, StartWorkflowResponse, TerminateWorkflowRequest,
-    TerminateWorkflowResponse, UpdateWorkflowRequest, UpdateWorkflowResponse, WorkflowExecution,
+    QueryWorkflowResponse, ReadRunStreamRequest, ReadRunStreamResponse, ResetWorkflowRequest,
+    ResetWorkflowResponse, RunStreamChunk, SendEventRequest, SendEventResponse,
+    SendEventWithStartWorkflowRequest, SendEventWithStartWorkflowResponse, StartWorkflowRequest,
+    StartWorkflowResponse, TerminateWorkflowRequest, TerminateWorkflowResponse,
+    UpdateWorkflowRequest, UpdateWorkflowResponse, WorkflowExecution,
     WorkflowStatus as ProtoWorkflowStatus,
 };
 use orcher_proto::tonic::{Request, Response, Status};
@@ -183,6 +185,30 @@ pub struct WorkflowService {
 
     /// How large a workflow input, event payload or update argument may be.
     payload_limits: PayloadLimits,
+
+    /// Reads waiting on a run stream for its next chunk.
+    run_stream_waiters: RunStreamWaiters,
+}
+
+/// A stored chunk as a reader receives it.
+fn run_stream_chunk(
+    chunk: orcher_storage::repositories::domains::workflow_execution::StreamChunk,
+) -> Result<RunStreamChunk, Status> {
+    use orcher_proto::prost::Message;
+    let data = orcher_proto::orcher::v1::Payload::decode(chunk.payload.as_slice()).map_err(|e| {
+        error!(error = %e, offset = chunk.chunk_offset, "A stored run stream chunk does not decode");
+        Status::internal("A stored stream chunk could not be read")
+    })?;
+    Ok(RunStreamChunk {
+        offset: u64::try_from(chunk.chunk_offset).unwrap_or_default(),
+        data: Some(data),
+        task_id: chunk.task_id,
+        attempt: chunk.attempt,
+        appended_at: Some(prost_types::Timestamp {
+            seconds: chunk.appended_at.timestamp(),
+            nanos: chunk.appended_at.timestamp_subsec_nanos() as i32,
+        }),
+    })
 }
 
 /// Refuse `what`, `size` bytes long, when it is over the payload limit: it is
@@ -215,6 +241,7 @@ impl WorkflowService {
             namespace_repository: None,
             child_repository: None,
             payload_limits: PayloadLimits::default(),
+            run_stream_waiters: RunStreamWaiters::default(),
         }
     }
 
@@ -2918,6 +2945,164 @@ impl WorkflowServiceTrait for WorkflowService {
         Ok(Response::new(
             orcher_proto::orcher::v1::BatchStartWorkflowResponse { executions },
         ))
+    }
+
+    /// Read a run stream from an offset, waiting for a chunk when asked to.
+    ///
+    /// A read of an ended run's stream seals it first: the append that was
+    /// in progress when the run ended has committed by then, and no other
+    /// will, so a read that finds every chunk of a sealed stream may say the
+    /// stream is closed.
+    #[instrument(skip(self, request), fields(
+        workflow_id = %request.get_ref().workflow_id,
+        execution_id = %request.get_ref().execution_id,
+        namespace = %request.get_ref().namespace,
+        stream = %request.get_ref().stream,
+        offset = request.get_ref().offset
+    ))]
+    async fn read_run_stream(
+        &self,
+        request: Request<ReadRunStreamRequest>,
+    ) -> Result<Response<ReadRunStreamResponse>, Status> {
+        use crate::grpc::run_streams::{
+            stream_name, DEFAULT_READ_CHUNKS, LOOK_AGAIN_EVERY, MAX_READ_BYTES, MAX_READ_CHUNKS,
+            MAX_READ_WAIT, MAX_STREAM_NAME_BYTES,
+        };
+
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+
+        if req.stream.len() > MAX_STREAM_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "stream names are at most {MAX_STREAM_NAME_BYTES} bytes"
+            )));
+        }
+        let stream = stream_name(&req.stream);
+        let offset = i64::try_from(req.offset)
+            .map_err(|_| Status::invalid_argument("offset is past any stream's end"))?;
+        let max_chunks = match req.max_chunks {
+            0 => DEFAULT_READ_CHUNKS,
+            n => n.min(MAX_READ_CHUNKS),
+        };
+        let wait = req
+            .wait
+            .as_ref()
+            .and_then(|d| std::time::Duration::try_from(*d).ok())
+            .unwrap_or_default()
+            .min(MAX_READ_WAIT);
+        let deadline = tokio::time::Instant::now() + wait;
+
+        // The run the request names, if the caller may see it: another
+        // organisation's run reads as missing.
+        let mut run = find_named_run(
+            &self.workflow_execution_repository,
+            caller,
+            &req.namespace,
+            &req.workflow_id,
+            &req.execution_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            let id = if req.execution_id.is_empty() {
+                &req.workflow_id
+            } else {
+                &req.execution_id
+            };
+            Status::not_found(format!("Workflow execution not found: {id}"))
+        })?;
+
+        let repository = &self.workflow_execution_repository;
+        self.run_stream_waiters
+            .follow(|| repository.run_stream_pools());
+        let waiting = self.run_stream_waiters.wait_on(&run.execution_id, stream);
+
+        loop {
+            // Taken before looking, so a chunk appended meanwhile still wakes
+            // this read.
+            let woken = waiting.notify().notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+
+            let run_id = run.id.as_uuid();
+            let ended = crate::workflows::execution::run_is_over(&run);
+            if ended {
+                repository
+                    .seal_run_stream(run_id, &run.execution_id, stream)
+                    .await
+                    .map_err(|e| {
+                        error!(error = %e, "Failed to seal a run stream");
+                        Status::unavailable(format!("Could not read the stream: {e}"))
+                    })?;
+            }
+            let read = repository
+                .read_run_stream(
+                    run_id,
+                    &run.execution_id,
+                    stream,
+                    offset,
+                    i64::from(max_chunks),
+                    MAX_READ_BYTES,
+                )
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to read a run stream");
+                    Status::unavailable(format!("Could not read the stream: {e}"))
+                })?;
+
+            let next_offset = read
+                .chunks
+                .last()
+                .map_or(offset, |chunk| chunk.chunk_offset + 1);
+            // Every chunk the stream will hold has been read. The workflow's
+            // output then goes on in the run that replaced this one, if one
+            // did; a run that may still be retried has no successor yet, and
+            // the read waits for it.
+            let mut successor = None;
+            let mut closed = false;
+            if read.sealed && next_offset >= read.end_offset {
+                let workflow_id = run.workflow_id.clone().unwrap_or_default();
+                successor = repository
+                    .find_latest_successor(&run.execution_id, &workflow_id)
+                    .await
+                    .map_err(|e| {
+                        Status::unavailable(format!("Could not follow the run's successors: {e}"))
+                    })?;
+                closed = successor.is_some() || crate::workflows::execution::run_is_final(&run);
+            }
+
+            let now = tokio::time::Instant::now();
+            if !read.chunks.is_empty() || closed || now >= deadline {
+                let chunks = read
+                    .chunks
+                    .into_iter()
+                    .map(run_stream_chunk)
+                    .collect::<Result<Vec<_>, Status>>()?;
+                return Ok(Response::new(ReadRunStreamResponse {
+                    chunks,
+                    next_offset: u64::try_from(next_offset).unwrap_or_default(),
+                    closed,
+                    execution_id: run.execution_id.clone(),
+                    successor_execution_id: successor
+                        .filter(|_| closed)
+                        .map(|next| next.execution_id)
+                        .unwrap_or_default(),
+                }));
+            }
+
+            tokio::select! {
+                _ = &mut woken => {}
+                _ = tokio::time::sleep_until(deadline.min(now + LOOK_AGAIN_EVERY)) => {}
+            }
+            // The run may have ended meanwhile.
+            if let Some(latest) = repository
+                .find_by_id(run_id)
+                .await
+                .map_err(|e| Status::unavailable(format!("Could not read the run: {e}")))?
+            {
+                run = latest;
+            }
+        }
     }
 }
 

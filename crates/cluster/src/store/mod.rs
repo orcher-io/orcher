@@ -64,4 +64,36 @@ pub trait ClusterStore: Send + Sync {
         node: &NodeId,
         held: Generation,
     ) -> StoreResult<bool>;
+
+    /// Renew every shard in `held` as [`renew_shard`](Self::renew_shard)
+    /// does one, returning those this node still holds. A store should do it
+    /// in one round trip: maintenance renews every held shard on each tick,
+    /// and one trip per shard grows with the shards a node holds.
+    async fn renew_shards(
+        &self,
+        node: &NodeId,
+        held: &[(ShardId, Generation)],
+    ) -> StoreResult<Vec<ShardId>> {
+        let mut renewed = Vec::with_capacity(held.len());
+        for (shard, generation) in held {
+            if self.renew_shard(*shard, node, *generation).await? {
+                renewed.push(*shard);
+            }
+        }
+        Ok(renewed)
+    }
+
+    /// Relinquish every shard in `held` as
+    /// [`release_shard`](Self::release_shard) does one, in one round trip
+    /// where the store can.
+    async fn release_shards(
+        &self,
+        node: &NodeId,
+        held: &[(ShardId, Generation)],
+    ) -> StoreResult<()> {
+        for (shard, generation) in held {
+            self.release_shard(*shard, node, *generation).await?;
+        }
+        Ok(())
+    }
 }

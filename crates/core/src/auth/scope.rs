@@ -151,9 +151,10 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
             | "BatchSendEvent"
             | "BatchStartWorkflow",
         ) => WorkflowsWrite,
-        ("WorkflowService", "QueryWorkflow" | "GetWorkflowStatus" | "GetWorkflowResult") => {
-            WorkflowsRead
-        }
+        (
+            "WorkflowService",
+            "QueryWorkflow" | "GetWorkflowStatus" | "GetWorkflowResult" | "ReadRunStream",
+        ) => WorkflowsRead,
         ("ExecutionService", _) if EXECUTION_METHODS.contains(&method) => WorkersRun,
         ("QueryService", _) if QUERY_METHODS.contains(&method) => WorkflowsRead,
         ("NamespaceService", "GetNamespace" | "ListNamespaces") => WorkflowsRead,
@@ -164,6 +165,8 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
         ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck") => WorkflowsRead,
         ("ReleaseService", "SetCurrentRelease" | "StartReleaseCheck") => WorkflowsWrite,
         ("WorkerService", "RegisterWorker" | "WorkerHeartbeat" | "DeregisterWorker") => WorkersRun,
+        ("PayloadService", "DescribePayloadStorage" | "FetchPayload") => WorkflowsRead,
+        ("PayloadService", "StorePayload") => WorkflowsWrite,
         ("ActorService", "InvokeOperation") => WorkflowsWrite,
         (
             "ActorService",
@@ -180,7 +183,7 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
     })
 }
 
-const EXECUTION_METHODS: [&str; 17] = [
+const EXECUTION_METHODS: [&str; 18] = [
     "PollWorkflowExecution",
     "PollTaskExecution",
     "PollWorkflowExecutions",
@@ -198,6 +201,7 @@ const EXECUTION_METHODS: [&str; 17] = [
     "CheckpointWorkflowExecution",
     "ShutdownWorker",
     "RecordReplayVerdict",
+    "AppendRunStream",
 ];
 
 const QUERY_METHODS: [&str; 9] = [

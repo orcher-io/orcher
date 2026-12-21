@@ -16,7 +16,7 @@ use tracing::{debug, error, info, trace, warn};
 use super::converter::Converter;
 use super::waiters::WaitersRegistry;
 use orcher_common::types::dispatch::polling::{
-    PollExecutionRequest, PollExecutionResponse, QueueStats,
+    HeldRuns, PollExecutionRequest, PollExecutionResponse, QueueStats,
 };
 use orcher_dispatch::polling::claimer::Claimer;
 use orcher_dispatch::polling::notifier::Notifier;
@@ -551,6 +551,9 @@ impl PollingManager {
         if self.is_shut_down(request) {
             return Ok(None);
         }
+        if let Some(held) = &request.only_held_runs {
+            return self.poll_held(request, held, gone).await;
+        }
         let prefetch_enabled = self.prefetch_buffer.is_some();
 
         debug!(
@@ -916,6 +919,94 @@ impl PollingManager {
                 _ = shutdown.wait() => {}
                 // Nobody is waiting for this poll any more. Between claims, so
                 // it holds none.
+                _ = &mut gone => return Ok(None),
+            }
+        }
+    }
+
+    /// A poll that takes only the runs its worker holds live, `held`
+    /// (`PollWorkflowExecutionRequest.only_held_runs`, orcher-io/orcher#208).
+    ///
+    /// Every place the worker has for live runs is taken, so a run it does
+    /// not hold would cost it a replay of the run's whole journal. Such runs
+    /// stay queued for a worker with room. This poll claims only one of
+    /// `held` that is ready on its queue, and otherwise waits as any poll
+    /// does: woken when work arrives on the queue, looking again at the retry
+    /// interval, and answering at its deadline, on shutdown or when nobody
+    /// waits for it any more. The prefetch buffer and the continuation queue
+    /// are passed over: both hand out runs without asking which, and a run
+    /// left in either is claimed by a scan here all the same. With `held`
+    /// empty it claims nothing and waits out its timeout.
+    async fn poll_held(
+        &self,
+        request: &PollExecutionRequest,
+        held: &HeldRuns,
+        mut gone: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> OrcherResult<Option<PollExecutionResponse>> {
+        let notify = self
+            .notifier
+            .get_or_create(&request.task_queue, &request.namespace)
+            .await;
+        let deadline = Instant::now() + request.poll_timeout;
+        let shutdown = crate::worker::shutdowns::ShutdownWatch::new(
+            self.worker_shutdowns.get().map(|shutdowns| &**shutdowns),
+            shutdown_poll(request),
+        );
+        let mut first = true;
+        loop {
+            // Listen before looking, as the scanning poll does, so a run made
+            // ready while this pass claims is heard.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if shutdown.is_shut_down() {
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() && !first {
+                return Ok(None);
+            }
+            first = false;
+            if held.takes_any() {
+                let claimed = self
+                    .claimer
+                    .claim_one_of(
+                        &held.execution_ids,
+                        held.or_journal_up_to,
+                        &request.task_queue,
+                        &request.namespace,
+                        &request.identity,
+                        request.version_id.as_deref(),
+                        request.organization_id,
+                        claimant_instance(request),
+                        &request.step_ids,
+                    )
+                    .await;
+                match claimed {
+                    Ok(Some(execution)) => {
+                        let response = self.deliver(&execution, request).await?;
+                        return Ok(Some(response));
+                    }
+                    Ok(None) => {}
+                    Err(e @ orcher_common::error::OrcherError::Timeout { .. }) => {
+                        warn!(
+                            task_queue = %request.task_queue,
+                            error = %e,
+                            "poll_held: claim timed out, looking again"
+                        );
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let wait = std::cmp::min(remaining, self.retry_interval);
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait) => {}
+                _ = shutdown.wait() => {}
                 _ = &mut gone => return Ok(None),
             }
         }

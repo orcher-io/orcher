@@ -342,6 +342,7 @@ async fn a_completed_tasks_row_lost_before_it_was_written_is_restored_when_its_w
             namespace: NAMESPACE.to_string(),
             identity: WORKER.to_string(),
             result: br#""charged""#.to_vec(),
+            ..Default::default()
         }))
         .await
         .expect("complete the task");
@@ -378,6 +379,7 @@ async fn a_row_that_was_written_is_kept_as_it_is_when_its_workflow_completes() {
             namespace: NAMESPACE.to_string(),
             identity: WORKER.to_string(),
             result: br#""charged""#.to_vec(),
+            ..Default::default()
         }))
         .await
         .expect("complete the task");

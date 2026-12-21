@@ -147,7 +147,11 @@ impl ShardOwnership {
 
     /// Keep held shards fresh: renew those we still own (no generation bump),
     /// release those we no longer own. Drops any shard we were fenced out of.
-    /// Driven on the membership cadence, alongside heartbeat/refresh.
+    /// Driven on the membership cadence, apart from the heartbeat.
+    ///
+    /// Each in one round trip however many shards are held: a node can hold
+    /// thousands, and renewing them one statement at a time grew past the
+    /// interval peers allow between heartbeats.
     pub async fn maintain(&self) -> StoreResult<()> {
         let held: Vec<(ShardId, Generation)> = self
             .held
@@ -156,17 +160,38 @@ impl ShardOwnership {
             .iter()
             .map(|(s, g)| (*s, *g))
             .collect();
+        let (keep, release): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|(shard, _)| self.shards.owns(*shard));
 
-        for (shard, gen) in held {
-            if self.shards.owns(shard) {
-                // Still ours — renew. If renew fails, someone fenced us out.
-                if !self.store.renew_shard(shard, &self.this, gen).await? {
-                    self.held.write().unwrap().remove(&shard);
+        if !release.is_empty() {
+            // No longer ours (membership changed): relinquish and forget,
+            // whether or not the release went through; an owner that is no
+            // longer live is taken over by the liveness check either way.
+            let _ = self.store.release_shards(&self.this, &release).await;
+            let mut map = self.held.write().unwrap();
+            for (shard, generation) in &release {
+                // Only if not re-acquired at a new generation meanwhile.
+                if map.get(shard) == Some(generation) {
+                    map.remove(shard);
                 }
-            } else {
-                // No longer ours (membership changed) — relinquish and forget.
-                let _ = self.store.release_shard(shard, &self.this, gen).await;
-                self.held.write().unwrap().remove(&shard);
+            }
+        }
+
+        if !keep.is_empty() {
+            // Still ours: renew. One missing from the answer was taken by
+            // another node, which fenced us out of it.
+            let renewed: std::collections::HashSet<ShardId> = self
+                .store
+                .renew_shards(&self.this, &keep)
+                .await?
+                .into_iter()
+                .collect();
+            let mut map = self.held.write().unwrap();
+            for (shard, generation) in &keep {
+                if !renewed.contains(shard) && map.get(shard) == Some(generation) {
+                    map.remove(shard);
+                }
             }
         }
         Ok(())
@@ -181,9 +206,7 @@ impl ShardOwnership {
             .iter()
             .map(|(s, g)| (*s, *g))
             .collect();
-        for (shard, gen) in held {
-            let _ = self.store.release_shard(shard, &self.this, gen).await;
-        }
+        let _ = self.store.release_shards(&self.this, &held).await;
         self.held.write().unwrap().clear();
         Ok(())
     }
@@ -355,6 +378,108 @@ mod tests {
             None,
             "a must be fenced out of b's live shard"
         );
+    }
+
+    /// A store that counts the round trips made to it.
+    struct Counting {
+        inner: Arc<FakeFencing>,
+        trips: std::sync::atomic::AtomicUsize,
+    }
+    impl Counting {
+        fn trip(&self) {
+            self.trips
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn trips(&self) -> usize {
+            self.trips.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    #[async_trait::async_trait]
+    impl ClusterStore for Counting {
+        async fn register(&self, node: &NodeId, addr: &str) -> StoreResult<()> {
+            self.inner.register(node, addr).await
+        }
+        async fn heartbeat(&self, node: &NodeId) -> StoreResult<()> {
+            self.inner.heartbeat(node).await
+        }
+        async fn live_members(&self, stale: i64) -> StoreResult<Vec<(NodeId, String)>> {
+            self.inner.live_members(stale).await
+        }
+        async fn acquire_shard(
+            &self,
+            shard: ShardId,
+            node: &NodeId,
+            stale: i64,
+        ) -> StoreResult<Option<Generation>> {
+            self.inner.acquire_shard(shard, node, stale).await
+        }
+        async fn renew_shard(
+            &self,
+            shard: ShardId,
+            node: &NodeId,
+            held: Generation,
+        ) -> StoreResult<bool> {
+            self.trip();
+            self.inner.renew_shard(shard, node, held).await
+        }
+        async fn release_shard(
+            &self,
+            shard: ShardId,
+            node: &NodeId,
+            held: Generation,
+        ) -> StoreResult<bool> {
+            self.trip();
+            self.inner.release_shard(shard, node, held).await
+        }
+        async fn renew_shards(
+            &self,
+            node: &NodeId,
+            held: &[(ShardId, Generation)],
+        ) -> StoreResult<Vec<ShardId>> {
+            self.trip();
+            self.inner.renew_shards(node, held).await
+        }
+        async fn release_shards(
+            &self,
+            node: &NodeId,
+            held: &[(ShardId, Generation)],
+        ) -> StoreResult<()> {
+            self.trip();
+            self.inner.release_shards(node, held).await
+        }
+    }
+
+    /// Maintenance costs one round trip to renew however many shards are
+    /// held, and one to release: one per shard took longer than peers wait
+    /// between heartbeats once a node held a few hundred (orcher-io/orcher#220).
+    #[tokio::test]
+    async fn maintain_renews_every_held_shard_in_one_round_trip() {
+        let fake = FakeFencing::new(&["a"]);
+        let store = Arc::new(Counting {
+            inner: fake.clone(),
+            trips: Default::default(),
+        });
+        let own = ownership("a", &["a"], store.clone());
+        for i in 0..500 {
+            own.acquire_for(&format!("wf-{i}")).await.unwrap().unwrap();
+        }
+        let held = own.held_count();
+        assert!(held > 100, "held {held}");
+
+        own.maintain().await.unwrap();
+        assert_eq!(store.trips(), 1, "one renewal for {held} shards");
+        assert_eq!(own.held_count(), held, "all renewed");
+
+        // Now a shares the shards with b: about half are no longer a's, and
+        // go in one release beside the one renewal.
+        let shared = ownership("a", &["a", "b"], store.clone());
+        for i in 0..500 {
+            let _ = shared.acquire_for(&format!("wf-{i}")).await;
+        }
+        let before = store.trips();
+        shared.maintain().await.unwrap();
+        assert_eq!(store.trips() - before, 2, "one release, one renewal");
+        assert!(shared.held_count() < held);
     }
 
     #[tokio::test]

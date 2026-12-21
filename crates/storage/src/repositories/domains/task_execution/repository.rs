@@ -598,7 +598,8 @@ impl TaskExecutionRepository {
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
                 created_at, updated_at, shard_id, scheduled_by_command, organization_id,
-                scheduled_through_entry, priority, fairness_key, fairness_weight
+                scheduled_through_entry, priority, fairness_key, fairness_weight,
+                rate_limit_key, rate_limit_cost
             )
             -- A task belongs to its workflow's organization. Recorded here, it
             -- is what the task's dispatch is stamped with, so the claims that
@@ -637,7 +638,11 @@ impl TaskExecutionRepository {
                     (SELECT w.fairness_key FROM workflow_executions w
                      WHERE w.execution_id = $5::text),
                     (SELECT w.fairness_weight FROM workflow_executions w
-                     WHERE w.execution_id = $5::text))
+                     WHERE w.execution_id = $5::text),
+                    -- The rate limit the task counts against, from its
+                    -- metadata, which every attempt keeps (V112).
+                    NULLIF(TRIM($16::jsonb #>> '{rate_limit,key}'), ''),
+                    ($16::jsonb #>> '{rate_limit,cost}')::bigint)
             ON CONFLICT (execution_id, task_id, attempt_number) WHERE scheduled_by_command
             DO NOTHING
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
@@ -692,6 +697,40 @@ impl TaskExecutionRepository {
         }
 
         Ok(row.map(Into::into))
+    }
+
+    /// How many task attempts are running now, by organization, namespace
+    /// and rate-limit key, on every pool. Read by the rate-limit gate's
+    /// refresh through V112's partial index.
+    pub async fn in_flight_by_rate_limit(
+        &self,
+    ) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
+        let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
+            std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace, rate_limit_key, COUNT(*)
+                FROM task_executions
+                WHERE status = 'started' AND rate_limit_key IS NOT NULL
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count the tasks in flight by rate limit: {e}"
+                ))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((organization, namespace, key), count)| (organization, namespace, key, count))
+            .collect())
     }
 
     /// How many task attempts are running now, by organization, namespace
@@ -864,39 +903,7 @@ impl TaskExecutionRepository {
         );
 
         let now = Timestamptz::now();
-
-        // Keyed by the globally-unique task id; scatter across shards (row on exactly one).
-        // The attempt's dispatch row is settled with it, so no poll claims a
-        // dispatch of a task already handed out; the reclaimer opens it again
-        // if it puts the task back. See [`ATTEMPT_DISPATCH`].
-        let sql = format!(
-            r#"
-            WITH started AS (
-            UPDATE task_executions t
-            SET status = 'started',
-                service_identity = $2,
-                task_token = $3,
-                started_at = $4,
-                eager_claim_expires_at = CASE
-                    WHEN start_to_close_timeout_secs IS NULL AND heartbeat_timeout_secs IS NULL
-                         AND $6::INTEGER IS NULL
-                    THEN $5
-                END,
-                auto_heartbeat_timeout_secs = CASE
-                    WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
-                END,
-                updated_at = $4
-            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
-              AND NOT {STOPPED_BY_CANCELLATION}
-            RETURNING {STARTED_COLUMNS}
-            ),
-            {settled},
-            {unmatched}
-            SELECT {STARTED_COLUMNS} FROM started
-            "#,
-            settled = settle_dispatch_cte(),
-            unmatched = unmatch_dispatch_cte(),
-        );
+        let sql = Self::mark_started_eager_sql();
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
             match sqlx::query_as::<_, TaskExecutionRow>(&sql)
@@ -931,6 +938,74 @@ impl TaskExecutionRepository {
             "Failed to mark task as eagerly started: task not found, not in 'scheduled' status, \
              or stopped by its workflow's cancellation",
         ))
+    }
+
+    /// [`mark_started_eager`](Self::mark_started_eager) inside the caller's
+    /// transaction on the task's pool, started at `started_at`: for a task
+    /// handed back with the completion that schedules it, started in the
+    /// transaction that writes it and its dispatch, so no poll ever sees the
+    /// dispatch (orcher-io/orcher#214). `None` when the task is not
+    /// `scheduled`, or its workflow's cancellation stops it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_started_eager_on(
+        conn: &mut sqlx::PgConnection,
+        id: TaskExecutionId,
+        service_identity: &str,
+        task_token: &str,
+        started_at: Timestamptz,
+        eager_claim_expires_at: Timestamptz,
+        auto_heartbeat_timeout_secs: Option<i32>,
+    ) -> OrcherResult<Option<TaskExecution>> {
+        let row = sqlx::query_as::<_, TaskExecutionRow>(&Self::mark_started_eager_sql())
+            .bind(id.as_uuid())
+            .bind(service_identity)
+            .bind(task_token)
+            .bind(started_at)
+            .bind(eager_claim_expires_at)
+            .bind(auto_heartbeat_timeout_secs)
+            .fetch_optional(conn)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to mark task as eagerly started: {}", e))
+            })?;
+        Ok(row.map(Into::into))
+    }
+
+    /// The statement of [`mark_started_eager`](Self::mark_started_eager).
+    ///
+    /// Keyed by the globally-unique task id; scatter across shards (row on
+    /// exactly one). The attempt's dispatch row is settled with it, so no poll
+    /// claims a dispatch of a task already handed out; the reclaimer opens it
+    /// again if it puts the task back. See [`ATTEMPT_DISPATCH`].
+    fn mark_started_eager_sql() -> String {
+        format!(
+            r#"
+            WITH started AS (
+            UPDATE task_executions t
+            SET status = 'started',
+                service_identity = $2,
+                task_token = $3,
+                started_at = $4,
+                eager_claim_expires_at = CASE
+                    WHEN start_to_close_timeout_secs IS NULL AND heartbeat_timeout_secs IS NULL
+                         AND $6::INTEGER IS NULL
+                    THEN $5
+                END,
+                auto_heartbeat_timeout_secs = CASE
+                    WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
+                END,
+                updated_at = $4
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
+              AND NOT {STOPPED_BY_CANCELLATION}
+            RETURNING {STARTED_COLUMNS}
+            ),
+            {settled},
+            {unmatched}
+            SELECT {STARTED_COLUMNS} FROM started
+            "#,
+            settled = settle_dispatch_cte(),
+            unmatched = unmatch_dispatch_cte(),
+        )
     }
 
     /// Reset task executions whose eager claim TTL has expired back to `'scheduled'`.

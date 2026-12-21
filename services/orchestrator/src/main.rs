@@ -555,16 +555,26 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         cluster_node = Some((node_id.clone(), stale_after_secs, heartbeat_secs as i64));
         let members = membership.clone();
         let store: Arc<dyn ClusterStore> = membership;
+        // The heartbeat and the live-set read on a connection of their own:
+        // whether peers think this node is alive must not depend on how busy
+        // its pool is. On the shared pool a heartbeat waits behind every
+        // request queued for a connection (orcher-io/orcher#220).
+        let liveness_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("cluster: open the heartbeat's database connection: {e}")
+            })?;
+        let liveness: Arc<dyn ClusterStore> =
+            Arc::new(ClusterMembershipRepository::new(liveness_pool));
         // Align ownership to the shard databases, so a node's range stays inside
         // one of them rather than straddling two. The primary is pool 0, so the
         // count is the extra databases plus one.
         let cluster = Arc::new(
-            DbCluster::with_defaults(
-                NodeId::new(node_id.clone()),
-                store.clone(),
-                stale_after_secs,
-            )
-            .with_pools(shard_pools.len() + 1),
+            DbCluster::with_defaults(NodeId::new(node_id.clone()), liveness, stale_after_secs)
+                .with_pools(shard_pools.len() + 1),
         );
         // The relay to workflow owners. Built before ownership, which must
         // decide range-strictness by the same view of which peers are reachable.
@@ -650,12 +660,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         let addr = address.clone();
         let dead_claims = dead_node_claims.clone();
         let sweeping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintaining = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let this_node = node_id.clone();
         // A sweep that has not finished well within a heartbeat interval is
         // abandoned, so a slow database cannot pile sweeps up behind it.
         let sweep_bound = Duration::from_millis((heartbeat_secs * 1000 / 2).max(500));
         let membership_loop = engine_loops.spawn("cluster membership", async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(heartbeat_secs));
+            let interval = Duration::from_secs(heartbeat_secs);
+            let mut tick = tokio::time::interval(interval);
+            // A late tick is not made up with a burst of them: the next one
+            // comes a full interval later.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut draining = false;
             loop {
                 tokio::select! {
@@ -675,6 +690,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                             }
                             continue;
                         }
+                        let beat_at = std::time::Instant::now();
                         // register() is an idempotent upsert — doubles as heartbeat and
                         // re-creates our row if a reaper removed it.
                         let registered = hb.register(&addr).await;
@@ -685,9 +701,41 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                         if let Err(e) = &refreshed {
                             warn!(error = %e, "cluster: membership refresh failed");
                         }
-                        // Renew held shards / release the ones we no longer own.
-                        if let Err(e) = own.maintain().await {
-                            warn!(error = %e, "cluster: shard maintenance failed");
+                        let beat = beat_at.elapsed();
+                        if beat > interval {
+                            warn!(
+                                took_ms = beat.as_millis() as u64,
+                                interval_ms = interval.as_millis() as u64,
+                                "cluster: the heartbeat took longer than its interval; \
+                                 peers declare this node dead after three"
+                            );
+                        }
+                        // Renew held shards / release the ones we no longer
+                        // own. In a task of its own, and never two at once,
+                        // like the sweep below: the heartbeat must not wait
+                        // for it. It did, and under load the renewals took
+                        // longer than peers wait between heartbeats, so they
+                        // declared this live node dead and took its shards
+                        // (orcher-io/orcher#220).
+                        if !maintaining.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let own = own.clone();
+                            let running = LoopTaskRunning(maintaining.clone());
+                            tokio::spawn(async move {
+                                let _running = running;
+                                let started = std::time::Instant::now();
+                                if let Err(e) = own.maintain().await {
+                                    warn!(error = %e, "cluster: shard maintenance failed");
+                                }
+                                let took = started.elapsed();
+                                if took > interval {
+                                    warn!(
+                                        took_ms = took.as_millis() as u64,
+                                        held = own.held_count(),
+                                        "cluster: shard maintenance took longer than the \
+                                         heartbeat interval"
+                                    );
+                                }
+                            });
                         }
                         // Release what members that stopped heartbeating left
                         // claimed — only on a tick whose own heartbeat and
@@ -711,7 +759,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                                     // Clears the flag however the sweep ends —
                                     // a panic included — or no sweep would
                                     // ever run again.
-                                    let running = SweepRunning(sweeping.clone());
+                                    let running = LoopTaskRunning(sweeping.clone());
                                     tokio::spawn(async move {
                                         let _running = running;
                                         // Cut short, what was released is
@@ -887,8 +935,31 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let worker_projection = Arc::new(tokio::sync::RwLock::new(WorkerStateProjection::new()));
     info!("Projections initialized");
 
+    // Where each shard's rows live. Built once, here, so the background jobs
+    // started next can tell databases apart; the repositories and the
+    // coordinator are given the same instance below. With shard databases
+    // (ORCHER_SHARD_DATABASE_URLS) it spreads the shards over
+    // [primary, shard_1, …]; without, every shard is on the primary.
+    let placement: Option<std::sync::Arc<orcher_cluster::NamespacePlacement>> =
+        (!shard_pools.is_empty()).then(|| {
+            let mut pools: Vec<sqlx::PgPool> = Vec::with_capacity(shard_pools.len() + 1);
+            pools.push(pool.clone());
+            for sp in &shard_pools {
+                pools.push((**sp).clone());
+            }
+            std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools))
+        });
+    let single_router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));
+    let databases: std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver> =
+        match &placement {
+            Some(placement) => placement.clone(),
+            None => single_router.clone(),
+        };
+
     // Initialize background jobs system from configuration
-    use orcher_core::jobs::{start_background_jobs, BackgroundJobsConfig, RetentionDays};
+    use orcher_core::jobs::{
+        start_background_jobs, BackgroundJobsConfig, RetentionDays, RetentionScope,
+    };
 
     let job_config = BackgroundJobsConfig {
         metrics_enabled: config.background_jobs.metrics_enabled,
@@ -914,8 +985,19 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         let _ = jobs_shutdown_tx.send(true);
     });
 
-    let job_handles =
-        start_background_jobs(Arc::new(pool.clone()), job_config.clone(), jobs_shutdown_rx).await;
+    let job_handles = start_background_jobs(
+        Arc::new(pool.clone()),
+        // Retention on every database, primary and shards. In a cluster
+        // each engine clears the databases of the shards it owns, so
+        // between them they clear each one, once.
+        RetentionScope {
+            databases: Some(databases.clone()),
+            claim_scope: claim_scope.clone(),
+        },
+        job_config.clone(),
+        jobs_shutdown_rx,
+    )
+    .await;
     for (name, handle) in &job_handles {
         engine_loops.watch(name, handle.abort_handle());
     }
@@ -1127,6 +1209,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         timeout_watcher.set_activation_in_flight_bound(activation_in_flight_bound(
             config.polling.claim_timeout_secs,
         ));
+        // In a cluster, each engine sweeps only its own shards' databases.
+        if let Some(scope) = &claim_scope {
+            timeout_watcher.set_claim_scope(scope.clone());
+        }
         let handle = timeout_watcher.start();
         engine_loops.watch("timeout watcher", handle.abort_handle());
 
@@ -1321,12 +1407,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     let shard_resolver: Option<
         std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
-    > = if !shard_pools.is_empty() {
-        let mut pools: Vec<sqlx::PgPool> = Vec::with_capacity(shard_pools.len() + 1);
-        pools.push(pool.clone());
-        for sp in &shard_pools {
-            pools.push((**sp).clone());
-        }
+    > = if let Some(router) = placement.clone() {
         // One router instance drives both the coordinator's write path and the
         // repositories' shard-pool routing, so a workflow's ledger/journal/outbox and
         // its coordinator state co-locate on the same shard's database.
@@ -1335,7 +1416,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // router). A Cloud policy can later pin a namespace to a dedicated pool-set via
         // `with_override`. One instance drives both the coordinator's `ShardRouter` and
         // the repositories' `ShardPoolResolver`, so a workflow's state co-locates.
-        let router = std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools));
         workflow_coordinator.set_shard_router(router.clone());
         workflow_execution_repo.set_shard_resolver(router.clone());
         // Co-locate the rest of a workflow's state (its task rows and journal) on the
@@ -1365,7 +1445,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // exist: ownership partitions work across *nodes*, which is orthogonal to
         // pool count. Gating this on multi-DB left `shard_id` NULL on every row in
         // single-pool deployments, which is every deployment we actually run.
-        let router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));
+        let router = single_router.clone();
         // Ungated for the same reason as the repositories below: the coordinator
         // writes `dispatch_task` outbox rows and derives their `shard_id` from this
         // router. Gating it on clustering left exactly those rows NULL while every
@@ -1489,6 +1569,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // retry on any shard is picked up and delivered.
         if let Some(resolver) = &shard_resolver {
             retry_scheduler.set_shard_resolver(resolver.clone());
+        }
+        // In a cluster, each engine scans only its own shards' databases.
+        if let Some(scope) = &claim_scope {
+            retry_scheduler.set_claim_scope(scope.clone());
         }
         // The sweep for first attempts never dispatched looks back only as far
         // as completed outbox rows are kept; see `undispatched_repair_window`.
@@ -1813,6 +1897,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         }
         // Its claims ask the fairness gate, as the workflow claims do.
         store.set_handout_gate(fairness_gate.clone());
+        // A task waits on its workflow's database, the one that schedules it.
+        if let Some(resolver) = &shard_resolver {
+            store.set_shard_resolver(resolver.clone());
+        }
+        // In a cluster, claims read this engine's own databases first, and
+        // its lease sweep only those.
+        if let Some(scope) = &claim_scope {
+            store.set_claim_scope(scope.clone());
+        }
         let store = std::sync::Arc::new(store);
         pg_matching_store = Some(store.clone());
         let matching_store: std::sync::Arc<
@@ -1823,16 +1916,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // Its reclaimer returns the rows whose lease ran out before their task
         // was taken.
         polling_manager.set_matching_store(matching_store);
-        // With no shard databases every workflow is written to this database,
-        // the matching store's own: a dispatch goes into its partition in the
-        // transaction that schedules it, ready for a poller at once. With
-        // shard databases it is written on its shard, and the per-shard outbox
-        // processors transfer it.
-        if shard_pools.is_empty() {
-            workflow_coordinator.set_dispatch_into_matching();
-        }
+        // A dispatch goes into its partition, on its workflow's database, in
+        // the transaction that schedules it, ready for a poller at once, with
+        // or without shard databases (orcher-io/orcher#18).
+        workflow_coordinator.set_dispatch_into_matching();
         info!(
-            direct = shard_pools.is_empty(),
+            shard_databases = shard_pools.len(),
             "matching layer enabled: DispatchTask delivery via (namespace, task_queue) partitions"
         );
     }
@@ -2760,11 +2849,12 @@ fn activation_in_flight_bound(claim_timeout_secs: u64) -> std::time::Duration {
     )
 }
 
-/// Marks a dead-member sweep as running for as long as it lives; see the
-/// membership loop.
-struct SweepRunning(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// Marks a task of the membership loop (a dead-member sweep, or shard
+/// maintenance) as running for as long as it lives, so the loop never starts
+/// a second one beside it.
+struct LoopTaskRunning(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-impl Drop for SweepRunning {
+impl Drop for LoopTaskRunning {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::Release);
     }
