@@ -533,6 +533,10 @@ pub mod sql {
         /// indexes on task_executions that no query needs dropped.
         pub const V107_TASK_EXECUTIONS_INDEX_DIET: &str =
             include_str!("sql/postgres/V107__task_executions_index_diet.sql");
+        /// V108 — lookups by key no longer take a partial index; the index
+        /// of unfinished tasks by workflow and task, which nothing reads, dropped.
+        pub const V108_KEYED_TASK_LOOKUPS: &str =
+            include_str!("sql/postgres/V108__keyed_task_lookups.sql");
         /// V109 — a queue's ready work indexed by fairness key, for claims
         /// that take turns between keys.
         pub const V109_CLAIM_BY_FAIRNESS_KEY: &str =

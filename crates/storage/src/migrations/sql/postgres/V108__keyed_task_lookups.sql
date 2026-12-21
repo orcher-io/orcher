@@ -1,0 +1,21 @@
+-- V108: drop the index of unfinished tasks by workflow and task
+--
+-- ANALYZE samples task_executions when the engine is quiet, when every task
+-- is finished, so the statistics say no task is ever 'scheduled' or
+-- 'started'. The planner then takes every partial index of unfinished tasks
+-- for empty, cheaper to walk than a key, and looked tasks up by id or by
+-- workflow and task through one, filtering every unfinished task of the
+-- deployment to find one (orcher-io/orcher#139).
+--
+-- A lookup by key now writes its status test as `(status ...) IS TRUE`
+-- (status is NOT NULL, so it means the same): no partial index can take it,
+-- and the key's own index answers it whatever the statistics say. The check
+-- for a task's unfinished attempt is one of them; it reads the task's few
+-- attempts from idx_task_executions_workflow_task (V107). Nothing else asks
+-- for unfinished tasks by workflow and task, so the index V105 built for that
+-- check only costs two entries for every task the engine runs.
+--
+-- CONCURRENTLY, so that nothing here blocks task writes on a live engine; the
+-- runner executes it outside a transaction.
+
+DROP INDEX CONCURRENTLY IF EXISTS idx_task_executions_open_by_task;
