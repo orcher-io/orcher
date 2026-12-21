@@ -11,6 +11,9 @@
 //! cargo test -p orcher-core --test payload_storage -- --ignored --test-threads=1
 //! ```
 
+// Helpers return `tonic::Status`, the error the engine's gRPC services answer with.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use orcher_core::payloads::{PayloadServiceImpl, PayloadStorage, PayloadStorageSettings};
