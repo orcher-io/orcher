@@ -98,6 +98,11 @@ impl Backend {
                 let parsed = url::Url::parse(url).map_err(|e| {
                     format!("payload_storage.backend is neither off, postgres nor a URL ({e})")
                 })?;
+                // Cloud stores build an HTTPS client that uses the process's
+                // TLS provider. The engine compiles in ring only; installing
+                // it fails only when a provider is already installed, which
+                // then serves as well.
+                let _ = rustls::crypto::ring::default_provider().install_default();
                 let options = std::env::vars().filter(|(k, _)| {
                     k.starts_with("AWS_") || k.starts_with("GOOGLE_") || k.starts_with("AZURE_")
                 });
@@ -683,5 +688,23 @@ mod tests {
             Ok(Backend::Objects { .. })
         ));
         assert!(Backend::from_setting("somewhere").is_err());
+    }
+
+    /// Each cloud store builds its HTTPS client when the backend is set up,
+    /// which needs a TLS provider for the process.
+    #[test]
+    fn cloud_store_urls_build_a_backend() {
+        for url in [
+            "s3://bucket/payloads",
+            "gs://bucket/payloads",
+            "https://account.blob.core.windows.net/container/payloads",
+        ] {
+            let backend = Backend::from_setting(url);
+            assert!(
+                matches!(backend, Ok(Backend::Objects { .. })),
+                "{url}: {:?}",
+                backend.err()
+            );
+        }
     }
 }
