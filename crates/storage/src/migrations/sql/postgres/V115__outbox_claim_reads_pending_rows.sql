@@ -1,0 +1,21 @@
+-- V115: the outbox claim reads only pending rows
+--
+-- The processor claims the oldest pending row of each task type it handles.
+-- Two indexes lead with task_type: idx_outbox_queue_task_polling, over pending
+-- rows only (V014), and idx_outbox_task_type, over every row the outbox holds
+-- (V014). The planner costs them close together, and with a few more pending
+-- rows in its statistics it picks the second, scanned backward from the
+-- newest row. That scan reads the rows already handled and throws them away,
+-- on every poll: the processor polls each type many times a second, and
+-- completed rows stay in the outbox until retention removes them, so its
+-- reads grew with the outbox's history instead of its pending work. Seen in CI
+-- as about 1 run in 6 of outbox_backlog_reads reading ten times its bound.
+--
+-- No query needs idx_outbox_task_type: every one that names a task type also
+-- asks for pending rows, which the partial index serves. Dropped, every
+-- update of an outbox row also writes one index entry fewer.
+--
+-- CONCURRENTLY, so that dropping it does not block writes to the outbox on a
+-- live engine; the runner executes it outside a transaction.
+
+DROP INDEX CONCURRENTLY IF EXISTS idx_outbox_task_type;
