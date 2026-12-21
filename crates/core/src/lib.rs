@@ -35,6 +35,7 @@ pub mod engine;
 pub mod events;
 
 /// Fairness between keys competing for the same workers
+pub mod admission;
 pub mod fairness;
 /// Runtime feature flags.
 pub mod feature_flags;

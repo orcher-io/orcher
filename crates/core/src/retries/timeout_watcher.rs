@@ -1128,7 +1128,7 @@ impl TimeoutWatcher {
                 started_at = COALESCE(started_at, $2),
                 completed_at = $2,
                 updated_at = $3
-            WHERE id = $4 AND status = $6
+            WHERE id = $4 AND (status = $6) IS TRUE
             "#,
         )
         .bind(timed_out_task.error_message.as_ref())

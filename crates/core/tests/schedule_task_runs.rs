@@ -313,3 +313,60 @@ async fn an_invalid_command_in_a_run_is_refused_after_the_ones_before_it() {
 
     clean_up(&pool, id, &execution_id).await;
 }
+
+/// A task scheduled on its own is journaled with its row and dispatch, in one
+/// commit. Journaled after them, the task could run and its completion be
+/// journaled first, and a replay would read the task's result before the
+/// task (orcher-io/orcher#210). Held up on the execution's journal lock, the
+/// schedule must leave nothing dispatched until it can journal the task.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_scheduled_alone_is_journaled_with_its_dispatch() {
+    let pool = pool().await;
+    let processor = Arc::new(processor(&pool).await);
+    let (id, execution_id) = workflow(&pool).await;
+
+    // The lock every append to this execution's journal takes.
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
+        .bind(id.to_string())
+        .bind(&execution_id)
+        .execute(&mut *holder)
+        .await
+        .expect("take the journal lock");
+
+    let scheduling = {
+        let processor = processor.clone();
+        let (workflow_id, execution_id) = (id.to_string(), execution_id.clone());
+        tokio::spawn(async move {
+            processor
+                .process_commands_with_result(
+                    &workflow_id,
+                    &execution_id,
+                    NAMESPACE,
+                    vec![schedule(0)],
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let dispatched_before_journaled = dispatches(&pool, id, &execution_id).await;
+    let rows_before_journaled = task_rows(&pool, id, &execution_id).await;
+
+    holder.commit().await.expect("release the journal lock");
+    scheduling
+        .await
+        .expect("schedule task")
+        .expect("schedule the task");
+    let (entries, _) = scheduled_entries(&pool, &execution_id).await;
+    let dispatched = dispatches(&pool, id, &execution_id).await;
+    clean_up(&pool, id, &execution_id).await;
+
+    assert_eq!(
+        (dispatched_before_journaled, rows_before_journaled),
+        (0, 0),
+        "the task was dispatched before its TaskScheduled entry could be journaled"
+    );
+    assert_eq!(entries, vec!["task-0".to_string()]);
+    assert_eq!(dispatched, 1);
+}
