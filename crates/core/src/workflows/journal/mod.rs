@@ -1,5 +1,6 @@
 //! Workflow journal (event sourcing).
 
+pub mod agent_view;
 mod mapper;
 mod service;
 mod step;

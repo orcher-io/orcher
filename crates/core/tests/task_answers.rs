@@ -1055,3 +1055,125 @@ async fn completions_finishing_together_wake_the_workflow_and_a_later_one_wakes_
 
     Engine::new().await.cleanup(&[id]).await;
 }
+
+/// The `usage` a task's `event_type` entry stores, if any.
+async fn stored_usage(pool: &PgPool, id: Uuid, event_type: &str) -> Option<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT payload->'usage' FROM workflow_execution_journal \
+         WHERE workflow_id = $1::text AND event_type = $2",
+    )
+    .bind(id)
+    .bind(event_type)
+    .fetch_one(pool)
+    .await
+    .expect("read the entry's usage")
+}
+
+fn usage() -> orcher_proto::orcher::v1::TaskUsage {
+    orcher_proto::orcher::v1::TaskUsage {
+        input_tokens: 1200,
+        output_tokens: 345,
+        finish_reason: "tool_calls".to_string(),
+        cost_micro_usd: 4567,
+    }
+}
+
+/// What a completing attempt reports it used is stored, as plain JSON, on
+/// its TaskCompleted entry, where the journal API shows it unconverted.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_stores_what_the_attempt_used() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-completion").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = completion(&token, "answer");
+    request.get_mut().usage = Some(usage());
+    engine
+        .service
+        .complete_task_execution(request)
+        .await
+        .expect("complete the task");
+
+    assert_eq!(
+        stored_usage(&engine.pool, id, "TaskCompleted").await,
+        Some(serde_json::json!({
+            "input_tokens": 1200,
+            "output_tokens": 345,
+            "finish_reason": "tool_calls",
+            "cost_micro_usd": 4567,
+        }))
+    );
+
+    engine.cleanup(&[id]).await;
+}
+
+/// A completion that reports nothing stores no usage.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_without_usage_stores_none() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("no-usage-completion").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    engine
+        .service
+        .complete_task_execution(completion(&token, "answer"))
+        .await
+        .expect("complete the task");
+
+    assert_eq!(stored_usage(&engine.pool, id, "TaskCompleted").await, None);
+
+    engine.cleanup(&[id]).await;
+}
+
+/// What a failing attempt reports it used before failing is stored on its
+/// TaskFailed entry.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_failure_stores_what_the_attempt_used() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-failure").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = failure(&token, "ModelError");
+    request.get_mut().usage = Some(usage());
+    engine
+        .service
+        .fail_task_execution(request)
+        .await
+        .expect("fail the task");
+
+    let stored = stored_usage(&engine.pool, id, "TaskFailed")
+        .await
+        .expect("the failure stores its usage");
+    assert_eq!(stored["output_tokens"], 345);
+    assert_eq!(stored["finish_reason"], "tool_calls");
+
+    engine.cleanup(&[id]).await;
+}
+
+/// A finish reason past its limit is the caller's to fix: the report is
+/// refused as an invalid argument and the attempt is left running.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_long_finish_reason_is_refused() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-refused").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = completion(&token, "answer");
+    request.get_mut().usage = Some(orcher_proto::orcher::v1::TaskUsage {
+        finish_reason: "x".repeat(129),
+        ..usage()
+    });
+    let refusal = engine
+        .service
+        .complete_task_execution(request)
+        .await
+        .expect_err("refused");
+    assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
+    assert_eq!(attempt_status(&engine.pool, &token).await.0, "started");
+
+    engine.cleanup(&[id]).await;
+}
