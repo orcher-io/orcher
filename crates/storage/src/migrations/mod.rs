@@ -548,10 +548,14 @@ pub mod sql {
         /// V111 — run streams: chunks a running task appends to its run, read
         /// by clients from an offset.
         pub const V111_RUN_STREAMS: &str = include_str!("sql/postgres/V111__run_streams.sql");
-        /// V112 — external payload storage: stored payloads, and the runs and
+        /// V112 — the rate limit a task counts against, the attempts each
+        /// key has running, and the keys a provider refused.
+        pub const V112_TASK_RATE_LIMITS: &str =
+            include_str!("sql/postgres/V112__task_rate_limits.sql");
+        /// V113 — external payload storage: stored payloads, and the runs and
         /// actor states that refer to them.
-        pub const V112_PAYLOAD_STORAGE: &str =
-            include_str!("sql/postgres/V112__payload_storage.sql");
+        pub const V113_PAYLOAD_STORAGE: &str =
+            include_str!("sql/postgres/V113__payload_storage.sql");
     }
 }
 

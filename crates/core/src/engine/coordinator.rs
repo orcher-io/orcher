@@ -1164,6 +1164,11 @@ impl WorkflowCoordinator {
             // (V104); absent for the organization's and 1.
             "fairness_key": task.fairness_key,
             "fairness_weight": task.fairness_weight,
+            // The rate limit the task counts against, if any (V112): what
+            // the claims hold the task back by once the key's limit is
+            // spent, and what the poll tells the worker.
+            "rate_limit_key": orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(&task.metadata).map(|limit| limit.key),
+            "rate_limit_cost": orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(&task.metadata).map(|limit| limit.cost),
         })
     }
 

@@ -8,6 +8,7 @@ use orcher_storage::schema::types::execution::{
     TaskExecution, EXECUTION_TIMED_OUT_FAILURE_TYPE, RUN_TIMED_OUT_FAILURE_TYPE,
 };
 use orcher_storage::sharding::pool_routing::ShardPoolResolver;
+use orcher_storage::sharding::ClaimScope;
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -103,6 +104,9 @@ pub struct TimeoutWatcher {
     /// every shard (a task/workflow row lives on its own shard); per-row handling routes
     /// by the workflow id. Unset ⇒ the single `pool` is used, byte-identical to before.
     shard_resolver: Arc<std::sync::OnceLock<Arc<dyn ShardPoolResolver>>>,
+    /// The shards this engine owns: its periodic sweeps read only their
+    /// databases. Unset ⇒ every database.
+    claim_scope: Arc<std::sync::OnceLock<Arc<dyn ClaimScope>>>,
     /// How long after its claim an activation counts as in flight when a
     /// timed-out task wakes its workflow; see `release_claim_to_resume_on`.
     in_flight_bound_secs: Arc<std::sync::atomic::AtomicI64>,
@@ -118,6 +122,7 @@ impl TimeoutWatcher {
             running: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(tokio::sync::Notify::new()),
             shard_resolver: Arc::new(std::sync::OnceLock::new()),
+            claim_scope: Arc::new(std::sync::OnceLock::new()),
             in_flight_bound_secs: Arc::new(std::sync::atomic::AtomicI64::new(
                 orcher_storage::repositories::domains::workflow_execution::DEFAULT_IN_FLIGHT_BOUND_SECS,
             )),
@@ -148,6 +153,26 @@ impl TimeoutWatcher {
             Some(resolver) => resolver.pool_for_workflow(None, workflow_id),
             None => &self.pool,
         }
+    }
+
+    /// Restrict the periodic sweeps to the databases holding the shards
+    /// `scope` reports: every engine sweeps its own, so between them they
+    /// sweep every one. Set once at startup when clustering is on. Passed on to the inner
+    /// retry scheduler.
+    pub fn set_claim_scope(&self, scope: Arc<dyn ClaimScope>) {
+        let _ = self.claim_scope.set(scope.clone());
+        self.retry_scheduler.set_claim_scope(scope);
+    }
+
+    /// Pools for a periodic sweep: those holding this engine's shards, or
+    /// every pool without a scope or while ownership is unknown.
+    fn owned_pools(&self) -> Vec<&PgPool> {
+        orcher_storage::sharding::scoped_pools::for_owned(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+        )
+        .pools
     }
 
     /// Pools to scan for a sweep keyed by status/time (not the routing id): every shard
@@ -327,7 +352,7 @@ impl TimeoutWatcher {
         let execution_log = PostgresExecutionLogRepository::new(self.pool.clone());
         let mut ended = 0;
         let mut woken = std::collections::HashSet::new();
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let queued = TaskExecutionRepository::scheduled_stopped_by_cancellation_on(
                 pool,
                 None,
@@ -361,7 +386,7 @@ impl TimeoutWatcher {
     async fn cancel_scheduled_of_ended_runs(&self) -> OrcherResult<u64> {
         use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
         let mut ended = 0;
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             ended += TaskExecutionRepository::cancel_scheduled_of_ended_runs_on(
                 pool,
                 self.config.batch_size as i64,
@@ -396,7 +421,7 @@ impl TimeoutWatcher {
             LIMIT $3
             "#;
         let mut timed_out_tasks: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
                 .bind(grace_period_secs)
                 .bind(now)
@@ -447,7 +472,7 @@ impl TimeoutWatcher {
             LIMIT $3
             "#;
         let mut timed_out_tasks: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
                 .bind(grace_period_secs)
                 .bind(now)
@@ -504,7 +529,7 @@ impl TimeoutWatcher {
             LIMIT $3
             "#;
         let mut timed_out_tasks: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
                 .bind(grace_period_secs)
                 .bind(now)
@@ -763,7 +788,7 @@ impl TimeoutWatcher {
             expires = EXECUTION_EXPIRES_AT,
         );
         let mut timed_out: Vec<WorkflowExecutionTimeoutRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let batch = sqlx::query_as::<_, WorkflowExecutionTimeoutRow>(&sql)
                 .bind(grace_period_secs)
                 .bind(now)
@@ -819,7 +844,7 @@ impl TimeoutWatcher {
             "#;
         let now = Timestamptz::now();
         let mut terminated = 0;
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let ended: Vec<String> = sqlx::query_scalar(sql)
                 .bind(now)
                 .bind(self.config.batch_size as i64)

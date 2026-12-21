@@ -1,5 +1,7 @@
 //! The matching store over several shard databases: a task waits on its
 //! workflow's database, and claims, acks and sweeps reach every database.
+//! In a cluster an engine claims from its own shards' databases first and
+//! sweeps only those.
 //!
 //! Requires PostgreSQL. A second database beside the test one is created
 //! and migrated on first use. Run with:
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use orcher_storage::repositories::domains::matching::{MatchTask, MatchingStore, PgMatchingStore};
-use orcher_storage::sharding::ShardPoolResolver;
+use orcher_storage::sharding::{ClaimScope, ShardPoolResolver};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -217,5 +219,91 @@ async fn lapsed_claims_return_on_every_database() {
         .unwrap();
         assert_eq!(ready, 1);
     }
+    cleanup(&databases, &task_queue).await;
+}
+
+/// An engine that owns the shards on one database.
+#[derive(Debug)]
+struct Owns(i32);
+
+impl ClaimScope for Owns {
+    fn owned_ranges(&self) -> Vec<(i32, i32)> {
+        vec![(self.0, self.0)]
+    }
+}
+
+/// A store for an engine owning database `index`'s shard.
+fn owner_of(databases: &[PgPool; 2], index: i32) -> PgMatchingStore {
+    let store = store(databases);
+    store.set_claim_scope(Arc::new(Owns(index)));
+    store
+}
+
+/// An engine takes its own database's task before another's, even one that
+/// comes first by priority, and takes the other's once its own is empty.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_engine_claims_from_its_own_database_first() {
+    let databases = databases().await;
+    for owned in [0, 1] {
+        let store = owner_of(&databases, owned as i32);
+        let task_queue = format!("owned-{}", Uuid::new_v4().simple());
+        let elsewhere = task(&task_queue, workflow_on(1 - owned), 10);
+        let own = task(&task_queue, workflow_on(owned), 0);
+        store.enqueue(&elsewhere).await.unwrap();
+        store.enqueue(&own).await.unwrap();
+
+        let mut order = Vec::new();
+        for _ in 0..2 {
+            let claimed = store
+                .claim(NAMESPACE, &task_queue, "w", Duration::from_secs(30), None)
+                .await
+                .unwrap()
+                .expect("a task");
+            order.push(claimed.task_id);
+        }
+        assert_eq!(order, vec![own.task_id, elsewhere.task_id]);
+        cleanup(&databases, &task_queue).await;
+    }
+}
+
+/// An engine returns lapsed claims on its own database only: the other
+/// database's are its owner's to return.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_engine_sweeps_only_its_own_database() {
+    let databases = databases().await;
+    let task_queue = format!("swept-{}", Uuid::new_v4().simple());
+    let every = store(&databases);
+    for index in [0, 1] {
+        every
+            .enqueue(&task(&task_queue, workflow_on(index), 0))
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        every
+            .claim(NAMESPACE, &task_queue, "w", Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("a task");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    owner_of(&databases, 1)
+        .reclaim_expired(1_000)
+        .await
+        .unwrap();
+    let mut ready = Vec::new();
+    for pool in &databases {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM matching_partitions WHERE task_queue = $1 AND status = 'ready'",
+        )
+        .bind(&task_queue)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        ready.push(count);
+    }
+    assert_eq!(ready, vec![0, 1], "only the owned database is swept");
     cleanup(&databases, &task_queue).await;
 }

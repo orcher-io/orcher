@@ -9,6 +9,7 @@ use super::FairnessGate;
 use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
 use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
 use orcher_storage::repositories::handout_gate::namespace_caps;
+use orcher_storage::repositories::rate_limits::{namespace_rate_limits, paused_keys};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,46 @@ pub async fn refresh_caps(gate: &FairnessGate, sources: &GateSources) {
         Ok(caps) => gate.set_caps(caps),
         // The caps read before stay; the next read tries again.
         Err(e) => debug!(error = %e, "Could not read the namespaces' fairness caps"),
+    }
+    match namespace_rate_limits(&sources.pool).await {
+        Ok(limits) => gate.rate_limits().set_limits(limits),
+        Err(e) => debug!(error = %e, "Could not read the namespaces' rate limits"),
+    }
+}
+
+/// Read what each limited key has running, and which keys are paused, once
+/// now, if any key is limited or paused.
+pub async fn refresh_rate_limits(gate: &FairnessGate, sources: &GateSources) {
+    let limits = gate.rate_limits();
+    if !limits.is_limiting() {
+        // Pauses of keys no setting limits are read at the pace of the caps
+        // (`refresh_pauses`) until one is found.
+        return;
+    }
+    gate.set_engines((sources.live_engines)());
+    let (running, paused) = tokio::join!(
+        sources.tasks.in_flight_by_rate_limit(),
+        paused_keys(&sources.pool)
+    );
+    match running {
+        Ok(running) => limits.set_in_flight(running),
+        Err(e) => debug!(error = %e, "Could not read the tasks in flight by rate limit"),
+    }
+    match paused {
+        Ok(paused) => limits.set_paused(paused),
+        Err(e) => debug!(error = %e, "Could not read the paused rate limits"),
+    }
+}
+
+/// Read the paused keys once now, whether or not any key is limited: a
+/// refusal on another engine pauses a key no setting limits.
+async fn refresh_pauses(gate: &FairnessGate, sources: &GateSources) {
+    match paused_keys(&sources.pool).await {
+        Ok(paused) if !paused.is_empty() || gate.rate_limits().is_limiting() => {
+            gate.rate_limits().set_paused(paused)
+        }
+        Ok(_) => {}
+        Err(e) => debug!(error = %e, "Could not read the paused rate limits"),
     }
 }
 
@@ -78,8 +119,14 @@ pub fn spawn(gate: Arc<FairnessGate>, sources: GateSources) -> tokio::task::Join
         counts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = caps.tick() => refresh_caps(&gate, &sources).await,
-                _ = counts.tick() => refresh_counts(&gate, &sources).await,
+                _ = caps.tick() => {
+                    refresh_caps(&gate, &sources).await;
+                    refresh_pauses(&gate, &sources).await;
+                }
+                _ = counts.tick() => {
+                    refresh_counts(&gate, &sources).await;
+                    refresh_rate_limits(&gate, &sources).await;
+                }
             }
         }
     })

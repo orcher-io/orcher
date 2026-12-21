@@ -1,4 +1,4 @@
-//! External payloads (V112): payloads stored outside the journal, and what
+//! External payloads (V113): payloads stored outside the journal, and what
 //! refers to them.
 //!
 //! A payload too large to travel inline is stored once, and a reference takes

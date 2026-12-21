@@ -45,6 +45,24 @@ pub trait HandoutGate: Send + Sync + Debug {
 
     /// One piece of work of `key`, at `weight`, was handed out.
     fn handed_out(&self, organization_id: Option<Uuid>, namespace: &str, key: &str, weight: f32);
+
+    /// The rate-limit keys in `organization_id`'s `namespace` whose tasks may
+    /// be handed out no more now (a limit is spent, or the service behind the
+    /// key refused it). Empty when no key is limited.
+    fn blocked_rate_limits(&self, _organization_id: Option<Uuid>, _namespace: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// One task counting against the rate-limit `key`, expected to cost
+    /// `cost`, was handed out.
+    fn rate_limit_handed_out(
+        &self,
+        _organization_id: Option<Uuid>,
+        _namespace: &str,
+        _key: &str,
+        _cost: u64,
+    ) {
+    }
 }
 
 /// A store's gate, set once the engine has built it; none means every key is
@@ -72,6 +90,32 @@ impl GateSlot {
             .get()
             .map(|gate| gate.blocked_anywhere(organization_id))
             .unwrap_or_default()
+    }
+
+    /// The blocked rate-limit keys, or none without a gate.
+    pub fn blocked_rate_limits(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+    ) -> Vec<String> {
+        self.0
+            .get()
+            .map(|gate| gate.blocked_rate_limits(organization_id, namespace))
+            .unwrap_or_default()
+    }
+
+    /// Tell the gate, if there is one, of a task handed out against a rate
+    /// limit.
+    pub fn rate_limit_handed_out(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        key: &str,
+        cost: u64,
+    ) {
+        if let Some(gate) = self.0.get() {
+            gate.rate_limit_handed_out(organization_id, namespace, key, cost);
+        }
     }
 
     /// Tell the gate, if there is one, of a handout.

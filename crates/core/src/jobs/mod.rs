@@ -28,6 +28,7 @@ pub mod metrics_aggregation;
 /// # Arguments
 ///
 /// * `pool` - Database connection pool
+/// * `retention` - The databases data retention clears
 /// * `config` - Configuration for all jobs
 /// * `shutdown` - Watch receiver for shutdown signal
 ///
@@ -36,6 +37,7 @@ pub mod metrics_aggregation;
 /// Each spawned job's name and join handle
 pub async fn start_background_jobs(
     pool: Arc<PgPool>,
+    retention: RetentionScope,
     config: BackgroundJobsConfig,
     shutdown: watch::Receiver<bool>,
 ) -> Vec<(&'static str, JoinHandle<()>)> {
@@ -101,9 +103,13 @@ pub async fn start_background_jobs(
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            if let Err(e) = data_retention::run(&pool, &retention_config).await {
-                                error!("Data retention failed: {}", e);
-                                // Continue running despite errors
+                            // Read each run: ownership moves as engines
+                            // come and go.
+                            for (index, db) in retention.databases(&pool).into_iter().enumerate() {
+                                if let Err(e) = data_retention::run(db, &retention_config).await {
+                                    error!(database = index, "Data retention failed: {}", e);
+                                    // Continue running despite errors
+                                }
                             }
                         }
                         _ = shutdown_rx.changed() => {
@@ -124,6 +130,33 @@ pub async fn start_background_jobs(
     );
 
     handles
+}
+
+/// The databases data retention clears.
+///
+/// Rows live on the database of their workflow's shard, so retention has to
+/// run on each of them, not only on the primary. In a cluster each engine
+/// clears the databases holding the shards it owns: every database is
+/// cleared, and by one engine rather than all of them.
+#[derive(Debug, Clone, Default)]
+pub struct RetentionScope {
+    /// Where each shard's rows live. `None`: the primary alone.
+    pub databases: Option<Arc<dyn orcher_storage::sharding::ShardPoolResolver>>,
+    /// The shards this engine owns. `None`: every database.
+    pub claim_scope: Option<Arc<dyn orcher_storage::sharding::ClaimScope>>,
+}
+
+impl RetentionScope {
+    /// The databases to clear now: those of this engine's shards, or every
+    /// database without a scope or while ownership is unknown.
+    fn databases<'a>(&'a self, primary: &'a PgPool) -> Vec<&'a PgPool> {
+        orcher_storage::sharding::scoped_pools::for_owned(
+            self.databases.as_deref(),
+            primary,
+            self.claim_scope.as_ref(),
+        )
+        .pools
+    }
 }
 
 /// Configuration for all background jobs

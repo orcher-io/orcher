@@ -47,4 +47,29 @@ pub trait ShardPoolResolver: Send + Sync + std::fmt::Debug {
     /// written: the write guard checks it inside the writing transaction, and
     /// a check against another database would not be atomic with the write.
     fn pools_for_shard(&self, shard_id: i32) -> Vec<&PgPool>;
+
+    /// Every pool that can hold a shard in any of the inclusive `ranges`, each
+    /// once — the databases an engine owning those ranges has to read.
+    ///
+    /// The default walks every shard in the ranges. A router that lays shards
+    /// out in contiguous blocks per pool should override it to work from the
+    /// range ends, since a range can span thousands of shards.
+    fn pools_for_ranges(&self, ranges: &[(i32, i32)]) -> Vec<&PgPool> {
+        let mut pools: Vec<&PgPool> = Vec::new();
+        for &(lo, hi) in ranges {
+            for shard in lo..=hi {
+                for pool in self.pools_for_shard(shard) {
+                    push_distinct(&mut pools, pool);
+                }
+            }
+        }
+        pools
+    }
+}
+
+/// Add `pool` to `pools` unless that very pool is already there.
+pub fn push_distinct<'a>(pools: &mut Vec<&'a PgPool>, pool: &'a PgPool) {
+    if !pools.iter().any(|p| std::ptr::eq(*p, pool)) {
+        pools.push(pool);
+    }
 }

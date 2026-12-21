@@ -1,4 +1,4 @@
--- V112: external payload storage
+-- V113: external payload storage
 --
 -- Payloads too large to travel inline are stored once, outside the journal
 -- (PayloadService.StorePayload), and a reference takes their place in every

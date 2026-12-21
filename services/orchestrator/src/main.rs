@@ -952,8 +952,31 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let worker_projection = Arc::new(tokio::sync::RwLock::new(WorkerStateProjection::new()));
     info!("Projections initialized");
 
+    // Where each shard's rows live. Built once, here, so the background jobs
+    // started next can tell databases apart; the repositories and the
+    // coordinator are given the same instance below. With shard databases
+    // (ORCHER_SHARD_DATABASE_URLS) it spreads the shards over
+    // [primary, shard_1, …]; without, every shard is on the primary.
+    let placement: Option<std::sync::Arc<orcher_cluster::NamespacePlacement>> =
+        (!shard_pools.is_empty()).then(|| {
+            let mut pools: Vec<sqlx::PgPool> = Vec::with_capacity(shard_pools.len() + 1);
+            pools.push(pool.clone());
+            for sp in &shard_pools {
+                pools.push((**sp).clone());
+            }
+            std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools))
+        });
+    let single_router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));
+    let databases: std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver> =
+        match &placement {
+            Some(placement) => placement.clone(),
+            None => single_router.clone(),
+        };
+
     // Initialize background jobs system from configuration
-    use orcher_core::jobs::{start_background_jobs, BackgroundJobsConfig, RetentionDays};
+    use orcher_core::jobs::{
+        start_background_jobs, BackgroundJobsConfig, RetentionDays, RetentionScope,
+    };
 
     let job_config = BackgroundJobsConfig {
         metrics_enabled: config.background_jobs.metrics_enabled,
@@ -979,8 +1002,19 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         let _ = jobs_shutdown_tx.send(true);
     });
 
-    let job_handles =
-        start_background_jobs(Arc::new(pool.clone()), job_config.clone(), jobs_shutdown_rx).await;
+    let job_handles = start_background_jobs(
+        Arc::new(pool.clone()),
+        // Retention on every database, primary and shards. In a cluster
+        // each engine clears the databases of the shards it owns, so
+        // between them they clear each one, once.
+        RetentionScope {
+            databases: Some(databases.clone()),
+            claim_scope: claim_scope.clone(),
+        },
+        job_config.clone(),
+        jobs_shutdown_rx,
+    )
+    .await;
     for (name, handle) in &job_handles {
         engine_loops.watch(name, handle.abort_handle());
     }
@@ -1192,6 +1226,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         timeout_watcher.set_activation_in_flight_bound(activation_in_flight_bound(
             config.polling.claim_timeout_secs,
         ));
+        // In a cluster, each engine sweeps only its own shards' databases.
+        if let Some(scope) = &claim_scope {
+            timeout_watcher.set_claim_scope(scope.clone());
+        }
         let handle = timeout_watcher.start();
         engine_loops.watch("timeout watcher", handle.abort_handle());
 
@@ -1386,12 +1424,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     let shard_resolver: Option<
         std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
-    > = if !shard_pools.is_empty() {
-        let mut pools: Vec<sqlx::PgPool> = Vec::with_capacity(shard_pools.len() + 1);
-        pools.push(pool.clone());
-        for sp in &shard_pools {
-            pools.push((**sp).clone());
-        }
+    > = if let Some(router) = placement.clone() {
         // One router instance drives both the coordinator's write path and the
         // repositories' shard-pool routing, so a workflow's ledger/journal/outbox and
         // its coordinator state co-locate on the same shard's database.
@@ -1400,7 +1433,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // router). A Cloud policy can later pin a namespace to a dedicated pool-set via
         // `with_override`. One instance drives both the coordinator's `ShardRouter` and
         // the repositories' `ShardPoolResolver`, so a workflow's state co-locates.
-        let router = std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools));
         workflow_coordinator.set_shard_router(router.clone());
         workflow_execution_repo.set_shard_resolver(router.clone());
         // Co-locate the rest of a workflow's state (its task rows and journal) on the
@@ -1430,7 +1462,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // exist: ownership partitions work across *nodes*, which is orthogonal to
         // pool count. Gating this on multi-DB left `shard_id` NULL on every row in
         // single-pool deployments, which is every deployment we actually run.
-        let router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));
+        let router = single_router.clone();
         // Ungated for the same reason as the repositories below: the coordinator
         // writes `dispatch_task` outbox rows and derives their `shard_id` from this
         // router. Gating it on clustering left exactly those rows NULL while every
@@ -1554,6 +1586,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // retry on any shard is picked up and delivered.
         if let Some(resolver) = &shard_resolver {
             retry_scheduler.set_shard_resolver(resolver.clone());
+        }
+        // In a cluster, each engine scans only its own shards' databases.
+        if let Some(scope) = &claim_scope {
+            retry_scheduler.set_claim_scope(scope.clone());
         }
         // The sweep for first attempts never dispatched looks back only as far
         // as completed outbox rows are kept; see `undispatched_repair_window`.
@@ -1873,6 +1909,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // A task waits on its workflow's database, the one that schedules it.
         if let Some(resolver) = &shard_resolver {
             store.set_shard_resolver(resolver.clone());
+        }
+        // In a cluster, claims read this engine's own databases first, and
+        // its lease sweep only those.
+        if let Some(scope) = &claim_scope {
+            store.set_claim_scope(scope.clone());
         }
         let store = std::sync::Arc::new(store);
         pg_matching_store = Some(store.clone());
