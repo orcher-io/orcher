@@ -1049,6 +1049,9 @@ impl ExecutionService {
             "Task result over the payload limit; failing the task"
         );
         let failure = FailTaskExecutionRequest {
+            // Failed by the engine, not by a provider: no rate limit was used.
+            rate_limit_used_cost: 0,
+            rate_limited_for: None,
             task_token: req.task_token,
             namespace: req.namespace,
             identity: req.identity,
@@ -1136,6 +1139,9 @@ impl ExecutionService {
             "Task larger than the polling worker can receive; failing it"
         );
         let failure = FailTaskExecutionRequest {
+            // Failed by the engine, not by a provider: no rate limit was used.
+            rate_limit_used_cost: 0,
+            rate_limited_for: None,
             task_token: polled.task_token,
             namespace: caller.namespace.clone(),
             identity: caller.identity.clone(),
@@ -1940,6 +1946,7 @@ impl ExecutionService {
     /// Helper: Create empty task response
     fn empty_task_response(req: PollTaskExecutionRequest) -> PollTaskExecutionResponse {
         PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: vec![],
             workflow_id: String::new(),
             execution_id: String::new(),
@@ -2220,6 +2227,7 @@ impl ExecutionService {
         );
 
         let response = PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
             execution_id: execution_id.to_string(),
@@ -2366,6 +2374,7 @@ impl ExecutionService {
         );
 
         let response = PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
             execution_id: execution_id.to_string(),
@@ -2485,6 +2494,7 @@ impl ExecutionService {
             .map(crate::retries::retry_policy::stored_to_proto);
 
         Some(PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: token.into_bytes(),
             workflow_id: task.workflow_id.to_string(),
             execution_id: task.execution_id.to_string(),

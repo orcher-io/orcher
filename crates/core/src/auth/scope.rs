@@ -165,6 +165,8 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
         ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck") => WorkflowsRead,
         ("ReleaseService", "SetCurrentRelease" | "StartReleaseCheck") => WorkflowsWrite,
         ("WorkerService", "RegisterWorker" | "WorkerHeartbeat" | "DeregisterWorker") => WorkersRun,
+        ("PayloadService", "DescribePayloadStorage" | "FetchPayload") => WorkflowsRead,
+        ("PayloadService", "StorePayload") => WorkflowsWrite,
         ("ActorService", "InvokeOperation") => WorkflowsWrite,
         (
             "ActorService",
