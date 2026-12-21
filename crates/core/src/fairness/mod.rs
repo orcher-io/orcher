@@ -7,9 +7,11 @@
 //! handout rate its namespace sets, scaled by the weight; see that module.
 
 pub mod gate;
+pub mod limits;
 pub mod refresh;
 
 pub use gate::{FairnessCaps, FairnessGate};
+pub use limits::RateLimitGate;
 
 #[cfg(test)]
 use uuid::Uuid;

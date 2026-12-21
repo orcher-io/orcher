@@ -598,7 +598,8 @@ impl TaskExecutionRepository {
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
                 created_at, updated_at, shard_id, scheduled_by_command, organization_id,
-                scheduled_through_entry, priority, fairness_key, fairness_weight
+                scheduled_through_entry, priority, fairness_key, fairness_weight,
+                rate_limit_key, rate_limit_cost
             )
             -- A task belongs to its workflow's organization. Recorded here, it
             -- is what the task's dispatch is stamped with, so the claims that
@@ -637,7 +638,11 @@ impl TaskExecutionRepository {
                     (SELECT w.fairness_key FROM workflow_executions w
                      WHERE w.execution_id = $5::text),
                     (SELECT w.fairness_weight FROM workflow_executions w
-                     WHERE w.execution_id = $5::text))
+                     WHERE w.execution_id = $5::text),
+                    -- The rate limit the task counts against, from its
+                    -- metadata, which every attempt keeps (V112).
+                    NULLIF(TRIM($16::jsonb #>> '{rate_limit,key}'), ''),
+                    ($16::jsonb #>> '{rate_limit,cost}')::bigint)
             ON CONFLICT (execution_id, task_id, attempt_number) WHERE scheduled_by_command
             DO NOTHING
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
@@ -692,6 +697,40 @@ impl TaskExecutionRepository {
         }
 
         Ok(row.map(Into::into))
+    }
+
+    /// How many task attempts are running now, by organization, namespace
+    /// and rate-limit key, on every pool. Read by the rate-limit gate's
+    /// refresh through V112's partial index.
+    pub async fn in_flight_by_rate_limit(
+        &self,
+    ) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
+        let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
+            std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace, rate_limit_key, COUNT(*)
+                FROM task_executions
+                WHERE status = 'started' AND rate_limit_key IS NOT NULL
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count the tasks in flight by rate limit: {e}"
+                ))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((organization, namespace, key), count)| (organization, namespace, key, count))
+            .collect())
     }
 
     /// How many task attempts are running now, by organization, namespace

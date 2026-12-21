@@ -545,6 +545,10 @@ pub mod sql {
         /// for quotas at admission.
         pub const V110_ADMISSION_QUOTAS: &str =
             include_str!("sql/postgres/V110__admission_quotas.sql");
+        /// V112 — the rate limit a task counts against, the attempts each
+        /// key has running, and the keys a provider refused.
+        pub const V112_TASK_RATE_LIMITS: &str =
+            include_str!("sql/postgres/V112__task_rate_limits.sql");
     }
 }
 

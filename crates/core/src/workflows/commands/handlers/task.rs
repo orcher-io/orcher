@@ -476,7 +476,7 @@ pub async fn handle_schedule_tasks_with_result(
                 plan.start_to_close_timeout_secs,
                 plan.heartbeat_timeout_secs,
                 None, // headers
-                None, // metadata
+                task_metadata(attrs),
                 task_priority(attrs),
             )
             .await
@@ -727,7 +727,7 @@ async fn record_and_dispatch(
                 start_to_close_timeout_secs,
                 heartbeat_timeout_secs,
                 None, // headers
-                None, // metadata
+                task_metadata(attrs),
                 task_priority(attrs),
             )
             .await
@@ -766,7 +766,7 @@ async fn record_and_dispatch(
             start_to_close_timeout_secs,
             heartbeat_timeout_secs,
             None, // headers
-            None, // metadata
+            task_metadata(attrs),
             task_priority(attrs),
         )
         .await
@@ -1070,6 +1070,28 @@ pub(crate) fn task_retry_policy(
         "non_retryable_error_types": rp.non_retryable_error_types,
     }))
 }
+
+/// The metadata a task is recorded with: the rate limit it counts against,
+/// which every attempt keeps (V112); `None` without one.
+fn task_metadata(
+    attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes,
+) -> Option<serde_json::Value> {
+    let limit = attrs.rate_limit.as_ref()?;
+    let key = limit.key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some(
+        orcher_storage::repositories::rate_limits::RateLimitUse {
+            key: key.chars().take(MAX_RATE_LIMIT_KEY_CHARS).collect(),
+            cost: limit.cost,
+        }
+        .to_metadata(),
+    )
+}
+
+/// The longest rate-limit key kept, in characters.
+const MAX_RATE_LIMIT_KEY_CHARS: usize = 255;
 
 /// A task's dispatch priority as the command asks for it, past `i32::MAX`
 /// taken as `i32::MAX`. 0 asks for none: the row takes its workflow's.

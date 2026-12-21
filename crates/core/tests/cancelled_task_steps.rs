@@ -465,6 +465,7 @@ async fn a_cancellation_after_the_task_completed_changes_nothing() {
             namespace: NAMESPACE.to_string(),
             identity: WORKER.to_string(),
             result: br#""charged""#.to_vec(),
+            ..Default::default()
         }))
         .await
         .expect("complete the task");

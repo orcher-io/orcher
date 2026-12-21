@@ -447,6 +447,12 @@ impl PgMatchingStore {
             ),
             None => (format!("{MATCH_KEY} <> ALL($7::text[])"), blocked),
         };
+        // The rate-limit keys whose limit is spent or paused: their tasks
+        // wait, whatever their fairness key. Empty when no key is limited,
+        // which every row passes.
+        let limited = self
+            .handout_gate
+            .blocked_rate_limits(organization_id, namespace);
         let sql = format!(
             r#"
             UPDATE matching_partitions m
@@ -460,6 +466,7 @@ impl PgMatchingStore {
                 WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
                   AND {organization}
                   AND {key_filter}
+                  AND COALESCE(mp.payload->>'rate_limit_key', '') <> ALL($8::text[])
                   {tier}
                 ORDER BY COALESCE((mp.payload->>'priority')::integer, 0) DESC, mp.created_at
                 FOR UPDATE OF mp SKIP LOCKED
@@ -489,6 +496,7 @@ impl PgMatchingStore {
             .bind(self.node.as_deref())
             .bind(organization_id)
             .bind(&keys)
+            .bind(&limited)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| OrcherError::internal(format!("matching claim failed: {e}")))?;
@@ -515,6 +523,19 @@ impl PgMatchingStore {
                 .handed_out(task.organization_id, &task.namespace, &key, weight);
             self.fair_turns
                 .served(organization_id, namespace, task_queue, &key, weight);
+            if let Some(limit) = task.payload.get("rate_limit_key").and_then(|k| k.as_str()) {
+                let cost = task
+                    .payload
+                    .get("rate_limit_cost")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0);
+                self.handout_gate.rate_limit_handed_out(
+                    task.organization_id,
+                    &task.namespace,
+                    limit,
+                    cost,
+                );
+            }
         }
         Ok(task)
     }
