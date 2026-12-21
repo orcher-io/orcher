@@ -165,6 +165,8 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
         ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck") => WorkflowsRead,
         ("ReleaseService", "SetCurrentRelease" | "StartReleaseCheck") => WorkflowsWrite,
         ("WorkerService", "RegisterWorker" | "WorkerHeartbeat" | "DeregisterWorker") => WorkersRun,
+        // Clients store and read payloads too large to send inline, and so do
+        // workers: each also grants it (`also_granted_by`).
         ("PayloadService", "DescribePayloadStorage" | "FetchPayload") => WorkflowsRead,
         ("PayloadService", "StorePayload") => WorkflowsWrite,
         ("ActorService", "InvokeOperation") => WorkflowsWrite,
@@ -182,6 +184,16 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
         ) => WorkersRun,
         _ => return None,
     })
+}
+
+/// A second scope that grants a gRPC call besides [`for_grpc_method`]'s:
+/// for the calls both clients and workers make.
+pub fn also_granted_by(path: &str) -> Option<Scope> {
+    let (service, _) = path.strip_prefix('/')?.split_once('/')?;
+    match service.strip_prefix("orcher.v1.")? {
+        "PayloadService" => Some(Scope::WorkersRun),
+        _ => None,
+    }
 }
 
 const EXECUTION_METHODS: [&str; 18] = [
@@ -297,6 +309,21 @@ mod tests {
         assert_eq!(
             for_grpc_method("/orcher.v1.ExecutionService/PollTaskExecutions"),
             Some(Scope::WorkersRun)
+        );
+    }
+
+    /// Clients and workers both store and fetch large payloads.
+    #[test]
+    fn payloads_are_open_to_clients_and_to_workers() {
+        let store = "/orcher.v1.PayloadService/StorePayload";
+        assert_eq!(for_grpc_method(store), Some(Scope::WorkflowsWrite));
+        assert_eq!(also_granted_by(store), Some(Scope::WorkersRun));
+        let fetch = "/orcher.v1.PayloadService/FetchPayload";
+        assert_eq!(for_grpc_method(fetch), Some(Scope::WorkflowsRead));
+        assert_eq!(also_granted_by(fetch), Some(Scope::WorkersRun));
+        assert_eq!(
+            also_granted_by("/orcher.v1.WorkflowService/StartWorkflow"),
+            None
         );
     }
 

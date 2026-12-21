@@ -43,6 +43,10 @@ pub struct OrchestratorConfig {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    /// External payload storage; off unless `backend` is set. The
+    /// `ORCHER_PAYLOAD_STORAGE_*` variables override it.
+    #[serde(default)]
+    pub payload_storage: orcher_core::payloads::PayloadStorageSettings,
     #[serde(default)]
     pub actor_streams: ActorStreamsConfig,
 }

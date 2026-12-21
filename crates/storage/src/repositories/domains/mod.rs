@@ -52,6 +52,10 @@ pub mod cluster;
 /// Namespace persistence (orcher-storage owns namespace management)
 pub mod namespace;
 
+/// External payloads: stored payloads, and the runs and actor states that
+/// refer to them.
+pub mod payload;
+
 // Re-export domain repositories for convenience
 pub use actor::ActorStateRepository;
 pub use child_workflow::ChildWorkflowRepository;

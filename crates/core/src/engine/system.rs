@@ -816,9 +816,6 @@ impl OrchestrationSystem {
             instance_id: self.config.coordinator.instance_id.clone(),
             healthy: health.healthy,
             operational: health.is_operational(),
-            workflows_started: coordinator_metrics.workflows_started,
-            workflows_completed: coordinator_metrics.workflows_completed,
-            workflows_failed: coordinator_metrics.workflows_failed,
             tasks_dispatched: coordinator_metrics.tasks_dispatched,
             timers_scheduled: coordinator_metrics.timers_scheduled,
             cache_hit_rate: if coordinator_metrics.cache_hits + coordinator_metrics.cache_misses > 0
@@ -854,15 +851,6 @@ pub struct SystemSummary {
 
     /// System is operational
     pub operational: bool,
-
-    /// Total workflows started
-    pub workflows_started: u64,
-
-    /// Total workflows completed
-    pub workflows_completed: u64,
-
-    /// Total workflows failed
-    pub workflows_failed: u64,
 
     /// Total tasks dispatched
     pub tasks_dispatched: u64,
@@ -909,11 +897,6 @@ impl std::fmt::Display for SystemSummary {
             }
         )?;
         writeln!(f, "  Healthy: {}", if self.healthy { "Yes" } else { "No" })?;
-        writeln!(f)?;
-        writeln!(f, "Workflows:")?;
-        writeln!(f, "  Started: {}", self.workflows_started)?;
-        writeln!(f, "  Completed: {}", self.workflows_completed)?;
-        writeln!(f, "  Failed: {}", self.workflows_failed)?;
         writeln!(f)?;
         writeln!(f, "Tasks & Timers:")?;
         writeln!(f, "  Tasks dispatched: {}", self.tasks_dispatched)?;

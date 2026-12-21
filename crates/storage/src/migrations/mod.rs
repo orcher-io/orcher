@@ -552,6 +552,10 @@ pub mod sql {
         /// key has running, and the keys a provider refused.
         pub const V112_TASK_RATE_LIMITS: &str =
             include_str!("sql/postgres/V112__task_rate_limits.sql");
+        /// V113 — external payload storage: stored payloads, and the runs and
+        /// actor states that refer to them.
+        pub const V113_PAYLOAD_STORAGE: &str =
+            include_str!("sql/postgres/V113__payload_storage.sql");
         /// V114 — actor streams: chunks an actor operation appends to its
         /// instance, read by clients from an offset across operations.
         pub const V114_ACTOR_STREAMS: &str = include_str!("sql/postgres/V114__actor_streams.sql");
