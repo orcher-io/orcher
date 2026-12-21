@@ -85,6 +85,28 @@ fn pool_index(shard: ShardId, n_pools: usize, vshards: u32) -> usize {
     idx.min(n_pools - 1)
 }
 
+/// Add to `out` each of `pools` that holds a shard in one of `ranges`, once.
+///
+/// Shards map to pools in contiguous blocks, so a range's pools are the ones
+/// between its two ends' pools: no need to visit every shard in between.
+fn pools_in_ranges<'a>(
+    pools: &'a [PgPool],
+    vshards: u32,
+    ranges: &[(i32, i32)],
+    out: &mut Vec<&'a PgPool>,
+) {
+    for &(lo, hi) in ranges {
+        if hi < lo || hi < 0 {
+            continue;
+        }
+        let first = pool_index(ShardId(lo.max(0) as u32), pools.len(), vshards);
+        let last = pool_index(ShardId(hi as u32), pools.len(), vshards);
+        for pool in &pools[first..=last] {
+            orcher_storage::sharding::pool_routing::push_distinct(out, pool);
+        }
+    }
+}
+
 /// Routes shard ranges to distinct database pools — the partitioned-persistence
 /// router. The shard space is split into contiguous ranges, one per pool, so
 /// aggregate write capacity grows with the number of databases. Adding a database
@@ -174,6 +196,12 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for MultiPoolRout
 
     fn pools_for_shard(&self, shard_id: i32) -> Vec<&PgPool> {
         vec![ShardRouter::pool_for_shard(self, ShardId(shard_id as u32))]
+    }
+
+    fn pools_for_ranges(&self, ranges: &[(i32, i32)]) -> Vec<&PgPool> {
+        let mut pools = Vec::new();
+        pools_in_ranges(&self.pools, self.vshards, ranges, &mut pools);
+        pools
     }
 }
 
@@ -276,6 +304,14 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for NamespacePlac
             .map(|set| &set.pools[pool_index(shard, set.pools.len(), set.vshards)])
             .collect()
     }
+
+    fn pools_for_ranges(&self, ranges: &[(i32, i32)]) -> Vec<&PgPool> {
+        let mut pools = Vec::new();
+        for set in std::iter::once(&self.default_set).chain(self.overrides.values()) {
+            pools_in_ranges(&set.pools, set.vshards, ranges, &mut pools);
+        }
+        pools
+    }
 }
 
 // The coordinator's write path uses `ShardRouter` (no namespace in scope yet), so it
@@ -354,6 +390,45 @@ mod tests {
                 seen.iter().all(|&b| b),
                 "every one of {n} pools owns some shard"
             );
+        }
+    }
+
+    /// A range's databases, read from its ends, are exactly those the
+    /// walk over every shard in it finds.
+    #[tokio::test]
+    async fn the_databases_of_a_range_are_those_of_its_shards() {
+        use orcher_storage::sharding::ShardPoolResolver;
+        let lazy = || PgPool::connect_lazy("postgres://localhost/none").unwrap();
+        let vshards = 64;
+        let placement = NamespacePlacement {
+            default_set: PoolSet::with_vshards(vec![lazy(), lazy(), lazy()], vshards),
+            overrides: Default::default(),
+        };
+        let walk = |ranges: &[(i32, i32)]| {
+            let mut pools: Vec<&PgPool> = Vec::new();
+            for &(lo, hi) in ranges {
+                for shard in lo..=hi {
+                    for pool in placement.pools_for_shard(shard) {
+                        orcher_storage::sharding::pool_routing::push_distinct(&mut pools, pool);
+                    }
+                }
+            }
+            pools
+        };
+        for ranges in [
+            vec![(0, 63)],
+            vec![(0, 0)],
+            vec![(21, 22)],
+            vec![(43, 63)],
+            vec![(50, 60), (0, 5)],
+            vec![(10, 9)],
+        ] {
+            let fast = placement.pools_for_ranges(&ranges);
+            let slow = walk(&ranges);
+            assert_eq!(fast.len(), slow.len(), "{ranges:?}");
+            for pool in slow {
+                assert!(fast.iter().any(|p| std::ptr::eq(*p, pool)), "{ranges:?}");
+            }
         }
     }
 
