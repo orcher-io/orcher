@@ -127,6 +127,7 @@ GUARDS=(
   "Cluster — an actor operation invoked on any engine is run by a worker polling any engine, one instance's operations and state writes are decided on its owner, and the result reaches the invoker|--test actor_operations_across_engines -- --ignored --test-threads=1"
   "Liveness — an eager task is not run twice, a lost wake-up is recovered, matching rows do not pile up|--test liveness_sweeps -- --ignored --test-threads=1"
   "Liveness — a task whose worker stopped answering is retried after the default heartbeat timeout, an old worker's long task is not|--test auto_heartbeat -- --ignored --test-threads=1"
+  "Liveness — a workflow parked on an event keeps its claim, an event from another workflow wakes it, a replayed timer is scheduled once|--test parked_workflow_keeps_claim -- --ignored --test-threads=1"
   "Startup — a shard database behind this build refuses the start|--lib a_shard_behind_this_build_refuses_the_start -- --ignored"
   "Starts — a workflow id is started once while open, per organization, as its reuse policy allows|--test workflow_id_reuse -- --ignored --test-threads=1"
   "Dispatch — a new run wakes a waiting workflow poll|--test start_wakes_polls -- --ignored --test-threads=1"
