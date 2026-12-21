@@ -37,35 +37,6 @@ impl PrometheusExporter {
         let health = system.health().await;
         let cache_stats = system.coordinator().get_cache_stats().await;
 
-        // Workflow metrics
-        self.write_counter(
-            &mut output,
-            "workflows_started_total",
-            "Total number of workflows started",
-            coord_metrics.workflows_started,
-        );
-
-        self.write_counter(
-            &mut output,
-            "workflows_completed_total",
-            "Total number of workflows completed",
-            coord_metrics.workflows_completed,
-        );
-
-        self.write_counter(
-            &mut output,
-            "workflows_failed_total",
-            "Total number of workflows failed",
-            coord_metrics.workflows_failed,
-        );
-
-        self.write_counter(
-            &mut output,
-            "steps_completed_total",
-            "Total number of workflow steps completed",
-            coord_metrics.steps_completed,
-        );
-
         // Cache metrics
         self.write_counter(
             &mut output,
@@ -236,28 +207,19 @@ impl PrometheusExporter {
 
         let label_str = self.format_labels(labels);
 
-        // Workflow metrics with labels
         self.write_counter_with_labels(
             &mut output,
-            "workflows_started_total",
-            "Total number of workflows started",
-            coord_metrics.workflows_started,
+            "cache_hits_total",
+            "Total number of cache hits",
+            coord_metrics.cache_hits,
             &label_str,
         );
 
         self.write_counter_with_labels(
             &mut output,
-            "workflows_completed_total",
-            "Total number of workflows completed",
-            coord_metrics.workflows_completed,
-            &label_str,
-        );
-
-        self.write_counter_with_labels(
-            &mut output,
-            "workflows_failed_total",
-            "Total number of workflows failed",
-            coord_metrics.workflows_failed,
+            "cache_misses_total",
+            "Total number of cache misses",
+            coord_metrics.cache_misses,
             &label_str,
         );
 

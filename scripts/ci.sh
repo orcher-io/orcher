@@ -166,6 +166,7 @@ GUARDS=(
   "Step ids — a run binds a step-id scheme and a history lineage at its first activation, goes only to workers supporting the scheme, and keeps both across a reset|--test step_id_binding -- --ignored --test-threads=1"
   "Sharding — a superseded owner's write is refused: it cannot complete, fail or move a run, and a lost shard refuses rather than falling back|--test write_fence_refuses_stale_owner -- --ignored --test-threads=1"
   "Sharding — a child starts on another database than its parent, and a log line or schedule fire for a run on another database is kept|--test cross_database_references -- --ignored --test-threads=1"
+  "Coordinator — a run's state is rebuilt from its row and journal and served from the cache, an update on one engine invalidates the others' cache, timers are scheduled and cancelled once, dispatches reach the outbox|--test coordination_integration -- --ignored --test-threads=1"
   "Listing — a search finds runs by part of their workflow name, workflow id or execution id, ignoring case, with % and _ taken as written, in the page and the count|--lib a_search_matches_part_of_a_name_or_id_as_written -- --ignored"
   "Listing — a count since a time counts only the runs listed since then|--lib a_count_since_a_time_counts_only_the_runs_listed -- --ignored"
   "Listing — a count by status splits the count by status, under the same filters|--lib a_count_by_status_splits_the_count_by_status -- --ignored"

@@ -355,8 +355,13 @@ async fn a_log_line_is_kept_for_a_run_on_another_database() {
     .await
     .expect("create coordinator");
     coordinator.set_shard_router(dbs.router.clone());
-    let completed = coordinator
-        .complete_workflow(run, serde_json::json!({ "ok": true }))
+    // A dispatch is one of the engine's writes that logs a line for its run.
+    let dispatched = coordinator
+        .dispatch_task(
+            run,
+            orcher_core::engine::OutboxTaskType::DispatchTask,
+            serde_json::json!({ "execution_id": execution_id, "task_id": "log-line" }),
+        )
         .await;
 
     let lines: Vec<(Option<String>, String)> = sqlx::query_as(
@@ -370,7 +375,7 @@ async fn a_log_line_is_kept_for_a_run_on_another_database() {
     dbs.cleanup(std::slice::from_ref(&execution_id)).await;
 
     reported.expect("the worker's log line is accepted");
-    completed.expect("the run is completed");
+    dispatched.expect("the task is dispatched");
     assert!(
         lines.iter().any(|(_, m)| m == "reported by the worker"),
         "the worker's line is kept: {lines:?}"
