@@ -209,6 +209,10 @@ pub struct ExecutionService {
     /// here, as before.
     owner_forwarder: Option<Arc<crate::grpc::forward::OwnerForwarder>>,
 
+    /// Where an actor operation's stream appends go. Absent, an append that
+    /// names an actor operation is refused as unimplemented.
+    actor_streams: Option<Arc<crate::actor::ActorStreams>>,
+
     /// Refuse a workflow completion that carries no activation token, rather
     /// than applying it unfenced. Off by default: every SDK released so far
     /// sends a token of its own making on FailWorkflowExecution, and one
@@ -818,6 +822,7 @@ impl ExecutionService {
             namespace_repository: None,
             child_outcomes,
             owner_forwarder: None,
+            actor_streams: None,
             require_activation_token: false,
             task_completions: Default::default(),
             wake_rounds: Default::default(),
@@ -973,6 +978,13 @@ impl ExecutionService {
         forwarder: Arc<crate::grpc::forward::OwnerForwarder>,
     ) -> Self {
         self.owner_forwarder = Some(forwarder);
+        self
+    }
+
+    /// Take actor operations' stream appends (an `AppendRunStream` that names
+    /// an actor writer) into `streams`.
+    pub fn with_actor_streams(mut self, streams: Arc<crate::actor::ActorStreams>) -> Self {
+        self.actor_streams = Some(streams);
         self
     }
 
@@ -5494,13 +5506,34 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<AppendRunStreamRequest>,
     ) -> Result<Response<AppendRunStreamResponse>, Status> {
-        use crate::grpc::run_streams::{
-            stream_name, MAX_APPENDS_PER_CALL, MAX_CHUNK_BYTES, MAX_STREAM_NAME_BYTES,
-        };
-        use orcher_proto::prost::Message;
         use orcher_storage::repositories::domains::workflow_execution::{
             AppendOutcome, StreamAppend, StreamWriter,
         };
+
+        // An actor operation appends to its instance's streams. Actor calls
+        // carry no namespace: the instance is the caller's organization's.
+        if request.get_ref().actor.is_some() {
+            if !request.get_ref().task_token.is_empty() {
+                return Err(Status::invalid_argument(
+                    "set either task_token or actor, not both",
+                ));
+            }
+            if let Some(identity) = request.extensions().get::<ServiceIdentity>() {
+                crate::grpc::auth::check_operation(identity, ServiceOperation::PollActivityTasks)?;
+            }
+            let Some(streams) = self.actor_streams.clone() else {
+                return Err(Status::unimplemented(
+                    "This server does not take actor stream appends",
+                ));
+            };
+            let received_at = std::time::Instant::now();
+            let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+            let (metadata, _, req) = request.into_parts();
+            return streams
+                .append(caller, &metadata, req, received_at)
+                .await
+                .map(Response::new);
+        }
 
         authorize_op(
             &request,
@@ -5515,36 +5548,14 @@ impl ExecutionServiceTrait for ExecutionService {
         if req.task_token.is_empty() {
             return Err(Status::invalid_argument("task_token is required"));
         }
-        if req.appends.len() > MAX_APPENDS_PER_CALL {
-            return Err(Status::invalid_argument(format!(
-                "An append carries at most {MAX_APPENDS_PER_CALL} chunks; this one carried {}",
-                req.appends.len()
-            )));
-        }
-        let mut appends = Vec::with_capacity(req.appends.len());
-        for (i, append) in req.appends.into_iter().enumerate() {
-            if append.stream.len() > MAX_STREAM_NAME_BYTES {
-                return Err(Status::invalid_argument(format!(
-                    "Chunk {i}: stream names are at most {MAX_STREAM_NAME_BYTES} bytes"
-                )));
-            }
-            let sequence = i64::try_from(append.sequence).map_err(|_| {
-                Status::invalid_argument(format!("Chunk {i}: sequence is too large"))
-            })?;
-            let payload = append.data.unwrap_or_default().encode_to_vec();
-            if payload.len() > MAX_CHUNK_BYTES {
-                return Err(Status::invalid_argument(format!(
-                    "Chunk {i} is {} bytes; a stream chunk is at most {MAX_CHUNK_BYTES} bytes. \
-                     Send large output as the task's result, or split it into smaller chunks",
-                    payload.len()
-                )));
-            }
-            appends.push(StreamAppend {
-                stream: stream_name(&append.stream).to_string(),
-                sequence,
-                payload,
-            });
-        }
+        let appends: Vec<StreamAppend> = crate::grpc::run_streams::check_appends(req.appends)?
+            .into_iter()
+            .map(|append| StreamAppend {
+                stream: append.stream,
+                sequence: append.sequence,
+                payload: append.payload,
+            })
+            .collect();
 
         let token = crate::grpc::task_token::decode(&req.task_token)?;
         let task = self

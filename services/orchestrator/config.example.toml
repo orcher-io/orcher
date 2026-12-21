@@ -296,3 +296,12 @@ payload_max_bytes = 8388608
 # [ui]
 # enabled = true
 # dir = "/usr/share/orcher/ui"
+
+[actor_streams]
+# An actor instance never ends, so its streams are trimmed instead: a chunk
+# older than keep_for_secs goes, and a stream keeps at most its last
+# keep_chunks chunks. A read from below the trimmed point starts at the first
+# chunk still held, and says so. ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS and
+# ORCHER_ACTOR_STREAMS_KEEP_CHUNKS override them. Defaults 7 days and 10000.
+keep_for_secs = 604800
+keep_chunks = 10000

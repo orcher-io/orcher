@@ -43,6 +43,54 @@ pub struct OrchestratorConfig {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default)]
+    pub actor_streams: ActorStreamsConfig,
+}
+
+/// How long actor stream chunks are kept. An actor instance never ends, so
+/// its streams are trimmed instead: a chunk older than `keep_for_secs`
+/// goes, and a stream keeps at most its last `keep_chunks` chunks.
+/// `ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS` and `ORCHER_ACTOR_STREAMS_KEEP_CHUNKS`
+/// override them. A read from below the trimmed point starts at the first
+/// chunk still held, and says so.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorStreamsConfig {
+    /// Default 7 days.
+    #[serde(default = "default_actor_stream_keep_for_secs")]
+    pub keep_for_secs: u64,
+    /// Default 10000.
+    #[serde(default = "default_actor_stream_keep_chunks")]
+    pub keep_chunks: u64,
+}
+
+fn default_actor_stream_keep_for_secs() -> u64 {
+    orcher_core::actor::ActorStreamSettings::default()
+        .keep_for
+        .as_secs()
+}
+
+fn default_actor_stream_keep_chunks() -> u64 {
+    orcher_core::actor::ActorStreamSettings::default().keep_chunks
+}
+
+impl Default for ActorStreamsConfig {
+    fn default() -> Self {
+        Self {
+            keep_for_secs: default_actor_stream_keep_for_secs(),
+            keep_chunks: default_actor_stream_keep_chunks(),
+        }
+    }
+}
+
+impl ActorStreamsConfig {
+    /// The settings as the engine takes them.
+    pub fn settings(&self) -> orcher_core::actor::ActorStreamSettings {
+        orcher_core::actor::ActorStreamSettings {
+            keep_for: std::time::Duration::from_secs(self.keep_for_secs),
+            keep_chunks: self.keep_chunks,
+            ..Default::default()
+        }
+    }
 }
 
 /// The dashboard: static files the engine serves on its HTTP port, after the

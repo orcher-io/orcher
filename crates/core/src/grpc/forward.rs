@@ -72,12 +72,13 @@ use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardMap, ShardOwnership
 use orcher_proto::orcher::v1::actor_service_client::ActorServiceClient;
 use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
 use orcher_proto::orcher::v1::{
-    CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
-    CompleteActorOperationRequest, CompleteActorOperationResponse,
-    CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse, DeleteStateRequest,
-    DeleteStateResponse, InvokeOperationRequest, InvokeOperationResponse,
-    ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse, SetStateRequest,
-    SetStateResponse,
+    AppendRunStreamRequest, AppendRunStreamResponse, CheckpointWorkflowExecutionRequest,
+    CheckpointWorkflowExecutionResponse, CompleteActorOperationRequest,
+    CompleteActorOperationResponse, CompleteWorkflowExecutionRequest,
+    CompleteWorkflowExecutionResponse, DeleteStateRequest, DeleteStateResponse,
+    InvokeOperationRequest, InvokeOperationResponse, ReadActorStreamRequest,
+    ReadActorStreamResponse, ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse,
+    SetStateRequest, SetStateResponse,
 };
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -116,6 +117,8 @@ const RPC_COMPLETE_ACTOR_OPERATION: &str = "CompleteActorOperation";
 const RPC_INVOKE_OPERATION: &str = "InvokeOperation";
 const RPC_SET_STATE: &str = "SetState";
 const RPC_DELETE_STATE: &str = "DeleteState";
+const RPC_APPEND_ACTOR_STREAM: &str = "AppendRunStream";
+const RPC_READ_ACTOR_STREAM: &str = "ReadActorStream";
 
 /// Attempts at opening a connection to the owner before handling the request
 /// here instead. The second covers a connection refused while the owner was
@@ -603,6 +606,63 @@ impl OwnerForwarder {
             |channel, limit, request| async move {
                 actor_client(channel, limit)
                     .complete_actor_operation(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay an actor operation's `AppendRunStream` to `owner` at `address`:
+    /// the node that admitted the operation, and alone knows whether it still
+    /// holds its instance.
+    pub async fn append_actor_stream(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: AppendRunStreamRequest,
+        received_at: Instant,
+    ) -> Relayed<AppendRunStreamRequest, AppendRunStreamResponse> {
+        self.relay(
+            RPC_APPEND_ACTOR_STREAM,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .append_run_stream(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay a `ReadActorStream` narrowed to one operation to `owner` at
+    /// `address`, the node that admitted the operation, which alone knows
+    /// when it ends. A read may wait, so the relay may take `relay_timeout`.
+    pub async fn read_actor_stream(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: ReadActorStreamRequest,
+        received_at: Instant,
+        relay_timeout: Duration,
+    ) -> Relayed<ReadActorStreamRequest, ReadActorStreamResponse> {
+        self.relay(
+            RPC_READ_ACTOR_STREAM,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            relay_timeout,
+            |channel, limit, request| async move {
+                actor_client(channel, limit)
+                    .read_actor_stream(request)
                     .await
             },
         )

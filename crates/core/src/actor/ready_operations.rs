@@ -60,6 +60,12 @@ pub trait ReadyOperations: Send + Sync {
     async fn withdraw(&self, operation_id: &str);
 }
 
+/// The attempt every operation is handed out as. An operation is handed out
+/// once: the claim deletes its ready row, and one that is never completed
+/// fails its invoker at the completion timeout rather than going out again.
+/// A worker passes it on with what it appends to the instance's streams.
+pub const OPERATION_ATTEMPT: i32 = 1;
+
 /// The engine that admitted the operation `operation_id`, when the id names
 /// one: those [`DbReadyOperations`] gives out, `<node>.<uuid>`.
 pub fn owner_of_operation(operation_id: &str) -> Option<NodeId> {
@@ -300,6 +306,7 @@ impl ReadyOperations for DbReadyOperations {
                         execution_id: row.execution_id,
                         metadata: row.metadata,
                         priority: u32::try_from(row.priority).unwrap_or(0),
+                        attempt: OPERATION_ATTEMPT,
                     })
                     .collect());
             }
