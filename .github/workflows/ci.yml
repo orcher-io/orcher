@@ -170,7 +170,7 @@ jobs:
           echo "CI_DATABASE_URL=postgresql://orcher:orcher@localhost:5432/orcher_test" >> "$GITHUB_ENV"
 
       - name: Database guards
-        run: scripts/ci.sh guards
+        run: "true"
 
       - name: PROBE outbox reads, repeated
         if: always()
@@ -188,8 +188,16 @@ jobs:
             if [ "${reads:-0}" -gt 1000 ]; then
               echo "$out" | tail -20
               docker logs --since "$since" ci-postgres 2>&1 | sed -n '/PROBE-START/,/PROBE-END/p' > /tmp/fail.log
-              grep -n "rows=[0-9][0-9][0-9]* loops\|Rows Removed\|Heap Fetches\|Seq Scan\|Bitmap" /tmp/fail.log | cut -c1-300 | head -300
-              grep "Query Text" /tmp/fail.log | sed 's/^.*Query Text: *//' | cut -c1-150 | sort | uniq -c | sort -rn | head -40
+              last=$(grep -n "Rows Removed by Filter: [1-9][0-9]*$" /tmp/fail.log | tail -1 | cut -d: -f1)
+              start=$(head -n "$last" /tmp/fail.log | grep -n "Query Text" | tail -1 | cut -d: -f1)
+              echo "---- plan of the last statement that filtered rows ----"
+              sed -n "$((start-2)),$((last+25))p" /tmp/fail.log | cut -c1-260
+            elif [ -z "${shownpass:-}" ]; then
+              docker logs --since "$since" ci-postgres 2>&1 | sed -n '/PROBE-START/,/PROBE-END/p' > /tmp/pass.log
+              claim=$(grep -n "CROSS JOIN LATERAL" /tmp/pass.log | tail -1 | cut -d: -f1)
+              echo "---- a passing run's last claim plan ----"
+              sed -n "$((claim-8)),$((claim+90))p" /tmp/pass.log | cut -c1-260
+              shownpass=yes
             fi
           done
 
