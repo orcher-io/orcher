@@ -548,13 +548,14 @@ mod tests {
             "build-41"
         );
 
-        // Unbound: any release may take it, and the field is left out
+        // Unbound: any release may take it, and the field says so with `null`
         let mut unbound = parsed;
         unbound.bound_version_id = None;
-        assert!(serde_json::to_value(&unbound)
-            .unwrap()
-            .get("boundVersionId")
-            .is_none());
+        let written = serde_json::to_value(&unbound).unwrap();
+        assert_eq!(
+            written.get("boundVersionId"),
+            Some(&serde_json::Value::Null)
+        );
     }
 
     #[test]
