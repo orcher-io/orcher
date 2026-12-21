@@ -8,9 +8,9 @@
 //! dispatch layer) serves the common worker-waiting case with zero reads here; this
 //! store is the durable backstop (no waiter parked, crash recovery, fairness).
 //!
-//! [`MatchingStore`] is the seam: today a table on the coordination database
-//! ([`PgMatchingStore`]); sharding the matching partitions to remove that funnel at
-//! very high scale is additive behind this trait. The trait + Postgres repository live
+//! [`MatchingStore`] is the seam: a table on each task's workflow database
+//! ([`PgMatchingStore`]), so a task is queued in the transaction that schedules it
+//! whatever the number of databases (orcher-io/orcher#18). The trait + Postgres repository live
 //! here (persistence's domain, with sqlx) and the dispatch layer consumes the trait,
 //! so the dispatch crate stays storage-agnostic. Design:
 //! `orcher.io/matching-layer-design.md`.
@@ -75,8 +75,8 @@ pub struct MatchTask {
 
 /// The delivery-side store: tasks partitioned by `(namespace, task_queue)`. The
 /// transfer emitter [`enqueue`](MatchingStore::enqueue)s; a worker poll
-/// [`claim`](MatchingStore::claim)s. Behind a trait so the durable backing can move
-/// from the coordination database to sharded partitions later without touching callers.
+/// [`claim`](MatchingStore::claim)s. Behind a trait so the durable backing can
+/// change without touching callers.
 #[async_trait]
 pub trait MatchingStore: Send + Sync + std::fmt::Debug {
     /// Enqueue a ready task into its `(namespace, task_queue)` partition. Idempotent on

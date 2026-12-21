@@ -1805,6 +1805,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         }
         // Its claims ask the fairness gate, as the workflow claims do.
         store.set_handout_gate(fairness_gate.clone());
+        // A task waits on its workflow's database, the one that schedules it.
+        if let Some(resolver) = &shard_resolver {
+            store.set_shard_resolver(resolver.clone());
+        }
         let store = std::sync::Arc::new(store);
         pg_matching_store = Some(store.clone());
         let matching_store: std::sync::Arc<
@@ -1815,16 +1819,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // Its reclaimer returns the rows whose lease ran out before their task
         // was taken.
         polling_manager.set_matching_store(matching_store);
-        // With no shard databases every workflow is written to this database,
-        // the matching store's own: a dispatch goes into its partition in the
-        // transaction that schedules it, ready for a poller at once. With
-        // shard databases it is written on its shard, and the per-shard outbox
-        // processors transfer it.
-        if shard_pools.is_empty() {
-            workflow_coordinator.set_dispatch_into_matching();
-        }
+        // A dispatch goes into its partition, on its workflow's database, in
+        // the transaction that schedules it, ready for a poller at once, with
+        // or without shard databases (orcher-io/orcher#18).
+        workflow_coordinator.set_dispatch_into_matching();
         info!(
-            direct = shard_pools.is_empty(),
+            shard_databases = shard_pools.len(),
             "matching layer enabled: DispatchTask delivery via (namespace, task_queue) partitions"
         );
     }
