@@ -58,17 +58,88 @@ pub fn stream_name(name: &str) -> &str {
     }
 }
 
+/// One chunk of an append, checked against the limits.
+#[derive(Debug, Clone)]
+pub struct CheckedAppend {
+    /// The stream it goes to, named: never empty.
+    pub stream: String,
+    /// The writer's sequence for it.
+    pub sequence: i64,
+    /// The encoded chunk.
+    pub payload: Vec<u8>,
+}
+
+/// Check `appends` against the limits on a call, a stream name and a chunk,
+/// and name each one's stream. Any chunk over a limit refuses the whole call.
+#[allow(clippy::result_large_err)]
+pub fn check_appends(
+    appends: Vec<orcher_proto::orcher::v1::RunStreamAppend>,
+) -> Result<Vec<CheckedAppend>, tonic::Status> {
+    use orcher_proto::prost::Message;
+    use tonic::Status;
+    if appends.len() > MAX_APPENDS_PER_CALL {
+        return Err(Status::invalid_argument(format!(
+            "An append carries at most {MAX_APPENDS_PER_CALL} chunks; this one carried {}",
+            appends.len()
+        )));
+    }
+    let mut checked = Vec::with_capacity(appends.len());
+    for (i, append) in appends.into_iter().enumerate() {
+        if append.stream.len() > MAX_STREAM_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "Chunk {i}: stream names are at most {MAX_STREAM_NAME_BYTES} bytes"
+            )));
+        }
+        let sequence = i64::try_from(append.sequence)
+            .map_err(|_| Status::invalid_argument(format!("Chunk {i}: sequence is too large")))?;
+        let payload = append.data.unwrap_or_default().encode_to_vec();
+        if payload.len() > MAX_CHUNK_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "Chunk {i} is {} bytes; a stream chunk is at most {MAX_CHUNK_BYTES} bytes. \
+                 Send large output as the result, or split it into smaller chunks",
+                payload.len()
+            )));
+        }
+        checked.push(CheckedAppend {
+            stream: stream_name(&append.stream).to_string(),
+            sequence,
+            payload,
+        });
+    }
+    Ok(checked)
+}
+
 type Key = (String, String);
 
 /// The reads waiting on a stream, woken when it grows or is sealed.
-#[derive(Clone, Default)]
+///
+/// Run streams notify [`RUN_STREAM_CHANNEL`] with `<execution_id>\n<stream>`;
+/// actor streams notify their own channel with `<stream key>\n`, and their
+/// reads wait on the stream key with an empty stream name.
+#[derive(Clone)]
 pub struct RunStreamWaiters {
+    channel: &'static str,
     waiting: Arc<Mutex<HashMap<Key, Arc<Notify>>>>,
     following: Arc<OnceLock<()>>,
 }
 
+impl Default for RunStreamWaiters {
+    fn default() -> Self {
+        Self::on_channel(RUN_STREAM_CHANNEL)
+    }
+}
+
 impl RunStreamWaiters {
-    /// Start following [`RUN_STREAM_CHANNEL`] on `pools`, the first time
+    /// Waiters woken by notifications on `channel`.
+    pub fn on_channel(channel: &'static str) -> Self {
+        Self {
+            channel,
+            waiting: Arc::default(),
+            following: Arc::default(),
+        }
+    }
+
+    /// Start following this waiters' channel on `pools`, the first time
     /// only. Each pool's channel is followed until the process ends.
     pub fn follow(&self, pools: impl FnOnce() -> Vec<PgPool>) {
         self.following.get_or_init(|| {
@@ -164,7 +235,7 @@ async fn follow_channel(pool: PgPool, waiters: RunStreamWaiters) {
                 continue;
             }
         };
-        if let Err(e) = listener.listen(RUN_STREAM_CHANNEL).await {
+        if let Err(e) = listener.listen(waiters.channel).await {
             warn!(error = %e, "Cannot follow run streams; retrying");
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;

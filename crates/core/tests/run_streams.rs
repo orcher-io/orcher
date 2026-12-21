@@ -222,6 +222,7 @@ async fn append(
             identity: "worker-1".to_string(),
             task_token: run.token.as_bytes().to_vec(),
             appends,
+            actor: None,
         }))
         .await
         .map(|response| response.into_inner().offsets)

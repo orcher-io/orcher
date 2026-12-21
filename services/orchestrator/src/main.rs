@@ -260,6 +260,12 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(bytes) = env_number("ORCHER_PAYLOAD_MAX_BYTES").filter(|n| *n > 0) {
         config.limits.payload_max_bytes = bytes as usize;
     }
+    if let Some(secs) = env_number("ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS").filter(|n| *n > 0) {
+        config.actor_streams.keep_for_secs = secs as u64;
+    }
+    if let Some(chunks) = env_number("ORCHER_ACTOR_STREAMS_KEEP_CHUNKS").filter(|n| *n > 0) {
+        config.actor_streams.keep_chunks = chunks as u64;
+    }
 
     // The dashboard
     if let Ok(on) = std::env::var("ORCHER_UI_ENABLED") {
@@ -2259,7 +2265,33 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     // Create ActorServiceImpl (clone the registry Arc so the stale-service
     // reaper below shares the same registration state)
-    let actor_service = ActorServiceImpl::new(actor_router, actor_storage, actor_registry.clone());
+    // Actor streams: an operation appends through ExecutionService's
+    // AppendRunStream, a client reads through ActorService. Both go to the
+    // engine that admitted the operation, which alone knows whether it runs.
+    let actor_streams = orcher_core::actor::ActorStreams::new(
+        actor_router.clone(),
+        orcher_storage::repositories::domains::actor::ActorStreamRepository::new(pool.clone()),
+        config.actor_streams.settings(),
+    );
+    let actor_streams = Arc::new(match owner_forwarder.clone() {
+        Some(forwarder) => actor_streams.with_owner_forwarder(forwarder),
+        None => actor_streams,
+    });
+    {
+        let trimmer = actor_streams.clone();
+        let mut trim_shutdown = shutdown.subscribe();
+        engine_loops.spawn("actor stream trimming", async move {
+            trimmer
+                .run_trimmer(async move {
+                    let _ = trim_shutdown.recv().await;
+                })
+                .await;
+        });
+    }
+    let execution_service = execution_service.with_actor_streams(actor_streams.clone());
+
+    let actor_service = ActorServiceImpl::new(actor_router, actor_storage, actor_registry.clone())
+        .with_streams(actor_streams);
     let actor_service = match owner_forwarder.clone() {
         Some(forwarder) => actor_service.with_owner_forwarder(forwarder),
         None => actor_service,

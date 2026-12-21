@@ -163,3 +163,7 @@ codegen-units = 16
 incremental = false
 debug = false
 strip = true  # Strip symbols for smaller binaries
+
+# Until orcher-proto with actor streams (ActorWriter, ReadActorStream) is released.
+[patch.crates-io]
+orcher-proto = { git = "https://github.com/orcher-io/protos", branch = "orcher/actor-streams" }
