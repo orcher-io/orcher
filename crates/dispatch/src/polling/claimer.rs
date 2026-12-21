@@ -268,6 +268,70 @@ impl Claimer {
         Ok(result)
     }
 
+    /// Claims the next ready run among `execution_ids` on `task_queue` in
+    /// `namespace`, leaving every other run queued: for a poll that takes
+    /// only the runs its worker holds live (orcher-io/orcher#208). Failing
+    /// one, a run whose journal has at most `or_journal_up_to` entries, when
+    /// that is not 0.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_one_of(
+        &self,
+        execution_ids: &[String],
+        or_journal_up_to: u32,
+        task_queue: &str,
+        namespace: &str,
+        identity: &str,
+        version_id: Option<&str>,
+        organization_id: Option<uuid::Uuid>,
+        worker_instance_id: Option<&str>,
+        step_ids: &[i16],
+    ) -> OrcherResult<Option<WorkflowExecution>> {
+        let claim_timeout = self.claim_query_timeout();
+        let claimed = self
+            .bounded(identity, claim_timeout, {
+                let repo = self.execution_repo.clone();
+                let execution_ids = execution_ids.to_vec();
+                let task_queue = task_queue.to_string();
+                let namespace = namespace.to_string();
+                let identity = identity.to_string();
+                let claim_timeout_secs = self.claim_timeout_secs;
+                let version_id = version_id.map(str::to_string);
+                let worker_instance_id = worker_instance_id.map(str::to_string);
+                let step_ids = step_ids.to_vec();
+                async move {
+                    repo.claim_one_of_from(
+                        &execution_ids,
+                        or_journal_up_to,
+                        &task_queue,
+                        &namespace,
+                        &identity,
+                        claim_timeout_secs,
+                        version_id.as_deref(),
+                        organization_id,
+                        worker_instance_id.as_deref(),
+                        &step_ids,
+                    )
+                    .await
+                }
+            })
+            .await;
+        match claimed {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(
+                    task_queue = %task_queue,
+                    held_runs = execution_ids.len(),
+                    timeout_ms = self.claim_query_timeout_ms,
+                    "Claim of a held run timed out"
+                );
+                Err(OrcherError::timeout(
+                    "claim a held run",
+                    self.claim_query_timeout(),
+                ))
+            }
+        }
+    }
+
     /// Fast path for when the execution_id is already known (e.g. from Redis BRPOP) --
     /// just an UPDATE by primary key, typically < 10ms.
     pub async fn claim_by_execution_id(

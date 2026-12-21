@@ -367,6 +367,39 @@ impl CommandProcessor {
         namespace: &str,
         commands: Vec<Command>,
     ) -> OrcherResult<CommandProcessingResult> {
+        self.process_commands_returning(workflow_id, execution_id, namespace, commands, None)
+            .await
+    }
+
+    /// [`process_commands_with_result`](Self::process_commands_with_result),
+    /// starting the tasks it schedules that go back with the completion, as
+    /// `eager` offers room for, in the transactions that write them; they are
+    /// in the result's `eager_started` (orcher-io/orcher#214).
+    pub async fn process_commands_returning(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        namespace: &str,
+        commands: Vec<Command>,
+        eager: Option<&super::EagerReturn>,
+    ) -> OrcherResult<CommandProcessingResult> {
+        let mut result = self
+            .apply_commands(workflow_id, execution_id, namespace, commands, eager)
+            .await?;
+        if let Some(eager) = eager {
+            result.eager_started = eager.take_started();
+        }
+        Ok(result)
+    }
+
+    async fn apply_commands(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        namespace: &str,
+        commands: Vec<Command>,
+        eager: Option<&super::EagerReturn>,
+    ) -> OrcherResult<CommandProcessingResult> {
         let mut result = CommandProcessingResult::new();
 
         if commands.is_empty() {
@@ -403,6 +436,7 @@ impl CommandProcessor {
                     execution_id,
                     namespace,
                     &run,
+                    eager,
                 )
                 .await
                 .inspect_err(|e| {
@@ -464,7 +498,13 @@ impl CommandProcessor {
 
             // Route command and capture scheduled tasks
             match self
-                .process_single_command_with_result(workflow_id, execution_id, namespace, command)
+                .process_single_command_with_result(
+                    workflow_id,
+                    execution_id,
+                    namespace,
+                    command,
+                    eager,
+                )
                 .await
             {
                 Ok(CommandOutput::RefusedChild(child_execution_id)) => {
@@ -579,6 +619,7 @@ impl CommandProcessor {
         execution_id: &str,
         namespace: &str,
         command: &Command,
+        eager: Option<&super::EagerReturn>,
     ) -> OrcherResult<CommandOutput> {
         match CommandType::try_from(command.command_type) {
             Ok(CommandType::StartChildWorkflow) => Ok(
@@ -605,6 +646,7 @@ impl CommandProcessor {
                 execution_id,
                 namespace,
                 command,
+                eager,
             )
             .await
             .map(|task| {

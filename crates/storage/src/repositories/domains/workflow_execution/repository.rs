@@ -780,6 +780,33 @@ fn holder_predicate(t: &str, instance: &str) -> String {
     )
 }
 
+/// The most runs a poll that takes only the runs its worker holds is looked
+/// at for (`HeldRuns.execution_ids`); ids past it are not.
+pub const MAX_HELD_RUNS_PER_POLL: usize = 1000;
+
+/// The most runs not held, the longest waiting first, that such a poll looks
+/// at for one whose journal is short enough (`HeldRuns.or_journal_up_to`):
+/// each costs one index probe of the journal, so a deep backlog of long runs
+/// costs a poll no more than this many. A short run further back waits its
+/// turn in the queue, as with any other claim.
+pub const MAX_UNHELD_RUNS_LOOKED_AT: i64 = 64;
+
+/// How a claim by id picks its run.
+enum ClaimedBy<'a> {
+    /// The run `execution_id`, wherever it is queued.
+    Id(&'a str),
+    /// The first ready, by priority and then the longest waiting, of the runs
+    /// `execution_ids` queued on `task_queue` in `namespace`; failing that,
+    /// when `or_journal_up_to` is not 0, the first ready of the others whose
+    /// journal has at most that many entries.
+    OneOf {
+        execution_ids: &'a [String],
+        task_queue: &'a str,
+        namespace: &'a str,
+        or_journal_up_to: u32,
+    },
+}
+
 /// How long a run released to resume is held for the worker process that
 /// keeps its journal, unless set otherwise
 /// ([`WorkflowExecutionRepository::set_journal_holder_hold`]).
@@ -6183,7 +6210,97 @@ impl WorkflowExecutionRepository {
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
     ) -> OrcherResult<Option<WorkflowExecution>> {
+        self.claim_by_ids(
+            ClaimedBy::Id(execution_id),
+            identity,
+            claim_timeout_secs,
+            version_id,
+            organization_id,
+            worker_instance_id,
+            step_ids,
+        )
+        .await
+    }
+
+    /// The next activation, of the highest priority and then the longest
+    /// waiting, among the runs `execution_ids` that are ready on `task_queue`
+    /// in `namespace`, claimed for the worker process `worker_instance_id`
+    /// as [`claim_next_from`](Self::claim_next_from) claims; `None` when none
+    /// of them is ready. Every other run is left queued.
+    ///
+    /// For a poll that takes only the runs its worker holds live
+    /// (`PollWorkflowExecutionRequest.only_held_runs`): the worker continues
+    /// those without replaying their journals, and the runs it would have to
+    /// replay wait for a worker with room (orcher-io/orcher#208). Ids past
+    /// [`MAX_HELD_RUNS_PER_POLL`] are not looked at.
+    ///
+    /// When none of them is ready and `or_journal_up_to` is not 0, it claims
+    /// instead the first ready of the other runs on the queue whose journal
+    /// has at most that many entries, among the
+    /// [`MAX_UNHELD_RUNS_LOOKED_AT`] longest waiting: a run the worker can
+    /// replay about as cheaply as it continues one it holds.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_one_of_from(
+        &self,
+        execution_ids: &[String],
+        or_journal_up_to: u32,
+        task_queue: &str,
+        namespace: &str,
+        identity: &str,
+        claim_timeout_secs: i64,
+        version_id: Option<&str>,
+        organization_id: Option<Uuid>,
+        worker_instance_id: Option<&str>,
+        step_ids: &[i16],
+    ) -> OrcherResult<Option<WorkflowExecution>> {
+        let execution_ids = &execution_ids[..execution_ids.len().min(MAX_HELD_RUNS_PER_POLL)];
+        if execution_ids.is_empty() && or_journal_up_to == 0 {
+            return Ok(None);
+        }
+        self.claim_by_ids(
+            ClaimedBy::OneOf {
+                execution_ids,
+                task_queue,
+                namespace,
+                or_journal_up_to,
+            },
+            identity,
+            claim_timeout_secs,
+            version_id,
+            organization_id,
+            worker_instance_id,
+            step_ids,
+        )
+        .await
+    }
+
+    /// The claim of [`claim_execution_by_id_from`](Self::claim_execution_by_id_from)
+    /// and [`claim_one_of_from`](Self::claim_one_of_from): the same row
+    /// changes under the same rules, and only how the run is picked differs.
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_by_ids(
+        &self,
+        claimed: ClaimedBy<'_>,
+        identity: &str,
+        claim_timeout_secs: i64,
+        version_id: Option<&str>,
+        organization_id: Option<Uuid>,
+        worker_instance_id: Option<&str>,
+        step_ids: &[i16],
+    ) -> OrcherResult<Option<WorkflowExecution>> {
         use orcher_common::types::time::Timestamptz;
+        let execution_id = match &claimed {
+            ClaimedBy::Id(id) => (*id).to_string(),
+            ClaimedBy::OneOf {
+                execution_ids,
+                or_journal_up_to,
+                ..
+            } => format!(
+                "one of {} held runs, or one with at most {or_journal_up_to} entries",
+                execution_ids.len()
+            ),
+        };
+        let execution_id = execution_id.as_str();
 
         let claim_timeout_at = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
         // The keys blocked anywhere in the organization: a claim by id does
@@ -6201,6 +6318,35 @@ impl WorkflowExecutionRepository {
             "Fast claim by execution_id"
         );
 
+        // What makes a run claimable here: the rules every claim keeps.
+        let claimable = format!(
+            "claimed_at IS NULL \
+              AND cancelled_at IS NULL \
+              AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+              AND {due} \
+              AND ($6::uuid IS NULL OR organization_id = $6) \
+              AND (namespace, {open_key}) NOT IN ( \
+                  SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key)) \
+              AND {release} \
+              AND {step_ids} \
+              AND {holder}",
+            due = START_DUE,
+            // Not a run of a key whose cap or rate is spent: it stays on its
+            // queue and waits its turn there.
+            open_key = crate::repositories::handout_gate::effective_key_sql(""),
+            // Targeted claims take the same routing rule as the scanning
+            // ones. A continuation is handed to a specific worker, so a
+            // mismatch is unlikely rather than impossible; guarding it keeps
+            // the rule true of every path that can claim.
+            release = release_predicate(
+                "$4",
+                "workflow_executions.namespace",
+                "workflow_executions.task_queue"
+            ),
+            step_ids = step_id_predicate("$8"),
+            // Held for the process that keeps its journal, as every claim.
+            holder = holder_predicate("workflow_executions", "$7"),
+        );
         // Fast UPDATE by execution_id (indexed) with atomic claim check. Keyed by the
         // globally-unique execution_id, not the routing id, so scatter across shard
         // pools — the row lives on exactly one; others return no row.
@@ -6236,24 +6382,8 @@ impl WorkflowExecutionRepository {
                 -- by the claim, so every activation reports the same start.
                 started_at = COALESCE(started_at, NOW()),
                 updated_at = NOW()
-            WHERE execution_id = $3
-              AND claimed_at IS NULL
-              AND cancelled_at IS NULL
-              AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
-              AND {due}
-              AND ($6::uuid IS NULL OR organization_id = $6)
-              -- Not a run of a key whose cap or rate is spent: it stays on
-              -- its queue and waits its turn there.
-              AND (namespace, {open_key}) NOT IN (
-                  SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key))
-              -- Targeted claims take the same routing rule as the scanning ones.
-              -- A continuation is handed to a specific worker, so a mismatch is
-              -- unlikely rather than impossible; guarding it keeps the rule true
-              -- of every path that can claim, not merely most of them.
-              AND {release}
-              AND {step_ids}
-              -- Held for the process that keeps its journal, as every claim.
-              AND {holder}
+            WHERE {picked}
+              AND {claimable}
               -- Last, so the fence is tried on this row only if it is
               -- claimable at all.
               AND {fence_free}
@@ -6262,34 +6392,81 @@ impl WorkflowExecutionRepository {
                 r#"
             "#
             ),
-            due = START_DUE,
-            open_key = crate::repositories::handout_gate::effective_key_sql(""),
-            release = release_predicate(
-                "$4",
-                "workflow_executions.namespace",
-                "workflow_executions.task_queue"
-            ),
-            step_ids = step_id_predicate("$8"),
+            picked = match &claimed {
+                ClaimedBy::Id(_) => "execution_id = $3".to_string(),
+                // The run picked as a scanning claim picks: by priority, then
+                // the longest waiting, skipping one another claim holds.
+                //
+                // Failing a run held, one not held that is cheap to replay:
+                // of the longest waiting, the first whose journal is short.
+                // A journal's event ids run 1, 2, ... per run, so its last
+                // is its length, read off the index as the claim reads it
+                // for `claimed_through_entry`. COALESCE looks for it only
+                // when no run held is ready.
+                ClaimedBy::OneOf { .. } => format!(
+                    "id = COALESCE( \
+                       (SELECT id FROM workflow_executions \
+                        WHERE execution_id = ANY($3::text[]) \
+                          AND task_queue = $11 AND namespace = $12 \
+                          AND {claimable} \
+                        ORDER BY priority DESC, submitted_at \
+                        LIMIT 1 \
+                        FOR UPDATE SKIP LOCKED), \
+                       (SELECT id FROM workflow_executions \
+                        WHERE $13::bigint > 0 \
+                          AND id IN ( \
+                            SELECT id FROM workflow_executions \
+                            WHERE $13::bigint > 0 \
+                              AND task_queue = $11 AND namespace = $12 \
+                              AND execution_id <> ALL($3::text[]) \
+                              AND {claimable} \
+                            ORDER BY priority DESC, submitted_at \
+                            LIMIT {looked_at}) \
+                          AND {claimable} \
+                          AND COALESCE(( \
+                            SELECT MAX(j.event_id) FROM workflow_execution_journal j \
+                            WHERE j.execution_id = workflow_executions.execution_id), 0) \
+                              <= $13::bigint \
+                        ORDER BY priority DESC, submitted_at \
+                        LIMIT 1 \
+                        FOR UPDATE SKIP LOCKED))",
+                    looked_at = MAX_UNHELD_RUNS_LOOKED_AT,
+                ),
+            },
+            claimable = claimable,
             bind_step_ids = step_id_binding("$8", ""),
             fence_free = fence_free("workflow_executions"),
-            holder = holder_predicate("workflow_executions", "$7"),
         );
         let mut execution: Option<WorkflowExecution> = None;
         for pool in self.scan_pools() {
-            let row: Option<WorkflowExecutionRow> = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+            let query = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                 .bind(identity)
-                .bind(claim_timeout_at)
-                .bind(execution_id)
-                .bind(version_id)
-                .bind(self.claim_node())
-                .bind(organization_id)
-                .bind(worker_instance_id)
-                .bind(step_ids)
-                .bind(&blocked_namespaces)
-                .bind(&blocked_keys)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| {
+                .bind(claim_timeout_at);
+            let query = match &claimed {
+                ClaimedBy::Id(id) => query.bind(*id),
+                ClaimedBy::OneOf { execution_ids, .. } => query.bind(*execution_ids),
+            }
+            .bind(version_id)
+            .bind(self.claim_node())
+            .bind(organization_id)
+            .bind(worker_instance_id)
+            .bind(step_ids)
+            .bind(&blocked_namespaces)
+            .bind(&blocked_keys);
+            let query = match &claimed {
+                ClaimedBy::Id(_) => query,
+                ClaimedBy::OneOf {
+                    task_queue,
+                    namespace,
+                    or_journal_up_to,
+                    ..
+                } => query
+                    .bind(*task_queue)
+                    .bind(*namespace)
+                    .bind(i64::from(*or_journal_up_to)),
+            };
+            let row: Option<WorkflowExecutionRow> =
+                query.fetch_optional(pool).await.map_err(|e| {
                     error!(
                         error = %e,
                         execution_id = %execution_id,
