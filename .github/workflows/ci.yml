@@ -177,7 +177,8 @@ jobs:
         run: |
           docker logs ci-postgres 2>&1 | sed -n '/PROBE-START/,/PROBE-END/p' > /tmp/probe.log || true
           wc -l /tmp/probe.log
-          grep -n "outbox_queue\|Query Text\|Rows Removed\|Heap Fetches\|Recheck" /tmp/probe.log | grep -v "rows=0 loops\|rows=1 loops" | cut -c1-300 | head -1500
+          grep -n "rows=[0-9][0-9][0-9]* loops\|Rows Removed\|Heap Fetches" /tmp/probe.log | cut -c1-300 | head -800
+          grep "Query Text" /tmp/probe.log | sed 's/^.*Query Text: *//' | cut -c1-150 | sort | uniq -c | sort -rn | head -40
 
       # The contract suite's run.sh installs orcher-verify, sdk-core's
       # scenario runner, from the sdk-core commit sdk-rust pins in
