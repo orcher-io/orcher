@@ -81,9 +81,11 @@ impl KeyState {
         if self.limits.requests_per_minute.is_some() && self.requests < 1.0 {
             return false;
         }
-        // A task's cost is taken after it is handed out: a key with any
-        // tokens left lets one more through, however large.
-        if self.limits.tokens_per_minute.is_some() && self.tokens <= 0.0 {
+        // A task's cost is taken after it is handed out: a key with a token
+        // left lets one more through, however large. A whole one, so a
+        // bucket spent to nothing does not reopen with the fraction it
+        // refills a moment later.
+        if self.limits.tokens_per_minute.is_some() && self.tokens < 1.0 {
             return false;
         }
         true
