@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::retry_policy::{DlqReason, RetryDecision, RetryPolicyEvaluator};
 use orcher_storage::schema::types::execution::TaskExecution;
 use orcher_storage::sharding::pool_routing::ShardPoolResolver;
+use orcher_storage::sharding::ClaimScope;
 
 /// Workflow statuses after which none of a workflow's tasks is to be
 /// dispatched: neither a retry nor a first attempt found never dispatched.
@@ -40,6 +41,9 @@ pub struct TaskRetryScheduler {
     /// on the same shard as their workflow (routing key = `workflow_executions.id`).
     /// Unset ⇒ the single `pool` is used, byte-identical to before.
     shard_resolver: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ShardPoolResolver>>>,
+    /// The shards this engine owns: its periodic sweeps read only their
+    /// databases. Unset ⇒ every database.
+    claim_scope: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ClaimScope>>>,
 }
 
 impl TaskRetryScheduler {
@@ -49,6 +53,7 @@ impl TaskRetryScheduler {
             pool,
             evaluator: RetryPolicyEvaluator::new(),
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
+            claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -58,6 +63,7 @@ impl TaskRetryScheduler {
             pool,
             evaluator,
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
+            claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -74,6 +80,24 @@ impl TaskRetryScheduler {
             Some(resolver) => resolver.pool_for_workflow(None, workflow_id),
             None => &self.pool,
         }
+    }
+
+    /// Restrict the periodic sweeps to the databases holding the shards
+    /// `scope` reports: every engine sweeps its own, so between them they
+    /// sweep every one. Set once at startup when clustering is on.
+    pub fn set_claim_scope(&self, scope: std::sync::Arc<dyn ClaimScope>) {
+        let _ = self.claim_scope.set(scope);
+    }
+
+    /// Pools for a periodic sweep: those holding this engine's shards, or
+    /// every pool without a scope or while ownership is unknown.
+    fn owned_pools(&self) -> Vec<&PgPool> {
+        orcher_storage::sharding::scoped_pools::for_owned(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+        )
+        .pools
     }
 
     /// Pools to scan for an op keyed only by status/time (not the routing id): every
@@ -550,7 +574,7 @@ impl TaskRetryScheduler {
             .checked_sub(jiff::SignedDuration::from_secs(RETRY_DISPATCH_LEASE_SECS))
             .unwrap_or(now);
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
                 .bind(now)
                 .bind(lease_cutoff)
@@ -635,7 +659,7 @@ impl TaskRetryScheduler {
             .and_then(|g| now.checked_sub(g))
             .unwrap_or(now);
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in self.owned_pools() {
             let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
                 .bind(scheduled_since)
                 .bind(cutoff)

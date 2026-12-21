@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::schema::types::execution::WorkflowExecution;
 use crate::sharding::pool_routing::ShardPoolResolver;
-use crate::sharding::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope, WriteFence};
+use crate::sharding::scoped_pools;
+use crate::sharding::{shard_predicate, ClaimScope, ScopedPools, SweepCursor, WriteFence};
 use crate::stale_plan::retry_on_stale_plan;
 
 mod activation_refusals;
@@ -611,6 +612,8 @@ pub struct WorkflowExecutionRepository {
     /// Restricts workflow claims to this node's shards. Absent ⇒ claim
     /// everything, which is every single-node deployment.
     claim_scope: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ClaimScope>>>,
+    /// Which other database the next sweep poll reads.
+    sweep_cursor: SweepCursor,
     /// Refuses status writes from an owner that has been superseded. Absent ⇒
     /// writes are unguarded, which is every single-node deployment.
     write_fence: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn WriteFence>>>,
@@ -1660,6 +1663,7 @@ impl WorkflowExecutionRepository {
             pool,
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
+            sweep_cursor: SweepCursor::default(),
             write_fence: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_node: std::sync::Arc::new(std::sync::OnceLock::new()),
             starvation_guard: Default::default(),
@@ -1740,17 +1744,28 @@ impl WorkflowExecutionRepository {
         }
     }
 
-    /// Bind values for this poll's shard filter, or all-`None` to run unfiltered.
-    fn claim_bounds(&self) -> ClaimParams {
-        ClaimBounds::params(ClaimBounds::for_poll(self.claim_scope.get()).as_ref())
+    /// This poll's shard filter, and the databases it reads: those holding
+    /// this engine's shards, plus one other in turn on a sweep poll.
+    /// Unfiltered over every database when there is no scope.
+    fn poll_scope(&self) -> ScopedPools<'_> {
+        scoped_pools::for_poll(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+            &self.sweep_cursor,
+        )
     }
 
-    /// Bind values restricting a scan to exactly this node's shards, or
-    /// all-`None` when there is no scope or ownership is unknown. For the
-    /// retry passes: a retry writes under the fence, so on a node that does not
-    /// own the run it could only be refused.
-    fn owned_bounds(&self) -> ClaimParams {
-        ClaimBounds::params(ClaimBounds::for_owned(self.claim_scope.get()).as_ref())
+    /// A filter to exactly this node's shards and the databases holding them,
+    /// or unfiltered over every database when there is no scope or ownership
+    /// is unknown. For the retry passes: a retry writes under the fence, so on
+    /// a node that does not own the run it could only be refused.
+    fn owned_scope(&self) -> ScopedPools<'_> {
+        scoped_pools::for_owned(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+        )
     }
 
     /// The pool that owns `workflow_id`'s shard (the resolver's pick if set, else the
@@ -2483,7 +2498,10 @@ impl WorkflowExecutionRepository {
     /// cancelled or terminated before it was due is not claimable for those
     /// reasons, and releasing it only takes it out of the delayed set.
     pub async fn release_due_starts(&self, limit: i64) -> OrcherResult<Vec<DueStart>> {
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             r#"
             UPDATE workflow_executions we
@@ -2504,7 +2522,7 @@ impl WorkflowExecutionRepository {
             shard = shard_predicate("workflow_executions", 2),
         );
         let mut released = Vec::new();
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             let rows: Vec<(String, String, String)> = sqlx::query_as(&sql)
                 .bind(limit)
                 .bind(los.clone())
@@ -2532,14 +2550,17 @@ impl WorkflowExecutionRepository {
     /// waiting: what [`release_due_starts`](Self::release_due_starts) sleeps
     /// until.
     pub async fn next_start_due(&self) -> OrcherResult<Option<Timestamptz>> {
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             "SELECT MIN(start_after) FROM workflow_executions \
              WHERE awaiting_start AND {shard}",
             shard = shard_predicate("workflow_executions", 1),
         );
         let mut next: Option<Timestamptz> = None;
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             let due: Option<Timestamptz> = sqlx::query_scalar(&sql)
                 .bind(los.clone())
                 .bind(his.clone())
@@ -4794,7 +4815,10 @@ impl WorkflowExecutionRepository {
         // its shard). Scan pools in turn and claim the next available workflow from the
         // first pool that has one; FOR UPDATE SKIP LOCKED keeps concurrent pollers safe.
         // With no resolver this is a single pool — identical to before.
-        let (los, his, min, max) = self.claim_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.poll_scope();
         // One claim in N takes from the tier holding the queue's oldest run,
         // so lower priorities are never starved; when that finds nothing,
         // the claim is made as any other.
@@ -4928,7 +4952,7 @@ impl WorkflowExecutionRepository {
                     Some(key) => vec![key.clone()],
                     None => blocked.clone(),
                 };
-                for pool in self.scan_pools() {
+                for &pool in &pools {
                     let mut conn = pool.acquire().await.map_err(|e| {
                         OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
                     })?;
@@ -5938,6 +5962,12 @@ impl WorkflowExecutionRepository {
         };
         // As for a single claim: a blocked key's runs wait their turn.
         let blocked = self.handout_gate.blocked(organization_id, namespace);
+        // Only this engine's shards, in its own databases, as a single claim
+        // takes them: a run another engine owns would have its writes refused.
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.poll_scope();
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
         for &oldest_tier_only in turns {
             let sql = format!(
@@ -5962,6 +5992,7 @@ impl WorkflowExecutionRepository {
                   -- worker process, so it takes no run held for one.
                   AND {holder}
                   AND {open_key} <> ALL($11::text[])
+                  AND {shard}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 OFFSET $6
@@ -6028,12 +6059,13 @@ impl WorkflowExecutionRepository {
                 step_ids = step_id_predicate("$9"),
                 bind_step_ids = step_id_binding("$9", "we."),
                 fence_free = fence_free("we"),
-                organization = organization_predicate(organization_id, "$12"),
+                organization = organization_predicate(organization_id, "$16"),
+                shard = shard_predicate("workflow_executions", 12),
                 open_key = crate::repositories::handout_gate::effective_key_sql(""),
                 holder = holder_predicate("workflow_executions", "NULL::text"),
                 tier = starvation_tier(oldest_tier_only),
             );
-            for pool in self.scan_pools() {
+            for &pool in &pools {
                 if rows.len() >= limit as usize {
                     break;
                 }
@@ -6056,7 +6088,11 @@ impl WorkflowExecutionRepository {
                         .bind(self.claim_node())
                         .bind(step_ids)
                         .bind(worker_instance_id)
-                        .bind(&blocked);
+                        .bind(&blocked)
+                        .bind(los.clone())
+                        .bind(his.clone())
+                        .bind(min)
+                        .bind(max);
                     match organization_id {
                         Some(organization_id) => batch.bind(organization_id),
                         None => batch,
@@ -7185,7 +7221,10 @@ impl WorkflowExecutionRepository {
         // With clustering on, each node scans only its own shards: every node
         // runs this pass, and a retry of a run another node owns would only be
         // refused by the fence.
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             concat!(
                 r#"
@@ -7207,7 +7246,7 @@ impl WorkflowExecutionRepository {
             shard = shard_predicate("workflow_executions", 2),
         );
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             let batch = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                 .bind(limit as i32)
                 .bind(los.clone())
@@ -7410,7 +7449,10 @@ impl WorkflowExecutionRepository {
         limit: usize,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         // Scoped to this node's shards like the retry pass it recovers.
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             concat!(
                 r#"
@@ -7428,7 +7470,7 @@ impl WorkflowExecutionRepository {
             shard = shard_predicate("workflow_executions", 3),
         );
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             rows.extend(
                 sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                     .bind(grace_secs as f64)

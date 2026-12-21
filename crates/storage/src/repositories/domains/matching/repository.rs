@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::{MatchTask, MatchingStore};
 use crate::repositories::starvation::{oldest_tier, StarvationGuard};
+use crate::sharding::{scoped_pools, ClaimScope, SweepCursor};
 
 /// Postgres-backed matching store over the `matching_partitions` table.
 ///
@@ -17,9 +18,16 @@ use crate::repositories::starvation::{oldest_tier, StarvationGuard};
 /// row, its outbox row and its journal are written to, so it is put there in
 /// the transaction that schedules it and taken out in the one that starts it,
 /// whatever the number of databases (orcher-io/orcher#18). Without shard
-/// databases that is the one database. Claims and sweeps read every
-/// database, starting from a different one each claim so none waits behind
-/// another.
+/// databases that is the one database.
+///
+/// In a cluster, with a claim scope set, a claim reads the databases holding
+/// this engine's shards and, when they have nothing for it, one other
+/// database, a different one each time: never all of them. The other one
+/// keeps a worker that polls only this engine served from every database
+/// until a poll can be handed to the engine that owns the task. The lease
+/// sweep reads only this engine's databases; every engine sweeps its own.
+/// Without a scope, claims and sweeps read every database, starting from a
+/// different one each claim so none waits behind another.
 #[derive(Debug, Clone)]
 pub struct PgMatchingStore {
     pool: PgPool,
@@ -30,6 +38,12 @@ pub struct PgMatchingStore {
     >,
     /// The database the next claim starts from.
     next_pool: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The shards this engine owns, once the engine sets it; see
+    /// [`set_claim_scope`](Self::set_claim_scope).
+    claim_scope: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ClaimScope>>>,
+    /// Which other database the next claim reads when this engine's own
+    /// have nothing.
+    other_pool: SweepCursor,
     /// The cluster node this engine runs as, recorded on every claim it makes
     /// so that if it dies its survivors can find the ones it left undelivered.
     /// `None` without clustering.
@@ -59,6 +73,8 @@ impl PgMatchingStore {
             pool,
             shard_resolver: Default::default(),
             next_pool: Default::default(),
+            claim_scope: Default::default(),
+            other_pool: Default::default(),
             node: None,
             guard: StarvationGuard::default(),
             handout_gate: Default::default(),
@@ -76,6 +92,25 @@ impl PgMatchingStore {
         let _ = self.shard_resolver.set(resolver);
     }
 
+    /// Claim only from the databases holding the shards `scope` reports,
+    /// then one other in turn, and sweep only those. Set once at startup when
+    /// clustering is on; a second call is ignored.
+    pub fn set_claim_scope(&self, scope: std::sync::Arc<dyn ClaimScope>) {
+        let _ = self.claim_scope.set(scope);
+    }
+
+    /// The databases a claim reads, in turn: this engine's own, and the one
+    /// other database to read when they have nothing. Every database, and
+    /// no other, without a scope or while ownership is unknown.
+    fn claim_pools(&self) -> (Vec<&PgPool>, Option<&PgPool>) {
+        let resolver = self.shard_resolver.get().map(|r| r.as_ref());
+        match scoped_pools::owned_and_next_other(resolver, self.claim_scope.get(), &self.other_pool)
+        {
+            Some((owned, other)) => (self.in_turn(owned), other),
+            None => (self.in_turn(self.pools()), None),
+        }
+    }
+
     /// Every database a task can wait on.
     fn pools(&self) -> Vec<&PgPool> {
         match self.shard_resolver.get() {
@@ -84,11 +119,10 @@ impl PgMatchingStore {
         }
     }
 
-    /// Every database, from the next one in turn: a claim takes the first
-    /// task it finds, so the turn keeps one database's tasks from always
-    /// going first.
-    fn pools_in_turn(&self) -> Vec<&PgPool> {
-        let mut pools = self.pools();
+    /// `pools`, from the next one in turn: a claim takes the first task it
+    /// finds, so the turn keeps one database's tasks from always going
+    /// first.
+    fn in_turn<'p>(&self, mut pools: Vec<&'p PgPool>) -> Vec<&'p PgPool> {
         if pools.len() > 1 {
             let start = self
                 .next_pool
@@ -99,19 +133,35 @@ impl PgMatchingStore {
         pools
     }
 
-    /// Every database in the order a claim on `task_queue` should try them,
-    /// with the order for its oldest-tier step: the database whose next
-    /// task comes first by priority, then age, leads the first; the one
-    /// holding the oldest tier's head leads the second. So a claim takes
-    /// the task one database would have given it, wherever the task waits.
-    /// Databases with nothing ready come last, still tried, in turn; with
-    /// one database there is nothing to read.
+    /// The databases a claim reads ([`claim_pools`](Self::claim_pools)) in
+    /// the order a claim on `task_queue` should try them, with the order for
+    /// its oldest-tier step: the database whose next task comes first by
+    /// priority, then age, leads the first; the one holding the oldest
+    /// tier's head leads the second. So a claim takes the task one database
+    /// would have given it, wherever the task waits. Databases with nothing
+    /// ready come last, still tried, in turn; with one database there is
+    /// nothing to read. The other database, when there is one, comes last in
+    /// both.
     async fn pools_in_claim_order(
         &self,
         namespace: &str,
         task_queue: &str,
     ) -> OrcherResult<(Vec<&PgPool>, Vec<&PgPool>)> {
-        let pools = self.pools_in_turn();
+        let (pools, other) = self.claim_pools();
+        let (mut next, mut oldest) = self.by_head(pools, namespace, task_queue).await?;
+        next.extend(other);
+        oldest.extend(other);
+        Ok((next, oldest))
+    }
+
+    /// `pools` ordered by their next task and by their oldest tier's head,
+    /// as [`pools_in_claim_order`](Self::pools_in_claim_order) says.
+    async fn by_head<'p>(
+        &self,
+        pools: Vec<&'p PgPool>,
+        namespace: &str,
+        task_queue: &str,
+    ) -> OrcherResult<(Vec<&'p PgPool>, Vec<&'p PgPool>)> {
         if pools.len() < 2 {
             return Ok((pools.clone(), pools));
         }
@@ -798,8 +848,8 @@ impl MatchingStore for PgMatchingStore {
         lease: Duration,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<Option<MatchTask>> {
-        // Every database at each step below, the one whose task comes next
-        // first: the first task found is the claim's.
+        // Every database this claim reads at each step below, the one whose
+        // task comes next first: the first task found is the claim's.
         let (pools, oldest_first) = self.pools_in_claim_order(namespace, task_queue).await?;
         // One claim in N takes from the tier holding the queue's oldest
         // task, so lower priorities are never starved; when that tier has
@@ -889,9 +939,16 @@ impl MatchingStore for PgMatchingStore {
     }
 
     async fn reclaim_expired(&self, limit: i64) -> OrcherResult<u64> {
-        // Up to `limit` on each database.
+        // Up to `limit` on each of this engine's databases: every engine
+        // sweeps its own, so between them they sweep every one. Every
+        // database without a scope or while ownership is unknown.
+        let swept = scoped_pools::for_owned(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+        );
         let mut reclaimed = 0;
-        for pool in self.pools() {
+        for pool in swept.pools {
             let res = sqlx::query(
                 r#"
             UPDATE matching_partitions
