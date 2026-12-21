@@ -36,6 +36,11 @@ pub struct PollExecutionRequest {
     /// it may be sent only the entries after those it was sent before.
     #[serde(default)]
     pub history_cached: bool,
+    /// The claim term to give what this poll takes, in seconds, where the
+    /// run sets no task timeout of its own: a short one for a worker that
+    /// renews its claims. `None`: the engine's claim timeout.
+    #[serde(default)]
+    pub claim_term_secs: Option<i64>,
     /// The runs the worker holds live, when it takes only those
     /// (`PollWorkflowExecutionRequest.only_held_runs`): the poll is handed
     /// an activation of one of them, or of a run whose journal is still short
@@ -83,8 +88,16 @@ impl PollExecutionRequest {
             worker_instance_id: None,
             step_ids: Vec::new(),
             history_cached: false,
+            claim_term_secs: None,
             only_held_runs: None,
         }
+    }
+
+    /// The claim term for what this poll takes, where the run sets none;
+    /// `None` keeps the engine's claim timeout.
+    pub fn with_claim_term_secs(mut self, claim_term_secs: Option<i64>) -> Self {
+        self.claim_term_secs = claim_term_secs.filter(|secs| *secs > 0);
+        self
     }
 
     /// Whether the worker process keeps run journals between activations.
