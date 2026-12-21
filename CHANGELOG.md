@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.14](https://github.com/orcher-io/orcher/compare/v0.7.13...v0.7.14) (2026-12-21)
+
+
+### Features
+
+* claims take turns between fairness keys on a queue with a backlog ([#205](https://github.com/orcher-io/orcher/issues/205)) ([f47f15d](https://github.com/orcher-io/orcher/commit/f47f15d06128efceea7f3658eaf8b69156342f29))
+* per-namespace quotas at admission (start rate and open runs) ([#215](https://github.com/orcher-io/orcher/issues/215)) ([8ff8214](https://github.com/orcher-io/orcher/commit/8ff8214d29f1b54aada8c34963939875e711dc04))
+
 ## [0.7.13](https://github.com/orcher-io/orcher/compare/v0.7.12...v0.7.13) (2026-12-20)
 
 
