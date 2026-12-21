@@ -343,6 +343,7 @@ async fn tasks_report(
                         namespace: NAMESPACE.to_string(),
                         identity: WORKER.to_string(),
                         result,
+                        ..Default::default()
                     },
                 ))
                 .await

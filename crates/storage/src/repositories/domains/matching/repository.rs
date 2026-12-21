@@ -1,5 +1,5 @@
 //! Postgres repository backing the matching partitions (the `matching_partitions`
-//! table on the coordination database).
+//! table, on the database of each task's workflow).
 
 use std::time::Duration;
 
@@ -11,11 +11,25 @@ use uuid::Uuid;
 use super::{MatchTask, MatchingStore};
 use crate::repositories::starvation::{oldest_tier, StarvationGuard};
 
-/// Postgres-backed matching store over the `matching_partitions` table on the
-/// coordination database.
+/// Postgres-backed matching store over the `matching_partitions` table.
+///
+/// A task waits in the partition on its workflow's database: the one its
+/// row, its outbox row and its journal are written to, so it is put there in
+/// the transaction that schedules it and taken out in the one that starts it,
+/// whatever the number of databases (orcher-io/orcher#18). Without shard
+/// databases that is the one database. Claims and sweeps read every
+/// database, starting from a different one each claim so none waits behind
+/// another.
 #[derive(Debug, Clone)]
 pub struct PgMatchingStore {
     pool: PgPool,
+    /// Where each workflow's rows are, once the engine sets it; see
+    /// [`set_shard_resolver`](Self::set_shard_resolver).
+    shard_resolver: std::sync::Arc<
+        std::sync::OnceLock<std::sync::Arc<dyn crate::sharding::pool_routing::ShardPoolResolver>>,
+    >,
+    /// The database the next claim starts from.
+    next_pool: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The cluster node this engine runs as, recorded on every claim it makes
     /// so that if it dies its survivors can find the ones it left undelivered.
     /// `None` without clustering.
@@ -38,14 +52,126 @@ const MATCH_KEY: &str = "COALESCE(mp.payload->>'fairness_key', mp.organization_i
 const MATCH_PRIORITY: &str = "COALESCE((t.payload->>'priority')::integer, 0)";
 
 impl PgMatchingStore {
-    /// A store over `pool` (the coordination database pool).
+    /// A store over `pool` (the coordination database pool), the only one
+    /// until a shard resolver is set.
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
+            shard_resolver: Default::default(),
+            next_pool: Default::default(),
             node: None,
             guard: StarvationGuard::default(),
             handout_gate: Default::default(),
             fair_turns: Default::default(),
+        }
+    }
+
+    /// Route each task to its workflow's database (called once at startup
+    /// with the router the repositories share). Shared by the store's
+    /// clones; a second call is ignored.
+    pub fn set_shard_resolver(
+        &self,
+        resolver: std::sync::Arc<dyn crate::sharding::pool_routing::ShardPoolResolver>,
+    ) {
+        let _ = self.shard_resolver.set(resolver);
+    }
+
+    /// Every database a task can wait on.
+    fn pools(&self) -> Vec<&PgPool> {
+        match self.shard_resolver.get() {
+            Some(resolver) => resolver.all_pools(),
+            None => vec![&self.pool],
+        }
+    }
+
+    /// Every database, from the next one in turn: a claim takes the first
+    /// task it finds, so the turn keeps one database's tasks from always
+    /// going first.
+    fn pools_in_turn(&self) -> Vec<&PgPool> {
+        let mut pools = self.pools();
+        if pools.len() > 1 {
+            let start = self
+                .next_pool
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % pools.len();
+            pools.rotate_left(start);
+        }
+        pools
+    }
+
+    /// Every database in the order a claim on `task_queue` should try them,
+    /// with the order for its oldest-tier step: the database whose next
+    /// task comes first by priority, then age, leads the first; the one
+    /// holding the oldest tier's head leads the second. So a claim takes
+    /// the task one database would have given it, wherever the task waits.
+    /// Databases with nothing ready come last, still tried, in turn; with
+    /// one database there is nothing to read.
+    async fn pools_in_claim_order(
+        &self,
+        namespace: &str,
+        task_queue: &str,
+    ) -> OrcherResult<(Vec<&PgPool>, Vec<&PgPool>)> {
+        let pools = self.pools_in_turn();
+        if pools.len() < 2 {
+            return Ok((pools.clone(), pools));
+        }
+        let ready = "t.namespace = $1 AND t.task_queue = $2 AND t.status = 'ready'";
+        let sql = format!(
+            r#"
+            SELECT
+                (SELECT {MATCH_PRIORITY} FROM matching_partitions t WHERE {ready}
+                 ORDER BY {MATCH_PRIORITY} DESC, t.created_at LIMIT 1),
+                (SELECT t.created_at FROM matching_partitions t WHERE {ready}
+                 ORDER BY {MATCH_PRIORITY} DESC, t.created_at LIMIT 1),
+                (SELECT t.created_at FROM matching_partitions t WHERE {ready}
+                   AND {MATCH_PRIORITY} = {tier}
+                 ORDER BY t.created_at LIMIT 1)
+            "#,
+            tier = oldest_tier(
+                "matching_partitions",
+                "t",
+                MATCH_PRIORITY,
+                "t.created_at",
+                ready
+            ),
+        );
+        type Head = (
+            Option<i32>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        );
+        let heads: Vec<Head> = futures::future::try_join_all(pools.iter().map(|pool| {
+            sqlx::query_as::<_, Head>(&sql)
+                .persistent(false)
+                .bind(namespace)
+                .bind(task_queue)
+                .fetch_one(*pool)
+        }))
+        .await
+        .map_err(|e| OrcherError::internal(format!("matching head read failed: {e}")))?;
+
+        // Stable sorts: ties keep the turn's order.
+        let mut by_next: Vec<(usize, &PgPool)> = pools.iter().copied().enumerate().collect();
+        by_next.sort_by_key(|(i, _)| match heads[*i] {
+            (Some(priority), Some(at), _) => (0, -i64::from(priority), at.timestamp_micros()),
+            _ => (1, 0, 0),
+        });
+        let mut by_oldest: Vec<(usize, &PgPool)> = pools.iter().copied().enumerate().collect();
+        by_oldest.sort_by_key(|(i, _)| match heads[*i].2 {
+            Some(at) => (0, at.timestamp_micros()),
+            None => (1, 0),
+        });
+        Ok((
+            by_next.into_iter().map(|(_, p)| p).collect(),
+            by_oldest.into_iter().map(|(_, p)| p).collect(),
+        ))
+    }
+
+    /// The database `workflow_id`'s tasks wait on.
+    fn pool_for(&self, workflow_id: Uuid) -> &PgPool {
+        match self.shard_resolver.get() {
+            Some(resolver) => resolver.pool_for_workflow(None, workflow_id),
+            None => &self.pool,
         }
     }
 
@@ -82,15 +208,26 @@ impl PgMatchingStore {
                      LIMIT 1)
                 "#
         );
-        let (waiting, oldest): (i64, Option<orcher_common::types::time::Timestamptz>) =
-            sqlx::query_as(&sql)
-                .bind(namespace)
-                .bind(task_queue)
-                .bind(organization_id)
-                .bind(super::BACKLOG_COUNT_CAP + 1)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| OrcherError::internal(format!("matching backlog read failed: {e}")))?;
+        let mut waiting = 0i64;
+        let mut oldest: Option<orcher_common::types::time::Timestamptz> = None;
+        for pool in self.pools() {
+            let (count, first): (i64, Option<orcher_common::types::time::Timestamptz>) =
+                sqlx::query_as(&sql)
+                    .bind(namespace)
+                    .bind(task_queue)
+                    .bind(organization_id)
+                    .bind(super::BACKLOG_COUNT_CAP + 1)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!("matching backlog read failed: {e}"))
+                    })?;
+            waiting += count;
+            oldest = match (oldest, first) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
         Ok(super::QueueBacklog {
             waiting: waiting.min(super::BACKLOG_COUNT_CAP),
             capped: waiting > super::BACKLOG_COUNT_CAP,
@@ -137,8 +274,11 @@ impl PgMatchingStore {
         let nodes: Vec<&str> = dead.iter().map(|d| d.node_id.as_str()).collect();
         let last_seen: Vec<orcher_common::types::time::Timestamptz> =
             dead.iter().map(|d| d.last_seen).collect();
-        let rows = sqlx::query_as::<_, (Uuid, Option<String>)>(
-            r#"
+        let mut rows = Vec::new();
+        for pool in self.pools() {
+            rows.extend(
+                sqlx::query_as::<_, (Uuid, Option<String>)>(
+                    r#"
             SELECT m.task_id, m.payload->>'task_execution_id'
             FROM matching_partitions m
             JOIN unnest($1::text[], $2::timestamptz[]) AS dead(node_id, last_seen)
@@ -147,13 +287,17 @@ impl PgMatchingStore {
               AND m.claimed_at BETWEEN dead.last_seen - make_interval(secs => $3)
                                    AND dead.last_seen + make_interval(secs => $3)
             "#,
-        )
-        .bind(&nodes)
-        .bind(&last_seen)
-        .bind(margin_secs as f64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| OrcherError::internal(format!("matching dead-node read failed: {e}")))?;
+                )
+                .bind(&nodes)
+                .bind(&last_seen)
+                .bind(margin_secs as f64)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("matching dead-node read failed: {e}"))
+                })?,
+            );
+        }
         Ok(rows
             .into_iter()
             .filter_map(|(task_id, execution)| {
@@ -177,9 +321,11 @@ impl PgMatchingStore {
         }
         let nodes: Vec<&str> = dead.iter().map(|d| d.node_id.as_str()).collect();
         #[allow(clippy::type_complexity)]
-        let rows =
-            sqlx::query_as::<_, (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>)>(
-                r#"
+        let mut rows = Vec::new();
+        for pool in self.pools() {
+            rows.extend(
+                sqlx::query_as::<_, (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>)>(
+                    r#"
             UPDATE matching_partitions
             SET status = 'ready',
                 lease_owner = NULL,
@@ -191,14 +337,16 @@ impl PgMatchingStore {
               AND claimed_on_node = ANY($2)
             RETURNING task_id, namespace, task_queue, workflow_id, payload, organization_id
             "#,
-            )
-            .bind(task_ids)
-            .bind(&nodes)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("matching dead-node release failed: {e}"))
-            })?;
+                )
+                .bind(task_ids)
+                .bind(&nodes)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("matching dead-node release failed: {e}"))
+                })?,
+            );
+        }
         Ok(rows
             .into_iter()
             .map(
@@ -239,7 +387,10 @@ impl PgMatchingStore {
         let organizations: Vec<Uuid> = workers.iter().map(|w| w.0).collect();
         let namespaces: Vec<&str> = workers.iter().map(|w| w.1.as_str()).collect();
         let instances: Vec<&str> = workers.iter().map(|w| w.2.as_str()).collect();
-        let rows = sqlx::query_as::<_, (Uuid, Option<String>)>(
+        let mut rows = Vec::new();
+        for pool in self.pools() {
+            rows.extend(
+sqlx::query_as::<_, (Uuid, Option<String>)>(
             r#"
             SELECT m.task_id, m.payload->>'task_execution_id'
             FROM matching_partitions m
@@ -254,9 +405,11 @@ impl PgMatchingStore {
         .bind(&organizations)
         .bind(&namespaces)
         .bind(&instances)
-        .fetch_all(&self.pool)
+        .fetch_all(pool)
         .await
-        .map_err(|e| OrcherError::internal(format!("matching dead-worker read failed: {e}")))?;
+        .map_err(|e| OrcherError::internal(format!("matching dead-worker read failed: {e}")))?,
+            );
+        }
         Ok(rows
             .into_iter()
             .filter_map(|(task_id, execution)| {
@@ -278,9 +431,11 @@ impl PgMatchingStore {
             return Ok(Vec::new());
         }
         #[allow(clippy::type_complexity)]
-        let rows =
-            sqlx::query_as::<_, (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>)>(
-                r#"
+        let mut rows = Vec::new();
+        for pool in self.pools() {
+            rows.extend(
+                sqlx::query_as::<_, (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>)>(
+                    r#"
             UPDATE matching_partitions
             SET status = 'ready',
                 lease_owner = NULL,
@@ -292,14 +447,16 @@ impl PgMatchingStore {
               AND lease_owner = ANY($2)
             RETURNING task_id, namespace, task_queue, workflow_id, payload, organization_id
             "#,
-            )
-            .bind(task_ids)
-            .bind(instances)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("matching dead-worker release failed: {e}"))
-            })?;
+                )
+                .bind(task_ids)
+                .bind(instances)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("matching dead-worker release failed: {e}"))
+                })?,
+            );
+        }
         Ok(rows
             .into_iter()
             .map(
@@ -335,20 +492,26 @@ impl PgMatchingStore {
         if task_ids.is_empty() || instances.is_empty() {
             return Ok(0);
         }
-        let removed = sqlx::query(
-            r#"
+        let mut removed = 0;
+        for pool in self.pools() {
+            removed += sqlx::query(
+                r#"
             DELETE FROM matching_partitions
             WHERE task_id = ANY($1)
               AND status = 'claimed'
               AND lease_owner = ANY($2)
             "#,
-        )
-        .bind(task_ids)
-        .bind(instances)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| OrcherError::internal(format!("matching dead-worker removal failed: {e}")))?;
-        Ok(removed.rows_affected())
+            )
+            .bind(task_ids)
+            .bind(instances)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("matching dead-worker removal failed: {e}"))
+            })?
+            .rows_affected();
+        }
+        Ok(removed)
     }
 }
 
@@ -373,8 +536,8 @@ fn enqueue_query(
     .bind(task.organization_id)
 }
 
-/// Put `task` in its partition inside `tx`, for a dispatch written on the
-/// matching store's own database: the task is ready for a poller the moment
+/// Put `task` in its partition inside `tx`, the transaction on its workflow's
+/// database that schedules it: the task is ready for a poller the moment
 /// the transaction that schedules it commits, with no transfer through the
 /// outbox in between.
 pub async fn enqueue_in_tx(
@@ -395,6 +558,7 @@ impl PgMatchingStore {
     #[allow(clippy::too_many_arguments)]
     async fn claim_in(
         &self,
+        pool: &PgPool,
         namespace: &str,
         task_queue: &str,
         owner: &str,
@@ -489,7 +653,7 @@ impl PgMatchingStore {
             .bind(self.node.as_deref())
             .bind(organization_id)
             .bind(&keys)
-            .fetch_optional(&self.pool)
+            .fetch_optional(pool)
             .await
             .map_err(|e| OrcherError::internal(format!("matching claim failed: {e}")))?;
 
@@ -588,20 +752,30 @@ impl PgMatchingStore {
             LIMIT $4
             "#
         );
-        let rows: Vec<(String, Option<i32>)> = sqlx::query_as(&sql)
-            .persistent(false)
-            .bind(namespace)
-            .bind(task_queue)
-            .bind(organization_id)
-            .bind(crate::repositories::fair_turns::MAX_KEYS)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
-            })?;
-        Ok(rows
+        // Each database's keys, merged: a key's highest priority anywhere.
+        let mut keys: std::collections::BTreeMap<String, i32> = Default::default();
+        for pool in self.pools() {
+            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(&sql)
+                .persistent(false)
+                .bind(namespace)
+                .bind(task_queue)
+                .bind(organization_id)
+                .bind(crate::repositories::fair_turns::MAX_KEYS)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
+                })?;
+            for (key, priority) in rows {
+                let priority = priority.unwrap_or(0);
+                keys.entry(key)
+                    .and_modify(|p| *p = (*p).max(priority))
+                    .or_insert(priority);
+            }
+        }
+        Ok(keys
             .into_iter()
-            .map(|(key, priority)| (key, priority.unwrap_or(0)))
+            .take(crate::repositories::fair_turns::MAX_KEYS as usize)
             .collect())
     }
 }
@@ -610,7 +784,7 @@ impl PgMatchingStore {
 impl MatchingStore for PgMatchingStore {
     async fn enqueue(&self, task: &MatchTask) -> OrcherResult<()> {
         enqueue_query(task)
-            .execute(&self.pool)
+            .execute(self.pool_for(task.workflow_id))
             .await
             .map_err(|e| OrcherError::internal(format!("matching enqueue failed: {e}")))?;
         Ok(())
@@ -624,23 +798,30 @@ impl MatchingStore for PgMatchingStore {
         lease: Duration,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<Option<MatchTask>> {
+        // Every database at each step below, the one whose task comes next
+        // first: the first task found is the claim's.
+        let (pools, oldest_first) = self.pools_in_claim_order(namespace, task_queue).await?;
         // One claim in N takes from the tier holding the queue's oldest
         // task, so lower priorities are never starved; when that tier has
-        // nothing this poll may take, the claim is made as any other.
+        // nothing this poll may take, the claim is made as any other. The
+        // tier is read on the database holding the oldest tier's head first.
         if self.guard.oldest_first() {
-            if let Some(task) = self
-                .claim_in(
-                    namespace,
-                    task_queue,
-                    owner,
-                    lease,
-                    organization_id,
-                    true,
-                    None,
-                )
-                .await?
-            {
-                return Ok(Some(task));
+            for pool in &oldest_first {
+                if let Some(task) = self
+                    .claim_in(
+                        pool,
+                        namespace,
+                        task_queue,
+                        owner,
+                        lease,
+                        organization_id,
+                        true,
+                        None,
+                    )
+                    .await?
+                {
+                    return Ok(Some(task));
+                }
             }
         }
         // Where several keys have ready tasks, each in turn; then the
@@ -650,49 +831,69 @@ impl MatchingStore for PgMatchingStore {
             .await
         {
             for key in keys {
-                if let Some(task) = self
-                    .claim_in(
-                        namespace,
-                        task_queue,
-                        owner,
-                        lease,
-                        organization_id,
-                        false,
-                        Some(&key),
-                    )
-                    .await?
-                {
-                    return Ok(Some(task));
+                for pool in &pools {
+                    if let Some(task) = self
+                        .claim_in(
+                            pool,
+                            namespace,
+                            task_queue,
+                            owner,
+                            lease,
+                            organization_id,
+                            false,
+                            Some(&key),
+                        )
+                        .await?
+                    {
+                        return Ok(Some(task));
+                    }
                 }
                 self.fair_turns
                     .found_none(organization_id, namespace, task_queue, &key);
             }
         }
-        self.claim_in(
-            namespace,
-            task_queue,
-            owner,
-            lease,
-            organization_id,
-            false,
-            None,
-        )
-        .await
+        for pool in &pools {
+            if let Some(task) = self
+                .claim_in(
+                    pool,
+                    namespace,
+                    task_queue,
+                    owner,
+                    lease,
+                    organization_id,
+                    false,
+                    None,
+                )
+                .await?
+            {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
     }
     async fn ack(&self, task_id: Uuid) -> OrcherResult<()> {
-        sqlx::query("DELETE FROM matching_partitions WHERE task_id = $1")
-            // Planned on every call, as the claim is, for the same reason.
-            .persistent(false)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| OrcherError::internal(format!("matching ack failed: {e}")))?;
+        // The row is on one database; the others delete nothing.
+        for pool in self.pools() {
+            let removed = sqlx::query("DELETE FROM matching_partitions WHERE task_id = $1")
+                // Planned on every call, as the claim is, for the same reason.
+                .persistent(false)
+                .bind(task_id)
+                .execute(pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("matching ack failed: {e}")))?;
+            if removed.rows_affected() > 0 {
+                break;
+            }
+        }
         Ok(())
     }
 
     async fn reclaim_expired(&self, limit: i64) -> OrcherResult<u64> {
-        let res = sqlx::query(
-            r#"
+        // Up to `limit` on each database.
+        let mut reclaimed = 0;
+        for pool in self.pools() {
+            let res = sqlx::query(
+                r#"
             UPDATE matching_partitions
             SET status = 'ready', lease_owner = NULL, lease_expires_at = NULL
             WHERE task_id IN (
@@ -702,11 +903,13 @@ impl MatchingStore for PgMatchingStore {
                 LIMIT $1
             )
             "#,
-        )
-        .bind(limit)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| OrcherError::internal(format!("matching reclaim failed: {e}")))?;
-        Ok(res.rows_affected())
+            )
+            .bind(limit)
+            .execute(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("matching reclaim failed: {e}")))?;
+            reclaimed += res.rows_affected();
+        }
+        Ok(reclaimed)
     }
 }

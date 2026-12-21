@@ -1681,9 +1681,9 @@ impl WorkflowCoordinator {
     /// that schedules it (called once at startup), rather than leaving it in
     /// the outbox for the outbox processor to transfer.
     ///
-    /// Only for an engine whose matching store is on the database every
-    /// workflow is written to, which is the case when there are no shard
-    /// databases: the partition row must commit with the task's. The transfer
+    /// The partition row commits with the task's: the matching store keeps
+    /// each task on its workflow's database, the one this transaction writes
+    /// to, with or without shard databases (orcher-io/orcher#18). The transfer
     /// took the processor's wake-up, a claim of the outbox row and a commit of
     /// its completion, one dispatch at a time per workflow, and the pollers
     /// woken at the dispatch found nothing until it was done. The outbox row

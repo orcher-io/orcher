@@ -20,8 +20,8 @@ use orcher_proto::orcher::v1::{
     ShutdownWorkerResponse, TaskHeartbeatAnswer,
 };
 use orcher_proto::orcher::v1::{
-    ActivationCheckpointAnswer, CheckpointWorkflowExecutionRequest,
-    CheckpointWorkflowExecutionResponse,
+    ActivationCheckpointAnswer, AppendRunStreamRequest, AppendRunStreamResponse,
+    CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
 };
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
@@ -280,10 +280,6 @@ enum Admission {
     /// applied; see [`ExecutionService::finish_stale`].
     Stale(Settled),
 }
-
-/// Room set aside in a completion's answer for everything but a task's input:
-/// its identifiers, token, timeouts, headers and retry policy.
-const EAGER_ANSWER_HEADROOM: usize = 64 * 1024;
 
 /// Who sent a poll, kept for acting on their behalf once the poll has found
 /// work: what they can receive, and the credentials to act with.
@@ -1049,6 +1045,9 @@ impl ExecutionService {
             "Task result over the payload limit; failing the task"
         );
         let failure = FailTaskExecutionRequest {
+            // Failed by the engine, not by a provider: no rate limit was used.
+            rate_limit_used_cost: 0,
+            rate_limited_for: None,
             task_token: req.task_token,
             namespace: req.namespace,
             identity: req.identity,
@@ -1136,6 +1135,9 @@ impl ExecutionService {
             "Task larger than the polling worker can receive; failing it"
         );
         let failure = FailTaskExecutionRequest {
+            // Failed by the engine, not by a provider: no rate limit was used.
+            rate_limit_used_cost: 0,
+            rate_limited_for: None,
             task_token: polled.task_token,
             namespace: caller.namespace.clone(),
             identity: caller.identity.clone(),
@@ -1940,6 +1942,7 @@ impl ExecutionService {
     /// Helper: Create empty task response
     fn empty_task_response(req: PollTaskExecutionRequest) -> PollTaskExecutionResponse {
         PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: vec![],
             workflow_id: String::new(),
             execution_id: String::new(),
@@ -2220,6 +2223,7 @@ impl ExecutionService {
         );
 
         let response = PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
             execution_id: execution_id.to_string(),
@@ -2366,6 +2370,7 @@ impl ExecutionService {
         );
 
         let response = PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
             execution_id: execution_id.to_string(),
@@ -2392,73 +2397,15 @@ impl ExecutionService {
         Ok(Response::new(response))
     }
 
-    /// Eagerly claim a single scheduled task and build its poll response.
-    ///
-    /// Calls `mark_started_eager` with a short TTL.  If the SDK drops the response
-    /// (crash, channel close), the reclaimer resets the task back to 'scheduled' once
-    /// the TTL expires — unless the task has a timeout of its own, which recovers it
-    /// instead, or has heartbeated; see `mark_started_eager`.  Returns `None` when the task was already claimed by a poller
-    /// (status != 'scheduled') — callers should treat this as a no-op and move on.
-    ///
-    /// `auto_heartbeat_timeout_secs` is the default heartbeat timeout for a task that
-    /// sets none, given when the worker the task goes to heartbeats on its own; see
-    /// [`Self::auto_heartbeat_timeout`]. Such a task gets no TTL: its heartbeat timeout
-    /// recovers a dropped response instead.
-    async fn build_eager_response_for_task(
-        &self,
-        task: &orcher_storage::schema::types::TaskExecution,
-        identity: &str,
-        eager_ttl: std::time::Duration,
-        auto_heartbeat_timeout_secs: Option<i32>,
-    ) -> Option<PollTaskExecutionResponse> {
+    /// The poll response of a task started for the completing worker as it
+    /// was scheduled; see [`crate::workflows::commands::EagerReturn`].
+    fn eager_task_response(
+        start: &crate::workflows::commands::EagerStart,
+    ) -> PollTaskExecutionResponse {
         use prost_types::Duration as ProstDuration;
-
-        let now = Timestamptz::now();
-        let expires_at = now + eager_ttl;
-        let started_at_ms = now.timestamp_millis();
-
-        // The row's own owner, which is the authority: this path never sees a
-        // request, so there is no caller to take it from.
-        let token = crate::grpc::task_token::encode(&crate::grpc::task_token::NewTaskToken {
-            workflow_id: &task.workflow_id.to_string(),
-            execution_id: &task.execution_id.to_string(),
-            task_id: &task.task_id,
-            attempt: task.attempt_number,
-            started_at_ms,
-            organization_id: task.organization_id,
-        });
-
-        match self
-            .task_execution_repository
-            .mark_started_eager(
-                task.id,
-                identity.to_string(),
-                token.clone(),
-                expires_at,
-                auto_heartbeat_timeout_secs,
-            )
-            .await
-        {
-            Ok(_) => {
-                info!(
-                    task_execution_id = %task.id,
-                    task_id = %task.task_id,
-                    identity = %identity,
-                    expires_at = %expires_at,
-                    "EAGER_DISPATCH: Eagerly claimed task for completing worker"
-                );
-            }
-            Err(e) => {
-                // Race with a normal poller — it won, skip gracefully
-                debug!(
-                    error = %e,
-                    task_execution_id = %task.id,
-                    task_id = %task.task_id,
-                    "Eager claim failed (likely race with poller) — skipping"
-                );
-                return None;
-            }
-        }
+        let task = &start.task;
+        let token = start.token.clone();
+        let auto_heartbeat_timeout_secs = start.auto_heartbeat_timeout_secs;
 
         let schedule_to_start_timeout =
             task.schedule_to_start_timeout_secs
@@ -2484,7 +2431,8 @@ impl ExecutionService {
             .as_ref()
             .map(crate::retries::retry_policy::stored_to_proto);
 
-        Some(PollTaskExecutionResponse {
+        PollTaskExecutionResponse {
+            rate_limit: None,
             task_token: token.into_bytes(),
             workflow_id: task.workflow_id.to_string(),
             execution_id: task.execution_id.to_string(),
@@ -2506,7 +2454,7 @@ impl ExecutionService {
             // Named by the completion that returns it, from the run it reads.
             client_workflow_id: String::new(),
             priority: u32::try_from(task.priority).unwrap_or(0),
-        })
+        }
     }
 
     /// Validate that a namespace exists and is active in the database.
@@ -2696,14 +2644,34 @@ impl ExecutionService {
             "🔵 RPC_ENTRY: About to call CommandProcessor.process_commands_with_result (eager task return enabled)"
         );
 
+        // Eager task return: tasks this step schedules on the queue the run's
+        // activation came from go back with the answer, as many as the worker
+        // says it has free task slots for (eager_task_slots), so it starts
+        // them without waiting for a poll. A worker that names no slots gets
+        // none: the engine does not guess a worker's room, which it could only
+        // learn from polls this replica may never have seen. They are chosen
+        // and started in the transactions that schedule them, so no poller is
+        // woken for, or handed, one of them (orcher-io/orcher#214).
+        let eager = (req.eager_task_slots > 0).then(|| {
+            crate::workflows::commands::EagerReturn::new(
+                req.identity.clone(),
+                req.eager_task_slots as usize,
+                receive_limit,
+                std::time::Duration::from_secs(10),
+                self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
+                self.fairness_gate.clone(),
+            )
+        });
+
         // Process commands through CommandProcessor with result for eager task return
         let processed = self
             .command_processor
-            .process_commands_with_result(
+            .process_commands_returning(
                 &req.workflow_id,
                 &req.execution_id,
                 &req.namespace,
                 req.commands,
+                eager.as_ref(),
             )
             .await;
         let processing_result = match processed {
@@ -2969,98 +2937,35 @@ impl ExecutionService {
             }
         }
 
-        // Eager task return: tasks this step scheduled on the queue the run's
-        // activation came from go back with the answer, as many as the worker
-        // says it has free task slots for (eager_task_slots), so it starts
-        // them without waiting for a poll. A worker that names no slots gets
-        // none: the engine does not guess a worker's room, which it could only
-        // learn from polls this replica may never have seen.
-        let eager_tasks = if !processing_result.scheduled_tasks.is_empty()
-            && req.eager_task_slots > 0
-        {
-            if let Some(ref workflow) = workflow_info {
-                // Highest priority first, in the order scheduled within one,
-                // so a worker with fewer slots than tasks takes the ones a
-                // poll would have handed out first; the rest wait for one.
-                let mut selected: Vec<_> = processing_result
-                    .scheduled_tasks
-                    .iter()
-                    .filter(|task| {
-                        task.task_queue == workflow.task_queue && task.namespace == req.namespace
-                    })
-                    .collect();
-                selected.sort_by_key(|task| std::cmp::Reverse(task.priority));
-                selected.truncate(req.eager_task_slots as usize);
-
-                if !selected.is_empty() {
-                    debug!(
-                        workflow_id = %req.workflow_id,
-                        execution_id = %req.execution_id,
-                        identity = %req.identity,
-                        eager_task_count = selected.len(),
-                        eager_task_slots = req.eager_task_slots,
-                        total_scheduled = processing_result.scheduled_tasks.len(),
-                        "Returning tasks with the workflow completion"
-                    );
-                }
-
-                let mut eager_responses = Vec::new();
-                // Room left in the answer for tasks, with headroom for the
-                // fields around each. A task that does not fit is not
-                // claimed here; a poll hands it out instead.
-                let mut room = receive_limit.saturating_sub(EAGER_ANSWER_HEADROOM);
-                for task in selected {
-                    let size = task.input.as_ref().map_or(0, Vec::len) + EAGER_ANSWER_HEADROOM;
-                    if size > room {
-                        debug!(
-                            task_id = %task.task_id,
-                            input_bytes = size,
-                            "Eager task left to a poll: no room for it in the answer"
-                        );
-                        continue;
-                    }
-                    // A key whose cap or rate is spent: the task waits on
-                    // its queue, as any other of the key's work does.
-                    if !self.fairness_gate.try_admit(
-                        task.organization_id,
-                        &task.namespace,
-                        &crate::fairness::effective_key(
-                            task.fairness_key.as_deref(),
-                            task.organization_id,
-                        ),
-                        crate::fairness::effective_weight(task.fairness_weight),
-                    ) {
-                        debug!(
-                            task_id = %task.task_id,
-                            "Eager task left to a poll: its fairness key is at its cap"
-                        );
-                        continue;
-                    }
-                    room -= size;
-                    if let Some(resp) = self
-                        .build_eager_response_for_task(
-                            task,
-                            &req.identity,
-                            std::time::Duration::from_secs(10),
-                            self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
-                        )
-                        .await
-                    {
-                        // Named by the run's own row, already read: an
-                        // eager task skips the poll that names the others.
-                        eager_responses.push(PollTaskExecutionResponse {
-                            client_workflow_id: workflow.client_workflow_id().to_string(),
-                            ..resp
-                        });
-                    }
-                }
-                eager_responses
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
+        // The tasks started for the worker as they were scheduled, named by
+        // the run's own row, already read: an eager task skips the poll that
+        // names the others.
+        let eager_tasks: Vec<PollTaskExecutionResponse> = match workflow_info.as_ref() {
+            Some(workflow) => processing_result
+                .eager_started
+                .iter()
+                .map(|start| PollTaskExecutionResponse {
+                    client_workflow_id: workflow.client_workflow_id().to_string(),
+                    ..Self::eager_task_response(start)
+                })
+                .collect(),
+            None => processing_result
+                .eager_started
+                .iter()
+                .map(Self::eager_task_response)
+                .collect(),
         };
+        if !eager_tasks.is_empty() {
+            debug!(
+                workflow_id = %req.workflow_id,
+                execution_id = %req.execution_id,
+                identity = %req.identity,
+                eager_task_count = eager_tasks.len(),
+                eager_task_slots = req.eager_task_slots,
+                total_scheduled = processing_result.scheduled_tasks.len(),
+                "Returning tasks with the workflow completion"
+            );
+        }
 
         // A failure's fate is decided once, here, as it is recorded: retried
         // after a backoff, or final. Only a final failure is an outcome.
@@ -3326,7 +3231,15 @@ impl ExecutionServiceTrait for ExecutionService {
         .with_organization_id(organization_id)
         .with_worker_instance_id(Some(req.worker_instance_id.clone()))
         .with_step_ids(&req.supported_step_ids)
-        .with_history_cached(req.history_cached);
+        .with_history_cached(req.history_cached)
+        // A worker with every live-run place taken asks only for the runs it
+        // holds; the rest wait for a worker with room (orcher-io/orcher#208).
+        .with_only_held_runs(req.only_held_runs.as_ref().map(|held| {
+            orcher_common::types::dispatch::polling::HeldRuns {
+                execution_ids: held.execution_ids.clone(),
+                or_journal_up_to: held.or_journal_up_to,
+            }
+        }));
 
         // Take a permit before polling, so work is only dispatched to a worker
         // with capacity. The guard holds it across the wait below and gives it
@@ -5509,6 +5422,139 @@ impl ExecutionServiceTrait for ExecutionService {
 
         Ok(Response::new(RecordTaskHeartbeatResponse {
             cancel_requested,
+        }))
+    }
+
+    /// Append chunks to the streams of a running task's run.
+    ///
+    /// Taken only from the attempt the task is running: a token of an
+    /// attempt that timed out, was retried or finished is refused, as is an
+    /// append to a run that has ended, and then nothing is stored.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        identity = %request.get_ref().identity,
+        appends = request.get_ref().appends.len()
+    ))]
+    async fn append_run_stream(
+        &self,
+        request: Request<AppendRunStreamRequest>,
+    ) -> Result<Response<AppendRunStreamResponse>, Status> {
+        use crate::grpc::run_streams::{
+            stream_name, MAX_APPENDS_PER_CALL, MAX_CHUNK_BYTES, MAX_STREAM_NAME_BYTES,
+        };
+        use orcher_proto::prost::Message;
+        use orcher_storage::repositories::domains::workflow_execution::{
+            AppendOutcome, StreamAppend, StreamWriter,
+        };
+
+        authorize_op(
+            &request,
+            ServiceOperation::PollActivityTasks,
+            &request.get_ref().namespace,
+        )?;
+
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+
+        if req.task_token.is_empty() {
+            return Err(Status::invalid_argument("task_token is required"));
+        }
+        if req.appends.len() > MAX_APPENDS_PER_CALL {
+            return Err(Status::invalid_argument(format!(
+                "An append carries at most {MAX_APPENDS_PER_CALL} chunks; this one carried {}",
+                req.appends.len()
+            )));
+        }
+        let mut appends = Vec::with_capacity(req.appends.len());
+        for (i, append) in req.appends.into_iter().enumerate() {
+            if append.stream.len() > MAX_STREAM_NAME_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "Chunk {i}: stream names are at most {MAX_STREAM_NAME_BYTES} bytes"
+                )));
+            }
+            let sequence = i64::try_from(append.sequence).map_err(|_| {
+                Status::invalid_argument(format!("Chunk {i}: sequence is too large"))
+            })?;
+            let payload = append.data.unwrap_or_default().encode_to_vec();
+            if payload.len() > MAX_CHUNK_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "Chunk {i} is {} bytes; a stream chunk is at most {MAX_CHUNK_BYTES} bytes. \
+                     Send large output as the task's result, or split it into smaller chunks",
+                    payload.len()
+                )));
+            }
+            appends.push(StreamAppend {
+                stream: stream_name(&append.stream).to_string(),
+                sequence,
+                payload,
+            });
+        }
+
+        let token = crate::grpc::task_token::decode(&req.task_token)?;
+        let task = self
+            .task_execution_repository
+            .find_by_task_token(&token.raw)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to look up task execution for a stream append");
+                Status::unavailable(format!("Could not load the task: {}", e))
+            })?
+            // Another organisation's task reads as an unknown token.
+            .filter(|task| may_act_on_task(task, caller, &token))
+            .ok_or_else(|| {
+                Status::not_found("Task execution not found for the given task token")
+            })?;
+        if task.status != "started" {
+            return Err(Status::failed_precondition(format!(
+                "Task is not running (status: {})",
+                task.status
+            )));
+        }
+
+        let offsets = if appends.is_empty() {
+            Vec::new()
+        } else {
+            let writer = StreamWriter {
+                task_row_id: task.id.as_uuid(),
+                task_token: &token.raw,
+                task_id: &task.task_id,
+                attempt: task.attempt_number,
+            };
+            let outcome = self
+                .workflow_execution_repository
+                .append_run_stream(
+                    task.workflow_id.as_uuid(),
+                    &token.execution_id,
+                    writer,
+                    &appends,
+                )
+                .await
+                .map_err(|e| {
+                    error!(error = %e, task_id = %task.task_id, "Failed to append to a run stream");
+                    Status::unavailable(format!("Could not append to the stream: {e}"))
+                })?;
+            match outcome {
+                AppendOutcome::Appended(offsets) => offsets,
+                AppendOutcome::AttemptNotCurrent => {
+                    return Err(Status::failed_precondition(
+                        "Task is not running: this attempt has ended",
+                    ))
+                }
+                AppendOutcome::RunEnded => {
+                    return Err(Status::failed_precondition(
+                        "The run has ended; its streams take no more chunks",
+                    ))
+                }
+            }
+        };
+
+        Ok(Response::new(AppendRunStreamResponse {
+            offsets: offsets
+                .into_iter()
+                .map(|offset| u64::try_from(offset).unwrap_or_default())
+                .collect(),
+            cancel_requested: self.task_should_stop(&task).await,
         }))
     }
 

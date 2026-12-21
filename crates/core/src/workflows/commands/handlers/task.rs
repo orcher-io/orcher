@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::engine::dispatch::PollingManager;
 use crate::engine::WorkflowCoordinator;
+use crate::workflows::commands::eager::EagerReturn;
 use crate::workflows::JournalService;
 
 /// Convert a proto `Duration` to whole seconds for a task-timeout column,
@@ -132,6 +133,7 @@ pub async fn handle_schedule_task(
         schedule_to_start_timeout_secs,
         start_to_close_timeout_secs,
         heartbeat_timeout_secs,
+        None,
     )
     .await?
     else {
@@ -203,6 +205,7 @@ pub async fn handle_schedule_task(
 /// Handle ScheduleTask command with result for eager dispatch
 ///
 /// This is the enhanced version that returns the TaskExecution for eager task return.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_schedule_task_with_result(
     journal_service: &Arc<JournalService>,
     task_execution_repository: &Arc<TaskExecutionRepository>,
@@ -212,6 +215,7 @@ pub async fn handle_schedule_task_with_result(
     execution_id: &str,
     namespace: &str,
     command: &Command,
+    eager: Option<&EagerReturn>,
 ) -> OrcherResult<Option<TaskExecution>> {
     debug!(
         workflow_id = %workflow_id,
@@ -296,6 +300,7 @@ pub async fn handle_schedule_task_with_result(
         schedule_to_start_timeout_secs,
         start_to_close_timeout_secs,
         heartbeat_timeout_secs,
+        eager,
     )
     .await?
     else {
@@ -399,6 +404,7 @@ pub async fn handle_schedule_tasks_with_result(
     execution_id: &str,
     namespace: &str,
     commands: &[&Command],
+    eager: Option<&EagerReturn>,
 ) -> OrcherResult<Vec<Option<TaskExecution>>> {
     // Without an outbox there is no transaction to share: each is applied on
     // its own, as it always was.
@@ -415,6 +421,7 @@ pub async fn handle_schedule_tasks_with_result(
                     execution_id,
                     namespace,
                     command,
+                    eager,
                 )
                 .await?,
             );
@@ -503,9 +510,30 @@ pub async fn handle_schedule_tasks_with_result(
             .dispatch_first_attempt_in_tx(&mut tx, &task_execution)
             .await?
         {
-            dispatches.push(dispatch);
+            dispatches.push((task_execution.id, dispatch));
         }
         scheduled.push(Some(task_execution));
+    }
+
+    // The tasks going back with the completion, highest priority first and in
+    // the order scheduled within one, so a worker with fewer free slots than
+    // tasks takes the ones a poll would have handed out first. Each is
+    // started here, its dispatch settled, and announced to no poller.
+    let mark = eager.map(EagerReturn::mark);
+    let mut eagerly = Vec::new();
+    if let Some(eager) = eager {
+        let mut candidates: Vec<&TaskExecution> = scheduled.iter().flatten().collect();
+        candidates.sort_by_key(|task| std::cmp::Reverse(task.priority));
+        for task in candidates {
+            match eager.try_start(&mut tx, task).await {
+                Ok(true) => eagerly.push(task.id),
+                Ok(false) => {}
+                Err(e) => {
+                    eager.roll_back_to(mark.unwrap_or_default());
+                    return Err(e);
+                }
+            }
+        }
     }
 
     // The entries last, so the execution's journal lock, which every
@@ -525,16 +553,28 @@ pub async fn handle_schedule_tasks_with_result(
             )
         })
         .collect();
-    orcher_storage::repositories::domains::journal::JournalRepository::append_all_next_on(
-        &mut tx, &entries,
-    )
-    .await?;
-    tx.commit()
+    let committed =
+        match orcher_storage::repositories::domains::journal::JournalRepository::append_all_next_on(
+            &mut tx, &entries,
+        )
         .await
-        .map_err(|e| OrcherError::internal(format!("Failed to commit scheduled tasks: {}", e)))?;
+        {
+            Ok(_) => tx.commit().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to commit scheduled tasks: {}", e))
+            }),
+            Err(e) => Err(e),
+        };
+    if let Err(e) = committed {
+        if let (Some(eager), Some(mark)) = (eager, mark) {
+            eager.roll_back_to(mark);
+        }
+        return Err(e);
+    }
 
-    for dispatch in dispatches {
-        coord.announce(dispatch).await;
+    for (id, dispatch) in dispatches {
+        if !eagerly.contains(&id) {
+            coord.announce(dispatch).await;
+        }
     }
     for (plan, task) in plans.iter().zip(&scheduled) {
         if let Some(task) = task {
@@ -693,6 +733,7 @@ async fn record_and_dispatch(
     schedule_to_start_timeout_secs: Option<i32>,
     start_to_close_timeout_secs: Option<i32>,
     heartbeat_timeout_secs: Option<i32>,
+    eager: Option<&EagerReturn>,
 ) -> OrcherResult<Option<TaskExecution>> {
     let record_failed = |e: OrcherError| {
         error!(
@@ -777,6 +818,19 @@ async fn record_and_dispatch(
     let dispatch = coord
         .dispatch_first_attempt_in_tx(&mut tx, &task_execution)
         .await?;
+    // Going back with the completion: started now, with its dispatch
+    // settled, so no poll sees it and no poller is woken for it.
+    let mark = eager.map(EagerReturn::mark);
+    let eagerly = match eager {
+        Some(eager) => match eager.try_start(&mut tx, &task_execution).await {
+            Ok(started) => started,
+            Err(e) => {
+                eager.roll_back_to(mark.unwrap_or_default());
+                return Err(e);
+            }
+        },
+        None => false,
+    };
     // The task's TaskScheduled entry is journaled with its row and dispatch,
     // never after them: once dispatched, the task can run, complete and have
     // its completion journaled before a later append took an event id, and a
@@ -792,11 +846,20 @@ async fn record_and_dispatch(
     // Last, as in `handle_schedule_tasks_with_result`, so the execution's
     // journal lock, which every completion of its tasks takes too, is held
     // only from here to the commit.
-    JournalRepository::append_next_on(&mut tx, scheduled).await?;
-    tx.commit()
-        .await
-        .map_err(|e| OrcherError::internal(format!("Failed to commit scheduled task: {}", e)))?;
-    if let Some(dispatch) = dispatch {
+    let committed = match JournalRepository::append_next_on(&mut tx, scheduled).await {
+        Ok(_) => tx
+            .commit()
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to commit scheduled task: {}", e))),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = committed {
+        if let (Some(eager), Some(mark)) = (eager, mark) {
+            eager.roll_back_to(mark);
+        }
+        return Err(e);
+    }
+    if let Some(dispatch) = dispatch.filter(|_| !eagerly) {
         coord.announce(dispatch).await;
     }
     Ok(Some(task_execution))

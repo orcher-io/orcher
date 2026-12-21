@@ -244,6 +244,7 @@ async fn fail(service: &ExecutionService, task: &PollTaskExecutionResponse) {
                 non_retryable: false,
                 ..Default::default()
             }),
+            ..Default::default()
         }))
         .await
         .expect("fail the attempt");

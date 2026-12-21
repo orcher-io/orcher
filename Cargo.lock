@@ -2646,7 +2646,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orcher-cluster"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "orcher-storage",
@@ -2657,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-common"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-config"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "orcher-common",
  "serde",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-core"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-dispatch"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "dashmap 5.5.3",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-events"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-monitoring"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "futures",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-orchestrator"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -2831,8 +2831,9 @@ dependencies = [
 
 [[package]]
 name = "orcher-proto"
-version = "0.28.0"
-source = "git+https://github.com/orcher-io/protos?branch=orcher%2Fpayload-storage#d64bbb337fc1c24ce50741ae5a50652d29dae268"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b4799978a3d73fabd77eea2feb8696e0f1c3b86ba71d4de933c974767a5e1b4"
 dependencies = [
  "prost 0.13.5",
  "prost-types 0.13.5",
@@ -2844,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-server"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2879,7 +2880,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-storage"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "chrono",
