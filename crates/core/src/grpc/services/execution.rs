@@ -1045,8 +1045,8 @@ impl ExecutionService {
             "Task result over the payload limit; failing the task"
         );
         let failure = FailTaskExecutionRequest {
-            // Failed by the engine, not by a provider: no rate limit was used.
-            rate_limit_used_cost: 0,
+            // Failed by the engine, not refused by a provider; what the task
+            // reported using still counts against its rate limit.
             rate_limited_for: None,
             task_token: req.task_token,
             namespace: req.namespace,
@@ -1058,6 +1058,7 @@ impl ExecutionService {
                 non_retryable: true,
                 ..Default::default()
             }),
+            rate_limit_used_cost: req.rate_limit_used_cost,
         };
         ExecutionServiceTrait::fail_task_execution(
             self,
@@ -1942,7 +1943,6 @@ impl ExecutionService {
     /// Helper: Create empty task response
     fn empty_task_response(req: PollTaskExecutionRequest) -> PollTaskExecutionResponse {
         PollTaskExecutionResponse {
-            rate_limit: None,
             task_token: vec![],
             workflow_id: String::new(),
             execution_id: String::new(),
@@ -1960,6 +1960,7 @@ impl ExecutionService {
             retry_policy: None,
             client_workflow_id: String::new(),
             priority: 0,
+            rate_limit: None,
         }
     }
 
@@ -2223,7 +2224,6 @@ impl ExecutionService {
         );
 
         let response = PollTaskExecutionResponse {
-            rate_limit: None,
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
             execution_id: execution_id.to_string(),
@@ -2245,6 +2245,7 @@ impl ExecutionService {
             // Named by `deliverable_task`, which every polled task passes.
             client_workflow_id: String::new(),
             priority: dispatched_priority(payload),
+            rate_limit: rate_limit_of_payload(payload),
         };
 
         Ok(Response::new(response))
@@ -2370,7 +2371,6 @@ impl ExecutionService {
         );
 
         let response = PollTaskExecutionResponse {
-            rate_limit: None,
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
             execution_id: execution_id.to_string(),
@@ -2392,6 +2392,7 @@ impl ExecutionService {
             // Named by `deliverable_task`, which every polled task passes.
             client_workflow_id: String::new(),
             priority: dispatched_priority(payload),
+            rate_limit: rate_limit_of_payload(payload),
         };
 
         Ok(Response::new(response))
@@ -2432,7 +2433,6 @@ impl ExecutionService {
             .map(crate::retries::retry_policy::stored_to_proto);
 
         PollTaskExecutionResponse {
-            rate_limit: None,
             task_token: token.into_bytes(),
             workflow_id: task.workflow_id.to_string(),
             execution_id: task.execution_id.to_string(),
@@ -2454,6 +2454,7 @@ impl ExecutionService {
             // Named by the completion that returns it, from the run it reads.
             client_workflow_id: String::new(),
             priority: u32::try_from(task.priority).unwrap_or(0),
+            rate_limit: rate_limit_of_metadata(&task.metadata),
         }
     }
 
@@ -4462,6 +4463,23 @@ impl ExecutionServiceTrait for ExecutionService {
             }
         };
 
+        // What the task used of its rate limit corrects the key's tokens.
+        if req.rate_limit_used_cost > 0 && task_exec.status == "started" {
+            if let Some(limit) =
+                orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(
+                    &task_exec.metadata,
+                )
+            {
+                self.fairness_gate.rate_limits().used(
+                    task_exec.organization_id,
+                    &task_exec.namespace,
+                    &limit.key,
+                    limit.cost,
+                    req.rate_limit_used_cost,
+                );
+            }
+        }
+
         // The task's type labels its metrics, never its id: an id carries a
         // sequence number, so labelling by it minted a series per loop
         // iteration.
@@ -4922,13 +4940,30 @@ impl ExecutionServiceTrait for ExecutionService {
         // or dead-letter mark, and appends TaskFailed. Any error returns an
         // error with the task still started, so its timeout recovers it; a
         // report of a task already recorded changes nothing.
-        let mut decision = self
-            .retry_scheduler
-            .decide(&task, error_type.as_deref(), non_retryable)
-            .map_err(|e| {
-                error!(error = %e, task_id = %task_id, "Failed to evaluate retry policy");
-                Status::internal(format!("Failed to evaluate retry policy: {}", e))
-            })?;
+        // A task that counts against a rate limit: what it used corrects
+        // the key's tokens, and a refusal by the service behind the key
+        // pauses the key on every engine and retries the task once the pause
+        // ends, without counting the attempt against its retry policy.
+        let refusal = self
+            .rate_limit_failure(
+                &task,
+                req.rate_limit_used_cost,
+                req.rate_limited_for.as_ref(),
+            )
+            .await;
+        let (task, mut decision) = match refusal {
+            Some((retried, decision)) => (retried, decision),
+            None => {
+                let decision = self
+                    .retry_scheduler
+                    .decide(&task, error_type.as_deref(), non_retryable)
+                    .map_err(|e| {
+                        error!(error = %e, task_id = %task_id, "Failed to evaluate retry policy");
+                        Status::internal(format!("Failed to evaluate retry policy: {}", e))
+                    })?;
+                (task, decision)
+            }
+        };
         // Work its workflow's cancellation interrupted is not retried: the
         // retry would only run it again. A task told to stop by its heartbeat
         // usually ends here, failing with the cancellation it raised.
@@ -7072,6 +7107,114 @@ fn poll_failure(context: &str, e: OrcherError) -> Status {
     } else {
         error!(error = %e, "{context}");
         Status::internal(format!("{context}: {e}"))
+    }
+}
+
+/// The rate limit a task's dispatch carries, as the poll tells the worker.
+fn rate_limit_of_payload(
+    payload: &serde_json::Value,
+) -> Option<orcher_proto::orcher::v1::RateLimitUse> {
+    let key = payload.get("rate_limit_key")?.as_str()?;
+    Some(orcher_proto::orcher::v1::RateLimitUse {
+        key: key.to_string(),
+        cost: payload
+            .get("rate_limit_cost")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
+/// The rate limit a task's metadata carries, as the poll tells the worker.
+fn rate_limit_of_metadata(
+    metadata: &serde_json::Value,
+) -> Option<orcher_proto::orcher::v1::RateLimitUse> {
+    orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(metadata).map(|limit| {
+        orcher_proto::orcher::v1::RateLimitUse {
+            key: limit.key,
+            cost: limit.cost,
+        }
+    })
+}
+
+/// The most a refusal by the service behind a rate limit pauses its key.
+const MAX_RATE_LIMIT_PAUSE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How many retries of one task a refusal by the service behind its rate
+/// limit gives without counting them; past it, a refusal counts as any
+/// failure does.
+const MAX_UNCOUNTED_REFUSALS: u64 = 100;
+
+impl ExecutionService {
+    /// What a failed task's rate limit makes of its failure: corrects the
+    /// key's tokens by what it used, and for a refusal by the service behind
+    /// the key, pauses the key and returns the task as its retry will carry
+    /// it and the retry after the pause. `None` when the failure is the
+    /// task's own.
+    async fn rate_limit_failure(
+        &self,
+        task: &TaskExecution,
+        used_cost: u64,
+        refused_for: Option<&prost_types::Duration>,
+    ) -> Option<(TaskExecution, crate::retries::retry_policy::RetryDecision)> {
+        let limit =
+            orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(&task.metadata)?;
+        if used_cost > 0 {
+            self.fairness_gate.rate_limits().used(
+                task.organization_id,
+                &task.namespace,
+                &limit.key,
+                limit.cost,
+                used_cost,
+            );
+        }
+        let wait = refused_for
+            .and_then(|d| std::time::Duration::try_from(*d).ok())
+            .filter(|d| !d.is_zero())?
+            .min(MAX_RATE_LIMIT_PAUSE);
+        let refused = crate::retries::retry_scheduler::refused_attempts(task);
+        if refused >= MAX_UNCOUNTED_REFUSALS {
+            return None;
+        }
+        self.fairness_gate.rate_limits().pause_here(
+            (
+                task.organization_id,
+                task.namespace.clone(),
+                limit.key.clone(),
+            ),
+            wait,
+        );
+        if let Err(e) = orcher_storage::repositories::rate_limits::pause(
+            self.task_execution_repository.pool(),
+            task.organization_id,
+            &task.namespace,
+            &limit.key,
+            wait,
+        )
+        .await
+        {
+            // This engine holds the key back regardless; the others learn
+            // of the next refusal.
+            warn!(error = %e, key = %limit.key, "Could not record the rate limit's pause");
+        }
+        let mut retried = task.clone();
+        if let Some(metadata) = retried.metadata.as_object_mut() {
+            metadata.insert(
+                crate::retries::retry_scheduler::REFUSED_ATTEMPTS.to_string(),
+                serde_json::json!(refused + 1),
+            );
+        }
+        let scheduled_at = Timestamptz::from(
+            chrono::Utc::now()
+                + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::zero()),
+        );
+        Some((
+            retried,
+            crate::retries::retry_policy::RetryDecision::Retry {
+                backoff_duration: wait,
+                next_attempt: task.attempt_number + 1,
+                scheduled_at,
+            },
+        ))
     }
 }
 

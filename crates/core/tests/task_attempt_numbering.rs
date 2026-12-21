@@ -734,3 +734,108 @@ async fn a_worker_is_handed_back_as_many_tasks_as_it_has_slots() {
 
     cleanup(&pool, &[id, silent]).await;
 }
+
+/// A task its provider refused, with a time to wait, is retried after that
+/// wait without the refusal counting against its attempts: a task allowed one
+/// attempt runs again after two refusals, carries its rate limit to each
+/// retry, and is not retried after an ordinary failure. Its key is paused for
+/// every engine to read.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_provider_refusal_is_retried_without_counting_as_an_attempt() {
+    let pool = pool().await;
+    let (service, coordinator) = engine(&pool, None).await;
+    let retries = TaskRetryDispatcher::new(TaskRetryScheduler::new(pool.clone()), coordinator)
+        .with_interval(Duration::from_millis(50))
+        .start();
+    let task_queue = queue("refused");
+    let key = format!("provider/{}", Uuid::new_v4().simple());
+    let mut command = schedule("call_model_0", &task_queue);
+    if let Some(command::Attributes::ScheduleTask(ref mut attrs)) = command.attributes {
+        attrs.retry_policy = Some(RetryPolicy {
+            maximum_attempts: 1,
+            ..retried()
+        });
+        attrs.rate_limit = Some(orcher_proto::orcher::v1::RateLimitUse {
+            key: format!("  {key} "),
+            cost: 500,
+        });
+    }
+    let (eager, id) = scheduled(&pool, &service, &task_queue, vec![command]).await;
+    let mut task = eager.into_iter().next().expect("returned eagerly");
+
+    let refuse = |task: PollTaskExecutionResponse| {
+        let service = &service;
+        async move {
+            service
+                .fail_task_execution(Request::new(FailTaskExecutionRequest {
+                    task_token: task.task_token.clone(),
+                    namespace: NAMESPACE.to_string(),
+                    identity: WORKER.to_string(),
+                    failure: Some(Failure {
+                        message: "429 Too Many Requests".to_string(),
+                        failure_type: "RateLimited".to_string(),
+                        non_retryable: false,
+                        ..Default::default()
+                    }),
+                    rate_limited_for: Some(orcher_proto::prost_types::Duration {
+                        seconds: 0,
+                        nanos: 100_000_000,
+                    }),
+                    ..Default::default()
+                }))
+                .await
+                .expect("refuse the attempt");
+        }
+    };
+    for attempt in 1..=2 {
+        let rate_limit = task.rate_limit.clone().expect("the task's rate limit");
+        assert_eq!(
+            (rate_limit.key.as_str(), rate_limit.cost),
+            (key.as_str(), 500)
+        );
+        assert_eq!(handed_out_as(&task), (attempt, attempt));
+        refuse(task).await;
+        task = polled(&service, &task_queue).await;
+    }
+    assert_eq!(handed_out_as(&task), (3, 3));
+    assert_eq!(
+        task.rate_limit.as_ref().map(|r| r.key.as_str()),
+        Some(key.as_str())
+    );
+    let keyed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_executions WHERE workflow_id = $1 \
+         AND rate_limit_key = $2 AND rate_limit_cost = 500",
+    )
+    .bind(id)
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("count the keyed attempts");
+    assert_eq!(keyed, 3, "every attempt counts against the key");
+    let paused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rate_limit_pauses WHERE rate_limit_key = $1")
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .expect("read the pause");
+    assert_eq!(paused, 1, "the key was paused for every engine");
+
+    // An ordinary failure is the one attempt it was allowed.
+    fail(&service, &task).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_executions WHERE workflow_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("count the attempts");
+    assert_eq!(attempts, 3, "no retry after an ordinary failure");
+
+    retries.abort();
+    let _ = sqlx::query("DELETE FROM rate_limit_pauses WHERE rate_limit_key = $1")
+        .bind(&key)
+        .execute(&pool)
+        .await;
+    cleanup(&pool, &[id]).await;
+}

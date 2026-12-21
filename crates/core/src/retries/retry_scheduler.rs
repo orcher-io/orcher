@@ -195,11 +195,13 @@ impl TaskRetryScheduler {
                 },
             });
         }
-        self.evaluator.evaluate_retry(
-            failed_task.attempt_number,
-            failed_task.retry_policy.as_ref(),
-            error_type,
-        )
+        self.evaluator
+            .evaluate_retry(
+                counted_attempts(failed_task),
+                failed_task.retry_policy.as_ref(),
+                error_type,
+            )
+            .map(|decision| renumbered(decision, failed_task))
     }
 
     /// Decide what a timed-out attempt gets, without writing anything: the
@@ -210,11 +212,13 @@ impl TaskRetryScheduler {
         timed_out_task: &TaskExecution,
         timeout_type: &str,
     ) -> OrcherResult<RetryDecision> {
-        self.evaluator.evaluate_timeout_retry(
-            timed_out_task.attempt_number,
-            timed_out_task.retry_policy.as_ref(),
-            timeout_type,
-        )
+        self.evaluator
+            .evaluate_timeout_retry(
+                counted_attempts(timed_out_task),
+                timed_out_task.retry_policy.as_ref(),
+                timeout_type,
+            )
+            .map(|decision| renumbered(decision, timed_out_task))
     }
 
     /// Carry out a [`decide`](Self::decide) decision on `conn`, so the retry
@@ -337,7 +341,8 @@ impl TaskRetryScheduler {
                 task_queue, namespace, attempt_number, status, scheduled_at,
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
-                created_at, updated_at, organization_id, priority
+                created_at, updated_at, organization_id, priority,
+                rate_limit_key, rate_limit_cost
             )
             -- The workflow's organization where the workflow is on this
             -- database, the attempt's own otherwise: an attempt written before
@@ -353,7 +358,11 @@ impl TaskRetryScheduler {
                     COALESCE(
                         (SELECT priority FROM task_executions WHERE id = $21),
                         $22
-                    ))
+                    ),
+                    -- The rate limit the task counts against, from the
+                    -- metadata the retry keeps (V112).
+                    NULLIF(TRIM($17::jsonb #>> '{rate_limit,key}'), ''),
+                    ($17::jsonb #>> '{rate_limit,cost}')::bigint)
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -812,6 +821,42 @@ struct RetryStatsRow {
 // ================================================================================================
 // TESTS
 // ================================================================================================
+
+/// The metadata field counting a task's attempts that the service behind its
+/// rate limit refused, which its retry policy does not count.
+pub const REFUSED_ATTEMPTS: &str = "rate_limit_refused_attempts";
+
+/// How many of `task`'s attempts the service behind its rate limit refused.
+pub fn refused_attempts(task: &TaskExecution) -> u64 {
+    task.metadata
+        .get(REFUSED_ATTEMPTS)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// `task`'s attempt as its retry policy counts it: without the attempts a
+/// rate limit's service refused.
+fn counted_attempts(task: &TaskExecution) -> i32 {
+    let refused = i32::try_from(refused_attempts(task)).unwrap_or(i32::MAX);
+    task.attempt_number.saturating_sub(refused).max(1)
+}
+
+/// A retry decision numbered after `task`'s own attempt, whatever attempt
+/// the policy counted.
+fn renumbered(decision: RetryDecision, task: &TaskExecution) -> RetryDecision {
+    match decision {
+        RetryDecision::Retry {
+            backoff_duration,
+            scheduled_at,
+            ..
+        } => RetryDecision::Retry {
+            backoff_duration,
+            next_attempt: task.attempt_number + 1,
+            scheduled_at,
+        },
+        other => other,
+    }
+}
 
 #[cfg(test)]
 mod tests {

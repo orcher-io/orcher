@@ -146,6 +146,22 @@ impl EagerReturn {
             give_back(self);
             return Ok(false);
         }
+        // A rate limit spent or paused: the task waits on its queue for a
+        // claim once the key opens again.
+        if let Some(limit) =
+            orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(&task.metadata)
+        {
+            if !self.gate.rate_limits().try_admit(
+                task.organization_id,
+                &task.namespace,
+                &limit.key,
+                limit.cost,
+            ) {
+                debug!(task_id = %task.task_id, "Eager task left to a poll: its rate limit is spent");
+                give_back(self);
+                return Ok(false);
+            }
+        }
         // A key whose cap or rate is spent: the task waits on its queue, as
         // any other of the key's work does.
         if !self.gate.try_admit(
