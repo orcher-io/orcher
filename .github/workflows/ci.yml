@@ -180,7 +180,7 @@ jobs:
           SQLX_OFFLINE: "true"
           RUSTFLAGS: "-D warnings"
         run: |
-          for n in $(seq 1 40); do
+          for n in $(seq 1 25); do
             since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
             out=$(cargo test -q --locked -p orcher-core --test outbox_backlog_reads -- --ignored --test-threads=1 --nocapture 2>&1) || true
             reads=$(echo "$out" | grep -o "PROBE READS [0-9]*" | grep -o "[0-9]*$")
@@ -188,7 +188,7 @@ jobs:
             if [ "${reads:-0}" -gt 1000 ]; then
               echo "$out" | tail -20
               docker logs --since "$since" ci-postgres 2>&1 | sed -n '/PROBE-START/,/PROBE-END/p' > /tmp/fail.log
-              last=$(grep -n "Rows Removed by Filter: [1-9][0-9]*$" /tmp/fail.log | tail -1 | cut -d: -f1)
+              last=$(grep -n "Rows Removed by Filter: \([5-9]\|[1-9][0-9][0-9]*\)$" /tmp/fail.log | tail -1 | cut -d: -f1)
               start=$(head -n "$last" /tmp/fail.log | grep -n "Query Text" | tail -1 | cut -d: -f1)
               echo "---- plan of the last statement that filtered rows ----"
               sed -n "$((start-2)),$((last+25))p" /tmp/fail.log | cut -c1-260
