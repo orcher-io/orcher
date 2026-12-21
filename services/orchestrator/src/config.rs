@@ -453,6 +453,17 @@ pub struct PollingConfig {
     #[serde(default = "default_max_activation_secs")]
     pub max_activation_secs: u64,
 
+    /// The claim term, in seconds, of an activation handed to a worker that
+    /// says it renews its claims (`renews_claims` on its polls), when the run
+    /// sets no task timeout. Such a worker renews about every third of the
+    /// term, so an activation it is running keeps its run; one it never
+    /// answers (its reply lost, a hand-back that did not land, a process that
+    /// stopped) is handed out again within this term rather than after
+    /// `claim_timeout_secs`. Never longer than `claim_timeout_secs`.
+    /// Default: 30, or `ORCHER_RENEWING_CLAIM_TIMEOUT_SECS`.
+    #[serde(default = "default_renewing_claim_timeout_secs")]
+    pub renewing_claim_timeout_secs: u64,
+
     /// Ignored. Worker affinity, which this turned on, was replaced by holding
     /// a resumed run for the worker process that keeps its journal
     /// (`journal_holder_hold_ms`). Still read, so that a file setting it
@@ -537,6 +548,14 @@ fn default_use_sync_match() -> bool {
 
 fn default_max_waiters_per_queue() -> usize {
     10_000
+}
+
+fn default_renewing_claim_timeout_secs() -> u64 {
+    std::env::var("ORCHER_RENEWING_CLAIM_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(30)
 }
 
 fn default_max_activation_secs() -> u64 {
@@ -957,6 +976,7 @@ impl Default for PollingConfig {
             max_waiters_per_queue: default_max_waiters_per_queue(),
             journal_holder_hold_ms: default_journal_holder_hold_ms(),
             max_activation_secs: default_max_activation_secs(),
+            renewing_claim_timeout_secs: default_renewing_claim_timeout_secs(),
             affinity_enabled: None,
             affinity_lease_secs: None,
             affinity_max_lease_secs: None,

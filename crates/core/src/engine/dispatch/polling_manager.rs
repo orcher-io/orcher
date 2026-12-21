@@ -605,7 +605,7 @@ impl PollingManager {
                     let claim_timeout = Duration::from_millis(5000); // Longer for batch
                     let batch_result = tokio::time::timeout(
                         claim_timeout,
-                        self.claimer.claim_batch(
+                        self.claimer.for_term(request.claim_term_secs).claim_batch(
                             &request.task_queue,
                             &request.namespace,
                             &request.identity,
@@ -769,6 +769,7 @@ impl PollingManager {
                 // Targeted claim by execution_id (indexed, fast)
                 let claim_result = self
                     .claimer
+                    .for_term(request.claim_term_secs)
                     .claim_by_execution_id(
                         &execution_id,
                         &request.identity,
@@ -850,15 +851,17 @@ impl PollingManager {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let claim_result = tokio::time::timeout(
                 claim_timeout,
-                self.claimer.claim_execution(
-                    &request.task_queue,
-                    &request.namespace,
-                    &request.identity,
-                    request.version_id.as_deref(),
-                    request.organization_id,
-                    claimant_instance(request),
-                    &request.step_ids,
-                ),
+                self.claimer
+                    .for_term(request.claim_term_secs)
+                    .claim_execution(
+                        &request.task_queue,
+                        &request.namespace,
+                        &request.identity,
+                        request.version_id.as_deref(),
+                        request.organization_id,
+                        claimant_instance(request),
+                        &request.step_ids,
+                    ),
             )
             .await;
 
@@ -1199,6 +1202,7 @@ impl PollingManager {
         let execution = held.execution.as_ref().expect("held until handed out");
         let handed = self
             .claimer
+            .for_term(request.claim_term_secs)
             .hand_to(
                 &execution.execution_id,
                 execution.activation_seq,
@@ -1588,6 +1592,7 @@ impl PollingManager {
         // Use batch claiming from the claimer
         let executions = self
             .claimer
+            .for_term(request.claim_term_secs)
             .claim_batch(
                 &request.task_queue,
                 &request.namespace,

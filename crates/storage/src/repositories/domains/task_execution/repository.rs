@@ -1379,11 +1379,15 @@ impl TaskExecutionRepository {
     /// dead worker polled, waited there for good. Its run is over, so nothing
     /// is recorded for the run to read; only the task row ends, saying why. A
     /// task already running is left to finish or time out.
+    ///
+    /// `shard` restricts it to runs on this engine's shards (all `None`: every
+    /// run), so engines sharing a database split the pass between them.
     pub async fn cancel_scheduled_of_ended_runs_on<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         limit: i64,
+        shard: &crate::sharding::ClaimParams,
     ) -> OrcherResult<u64> {
-        let ended = sqlx::query(
+        let ended = sqlx::query(&format!(
             r#"
             UPDATE task_executions t
             SET status = 'cancelled',
@@ -1398,14 +1402,20 @@ impl TaskExecutionRepository {
                 WHERE o.status = 'scheduled'
                   AND w.status IN ('completed', 'failed', 'cancelled', 'terminated',
                                    'timed_out', 'restarted_fresh', 'reset')
+                  AND {shard}
                 ORDER BY o.scheduled_at
                 LIMIT $1
                 FOR UPDATE OF o SKIP LOCKED
             )
               AND (t.status = 'scheduled') IS TRUE
             "#,
-        )
+            shard = crate::sharding::shard_predicate("w", 2),
+        ))
         .bind(limit)
+        .bind(shard.0.clone())
+        .bind(shard.1.clone())
+        .bind(shard.2)
+        .bind(shard.3)
         .execute(executor)
         .await
         .map_err(|e| {
@@ -1420,16 +1430,22 @@ impl TaskExecutionRepository {
     /// Task executions still scheduled that their workflow's cancellation
     /// stops, oldest first, at most `limit`: of the workflow with row id
     /// `workflow_id` when given, of any workflow otherwise. `executor` must be
-    /// on the shard holding them.
+    /// on the shard holding them. Without a workflow, `shard` restricts it
+    /// to runs on this engine's shards (all `None`: every run), so engines
+    /// sharing a database split the sweep between them.
     pub async fn scheduled_stopped_by_cancellation_on<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Option<Uuid>,
         limit: i64,
+        shard: &crate::sharding::ClaimParams,
     ) -> OrcherResult<Vec<TaskExecution>> {
         let scope = if workflow_id.is_some() {
-            "AND t.workflow_id = $2"
+            "AND t.workflow_id = $2".to_string()
         } else {
-            ""
+            format!(
+                "AND {}",
+                crate::sharding::workflow_shard_predicate("t.workflow_id", 2)
+            )
         };
         let sql = format!(
             r#"
@@ -1449,9 +1465,14 @@ impl TaskExecutionRepository {
             "#
         );
         let mut query = sqlx::query_as::<_, TaskExecutionRow>(&sql).bind(limit);
-        if let Some(workflow_id) = workflow_id {
-            query = query.bind(workflow_id);
-        }
+        query = match workflow_id {
+            Some(workflow_id) => query.bind(workflow_id),
+            None => query
+                .bind(shard.0.clone())
+                .bind(shard.1.clone())
+                .bind(shard.2)
+                .bind(shard.3),
+        };
         let rows = query.fetch_all(executor).await.map_err(|e| {
             OrcherError::internal(format!(
                 "Failed to read the queued tasks a cancellation stops: {}",

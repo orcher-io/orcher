@@ -127,6 +127,7 @@ GUARDS=(
   "Cluster — an actor operation invoked on any engine is run by a worker polling any engine, one instance's operations and state writes are decided on its owner, and the result reaches the invoker|--test actor_operations_across_engines -- --ignored --test-threads=1"
   "Liveness — an eager task is not run twice, a lost wake-up is recovered, matching rows do not pile up|--test liveness_sweeps -- --ignored --test-threads=1"
   "Liveness — a task whose worker stopped answering is retried after the default heartbeat timeout, an old worker's long task is not|--test auto_heartbeat -- --ignored --test-threads=1"
+  "Liveness — a workflow parked on an event keeps its claim, an event from another workflow wakes it, a replayed timer is scheduled once|--test parked_workflow_keeps_claim -- --ignored --test-threads=1"
   "Startup — a shard database behind this build refuses the start|--lib a_shard_behind_this_build_refuses_the_start -- --ignored"
   "Starts — a workflow id is started once while open, per organization, as its reuse policy allows|--test workflow_id_reuse -- --ignored --test-threads=1"
   "Dispatch — a new run wakes a waiting workflow poll|--test start_wakes_polls -- --ignored --test-threads=1"
@@ -166,6 +167,30 @@ GUARDS=(
   "Step ids — a run binds a step-id scheme and a history lineage at its first activation, goes only to workers supporting the scheme, and keeps both across a reset|--test step_id_binding -- --ignored --test-threads=1"
   "Sharding — a superseded owner's write is refused: it cannot complete, fail or move a run, and a lost shard refuses rather than falling back|--test write_fence_refuses_stale_owner -- --ignored --test-threads=1"
   "Sharding — a child starts on another database than its parent, and a log line or schedule fire for a run on another database is kept|--test cross_database_references -- --ignored --test-threads=1"
+  "Fairness — a namespace's starts are spread at its start rate, held over its open-run cap and released oldest first, or refused with a time to retry|--test admission_quotas -- --ignored --test-threads=1"
+  "Fairness — the gate reads a namespace's caps and blocks a key at its cap until its work finishes|--test fairness_gate -- --ignored --test-threads=1"
+  "Fairness — every claim asks the gate, a blocked key's work waits, every handout is counted under its key|--test fairness_claims -- --ignored --test-threads=1"
+  "Fairness — claims take turns between the keys of a queue with a backlog, in proportion to their weights|--test fair_turn_claims -- --ignored --test-threads=1"
+  "Dispatch — priority holds on every handout path, and the starvation guard serves the oldest tier|--test dispatch_priority -- --ignored --test-threads=1"
+  "Dispatch — a poll for the runs its worker holds takes only those|--test held_runs_poll -- --ignored --test-threads=1"
+  "Dispatch — a completion's ScheduleTask commands are applied in one go|--test schedule_task_runs -- --ignored --test-threads=1"
+  "Sharding — a task waits on its workflow's database, and claims, acks and sweeps reach every database|--test matching_on_shards -- --ignored --test-threads=1"
+  "Logs — a completed task's log row is written after its completion is acknowledged, and restored if that write is lost|--test completed_task_rows -- --ignored --test-threads=1"
+  "Logs — completed steps' rows are written together, the last row of a step kept|--test step_log_batches -- --ignored --test-threads=1"
+  "Logs — the execution log stores and reads a run's steps|--test execution_log_storage_tests -- --ignored --test-threads=1"
+  "Logs — the execution log repository records and lists a run's steps|--test execution_log_integration_tests -- --ignored --test-threads=1"
+  "Journal — journal appends emit their events|--test journal_event_emission_tests -- --ignored --test-threads=1"
+  "Journal — a step's lookups read one entry, however long the journal|--test long_journals_read_one_entry -- --ignored --test-threads=1"
+  "Journal — the once-only checks read one workflow's rows, however large the table|--test once_checks_read_their_workflow -- --ignored --test-threads=1"
+  "Journal — a patch marker is journaled once, in its place, and labels the run|--test patch_markers -- --ignored --test-threads=1"
+  "Tasks — a task's result reaches its workflow with the numbers it returned|--test float_roundtrip -- --ignored --test-threads=1"
+  "Tasks — a task looked up by key is found through that key, whatever the statistics say|--test open_task_lookup -- --ignored --test-threads=1"
+  "Tasks — a task moves through its lifecycle with its execution recorded|--test task_execution_lifecycle_integration -- --ignored --test-threads=1"
+  "Tasks — a scheduled task is orchestrated from command to completion|--test task_execution_e2e_orchestration -- --ignored --test-threads=1"
+  "Runs — a run's streams take appends once each and are read from an offset while the run goes on|--test run_streams -- --ignored --test-threads=1"
+  "Runs — a durable closure is recorded and resumed|--test durable_closure_e2e_tests -- --ignored --test-threads=1"
+  "Runs — a workflow is notified to continue when its work completes|--test workflow_continuation_tests -- --ignored --test-threads=1"
+  "Queues — the task queue view reads who polls a queue and what waits on it|--test task_queue_view -- --ignored --test-threads=1"
   "Listing — a search finds runs by part of their workflow name, workflow id or execution id, ignoring case, with % and _ taken as written, in the page and the count|--lib a_search_matches_part_of_a_name_or_id_as_written -- --ignored"
   "Listing — a count since a time counts only the runs listed since then|--lib a_count_since_a_time_counts_only_the_runs_listed -- --ignored"
   "Listing — a count by status splits the count by status, under the same filters|--lib a_count_by_status_splits_the_count_by_status -- --ignored"
@@ -177,7 +202,7 @@ drop_created_database() {
   for db in "$CREATED_DB" "${CREATED_DB}_fence_data" "${CREATED_DB}_undispatched_shard" \
     "${CREATED_DB}_misrouted_shard" "${CREATED_DB}_deadclaims_shard" "${CREATED_DB}_behind_shard" \
     "${CREATED_DB}_heartbeat_shard" "${CREATED_DB}_sentevent_shard" "${CREATED_DB}_lapsed_shard" \
-    "${CREATED_DB}_crossref_shard" "${CREATED_DB}_overlap_shard"; do
+    "${CREATED_DB}_crossref_shard" "${CREATED_DB}_overlap_shard" "${CREATED_DB}_matching_shard"; do
     psql "$ADMIN_URL" -qtAc "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" >/dev/null 2>&1 || true
   done
 }

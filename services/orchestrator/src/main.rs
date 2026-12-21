@@ -1651,7 +1651,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     .with_claim_renewal(
         config.polling.claim_timeout_secs as i64,
         std::time::Duration::from_secs(config.polling.max_activation_secs),
-    );
+    )
+    // A worker that says it renews its claims is given a short term, so an
+    // activation it never answers is handed out again within it.
+    .with_renewing_claim_term(std::time::Duration::from_secs(
+        config
+            .polling
+            .renewing_claim_timeout_secs
+            .min(config.polling.claim_timeout_secs),
+    ));
     let execution_service = match owner_forwarder.clone() {
         Some(forwarder) => execution_service.with_owner_forwarder(forwarder),
         None => execution_service,
