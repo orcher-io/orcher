@@ -556,6 +556,10 @@ pub mod sql {
         /// actor states that refer to them.
         pub const V113_PAYLOAD_STORAGE: &str =
             include_str!("sql/postgres/V113__payload_storage.sql");
+        /// V115 — drop the outbox index over every row, so the claim reads
+        /// only pending rows.
+        pub const V115_OUTBOX_CLAIM_READS_PENDING_ROWS: &str =
+            include_str!("sql/postgres/V115__outbox_claim_reads_pending_rows.sql");
     }
 }
 
