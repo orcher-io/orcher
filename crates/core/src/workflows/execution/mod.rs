@@ -6,6 +6,7 @@ mod child_reconciler;
 mod service;
 
 pub use child_manager::{ChildRunSettings, ChildWorkflowManager};
+pub(crate) use child_outcome::run_is_over;
 pub use child_outcome::{
     run_is_final, run_was_replaced, was_refused_id_in_use, ChildOutcome, ChildOutcomeDelivery,
     Delivery, WORKFLOW_ID_IN_USE,

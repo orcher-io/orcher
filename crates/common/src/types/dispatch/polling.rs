@@ -36,6 +36,34 @@ pub struct PollExecutionRequest {
     /// it may be sent only the entries after those it was sent before.
     #[serde(default)]
     pub history_cached: bool,
+    /// The runs the worker holds live, when it takes only those
+    /// (`PollWorkflowExecutionRequest.only_held_runs`): the poll is handed
+    /// an activation of one of them, or of a run whose journal is still short
+    /// enough to replay cheaply, and every other run stays queued. `None`,
+    /// the default, takes any run.
+    #[serde(default)]
+    pub only_held_runs: Option<HeldRuns>,
+}
+
+/// The runs a poll may be handed while its worker has every live-run place
+/// taken (`orcher.v1.HeldRuns`, orcher-io/orcher#208).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRuns {
+    /// The runs the worker holds live. An empty list, with
+    /// [`or_journal_up_to`](Self::or_journal_up_to) 0, takes none.
+    pub execution_ids: Vec<String>,
+    /// Also a run not listed whose journal has at most this many entries,
+    /// when none listed is ready: one the worker replays for about what a
+    /// step of a run it holds costs. 0 takes only the runs listed.
+    #[serde(default)]
+    pub or_journal_up_to: u32,
+}
+
+impl HeldRuns {
+    /// Whether a poll with these runs can be handed anything at all.
+    pub fn takes_any(&self) -> bool {
+        !self.execution_ids.is_empty() || self.or_journal_up_to > 0
+    }
 }
 
 impl PollExecutionRequest {
@@ -55,12 +83,20 @@ impl PollExecutionRequest {
             worker_instance_id: None,
             step_ids: Vec::new(),
             history_cached: false,
+            only_held_runs: None,
         }
     }
 
     /// Whether the worker process keeps run journals between activations.
     pub fn with_history_cached(mut self, history_cached: bool) -> Self {
         self.history_cached = history_cached;
+        self
+    }
+
+    /// Takes only activations of the runs `held` allows, when given; see
+    /// [`only_held_runs`](Self::only_held_runs).
+    pub fn with_only_held_runs(mut self, held: Option<HeldRuns>) -> Self {
+        self.only_held_runs = held;
         self
     }
 

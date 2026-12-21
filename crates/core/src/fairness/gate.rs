@@ -107,6 +107,9 @@ pub struct FairnessGate {
     /// The engines sharing each key's room and rate; at least one.
     engines: AtomicUsize,
     keys: DashMap<(Option<Uuid>, String, String), KeyState>,
+    /// The rate limits tasks count against, which every task claim consults
+    /// beside the fairness keys.
+    limits: super::RateLimitGate,
 }
 
 impl Default for FairnessGate {
@@ -123,7 +126,13 @@ impl FairnessGate {
             any_caps: AtomicBool::new(false),
             engines: AtomicUsize::new(1),
             keys: DashMap::new(),
+            limits: super::RateLimitGate::new(),
         }
+    }
+
+    /// The rate limits tasks count against.
+    pub fn rate_limits(&self) -> &super::RateLimitGate {
+        &self.limits
     }
 
     /// The caps every namespace sets now, replacing those before. A key of a
@@ -143,6 +152,7 @@ impl FairnessGate {
     /// How many engines share each key's room and rate now.
     pub fn set_engines(&self, engines: usize) {
         self.engines.store(engines.max(1), Ordering::Relaxed);
+        self.limits.set_engines(engines);
     }
 
     /// Whether any namespace caps its keys, so a refresh is worth reading.
@@ -271,6 +281,21 @@ impl HandoutGate for FairnessGate {
         let _ = open(&mut state, &caps, engines);
         state.handed_out += 1;
         state.tokens -= 1.0;
+    }
+
+    fn blocked_rate_limits(&self, organization_id: Option<Uuid>, namespace: &str) -> Vec<String> {
+        self.limits.blocked(organization_id, namespace)
+    }
+
+    fn rate_limit_handed_out(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        key: &str,
+        cost: u64,
+    ) {
+        self.limits
+            .handed_out(organization_id, namespace, key, cost);
     }
 }
 
