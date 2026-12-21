@@ -36,7 +36,7 @@ serde_json = { workspace = true }
 # Time and identifiers
 chrono = { workspace = true }
 jiff = { workspace = true }
-uuid = { workspace = true, optional = true, features = ["serde", "v4", "std"] }
+uuid = { workspace = true, optional = true, features = ["serde", "v4", "v7", "std"] }
 
 # Error handling
 

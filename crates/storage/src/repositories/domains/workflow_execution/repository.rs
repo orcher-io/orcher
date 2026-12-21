@@ -1223,7 +1223,7 @@ impl ActivationFence {
                                        SELECT 1 FROM task_executions t
                                        WHERE t.workflow_id = w.id
                                          AND t.task_id = j.payload->>'task_id'
-                                         AND t.status IN ('scheduled', 'started')))))
+                                         AND (t.status IN ('scheduled', 'started')) IS TRUE))))
                     AS pending_requeue
                 FROM workflow_executions w
                 WHERE w.execution_id = $1
@@ -1542,7 +1542,7 @@ async fn insert_new_run(
     let created: WorkflowExecution = execution_row.into();
 
     // 2. Its first dispatch.
-    let task_id = Uuid::new_v4();
+    let task_id = orcher_common::types::identifiers::new_record_id();
     let task_id = sqlx::query_scalar::<_, Uuid>(
         r#"
         INSERT INTO outbox_queue (
@@ -4005,6 +4005,44 @@ impl WorkflowExecutionRepository {
         }
 
         Ok(counts.into_iter().collect())
+    }
+
+    /// Matching executions per workflow type and stored status: the rows of
+    /// [`count_by_status`](Self::count_by_status), split by workflow type.
+    pub async fn count_by_workflow_and_status(
+        &self,
+        filters: ListExecutionsFilters,
+    ) -> OrcherResult<Vec<(String, String, i64)>> {
+        debug!(
+            ?filters,
+            "Counting workflow executions by workflow type and status"
+        );
+
+        let query = format!(
+            "SELECT workflow_type, status, COUNT(*) FROM workflow_executions WHERE 1=1{} \
+             GROUP BY workflow_type, status",
+            count_conditions(&filters)
+        );
+
+        let mut counts: std::collections::BTreeMap<(String, String), i64> = Default::default();
+        for pool in self.scan_pools() {
+            let mut q = sqlx::query_as::<_, (String, String, i64)>(&query);
+            q = bind_count_filters!(q, filters);
+            let rows = q.fetch_all(pool).await.map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count workflow executions by workflow type and status: {}",
+                    e
+                ))
+            })?;
+            for (workflow_type, status, n) in rows {
+                *counts.entry((workflow_type, status)).or_default() += n;
+            }
+        }
+
+        Ok(counts
+            .into_iter()
+            .map(|((workflow_type, status), n)| (workflow_type, status, n))
+            .collect())
     }
 
     /// Live runs a batch cancellation has not reached yet, up to `limit`: those
@@ -6796,7 +6834,7 @@ impl WorkflowExecutionRepository {
                                  SELECT 1 FROM task_executions t
                                  WHERE t.workflow_id = we.id
                                    AND t.task_id = j.payload->>'task_id'
-                                   AND t.status IN ('scheduled', 'started')))
+                                   AND (t.status IN ('scheduled', 'started')) IS TRUE))
                   )
                 LIMIT $4
                 "#,

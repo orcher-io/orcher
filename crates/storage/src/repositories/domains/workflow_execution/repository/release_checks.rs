@@ -161,7 +161,7 @@ impl WorkflowExecutionRepository {
         }
         runs.sort();
 
-        let check_id = Uuid::new_v4();
+        let check_id = orcher_common::types::identifiers::new_record_id();
         let mut tx =
             self.pool.begin().await.map_err(|e| {
                 OrcherError::internal(format!("Failed to begin a release check: {e}"))

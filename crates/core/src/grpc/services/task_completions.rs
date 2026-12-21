@@ -255,7 +255,7 @@ async fn apply_one(
             result = $2,
             completed_at = $3,
             updated_at = $4
-        WHERE id = $1 AND status = 'started'
+        WHERE id = $1 AND (status = 'started') IS TRUE
         "#,
     )
     .bind(task_execution_id)

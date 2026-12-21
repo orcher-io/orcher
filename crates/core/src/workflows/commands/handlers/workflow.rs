@@ -469,7 +469,7 @@ pub async fn handle_restart_fresh(
         .await?;
 
     // Create new execution with same workflow_id
-    let new_execution_id = Uuid::new_v4().to_string();
+    let new_execution_id = orcher_common::types::identifiers::new_record_id().to_string();
 
     let mut new_execution = WorkflowExecution::builder()
         .execution_id(new_execution_id.clone())
@@ -546,7 +546,7 @@ pub async fn handle_restart_fresh(
                 current_execution.organization_id,
                 &current_execution.namespace,
                 wf_id,
-                |_| Uuid::new_v4(),
+                |_| orcher_common::types::identifiers::new_record_id(),
             ),
         );
     }

@@ -488,7 +488,7 @@ impl ScheduleRepository {
         scheduled_at: Timestamptz,
         run: Option<uuid::Uuid>,
     ) -> OrcherResult<uuid::Uuid> {
-        let id = uuid::Uuid::new_v4();
+        let id = orcher_common::types::identifiers::new_record_id();
 
         sqlx::query(
             r#"

@@ -328,7 +328,7 @@ impl TaskExecutionRepository {
         let mut scheduled = Vec::new();
         for pool in self.scan_pools() {
             let found: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM task_executions WHERE id = ANY($1) AND status = 'scheduled'",
+                "SELECT id FROM task_executions WHERE id = ANY($1) AND (status = 'scheduled') IS TRUE",
             )
             .bind(ids)
             .fetch_all(pool)
@@ -537,7 +537,7 @@ impl TaskExecutionRepository {
             UPDATE task_executions
             SET last_dispatched_at = NOW()
             WHERE id = $1
-              AND status = 'scheduled'
+              AND (status = 'scheduled') IS TRUE
               AND attempt_number = 1
               AND last_dispatched_at IS NULL
               AND scheduled_at >= $2
@@ -581,7 +581,7 @@ impl TaskExecutionRepository {
             task_id, workflow_id, attempt_number
         );
 
-        let id = Uuid::new_v4();
+        let id = orcher_common::types::identifiers::new_record_id();
         let now = Timestamptz::now();
         let headers = headers.unwrap_or_else(|| serde_json::json!({}));
         let metadata = metadata.unwrap_or_else(|| serde_json::json!({}));
@@ -784,7 +784,7 @@ impl TaskExecutionRepository {
                 END,
                 worker_instance_id = $7,
                 updated_at = $5
-            WHERE t.id = $1 AND t.status = 'scheduled'
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
               AND NOT {STOPPED_BY_CANCELLATION}
             RETURNING {STARTED_COLUMNS}
             ),
@@ -886,7 +886,7 @@ impl TaskExecutionRepository {
                     WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
                 END,
                 updated_at = $4
-            WHERE t.id = $1 AND t.status = 'scheduled'
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
               AND NOT {STOPPED_BY_CANCELLATION}
             RETURNING {STARTED_COLUMNS}
             ),
@@ -1087,7 +1087,7 @@ impl TaskExecutionRepository {
                 result = $2,
                 completed_at = $3,
                 updated_at = $4
-            WHERE id = $1 AND status = 'started'
+            WHERE id = $1 AND (status = 'started') IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -1147,7 +1147,7 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $5),
                 completed_at = $5,
                 updated_at = $6
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -1211,7 +1211,7 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $5),
                 completed_at = $5,
                 updated_at = $5
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -1248,7 +1248,7 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $2),
                 completed_at = $2,
                 updated_at = $2
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -1327,7 +1327,7 @@ impl TaskExecutionRepository {
                 LIMIT $1
                 FOR UPDATE OF o SKIP LOCKED
             )
-              AND t.status = 'scheduled'
+              AND (t.status = 'scheduled') IS TRUE
             "#,
         )
         .bind(limit)
@@ -1413,7 +1413,7 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $5),
                 completed_at = $5,
                 updated_at = $5
-            WHERE t.id = $1 AND t.status = 'scheduled'
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
               AND {STOPPED_BY_CANCELLATION}
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
@@ -1466,7 +1466,7 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $2),
                 completed_at = $2,
                 updated_at = $3
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -1524,7 +1524,7 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $4),
                 completed_at = $5,
                 updated_at = $6
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -1585,7 +1585,7 @@ impl TaskExecutionRepository {
                 -- the task is not reset under it.
                 eager_claim_expires_at = NULL,
                 updated_at = $4
-            WHERE id = $1 AND status = 'started'
+            WHERE id = $1 AND (status = 'started') IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
@@ -1651,7 +1651,7 @@ impl TaskExecutionRepository {
                 eager_claim_expires_at = NULL,
                 updated_at = $3
             FROM unnest($1::uuid[], $2::bytea[]) AS h(id, details)
-            WHERE t.id = h.id AND t.status = 'started'
+            WHERE t.id = h.id AND (t.status = 'started') IS TRUE
             RETURNING t.id, {STOPPED_BY_CANCELLATION}
             "#
         );
@@ -2218,9 +2218,12 @@ impl TaskExecutionRepository {
     /// running.
     ///
     /// What a task's outcome needs to decide whether to wake its workflow,
-    /// answered from `idx_task_executions_open_by_task` (V105), which holds
-    /// only unfinished tasks, by workflow and task: one seek, whatever the
-    /// workflow's length or how much else is in flight.
+    /// answered from the task's own attempts in
+    /// `idx_task_executions_workflow_task` (V107): one seek, whatever the
+    /// workflow's length or how much else is in flight. The status test is
+    /// written `IS TRUE` so that no partial index of unfinished tasks, which
+    /// statistics gathered while nothing runs make look empty, is taken
+    /// instead (orcher-io/orcher#139).
     pub async fn has_open_attempt(
         &self,
         workflow_id: WorkflowId,
@@ -2230,7 +2233,7 @@ impl TaskExecutionRepository {
             r#"
             SELECT EXISTS (SELECT 1 FROM task_executions
                            WHERE workflow_id = $1 AND task_id = $2
-                             AND status IN ('scheduled', 'started'))
+                             AND (status IN ('scheduled', 'started')) IS TRUE)
             "#,
         )
         .bind(workflow_id.as_uuid())

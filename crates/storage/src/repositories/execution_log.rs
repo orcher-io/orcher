@@ -350,17 +350,20 @@ fn push_entries<'a>(
     });
 }
 
-/// The last of `entries` for each step, in the order they came: one
-/// statement may not write a row twice.
+/// The last of `entries` for each step (one statement may not write a row
+/// twice), ordered by workflow and step.
+///
+/// Every multi-row write of the table goes through here, so each takes its
+/// rows' locks in that one order. In the order the rows came, the step-log
+/// writer and a run's completion restoring its rows could each hold a row
+/// the other was waiting for, and one of the two was cancelled as a
+/// deadlock.
 fn last_per_step(entries: &[ExecutionLogEntry]) -> Vec<&ExecutionLogEntry> {
-    let mut seen = std::collections::HashSet::new();
-    let mut last: Vec<&ExecutionLogEntry> = entries
-        .iter()
-        .rev()
-        .filter(|entry| seen.insert((entry.workflow_id, entry.step_name.as_str())))
-        .collect();
-    last.reverse();
-    last
+    let mut last = std::collections::BTreeMap::new();
+    for entry in entries {
+        last.insert((entry.workflow_id, entry.step_name.as_str()), entry);
+    }
+    last.into_values().collect()
 }
 
 impl PostgresExecutionLogRepository {
@@ -929,6 +932,39 @@ mod tests {
         assert_eq!(entry.status, ExecutionLogStatus::Pending);
         assert_eq!(entry.retry_count, 0);
         assert!(entry.result.is_none());
+    }
+
+    /// Rows written together keep each step's last entry and come in one
+    /// order, by workflow and step, whatever order they were handed over in,
+    /// so that two batches sharing rows lock them in the same order.
+    #[test]
+    fn rows_written_together_are_ordered_by_workflow_and_step() {
+        let row = |workflow: u128, step: &str, attempt: i32| ExecutionLogEntry {
+            workflow_id: Uuid::from_u128(workflow),
+            step_name: step.to_string(),
+            execution_attempt: attempt,
+            ..ExecutionLogEntry::default()
+        };
+        let entries = vec![
+            row(2, "b", 1),
+            row(1, "z", 1),
+            row(2, "a", 1),
+            row(1, "z", 2),
+            row(1, "c", 1),
+        ];
+        let written: Vec<(Uuid, &str, i32)> = last_per_step(&entries)
+            .into_iter()
+            .map(|e| (e.workflow_id, e.step_name.as_str(), e.execution_attempt))
+            .collect();
+        assert_eq!(
+            written,
+            vec![
+                (Uuid::from_u128(1), "c", 1),
+                (Uuid::from_u128(1), "z", 2),
+                (Uuid::from_u128(2), "a", 1),
+                (Uuid::from_u128(2), "b", 1),
+            ]
+        );
     }
 
     #[test]

@@ -515,7 +515,7 @@ impl WorkflowExecutionService {
         organization_id: Option<Uuid>,
     ) -> OrcherResult<WorkflowExecution> {
         self.start_workflow_with_id(
-            Uuid::new_v4().to_string(),
+            orcher_common::types::identifiers::new_record_id().to_string(),
             start,
             parent_execution_id,
             organization_id,
@@ -616,7 +616,7 @@ impl WorkflowExecutionService {
                     organization_id,
                     namespace,
                     wf_id,
-                    |_| Uuid::new_v4(),
+                    |_| orcher_common::types::identifiers::new_record_id(),
                 ),
             );
         }
@@ -1132,7 +1132,8 @@ impl WorkflowExecutionService {
                 .filter(|(_, repeat)| repeat.is_none())
                 .map(|(start, _)| {
                     let admission = self.admit(&start.run, organization_id, false)?;
-                    let execution_id = Uuid::new_v4().to_string();
+                    let execution_id =
+                        orcher_common::types::identifiers::new_record_id().to_string();
                     Ok(self.new_run(
                         &start.run,
                         execution_id.clone(),

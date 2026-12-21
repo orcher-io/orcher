@@ -288,6 +288,22 @@ pub struct ExecutionCountsResponse {
     /// Matching executions per status, keyed as an execution's `status` is in
     /// the list (`RUNNING`, `COMPLETED`, ...); a status with none is left out
     pub by_status: std::collections::BTreeMap<String, u64>,
+
+    /// The same counts per workflow type, when asked for with
+    /// `groupBy=workflow`; a type with no matching execution is left out
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_workflow: Option<std::collections::BTreeMap<String, WorkflowTypeCounts>>,
+}
+
+/// How many executions of one workflow type match the filters, per status
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTypeCounts {
+    /// All matching executions of this type
+    pub total: u64,
+
+    /// Matching executions of this type per status, keyed as in `byStatus`
+    pub by_status: std::collections::BTreeMap<String, u64>,
 }
 
 /// Response containing list of executions
