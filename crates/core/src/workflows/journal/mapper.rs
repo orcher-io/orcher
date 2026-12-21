@@ -351,7 +351,7 @@ impl JournalMapper {
                 heartbeat_timeout: None,
                 retry_policy: None,
                 execution_step_completed_event_id: 0,
-                headers: Default::default(),
+                headers: super::agent_view::headers_from_attributes(attrs),
             },
         )))
     }
@@ -401,6 +401,7 @@ impl JournalMapper {
                 started_event_id,
                 result,
                 identity: String::new(),
+                usage: super::agent_view::usage_from_attributes(attrs),
             },
         )))
     }
@@ -453,6 +454,7 @@ impl JournalMapper {
             failure,
             identity: String::new(),
             retry_policy: None,
+            usage: super::agent_view::usage_from_attributes(attrs),
         })))
     }
 

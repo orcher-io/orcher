@@ -1248,7 +1248,7 @@ impl TimeoutWatcher {
             .await?;
         orcher_storage::repositories::domains::journal::JournalRepository::append_next_on(
             &mut tx,
-            task_failure::task_failed_entry(&timed_out_task, &message, details.as_ref(), now),
+            task_failure::task_failed_entry(&timed_out_task, &message, details.as_ref(), None, now),
         )
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to journal the task failure: {e}")))?;

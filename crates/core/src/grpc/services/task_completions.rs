@@ -32,6 +32,8 @@ pub(crate) struct TaskCompletion {
     pub task_id: String,
     pub execution_attempt: i32,
     pub duration_ms: Option<i64>,
+    /// What the attempt reported it used, stored on its TaskCompleted entry.
+    pub usage: Option<orcher_proto::orcher::v1::TaskUsage>,
 }
 
 type Reply = oneshot::Sender<OrcherResult<CompletionOutcome>>;
@@ -240,6 +242,7 @@ async fn apply_one(
         task_id,
         execution_attempt,
         duration_ms,
+        usage,
     } = completion;
     let now = Timestamptz::now();
 
@@ -397,12 +400,16 @@ async fn apply_one(
     // 3. The TaskCompleted entry. The result goes in the task's
     //    StepCompleted entry, appended below, and only there: it is what the
     //    workflow reads.
-    let attributes = serde_json::json!({
+    let mut attributes = serde_json::json!({
         "task_id": task_id,
         "execution_attempt": execution_attempt,
         "duration_ms": duration_ms,
         "completed_at": Timestamptz::now().to_rfc3339(),
     });
+    if let Some(usage) = usage {
+        attributes[crate::workflows::journal::agent_view::USAGE_FIELD] =
+            crate::workflows::journal::agent_view::usage_to_json(usage);
+    }
     appends
         .entries
         .push(orcher_storage::schema::types::journal::JournalEntry::new(
@@ -518,6 +525,7 @@ mod tests {
             task_id: format!("task-{n}"),
             execution_attempt: 1,
             duration_ms: Some(1),
+            usage: None,
         }
     }
 

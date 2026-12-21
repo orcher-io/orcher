@@ -1063,8 +1063,10 @@ impl ExecutionService {
         );
         let failure = FailTaskExecutionRequest {
             // Failed by the engine, not refused by a provider; what the task
-            // reported using still counts against its rate limit.
+            // reported using still counts against its rate limit, and is
+            // kept on its failed event.
             rate_limited_for: None,
+            usage: req.usage,
             task_token: req.task_token,
             namespace: req.namespace,
             identity: req.identity,
@@ -1156,6 +1158,7 @@ impl ExecutionService {
             // Failed by the engine, not by a provider: no rate limit was used.
             rate_limit_used_cost: 0,
             rate_limited_for: None,
+            usage: None,
             task_token: polled.task_token,
             namespace: caller.namespace.clone(),
             identity: caller.identity.clone(),
@@ -4425,6 +4428,11 @@ impl ExecutionServiceTrait for ExecutionService {
             "Received CompleteTaskExecution request"
         );
 
+        if let Some(usage) = &req.usage {
+            crate::workflows::journal::agent_view::check_usage(usage)
+                .map_err(Status::invalid_argument)?;
+        }
+
         // Decode task token
         let token = crate::grpc::task_token::decode(&req.task_token)?;
         let workflow_id = &token.workflow_id;
@@ -4544,6 +4552,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 task_id,
                 execution_attempt,
                 duration_ms,
+                req.usage.clone(),
             )
             .await
             .map_err(|e| {
@@ -4817,6 +4826,11 @@ impl ExecutionServiceTrait for ExecutionService {
             "Task execution failed"
         );
 
+        if let Some(usage) = &req.usage {
+            crate::workflows::journal::agent_view::check_usage(usage)
+                .map_err(Status::invalid_argument)?;
+        }
+
         // Decode task token
         let token = crate::grpc::task_token::decode(&req.task_token)?;
         let workflow_id = &token.workflow_id;
@@ -5088,6 +5102,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &task,
             &error_message,
             error_details.as_ref(),
+            req.usage.as_ref(),
             now,
         );
         orcher_storage::repositories::domains::journal::JournalRepository::append_next_on(
@@ -6442,6 +6457,7 @@ impl ExecutionService {
         task_id: &str,
         execution_attempt: i32,
         duration_ms: Option<i64>,
+        usage: Option<orcher_proto::orcher::v1::TaskUsage>,
     ) -> OrcherResult<CompletionOutcome> {
         // Route the completion transaction to the workflow's shard so the task-status
         // UPDATE and the journal entries land on the same pool that holds the
@@ -6465,6 +6481,7 @@ impl ExecutionService {
                     task_id: task_id.to_string(),
                     execution_attempt,
                     duration_ms,
+                    usage,
                 },
             )
             .await?;
