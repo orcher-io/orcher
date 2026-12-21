@@ -136,6 +136,19 @@ async fn a_workflows_backlog_is_not_read_once_per_batch() {
         .await
         .expect("analyze the outbox");
 
+    // PROBE: log every plan of the processor's connections.
+    for stmt in [
+        "ALTER DATABASE orcher_test SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE orcher_test SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE orcher_test SET auto_explain.log_analyze = on",
+        "ALTER DATABASE orcher_test SET auto_explain.log_nested_statements = on",
+        "DO $$ BEGIN RAISE LOG 'PROBE-START'; END $$",
+    ] {
+        sqlx::query(stmt)
+            .execute(&setup)
+            .await
+            .expect("probe setup");
+    }
     // The setup's own reads, its emptying the outbox among them, are
     // reported as its connections end; the count starts once they are in.
     setup.close().await;
@@ -194,6 +207,19 @@ async fn a_workflows_backlog_is_not_read_once_per_batch() {
     // Each handled row costs its claim and its mark, a handful of rows read
     // whatever the backlog. Reading the backlog once per batch would cost
     // HANDLED × BACKLOG = 80,000.
+    eprintln!("PROBE READS {read} before={before}");
+    for stmt in [
+        "DO $$ BEGIN RAISE LOG 'PROBE-END'; END $$",
+        "ALTER DATABASE orcher_test RESET session_preload_libraries",
+        "ALTER DATABASE orcher_test RESET auto_explain.log_min_duration",
+        "ALTER DATABASE orcher_test RESET auto_explain.log_analyze",
+        "ALTER DATABASE orcher_test RESET auto_explain.log_nested_statements",
+    ] {
+        sqlx::query(stmt)
+            .execute(&observer)
+            .await
+            .expect("probe reset");
+    }
     let bound = (HANDLED * 25) as i64;
     assert!(
         read < bound,
