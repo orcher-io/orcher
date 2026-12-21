@@ -172,13 +172,24 @@ jobs:
       - name: Database guards
         run: scripts/ci.sh guards
 
-      - name: PROBE outbox plans
+      - name: PROBE outbox reads, repeated
         if: always()
+        env:
+          TEST_DATABASE_URL: postgresql://orcher:orcher@localhost:5432/orcher_test
+          DATABASE_URL: postgresql://orcher:orcher@localhost:5432/orcher_test
         run: |
-          docker logs ci-postgres 2>&1 | sed -n '/PROBE-START/,/PROBE-END/p' > /tmp/probe.log || true
-          wc -l /tmp/probe.log
-          grep -n "rows=[0-9][0-9][0-9]* loops\|Rows Removed\|Heap Fetches" /tmp/probe.log | cut -c1-300 | head -800
-          grep "Query Text" /tmp/probe.log | sed 's/^.*Query Text: *//' | cut -c1-150 | sort | uniq -c | sort -rn | head -40
+          for n in $(seq 1 40); do
+            since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+            out=$(cargo test -q --locked -p orcher-core --test outbox_backlog_reads -- --ignored --test-threads=1 --nocapture 2>&1)
+            reads=$(echo "$out" | grep -o "PROBE READS [0-9]*" | grep -o "[0-9]*$")
+            echo "run $n reads=$reads"
+            if [ "${reads:-0}" -gt 1000 ]; then
+              echo "$out" | tail -20
+              docker logs --since "$since" ci-postgres 2>&1 | sed -n '/PROBE-START/,/PROBE-END/p' > /tmp/fail.log
+              grep -n "rows=[0-9][0-9][0-9]* loops\|Rows Removed\|Heap Fetches\|Seq Scan\|Bitmap" /tmp/fail.log | cut -c1-300 | head -300
+              grep "Query Text" /tmp/fail.log | sed 's/^.*Query Text: *//' | cut -c1-150 | sort | uniq -c | sort -rn | head -40
+            fi
+          done
 
       # The contract suite's run.sh installs orcher-verify, sdk-core's
       # scenario runner, from the sdk-core commit sdk-rust pins in
