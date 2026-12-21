@@ -1,26 +1,20 @@
-//! Integration Tests for ORCHER Coordination System
+//! The workflow coordinator, as the engine uses it.
 //!
-//! These tests verify the complete coordination system including:
-//! - WorkflowCoordinator
-//! - OrchestrationSystem
-//! - Background processors
-//! - Multi-coordinator coordination
-//! - Crash recovery
+//! The coordinator keeps a cached view of each run, rebuilt from the run's
+//! row and journal when it is missing, and writes the run's timers and outbox
+//! dispatches. Runs are started by the execution service, not here, so each
+//! test seeds its runs as that service leaves them: a row, and the journal
+//! events that came after.
 //!
-//! ## Running Tests
+//! Run with:
 //!
 //! ```bash
-//! # Setup PostgreSQL
-//! docker run -d --name orcher-test-db -p 5432:5432 \
-//!   -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=orcher_test postgres:15
-//!
-//! # Run migrations
-//! export DATABASE_URL="postgres://postgres:postgres@localhost:5432/orcher_test"
-//! sqlx migrate run
-//!
-//! # Run tests
-//! cargo test --package orcher-core coordination_integration -- --ignored --test-threads=1
+//! export TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/orcher_test"
+//! cargo test -p orcher-core --test coordination_integration -- --ignored --test-threads=1
 //! ```
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::SignedDuration;
 use orcher_core::engine::{
@@ -29,685 +23,355 @@ use orcher_core::engine::{
 };
 use serde_json::json;
 use sqlx::PgPool;
-use std::sync::Arc;
+use uuid::Uuid;
 
-// ============================================================================
-// Test Utilities
-// ============================================================================
+/// The workflow name every run of this suite carries, so cleanup finds them.
+const NAME: &str = "coordination_it";
 
-/// Get database connection pool for testing
-async fn get_test_pool() -> Arc<PgPool> {
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/orcher_test".to_string());
-
-    let pool = PgPool::connect(&database_url)
+async fn pool() -> Arc<PgPool> {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5432/orcher_test".into());
+    let pool = PgPool::connect(&url)
         .await
-        .expect("Failed to connect to test database. Is PostgreSQL running?");
-
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
     Arc::new(pool)
 }
 
-/// Clean up test data
-async fn cleanup_test_data(pool: &PgPool) {
-    // Delete test workflows (cascade will clean up related tables)
-    let _ = sqlx::query("DELETE FROM workflow_executions WHERE workflow_name LIKE 'test_%'")
-        .execute(pool)
-        .await;
-
-    let _ = sqlx::query("DELETE FROM outbox_queue WHERE workflow_id IN (SELECT id FROM workflow_executions WHERE workflow_name LIKE 'test_%')")
-        .execute(pool)
-        .await;
-
-    let _ = sqlx::query("DELETE FROM timer_queue WHERE workflow_id IN (SELECT id FROM workflow_executions WHERE workflow_name LIKE 'test_%')")
-        .execute(pool)
-        .await;
-}
-
-// ============================================================================
-// Coordinator Tests
-// ============================================================================
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_coordinator_workflow_lifecycle() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    // Initialize coordinator
-    let coordinator = WorkflowCoordinator::new(pool.clone(), CoordinatorConfig::default())
-        .await
-        .expect("Failed to create coordinator");
-
-    // Start workflow
-    let workflow_id = coordinator
-        .start_workflow(
-            "test_lifecycle".to_string(),
-            "test".to_string(),
-            Some(json!({"test": "data"})),
+/// A running run, as the execution service writes one.
+async fn running_run(pool: &PgPool, namespace: &str, input: serde_json::Value) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_executions (
+            id, execution_id, workflow_name, workflow_version, namespace, task_queue,
+            status, parameters, context, environment, progress,
+            total_steps, completed_steps, failed_steps, retried_steps,
+            submitted_at, started_at
         )
-        .await
-        .expect("Failed to start workflow");
-
-    println!("✓ Started workflow: {}", workflow_id);
-
-    // Get state (should be cached)
-    let state = coordinator
-        .get_state(workflow_id)
-        .await
-        .expect("Failed to get state");
-    assert_eq!(state.workflow_id, workflow_id);
-    assert_eq!(state.workflow_name, "test_lifecycle");
-    println!("✓ Retrieved workflow state");
-
-    // Complete a step
-    coordinator
-        .complete_step(
-            workflow_id,
-            "step1".to_string(),
-            json!({"result": "success"}),
-        )
-        .await
-        .expect("Failed to complete step");
-    println!("✓ Completed step1");
-
-    // Verify step completion
-    let state = coordinator.get_state(workflow_id).await.unwrap();
-    assert!(state.completed_steps.contains("step1"));
-
-    // Complete workflow
-    coordinator
-        .complete_workflow(workflow_id, json!({"final": "result"}))
-        .await
-        .expect("Failed to complete workflow");
-    println!("✓ Completed workflow");
-
-    // Verify terminal state
-    let state = coordinator.get_state(workflow_id).await.unwrap();
-    assert!(state.is_terminal());
-
-    // Check metrics
-    let metrics = coordinator.get_metrics().await;
-    assert!(metrics.workflows_started > 0);
-    assert!(metrics.workflows_completed > 0);
-    println!(
-        "✓ Metrics: {} started, {} completed",
-        metrics.workflows_started, metrics.workflows_completed
-    );
-
-    cleanup_test_data(&pool).await;
-}
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_coordinator_timer_scheduling() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    let coordinator = WorkflowCoordinator::new(pool.clone(), CoordinatorConfig::default())
-        .await
-        .expect("Failed to create coordinator");
-
-    // Start workflow
-    let workflow_id = coordinator
-        .start_workflow("test_timers".to_string(), "test".to_string(), None)
-        .await
-        .expect("Failed to start workflow");
-
-    println!("✓ Started workflow: {}", workflow_id);
-
-    // Schedule a timer
-    let timer_id = coordinator
-        .schedule_timer(
-            workflow_id,
-            "test_timer".to_string(),
-            SignedDuration::from_secs(5),
-        )
-        .await
-        .expect("Failed to schedule timer");
-
-    println!("✓ Scheduled timer: {}", timer_id);
-
-    // Verify timer in state
-    let state = coordinator.get_state(workflow_id).await.unwrap();
-    assert_eq!(state.pending_timers.len(), 1);
-    assert!(state.pending_timers.contains_key("test_timer"));
-
-    // Handle timer fire
-    coordinator
-        .handle_timer_fire(workflow_id, "test_timer".to_string())
-        .await
-        .expect("Failed to handle timer fire");
-
-    println!("✓ Handled timer fire");
-
-    // Verify timer removed
-    let state = coordinator.get_state(workflow_id).await.unwrap();
-    assert_eq!(state.pending_timers.len(), 0);
-
-    cleanup_test_data(&pool).await;
-}
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_coordinator_task_dispatch() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    let coordinator = WorkflowCoordinator::new(pool.clone(), CoordinatorConfig::default())
-        .await
-        .expect("Failed to create coordinator");
-
-    let workflow_id = coordinator
-        .start_workflow("test_tasks".to_string(), "test".to_string(), None)
-        .await
-        .expect("Failed to start workflow");
-
-    // Dispatch a task
-    let task_id = coordinator
-        .dispatch_task(
-            workflow_id,
-            OutboxTaskType::DispatchTask,
-            json!({"task": "process_payment", "amount": 99.99}),
-        )
-        .await
-        .expect("Failed to dispatch task");
-
-    println!("✓ Dispatched task: {}", task_id);
-
-    // Verify task in outbox queue
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox_queue WHERE workflow_id = $1 AND status = 'pending'",
+        VALUES ($1, $1::text, $2, '1.0.0', $3, 'coordination-q', 'running', $4,
+                '{}', '{}', '{}', 0, 0, 0, 0, NOW(), NOW())
+        "#,
     )
-    .bind(workflow_id)
-    .fetch_one(&*pool)
+    .bind(id)
+    .bind(NAME)
+    .bind(namespace)
+    .bind(input)
+    .execute(pool)
     .await
-    .unwrap();
+    .expect("seed a running run");
+    id
+}
 
-    assert_eq!(count, 1);
-    println!("✓ Task found in outbox queue");
+/// Append a journal event to a run, next in its order.
+async fn journal(pool: &PgPool, run: Uuid, event_type: &str, payload: serde_json::Value) {
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_execution_journal
+            (workflow_id, execution_id, event_id, event_type, timestamp, payload)
+        VALUES ($1::text, $1::text,
+                (SELECT COALESCE(MAX(event_id), 0) + 1 FROM workflow_execution_journal
+                 WHERE execution_id = $1::text),
+                $2, NOW(), $3)
+        "#,
+    )
+    .bind(run)
+    .bind(event_type)
+    .bind(payload)
+    .execute(pool)
+    .await
+    .expect("append a journal event");
+}
 
-    cleanup_test_data(&pool).await;
+/// Remove this suite's runs and everything written for them.
+async fn cleanup(pool: &PgPool) {
+    let runs = "SELECT id FROM workflow_executions WHERE workflow_name = $1";
+    for table in ["outbox_queue", "timer_queue"] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE workflow_id IN ({runs})"
+        ))
+        .bind(NAME)
+        .execute(pool)
+        .await
+        .expect("clean up the run's queues");
+    }
+    sqlx::query(
+        "DELETE FROM workflow_execution_journal WHERE execution_id IN \
+         (SELECT execution_id FROM workflow_executions WHERE workflow_name = $1)",
+    )
+    .bind(NAME)
+    .execute(pool)
+    .await
+    .expect("clean up the run's journal");
+    sqlx::query("DELETE FROM workflow_executions WHERE workflow_name = $1")
+        .bind(NAME)
+        .execute(pool)
+        .await
+        .expect("clean up the runs");
+}
+
+async fn coordinator(pool: &Arc<PgPool>, instance: &str) -> WorkflowCoordinator {
+    let mut config = CoordinatorConfig {
+        instance_id: instance.to_string(),
+        // Recovery reads every running run of the database; the test that
+        // is about recovery turns it on.
+        enable_recovery: false,
+        ..Default::default()
+    };
+    config.invalidation.coordinator_id = instance.to_string();
+    WorkflowCoordinator::new(pool.clone(), config)
+        .await
+        .expect("create a coordinator")
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn test_coordinator_failure_handling() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
+async fn a_runs_state_is_rebuilt_from_its_row_and_journal() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let run = running_run(&pool, "orders", json!({"order": "ORD-1"})).await;
+    journal(&pool, run, "WorkflowStarted", json!({})).await;
+    journal(&pool, run, "StepStarted", json!({"step_id": "validate"})).await;
+    journal(&pool, run, "StepCompleted", json!({"step_id": "validate"})).await;
+    journal(&pool, run, "StepStarted", json!({"step_id": "charge"})).await;
 
-    let coordinator = WorkflowCoordinator::new(pool.clone(), CoordinatorConfig::default())
-        .await
-        .expect("Failed to create coordinator");
+    let coordinator = coordinator(&pool, "coordination-it-rebuild").await;
+    let state = coordinator.get_state(run).await.expect("read the run");
 
-    let workflow_id = coordinator
-        .start_workflow("test_failure".to_string(), "test".to_string(), None)
-        .await
-        .unwrap();
+    assert_eq!(state.workflow_id, run);
+    assert_eq!(state.workflow_name, NAME);
+    assert_eq!(state.namespace, "orders");
+    assert_eq!(state.input, Some(json!({"order": "ORD-1"})));
+    assert!(state.completed_steps.contains("validate"));
+    assert_eq!(state.current_step.as_deref(), Some("charge"));
+    assert!(!state.is_terminal());
+    assert_eq!(coordinator.get_metrics().await.state_reconstructions, 1);
 
-    // Complete a step
-    coordinator
-        .complete_step(workflow_id, "step1".to_string(), json!({}))
-        .await
-        .unwrap();
+    cleanup(&pool).await;
+}
 
-    // Fail the workflow
-    coordinator
-        .fail_workflow(workflow_id, "Test failure".to_string())
-        .await
-        .expect("Failed to fail workflow");
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_run_that_ended_reads_as_ended() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let run = running_run(&pool, "orders", json!({})).await;
+    journal(&pool, run, "WorkflowStarted", json!({})).await;
+    journal(
+        &pool,
+        run,
+        "WorkflowFailed",
+        json!({"error": "card declined"}),
+    )
+    .await;
 
-    println!("✓ Workflow failed successfully");
+    let coordinator = coordinator(&pool, "coordination-it-ended").await;
+    let state = coordinator.get_state(run).await.expect("read the run");
 
-    // Verify failure state
-    let state = coordinator.get_state(workflow_id).await.unwrap();
     assert!(state.is_terminal());
-    assert!(state.last_error.is_some());
-    assert_eq!(state.last_error.unwrap(), "Test failure");
+    assert_eq!(state.last_error.as_deref(), Some("card declined"));
 
-    // Check metrics
-    let metrics = coordinator.get_metrics().await;
-    assert!(metrics.workflows_failed > 0);
-
-    cleanup_test_data(&pool).await;
-}
-
-// ============================================================================
-// Multi-Coordinator Tests
-// ============================================================================
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_multi_coordinator_cache_invalidation() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    // Create two coordinators
-    let mut config1 = CoordinatorConfig {
-        instance_id: "coordinator-1".to_string(),
-        ..Default::default()
-    };
-    config1.invalidation.coordinator_id = "coordinator-1".to_string();
-
-    let mut config2 = CoordinatorConfig {
-        instance_id: "coordinator-2".to_string(),
-        ..Default::default()
-    };
-    config2.invalidation.coordinator_id = "coordinator-2".to_string();
-
-    let coordinator1 = WorkflowCoordinator::new(pool.clone(), config1)
-        .await
-        .expect("Failed to create coordinator 1");
-
-    let coordinator2 = WorkflowCoordinator::new(pool.clone(), config2)
-        .await
-        .expect("Failed to create coordinator 2");
-
-    println!("✓ Created two coordinators");
-
-    // Coordinator 1 starts a workflow
-    let workflow_id = coordinator1
-        .start_workflow("test_multi_coord".to_string(), "test".to_string(), None)
-        .await
-        .unwrap();
-
-    println!("✓ Coordinator 1 started workflow: {}", workflow_id);
-
-    // Coordinator 2 reads the state (cache miss, reconstructs)
-    let state1 = coordinator2.get_state(workflow_id).await.unwrap();
-    assert_eq!(state1.version, 1);
-    println!(
-        "✓ Coordinator 2 read initial state (version: {})",
-        state1.version
-    );
-
-    // Coordinator 1 updates the workflow
-    coordinator1
-        .complete_step(workflow_id, "step1".to_string(), json!({}))
-        .await
-        .unwrap();
-
-    println!("✓ Coordinator 1 completed step1");
-
-    // Wait for cache invalidation to propagate
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-    // Coordinator 2 reads again (should get updated version)
-    let state2 = coordinator2.get_state(workflow_id).await.unwrap();
-    assert!(state2.version > state1.version);
-    assert!(state2.completed_steps.contains("step1"));
-    println!(
-        "✓ Coordinator 2 read updated state (version: {})",
-        state2.version
-    );
-
-    cleanup_test_data(&pool).await;
-}
-
-// ============================================================================
-// OrchestrationSystem Tests
-// ============================================================================
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_orchestration_system_initialization() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    let system = OrchestrationSystem::new(pool.clone(), OrchestrationConfig::default())
-        .await
-        .expect("Failed to create orchestration system");
-
-    println!("✓ OrchestrationSystem initialized");
-
-    // Check health
-    let health = system.health().await;
-    assert!(health.healthy);
-    println!("✓ System healthy: {}", health.healthy);
-
-    // Get summary
-    let summary = system.summary().await;
-    println!("✓ System summary:");
-    println!("  Instance ID: {}", summary.instance_id);
-    println!("  Healthy: {}", summary.healthy);
-
-    // Use the coordinator
-    let workflow_id = system
-        .coordinator()
-        .start_workflow("test_system".to_string(), "test".to_string(), None)
-        .await
-        .unwrap();
-
-    println!("✓ Started workflow via system: {}", workflow_id);
-
-    // Shutdown
-    system.shutdown().await.expect("Failed to shutdown");
-    println!("✓ System shutdown successfully");
-
-    cleanup_test_data(&pool).await;
+    cleanup(&pool).await;
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn test_orchestration_system_metrics() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
+async fn repeated_reads_come_from_the_cache() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let run = running_run(&pool, "orders", json!({})).await;
 
-    let system = OrchestrationSystem::new(pool.clone(), OrchestrationConfig::default())
-        .await
-        .unwrap();
-
-    // Execute some workflows
-    for i in 1..=5 {
-        let workflow_id = system
-            .coordinator()
-            .start_workflow(format!("test_metrics_{}", i), "test".to_string(), None)
-            .await
-            .unwrap();
-
-        system
-            .coordinator()
-            .complete_step(workflow_id, "step1".to_string(), json!({}))
-            .await
-            .unwrap();
-
-        system
-            .coordinator()
-            .complete_workflow(workflow_id, json!({"result": i}))
-            .await
-            .unwrap();
-    }
-
-    println!("✓ Executed 5 workflows");
-
-    // Check metrics
-    let coord_metrics = system.coordinator_metrics().await;
-    assert!(coord_metrics.workflows_started >= 5);
-    assert!(coord_metrics.workflows_completed >= 5);
-    assert!(coord_metrics.steps_completed >= 5);
-
-    println!("✓ Coordinator metrics:");
-    println!("  Started: {}", coord_metrics.workflows_started);
-    println!("  Completed: {}", coord_metrics.workflows_completed);
-    println!("  Steps: {}", coord_metrics.steps_completed);
-    println!(
-        "  Cache hit rate: {:.1}%",
-        if coord_metrics.cache_hits + coord_metrics.cache_misses > 0 {
-            100.0 * coord_metrics.cache_hits as f64
-                / (coord_metrics.cache_hits + coord_metrics.cache_misses) as f64
-        } else {
-            0.0
-        }
-    );
-
-    // Get summary
-    let summary = system.summary().await;
-    assert!(summary.workflows_started >= 5);
-    assert!(summary.workflows_completed >= 5);
-    println!("✓ System summary validated");
-
-    system.shutdown().await.unwrap();
-    cleanup_test_data(&pool).await;
-}
-
-// ============================================================================
-// Crash Recovery Tests
-// ============================================================================
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_crash_recovery() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    // Step 1: Create workflows and "crash"
-    let workflow_ids = {
-        let coordinator = WorkflowCoordinator::new(pool.clone(), CoordinatorConfig::default())
-            .await
-            .unwrap();
-
-        let mut ids = Vec::new();
-        for i in 1..=3 {
-            let id = coordinator
-                .start_workflow(format!("test_recovery_{}", i), "test".to_string(), None)
-                .await
-                .unwrap();
-
-            coordinator
-                .complete_step(id, "step1".to_string(), json!({}))
-                .await
-                .unwrap();
-
-            ids.push(id);
-        }
-
-        println!("✓ Started 3 workflows");
-        ids
-        // Coordinator drops here (simulating crash)
-    };
-
-    println!("✓ Simulated crash (coordinator dropped)");
-
-    // Step 2: New coordinator recovers
-    let recovery_config = CoordinatorConfig {
-        enable_recovery: true,
-        instance_id: "coordinator-recovery".to_string(),
-        ..Default::default()
-    };
-
-    let new_coordinator = WorkflowCoordinator::new(pool.clone(), recovery_config)
-        .await
-        .unwrap();
-
-    println!("✓ New coordinator started with recovery");
-
-    // Verify recovered workflows
-    for workflow_id in &workflow_ids {
-        let state = new_coordinator.get_state(*workflow_id).await.unwrap();
-        assert!(state.completed_steps.contains("step1"));
-        println!("✓ Recovered workflow {} with step1 completed", workflow_id);
-    }
-
-    // Check recovery metrics
-    let metrics = new_coordinator.get_metrics().await;
-    assert!(metrics.state_reconstructions >= 3);
-    println!(
-        "✓ Recovery metrics: {} reconstructions",
-        metrics.state_reconstructions
-    );
-
-    cleanup_test_data(&pool).await;
-}
-
-// ============================================================================
-// Performance Tests
-// ============================================================================
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_performance_workflow_throughput() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    let coordinator = WorkflowCoordinator::new(pool.clone(), CoordinatorConfig::default())
-        .await
-        .unwrap();
-
-    let start = std::time::Instant::now();
-    let count = 100;
-
-    // Create 100 workflows
-    for i in 0..count {
-        let _ = coordinator
-            .start_workflow(format!("test_perf_{}", i), "test".to_string(), None)
-            .await
-            .unwrap();
-    }
-
-    let duration = start.elapsed();
-    let throughput = count as f64 / duration.as_secs_f64();
-
-    println!("✓ Created {} workflows in {:?}", count, duration);
-    println!("✓ Throughput: {:.1} workflows/sec", throughput);
-
-    assert!(
-        throughput > 50.0,
-        "Expected >50 workflows/sec, got {:.1}",
-        throughput
-    );
-
-    cleanup_test_data(&pool).await;
-}
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn test_performance_cache_hit_rate() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
-
-    let coordinator = WorkflowCoordinator::new(pool.clone(), CoordinatorConfig::default())
-        .await
-        .unwrap();
-
-    // Create a workflow
-    let workflow_id = coordinator
-        .start_workflow("test_cache_perf".to_string(), "test".to_string(), None)
-        .await
-        .unwrap();
-
-    // Read it 100 times (should all be cache hits after first)
+    let coordinator = coordinator(&pool, "coordination-it-cache").await;
     for _ in 0..100 {
-        let _ = coordinator.get_state(workflow_id).await.unwrap();
+        coordinator.get_state(run).await.expect("read the run");
     }
 
-    let stats = coordinator.get_cache_stats().await;
-    let hit_rate = stats.hits as f64 / (stats.hits + stats.misses) as f64;
+    let metrics = coordinator.get_metrics().await;
+    assert_eq!(metrics.cache_misses, 1, "only the first read rebuilds");
+    assert_eq!(metrics.cache_hits, 99);
+    assert_eq!(metrics.state_reconstructions, 1);
 
-    println!(
-        "✓ Cache stats: {} hits, {} misses",
-        stats.hits, stats.misses
-    );
-    println!("✓ Hit rate: {:.1}%", hit_rate * 100.0);
-
-    assert!(
-        hit_rate > 0.95,
-        "Expected >95% hit rate, got {:.1}%",
-        hit_rate * 100.0
-    );
-
-    cleanup_test_data(&pool).await;
+    cleanup(&pool).await;
 }
-
-// ============================================================================
-// Integration Test Summary
-// ============================================================================
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn test_complete_workflow_scenario() {
-    let pool = get_test_pool().await;
-    cleanup_test_data(&pool).await;
+async fn a_timer_is_scheduled_once_and_cancelled_once() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let run = running_run(&pool, "orders", json!({})).await;
+    let coordinator = coordinator(&pool, "coordination-it-timer").await;
 
-    println!("\n=== Complete Workflow Scenario ===\n");
-
-    let system = OrchestrationSystem::new(pool.clone(), OrchestrationConfig::default())
+    let first = coordinator
+        .schedule_timer_once(run, "fulfilment".into(), SignedDuration::from_hours(2))
         .await
-        .unwrap();
-
-    // Scenario: E-commerce order processing
-    let workflow_id = system
-        .coordinator()
-        .start_workflow(
-            "order_processing".to_string(),
-            "production".to_string(),
-            Some(json!({
-                "order_id": "ORD-123",
-                "amount": 99.99,
-                "customer": "test@example.com"
-            })),
-        )
+        .expect("schedule the timer");
+    assert!(first.is_some());
+    // A replay emits the same StartTimer again.
+    let again = coordinator
+        .schedule_timer_once(run, "fulfilment".into(), SignedDuration::from_hours(2))
         .await
-        .unwrap();
+        .expect("schedule the timer again");
+    assert_eq!(again, None, "a replay does not schedule a second copy");
 
-    println!("✓ Order workflow started: {}", workflow_id);
-
-    // Step 1: Validate order
-    system
-        .coordinator()
-        .complete_step(
-            workflow_id,
-            "validate_order".to_string(),
-            json!({"valid": true}),
-        )
+    let timers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM timer_queue WHERE workflow_id = $1")
+        .bind(run)
+        .fetch_one(&*pool)
         .await
-        .unwrap();
-    println!("✓ Order validated");
+        .expect("count the run's timers");
+    assert_eq!(timers, 1);
+    let state = coordinator.get_state(run).await.expect("read the run");
+    assert!(state.pending_timers.contains_key("fulfilment"));
 
-    // Step 2: Process payment (dispatch task)
-    let task_id = system
-        .coordinator()
+    assert!(coordinator
+        .cancel_timer(run, "fulfilment")
+        .await
+        .expect("cancel the timer"));
+    assert!(
+        !coordinator
+            .cancel_timer(run, "fulfilment")
+            .await
+            .expect("cancel the timer again"),
+        "a replay's cancel finds nothing to do"
+    );
+    let state = coordinator.get_state(run).await.expect("read the run");
+    assert!(state.pending_timers.is_empty());
+    assert_eq!(coordinator.get_metrics().await.timers_scheduled, 1);
+
+    cleanup(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_dispatch_is_written_to_the_outbox() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let run = running_run(&pool, "orders", json!({})).await;
+    let coordinator = coordinator(&pool, "coordination-it-dispatch").await;
+
+    coordinator
         .dispatch_task(
-            workflow_id,
+            run,
             OutboxTaskType::DispatchTask,
             json!({"task": "charge_payment", "amount": 99.99}),
         )
         .await
-        .unwrap();
-    println!("✓ Payment task dispatched: {}", task_id);
+        .expect("dispatch a task");
 
-    // Step 3: Reserve inventory
-    system
-        .coordinator()
-        .complete_step(
-            workflow_id,
-            "reserve_inventory".to_string(),
-            json!({"reserved": true}),
-        )
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_queue WHERE workflow_id = $1 AND status = 'pending'",
+    )
+    .bind(run)
+    .fetch_one(&*pool)
+    .await
+    .expect("count the run's outbox rows");
+    assert_eq!(pending, 1);
+    assert_eq!(coordinator.get_metrics().await.tasks_dispatched, 1);
+
+    cleanup(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_on_one_coordinator_invalidates_the_others_cache() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let run = running_run(&pool, "orders", json!({})).await;
+    let writer = coordinator(&pool, "coordination-it-writer").await;
+    let reader = coordinator(&pool, "coordination-it-reader").await;
+
+    reader.get_state(run).await.expect("read the run");
+    reader.get_state(run).await.expect("read the run again");
+    assert_eq!(reader.get_metrics().await.state_reconstructions, 1);
+
+    writer
+        .schedule_timer_once(run, "reminder".into(), SignedDuration::from_mins(10))
         .await
-        .unwrap();
-    println!("✓ Inventory reserved");
+        .expect("schedule a timer");
 
-    // Step 4: Schedule fulfillment timer
-    let timer_id = system
-        .coordinator()
-        .schedule_timer(
-            workflow_id,
-            "fulfillment_delay".to_string(),
-            SignedDuration::from_hours(2),
-        )
+    // The invalidation reaches the reader through the database.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        reader.get_state(run).await.expect("read the run");
+        if reader.get_metrics().await.state_reconstructions > 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reader kept its cached state after the writer's update"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    cleanup(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_new_coordinator_recovers_the_running_runs() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        let run = running_run(&pool, "orders", json!({})).await;
+        journal(&pool, run, "StepCompleted", json!({"step_id": "step1"})).await;
+        runs.push(run);
+    }
+
+    let config = CoordinatorConfig {
+        enable_recovery: true,
+        instance_id: "coordination-it-recovery".to_string(),
+        ..Default::default()
+    };
+    let recovered = WorkflowCoordinator::new(pool.clone(), config)
         .await
-        .unwrap();
-    println!("✓ Fulfillment timer scheduled: {}", timer_id);
+        .expect("create a recovering coordinator");
 
-    // Step 5: Complete workflow
-    system
-        .coordinator()
-        .complete_workflow(
-            workflow_id,
-            json!({"status": "completed", "tracking": "TRACK-123"}),
-        )
-        .await
-        .unwrap();
-    println!("✓ Order workflow completed");
-
-    // Verify final state
-    let state = system.coordinator().get_state(workflow_id).await.unwrap();
-    assert!(state.is_terminal());
-    assert_eq!(state.completed_steps.len(), 2);
-    println!("✓ Final state verified");
-
-    // Check system metrics
-    let summary = system.summary().await;
-    println!("\n=== System Summary ===");
-    println!(
-        "Workflows: {} started, {} completed",
-        summary.workflows_started, summary.workflows_completed
+    // Recovery rebuilt them; the reads are served from the cache.
+    let rebuilt = recovered.get_metrics().await.state_reconstructions;
+    for run in &runs {
+        let state = recovered.get_state(*run).await.expect("read the run");
+        assert!(state.completed_steps.contains("step1"));
+    }
+    assert_eq!(
+        recovered.get_metrics().await.state_reconstructions,
+        rebuilt,
+        "recovered runs are read without being rebuilt again"
     );
-    println!("Tasks dispatched: {}", summary.tasks_dispatched);
-    println!("Timers scheduled: {}", summary.timers_scheduled);
-    println!("Cache hit rate: {:.1}%", summary.cache_hit_rate * 100.0);
 
-    system.shutdown().await.unwrap();
-    println!("\n✓ Complete scenario test passed");
+    cleanup(&pool).await;
+}
 
-    cleanup_test_data(&pool).await;
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_orchestration_system_starts_serves_and_shuts_down() {
+    let pool = pool().await;
+    cleanup(&pool).await;
+    let run = running_run(&pool, "orders", json!({})).await;
+
+    let mut config = OrchestrationConfig::default();
+    config.coordinator.enable_recovery = false;
+    let system = OrchestrationSystem::new(pool.clone(), config)
+        .await
+        .expect("create the orchestration system");
+    assert!(system.health().await.healthy);
+
+    let state = system
+        .coordinator()
+        .get_state(run)
+        .await
+        .expect("read the run");
+    assert_eq!(state.workflow_id, run);
+    system
+        .coordinator()
+        .dispatch_task(run, OutboxTaskType::DispatchTask, json!({"task": "ship"}))
+        .await
+        .expect("dispatch a task");
+    assert_eq!(system.summary().await.tasks_dispatched, 1);
+
+    // Shutting down closes the pool the system was given.
+    cleanup(&pool).await;
+    system.shutdown().await.expect("shut down");
 }
