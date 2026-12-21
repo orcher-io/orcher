@@ -519,12 +519,10 @@ impl PayloadServiceTrait for PayloadServiceImpl {
         }))
     }
 
-    type FetchPayloadStream = FetchStream;
-
     async fn fetch_payload(
         &self,
         request: Request<FetchPayloadRequest>,
-    ) -> Result<Response<Self::FetchPayloadStream>, Status> {
+    ) -> Result<Response<FetchStream>, Status> {
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
         if !self.storage.enabled() {

@@ -46,6 +46,10 @@ pub struct ActorServiceImpl {
     /// Relays a request to the node it belongs to. Set only when clustering
     /// and forwarding are both on.
     owner_forwarder: Option<Arc<OwnerForwarder>>,
+
+    /// The instances' streams. Absent, a stream read is refused as
+    /// unimplemented.
+    streams: Option<Arc<crate::actor::ActorStreams>>,
 }
 
 impl ActorServiceImpl {
@@ -61,7 +65,14 @@ impl ActorServiceImpl {
             storage,
             registry,
             owner_forwarder: None,
+            streams: None,
         }
+    }
+
+    /// Serve reads of the instances' streams from `streams`.
+    pub fn with_streams(mut self, streams: Arc<crate::actor::ActorStreams>) -> Self {
+        self.streams = Some(streams);
+        self
     }
 
     /// Relay requests to the node they belong to: an invoke and a state
@@ -924,6 +935,29 @@ impl ActorService for ActorServiceImpl {
                 )))
             }
         }
+    }
+
+    /// Read an actor instance's stream (client → server)
+    ///
+    /// Returns chunks from an offset, waiting for one as long as the request
+    /// asks. See [`crate::actor::streams`].
+    async fn read_actor_stream(
+        &self,
+        request: Request<orcher_proto::orcher::v1::ReadActorStreamRequest>,
+    ) -> Result<Response<orcher_proto::orcher::v1::ReadActorStreamResponse>, Status> {
+        let Some(streams) = self.streams.clone() else {
+            return Err(Status::unimplemented(
+                "This server does not serve actor streams",
+            ));
+        };
+        let received_at = std::time::Instant::now();
+        // Before `into_parts()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let (metadata, _, req) = request.into_parts();
+        streams
+            .read(caller, &metadata, req, received_at)
+            .await
+            .map(Response::new)
     }
 }
 

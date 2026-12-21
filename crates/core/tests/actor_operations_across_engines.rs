@@ -25,7 +25,8 @@ use std::time::Duration;
 
 use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardId, ShardMap, StaticCluster};
 use orcher_core::actor::{
-    ActorRouter, ActorStateStorage, DbHandlerDirectory, DbReadyOperations, ReadyOperations,
+    ActorRouter, ActorStateStorage, ActorStreamSettings, ActorStreams, DbHandlerDirectory,
+    DbReadyOperations, ReadyOperations,
 };
 use orcher_core::grpc::forward::{ForwardConfig, OwnerForwarder};
 use orcher_core::grpc::services::ActorServiceImpl;
@@ -36,7 +37,7 @@ use orcher_proto::orcher::v1::{
     OperationMode, PollActorOperationRequest, RegisterHandlersRequest, SetStateRequest,
 };
 use orcher_storage::repositories::domains::actor::{
-    ActorReadyOperationRepository, ReadyOperationRow,
+    ActorReadyOperationRepository, ActorStreamRepository, ReadyOperationRow,
 };
 use sqlx::PgPool;
 use tonic::Request;
@@ -106,6 +107,7 @@ struct Engine {
     view: Arc<View>,
     service: ActorServiceImpl,
     ready: Arc<DbReadyOperations>,
+    streams: Arc<ActorStreams>,
 }
 
 /// Two engines sharing the database, and the rows of one test's
@@ -152,19 +154,27 @@ impl Pair {
             let ready = DbReadyOperations::start(pool.clone(), view.clone())
                 .await
                 .expect("start the shared queue");
+            let router = Arc::new(
+                ActorRouter::new()
+                    .with_completion_timeout(completion_timeout)
+                    .with_ready_operations(ready.clone()),
+            );
+            let forwarder = Arc::new(OwnerForwarder::new(view.clone(), ForwardConfig::default()));
+            let streams = Arc::new(
+                ActorStreams::new(
+                    router.clone(),
+                    ActorStreamRepository::new(pool.clone()),
+                    ActorStreamSettings::default(),
+                )
+                .with_owner_forwarder(forwarder.clone()),
+            );
             let service = ActorServiceImpl::new(
-                Arc::new(
-                    ActorRouter::new()
-                        .with_completion_timeout(completion_timeout)
-                        .with_ready_operations(ready.clone()),
-                ),
+                router,
                 Arc::new(ActorStateStorage::new(pool.clone())),
                 Arc::new(DbHandlerDirectory::new(pool.clone())),
             )
-            .with_owner_forwarder(Arc::new(OwnerForwarder::new(
-                view.clone(),
-                ForwardConfig::default(),
-            )));
+            .with_owner_forwarder(forwarder)
+            .with_streams(streams.clone());
             let incoming =
                 tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
                     .expect("incoming");
@@ -181,6 +191,7 @@ impl Pair {
                 view,
                 service,
                 ready,
+                streams,
             });
         }
         let b = engines.pop().unwrap();
@@ -813,6 +824,8 @@ async fn an_invoke_is_made_where_it_arrived_when_the_instance_owner_is_gone() {
             ForwardConfig::default(),
         ))),
         ready,
+        // Unused here: the streams of the engine this one stands in for.
+        streams: pair.a.streams.clone(),
     };
     pair.register(&cut_off, "worker-on-a").await;
 
@@ -837,5 +850,90 @@ async fn an_invoke_is_made_where_it_arrived_when_the_instance_owner_is_gone() {
         .expect("invoke task");
     assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
 
+    pair.cleanup().await;
+}
+
+/// A read narrowed to one operation that reaches another engine is answered
+/// by the engine that admitted the operation, which alone knows when it ends:
+/// it reports the operation closed only once its completion, answered on yet
+/// another engine, has been relayed there.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_narrowed_stream_read_is_answered_where_the_operation_was_admitted() {
+    use orcher_proto::orcher::v1::{
+        ActorWriter, AppendRunStreamRequest, Payload, ReadActorStreamRequest, RunStreamAppend,
+    };
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.b);
+    pair.register(&pair.a, "worker-on-a").await;
+
+    let invoked = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.a, "worker-on-a").await;
+    let operation_id = handed[0].operation_id.clone();
+
+    // The admitting engine stores the chunk.
+    let offsets = pair
+        .b
+        .streams
+        .append(
+            Some(pair.organization),
+            &tonic::metadata::MetadataMap::new(),
+            AppendRunStreamRequest {
+                actor: Some(ActorWriter {
+                    service_id: "worker-on-a".to_string(),
+                    operation_id: operation_id.clone(),
+                    attempt: 1,
+                }),
+                appends: vec![RunStreamAppend {
+                    stream: String::new(),
+                    sequence: 1,
+                    data: Some(Payload {
+                        data: b"\"Hi\"".to_vec(),
+                        ..Default::default()
+                    }),
+                }],
+                ..Default::default()
+            },
+            std::time::Instant::now(),
+        )
+        .await
+        .expect("append on the admitting engine");
+    assert_eq!(offsets.offsets, [0]);
+
+    let read = |engine: &Engine| {
+        let service = engine.service.clone();
+        let request = pair.request(ReadActorStreamRequest {
+            actor_name: pair.actor.clone(),
+            key: key.clone(),
+            operation_id: operation_id.clone(),
+            ..Default::default()
+        });
+        async move {
+            service
+                .read_actor_stream(request)
+                .await
+                .expect("read")
+                .into_inner()
+        }
+    };
+    let running = read(&pair.a).await;
+    assert_eq!(running.chunks.len(), 1);
+    assert_eq!(running.chunks[0].operation_id, operation_id);
+    assert!(
+        !running.operation_closed,
+        "engine a relays the read: it does not know the operation, but b does"
+    );
+
+    assert!(pair.complete(&pair.a, &operation_id, b"done").await.success);
+    tokio::time::timeout(Duration::from_secs(5), invoked)
+        .await
+        .expect("the invoke must be answered")
+        .expect("invoke task");
+    assert!(read(&pair.a).await.operation_closed);
+
+    let _ = sqlx::query("DELETE FROM actor_streams WHERE actor_name = $1")
+        .bind(&pair.actor)
+        .execute(&pair.pool)
+        .await;
     pair.cleanup().await;
 }
