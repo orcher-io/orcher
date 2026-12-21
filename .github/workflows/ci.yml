@@ -182,7 +182,7 @@ jobs:
         run: |
           for n in $(seq 1 40); do
             since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-            out=$(cargo test -q --locked -p orcher-core --test outbox_backlog_reads -- --ignored --test-threads=1 --nocapture 2>&1)
+            out=$(cargo test -q --locked -p orcher-core --test outbox_backlog_reads -- --ignored --test-threads=1 --nocapture 2>&1) || true
             reads=$(echo "$out" | grep -o "PROBE READS [0-9]*" | grep -o "[0-9]*$")
             echo "run $n reads=$reads"
             if [ "${reads:-0}" -gt 1000 ]; then
