@@ -556,6 +556,9 @@ pub mod sql {
         /// actor states that refer to them.
         pub const V113_PAYLOAD_STORAGE: &str =
             include_str!("sql/postgres/V113__payload_storage.sql");
+        /// V114 — actor streams: chunks an actor operation appends to its
+        /// instance, read by clients from an offset across operations.
+        pub const V114_ACTOR_STREAMS: &str = include_str!("sql/postgres/V114__actor_streams.sql");
         /// V115 — drop the outbox index over every row, so the claim reads
         /// only pending rows.
         pub const V115_OUTBOX_CLAIM_READS_PENDING_ROWS: &str =

@@ -124,6 +124,88 @@ struct PendingEntry {
     /// The organization that invoked the operation. Only a caller from it may
     /// answer the operation.
     organization_id: Option<Uuid>,
+
+    /// The actor type the operation runs on.
+    actor_name: String,
+
+    /// The instance's key.
+    key: String,
+
+    /// Whether the operation holds its instance alone. Only such an operation
+    /// may append to the instance's streams.
+    exclusive: bool,
+
+    /// What its stream appends and its end take turns on.
+    gate: Arc<OperationGate>,
+}
+
+/// What an operation's stream appends and its end take turns on, so that once
+/// the operation has ended no append of it is still being stored: an append
+/// holds the gate open while it stores its chunks, and ending the operation
+/// waits for those appends and then shuts the gate.
+#[derive(Debug)]
+pub struct OperationGate {
+    open: tokio::sync::RwLock<bool>,
+    ended: tokio::sync::Notify,
+}
+
+impl OperationGate {
+    fn new() -> Self {
+        Self {
+            open: tokio::sync::RwLock::new(true),
+            ended: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Hold the gate open while an append is stored. None once the operation
+    /// has ended.
+    pub async fn hold(&self) -> Option<tokio::sync::RwLockReadGuard<'_, bool>> {
+        let open = self.open.read().await;
+        (*open).then_some(open)
+    }
+
+    /// Whether the operation has ended. Once it has, every append it made is
+    /// committed.
+    pub async fn has_ended(&self) -> bool {
+        !*self.open.read().await
+    }
+
+    /// Wakes once the operation ends. Enable it before
+    /// [`has_ended`](Self::has_ended), so an end in between still wakes it.
+    pub fn ended(&self) -> tokio::sync::futures::Notified<'_> {
+        self.ended.notified()
+    }
+
+    /// End the operation: wait for its appends being stored, then refuse any
+    /// more.
+    async fn end(&self) {
+        *self.open.write().await = false;
+        self.ended.notify_waiters();
+    }
+}
+
+/// The instance an operation that may append to its streams runs on.
+#[derive(Debug, Clone)]
+pub struct StreamWriterGrant {
+    /// The instance's organization.
+    pub organization_id: Option<Uuid>,
+    /// The actor type.
+    pub actor_name: String,
+    /// The instance's key.
+    pub key: String,
+    /// The operation's gate: hold it while storing the append.
+    pub gate: Arc<OperationGate>,
+}
+
+/// Why an operation may not append to its instance's streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamWriterRefusal {
+    /// This engine has no running operation by that id for the caller: it
+    /// has ended, or another engine admitted it, or it never existed.
+    NotRunning,
+    /// The operation is shared: it runs alongside others on its instance, and
+    /// only one that holds the instance alone may write to its streams.
+    Shared,
 }
 
 /// Per-key queue handle
@@ -425,6 +507,16 @@ impl ActorRouter {
             operation_id, result.status
         );
 
+        // Appends of the operation still being stored finish first, so a read
+        // that sees the operation ended has seen everything it wrote.
+        let gate = self
+            .pending_results
+            .get(&operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .map(|entry| entry.gate.clone());
+        if let Some(gate) = gate {
+            gate.end().await;
+        }
         let entry = match self.pending_results.remove_if(&operation_id, |_, entry| {
             crate::grpc::tenant::may_act_on(entry.organization_id, caller)
         }) {
@@ -467,6 +559,44 @@ impl ActorRouter {
         );
 
         Ok(())
+    }
+
+    /// The instance `operation_id` runs on, when it may append to that
+    /// instance's streams: it was admitted here for `caller`'s organization,
+    /// has not ended, and holds its instance alone.
+    pub fn stream_writer(
+        &self,
+        caller: Option<Uuid>,
+        operation_id: &str,
+    ) -> Result<StreamWriterGrant, StreamWriterRefusal> {
+        let entry = self
+            .pending_results
+            .get(operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .ok_or(StreamWriterRefusal::NotRunning)?;
+        if !entry.exclusive {
+            return Err(StreamWriterRefusal::Shared);
+        }
+        Ok(StreamWriterGrant {
+            organization_id: entry.organization_id,
+            actor_name: entry.actor_name.clone(),
+            key: entry.key.clone(),
+            gate: entry.gate.clone(),
+        })
+    }
+
+    /// The gate of `operation_id`, while it runs, admitted here for
+    /// `caller`'s organization. None means it has ended, or was never known
+    /// here.
+    pub fn operation_gate(
+        &self,
+        caller: Option<Uuid>,
+        operation_id: &str,
+    ) -> Option<Arc<OperationGate>> {
+        self.pending_results
+            .get(operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .map(|entry| entry.gate.clone())
     }
 
     /// Whether state writes are currently rejected for this actor instance.
@@ -707,6 +837,10 @@ impl ActorRouter {
                 response_tx,
                 done_tx,
                 organization_id,
+                actor_name: actor_name.clone(),
+                key: key.clone(),
+                exclusive: !is_shared,
+                gate: Arc::new(OperationGate::new()),
             },
         );
 
@@ -731,6 +865,7 @@ impl ActorRouter {
                     execution_id,
                     metadata,
                     priority,
+                    attempt: crate::actor::ready_operations::OPERATION_ATTEMPT,
                 },
             )
             .await;
@@ -742,6 +877,7 @@ impl ActorRouter {
                 operation_id, actor_key, e
             );
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
+                entry.gate.end().await;
                 let _ = entry.response_tx.send(Err(e));
             }
         }
@@ -768,6 +904,12 @@ impl ActorRouter {
                 // after polling). Fail the client and unblock the key.
                 // A worker may not have taken it at all; none is to now.
                 ready.withdraw(&operation_id).await;
+                let gate = pending_results
+                    .get(&operation_id)
+                    .map(|entry| entry.gate.clone());
+                if let Some(gate) = gate {
+                    gate.end().await;
+                }
                 if let Some((_, entry)) = pending_results.remove(&operation_id) {
                     warn!(
                         "Operation timed out awaiting completion: operation_id={}, actor_key={}, timeout={:?}",

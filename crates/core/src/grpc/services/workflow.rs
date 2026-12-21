@@ -208,6 +208,7 @@ fn run_stream_chunk(
             seconds: chunk.appended_at.timestamp(),
             nanos: chunk.appended_at.timestamp_subsec_nanos() as i32,
         }),
+        operation_id: String::new(),
     })
 }
 
