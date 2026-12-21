@@ -239,6 +239,10 @@ pub struct ExecutionService {
     /// The term a renewed claim is given when its run has no task timeout of
     /// its own: the engine's claim timeout, as a first claim is given.
     renewal_claim_timeout_secs: i64,
+    /// The claim term, in seconds, for what a poll takes from a worker that
+    /// says it renews its claims; see [`Self::with_renewing_claim_term`].
+    /// `None`: such a worker gets the claim timeout as any other.
+    renewing_claim_term_secs: Option<i64>,
 
     /// How long after it was claimed an activation's renewals are refused,
     /// so a workflow handler that never returns does not hold its run for
@@ -826,6 +830,7 @@ impl ExecutionService {
             default_heartbeat_timeout_secs: Some(DEFAULT_HEARTBEAT_TIMEOUT_SECS),
             payload_limits: PayloadLimits::default(),
             renewal_claim_timeout_secs: DEFAULT_CLAIM_TIMEOUT_SECS,
+            renewing_claim_term_secs: None,
             max_activation_secs: DEFAULT_MAX_ACTIVATION_SECS,
         };
 
@@ -1263,6 +1268,18 @@ impl ExecutionService {
     ) -> Self {
         self.renewal_claim_timeout_secs = claim_timeout_secs.max(1);
         self.max_activation_secs = max_activation.as_secs().clamp(1, i64::MAX as u64) as i64;
+        self
+    }
+
+    /// Give what a poll takes a claim term of `term`, where its run sets no
+    /// task timeout, when the polling worker says it renews its claims
+    /// (`renews_claims`). It renews about every third of the term, so an
+    /// activation it is running keeps its run, and renewals keep that term;
+    /// one it never answers (its reply lost, a hand-back that did not land,
+    /// a process that stopped) is handed out again within `term` instead of
+    /// after the claim timeout. Unset, such a worker gets the claim timeout.
+    pub fn with_renewing_claim_term(mut self, term: std::time::Duration) -> Self {
+        self.renewing_claim_term_secs = Some(term.as_secs().clamp(1, i64::MAX as u64) as i64);
         self
     }
 
@@ -3326,7 +3343,10 @@ impl ExecutionServiceTrait for ExecutionService {
         .with_organization_id(organization_id)
         .with_worker_instance_id(Some(req.worker_instance_id.clone()))
         .with_step_ids(&req.supported_step_ids)
-        .with_history_cached(req.history_cached);
+        .with_history_cached(req.history_cached)
+        // A worker that renews its claims can be given a short term: what it
+        // never answers is handed out again within it.
+        .with_claim_term_secs(self.renewing_claim_term_secs.filter(|_| req.renews_claims));
 
         // Take a permit before polling, so work is only dispatched to a worker
         // with capacity. The guard holds it across the wait below and gives it

@@ -377,6 +377,19 @@ impl Claimer {
             .await
     }
 
+    /// This claimer, giving what it claims `term_secs` as its claim term
+    /// where the run sets no task timeout; `None` keeps its own. For a poll
+    /// whose worker renews its claims, which can be given a short term.
+    pub fn for_term(&self, term_secs: Option<i64>) -> Claimer {
+        Claimer {
+            execution_repo: self.execution_repo.clone(),
+            claim_timeout_secs: term_secs
+                .filter(|secs| *secs > 0)
+                .unwrap_or(self.claim_timeout_secs),
+            claim_query_timeout_ms: self.claim_query_timeout_ms,
+        }
+    }
+
     /// The organization `execution_id` belongs to, if it is waiting to be
     /// claimed; see `WorkflowExecutionRepository::unclaimed_owner`.
     pub async fn unclaimed_owner(

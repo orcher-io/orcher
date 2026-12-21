@@ -1105,9 +1105,11 @@ impl ActivationFence {
     /// Renew the claim of `activation`, which its worker says it is still
     /// running, and let the next completion of this execution in.
     ///
-    /// The claim's term starts again now: the run's own task timeout if it
-    /// has one, `claim_timeout_secs` otherwise, as a claim's first term is
-    /// set. And the renewal is recorded (`claim_renewed_at`), so a wake-up
+    /// The claim's term starts again now, as long as it was: the run's own
+    /// task timeout if it has one, otherwise the term the claim was given,
+    /// which is short for a worker that said it renews its claims and the
+    /// engine's claim timeout for any other. `claim_timeout_secs` only for a
+    /// claim that has no term. And the renewal is recorded (`claim_renewed_at`), so a wake-up
     /// that finds the activation in flight counts it from now and keeps the
     /// claim (see [`release_claim_to_resume_on`]).
     ///
@@ -1132,8 +1134,16 @@ impl ActivationFence {
         let renewed: Option<Timestamptz> = sqlx::query_scalar(
             r#"
             UPDATE workflow_executions
-            SET claim_timeout_at =
-                    NOW() + make_interval(secs => COALESCE(task_timeout_secs, $3)),
+            -- Renewed for the term the claim was given: the run's own task
+            -- timeout, else the term of the claim as it stands, which is
+            -- short for a worker that said it renews its claims and the
+            -- claim timeout for any other; $3 only for a claim with no term.
+            SET claim_timeout_at = NOW() + COALESCE(
+                    make_interval(secs => task_timeout_secs),
+                    NULLIF(GREATEST(
+                        claim_timeout_at - COALESCE(claim_renewed_at, claimed_at),
+                        INTERVAL '0'), INTERVAL '0'),
+                    make_interval(secs => $3)),
                 claim_renewed_at = NOW()
             WHERE execution_id = $1
               AND activation_seq = $2

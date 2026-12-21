@@ -58,6 +58,9 @@ use uuid::Uuid;
 const NAMESPACE: &str = "default";
 /// The engine's claim timeout, for runs without a task timeout of their own.
 const CLAIM_TIMEOUT_SECS: i64 = 300;
+/// The term for a worker that says it renews its claims, where the run sets
+/// none.
+const RENEWING_TERM_SECS: i64 = 30;
 /// Each engine records what it sees every second here, and a process unseen
 /// for three of those has lapsed.
 const REFRESH: Duration = Duration::from_secs(1);
@@ -151,7 +154,8 @@ async fn engine(pool: &PgPool, max_activation: Duration, release_lapsed: bool) -
             task_execution_repo,
             pool.clone(),
         )
-        .with_claim_renewal(CLAIM_TIMEOUT_SECS, max_activation),
+        .with_claim_renewal(CLAIM_TIMEOUT_SECS, max_activation)
+        .with_renewing_claim_term(Duration::from_secs(RENEWING_TERM_SECS as u64)),
     );
 
     let stop = release_lapsed.then(|| {
@@ -242,6 +246,37 @@ async fn poll(
         .await
         .expect("poll")
         .into_inner()
+}
+
+/// Poll as a worker that says it renews its claims.
+async fn poll_renewing(
+    service: &ExecutionService,
+    task_queue: &str,
+    process: &Process,
+) -> PollWorkflowExecutionResponse {
+    service
+        .poll_workflow_execution(Request::new(PollWorkflowExecutionRequest {
+            task_queue: task_queue.to_string(),
+            namespace: NAMESPACE.to_string(),
+            identity: process.identity.clone(),
+            poll_timeout: Some(orcher_proto::prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            }),
+            worker_instance_id: process.instance.clone(),
+            renews_claims: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("poll")
+        .into_inner()
+}
+
+fn seconds(secs: i64) -> Option<orcher_proto::prost_types::Duration> {
+    Some(orcher_proto::prost_types::Duration {
+        seconds: secs,
+        nanos: 0,
+    })
 }
 
 /// Renew the activation `activation` was handed in, as `process`, and
@@ -931,4 +966,85 @@ async fn a_renewal_counts_as_a_sighting_until_renewals_stop() {
     assert_eq!(late.refused_code, Code::FailedPrecondition as i32);
 
     cleanup(&pool, id, &[&a]).await;
+}
+
+/// A worker that says it renews its claims is given a short term where the
+/// run sets none, and each renewal gives it that term again: an activation it
+/// never answers is handed out again within it, not after the claim timeout
+/// (orcher-io/orcher#223). Any other worker keeps the claim timeout, renewed
+/// or not, and a run's own task timeout is its term whoever polls.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_that_renews_is_given_a_short_term() {
+    let pool = pool().await;
+    let engine = engine(&pool, DAY, false).await;
+
+    // Renewing, no task timeout: the short term, kept on renewal.
+    let (id, _, task_queue) = workflow(&pool, None).await;
+    let a = process();
+    let activation = poll_renewing(&engine.service, &task_queue, &a).await;
+    assert_eq!(activation.claim_term, seconds(RENEWING_TERM_SECS));
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (RENEWING_TERM_SECS as f64 - 2.0..=RENEWING_TERM_SECS as f64 + 0.5).contains(&expires_in),
+        "{expires_in}s left"
+    );
+    // Most of the term gone, then renewed: the short term again.
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_at = NOW() - INTERVAL '28 seconds', \
+                claim_timeout_at = NOW() + INTERVAL '2 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let answer = checkpoint(&engine.service, &a, &activation).await;
+    assert_eq!(
+        answer.refused_code, 0,
+        "refused: {}",
+        answer.refused_message
+    );
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (RENEWING_TERM_SECS as f64 - 2.0..=RENEWING_TERM_SECS as f64 + 0.5).contains(&expires_in),
+        "renewed for the short term: {expires_in}s left"
+    );
+    // And again: a renewal keeps the term the last one gave.
+    let answer = checkpoint(&engine.service, &a, &activation).await;
+    assert_eq!(
+        answer.refused_code, 0,
+        "refused: {}",
+        answer.refused_message
+    );
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (RENEWING_TERM_SECS as f64 - 2.0..=RENEWING_TERM_SECS as f64 + 0.5).contains(&expires_in),
+        "{expires_in}s left"
+    );
+    cleanup(&pool, id, &[&a]).await;
+
+    // Not renewing: the claim timeout, kept on renewal.
+    let (id, _, task_queue) = workflow(&pool, None).await;
+    let b = process();
+    let activation = poll(&engine.service, &task_queue, &b).await;
+    assert_eq!(activation.claim_term, seconds(CLAIM_TIMEOUT_SECS));
+    let answer = checkpoint(&engine.service, &b, &activation).await;
+    assert_eq!(
+        answer.refused_code, 0,
+        "refused: {}",
+        answer.refused_message
+    );
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (CLAIM_TIMEOUT_SECS as f64 - 2.0..=CLAIM_TIMEOUT_SECS as f64 + 0.5).contains(&expires_in),
+        "{expires_in}s left"
+    );
+    cleanup(&pool, id, &[&b]).await;
+
+    // Renewing, with a task timeout of the run's own: that is its term.
+    let (id, _, task_queue) = workflow(&pool, Some(120)).await;
+    let c = process();
+    let activation = poll_renewing(&engine.service, &task_queue, &c).await;
+    assert_eq!(activation.claim_term, seconds(120));
+    cleanup(&pool, id, &[&c]).await;
 }
