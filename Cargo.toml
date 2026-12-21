@@ -163,9 +163,3 @@ codegen-units = 16
 incremental = false
 debug = false
 strip = true  # Strip symbols for smaller binaries
-
-# Until orcher-proto is released with PollWorkflowExecutionRequest.only_held_runs
-# (orcher-io/protos#82) and HeldRuns.or_journal_up_to (orcher-io/protos#84).
-# Replaced by the released version before this merges.
-[patch.crates-io]
-orcher-proto = { git = "https://github.com/orcher-io/protos", rev = "72aba18619639fcfa9ec4df1038e67ade1c3decb" }
