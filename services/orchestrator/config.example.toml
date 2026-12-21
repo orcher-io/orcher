@@ -261,6 +261,25 @@ grpc_max_message_bytes = 33554432
 # ORCHER_PAYLOAD_MAX_BYTES overrides it. Default 8 MiB.
 payload_max_bytes = 8388608
 
+[payload_storage]
+# Where payloads too large to travel inline are stored, outside the journal:
+# "off" (the default), "postgres" (the primary database), or an object store
+# URL: s3://bucket/prefix (also R2 and MinIO, with AWS_ENDPOINT),
+# gs://bucket/prefix, az://container/prefix or file:///path. Object stores take
+# credentials from the provider's usual AWS_*, GOOGLE_* or AZURE_* variables.
+# Every worker and client must run an SDK that reads stored payloads before
+# this is turned on. ORCHER_PAYLOAD_STORAGE_BACKEND overrides it.
+backend = "off"
+# SDKs store a payload once its encoded size passes this. Default 512 KiB.
+offload_above_bytes = 524288
+# Largest payload the engine stores. Default 2 GiB.
+max_payload_bytes = 2147483648
+# How long a payload nothing refers to is kept: an upload whose run has not
+# started yet, or a query's arguments. Default 24 hours.
+unreferenced_grace_secs = 86400
+# How often payloads nothing refers to are collected. Default 15 minutes.
+collect_every_secs = 900
+
 # Authentication. Off by default, which the engine allows only on 127.0.0.1.
 # [security]
 # auth_mode = "api-key"     # "none", "api-key", "oidc", "mtls", "api-key-and-mtls"

@@ -19,7 +19,7 @@ orcher-monitoring = { path = "../monitoring" }
 orcher-dispatch = { path = "../dispatch" }
 
 orcher-events = { path = "../events", features = ["bus", "publisher", "storage", "projections"] }
-orcher-proto = "0.27"
+orcher-proto = "0.28"
 
 # Cluster ownership + routing types (ShardOwnership for the write-path fencing
 # guard; ShardRouter for per-shard pool selection). The `storage` feature exposes
@@ -45,6 +45,10 @@ serde_json = { workspace = true }
 # keys (auth::oidc).
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
+url = { workspace = true }
+# External payload storage in S3-compatible stores, GCS, Azure or a local
+# directory, chosen by URL.
+object_store = { version = "0.14", default-features = false, features = ["aws", "gcp", "azure", "fs"] }
 
 # HTTP/API
 tower = { version = "0.4.13", features = ["full"] }

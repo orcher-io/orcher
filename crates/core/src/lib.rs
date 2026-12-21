@@ -43,6 +43,9 @@ pub mod feature_flags;
 pub mod grpc;
 /// Periodic background jobs (metrics aggregation, data retention).
 pub mod jobs;
+
+/// External payload storage: payloads stored outside the journal.
+pub mod payloads;
 /// In-memory state projections.
 pub mod projections;
 /// Retry policies and timeout detection.

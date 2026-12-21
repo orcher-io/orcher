@@ -96,6 +96,7 @@ use crate::migrations::sql::postgres::{
     V102_ACTIVATION_REFUSALS, V103_TASK_QUEUE_POLLERS, V104_FAIRNESS_KEYS,
     V105_OPEN_TASK_LOOKUP_BY_TASK, V106_IN_FLIGHT_BY_KEY, V107_TASK_EXECUTIONS_INDEX_DIET,
     V108_KEYED_TASK_LOOKUPS, V109_CLAIM_BY_FAIRNESS_KEY, V110_ADMISSION_QUOTAS,
+    V112_PAYLOAD_STORAGE,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -919,6 +920,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 110,
             description: "admission_quotas",
             sql: V110_ADMISSION_QUOTAS,
+        },
+        MigrationDef {
+            version: 112,
+            description: "payload_storage",
+            sql: V112_PAYLOAD_STORAGE,
         },
     ]
 }

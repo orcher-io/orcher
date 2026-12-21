@@ -545,6 +545,10 @@ pub mod sql {
         /// for quotas at admission.
         pub const V110_ADMISSION_QUOTAS: &str =
             include_str!("sql/postgres/V110__admission_quotas.sql");
+        /// V112 — external payload storage: stored payloads, and the runs and
+        /// actor states that refer to them.
+        pub const V112_PAYLOAD_STORAGE: &str =
+            include_str!("sql/postgres/V112__payload_storage.sql");
     }
 }
 
