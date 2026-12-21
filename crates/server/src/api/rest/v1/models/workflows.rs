@@ -117,9 +117,10 @@ pub struct ExecutionStatusResponse {
     pub task_queue: String,
 
     /// The release the run is bound to: only workers of that release take
-    /// its next steps. Absent while unbound, when any release may take it.
+    /// its next steps. `null` while unbound, when any release may take it
+    /// (written out, so a client can tell it from an engine that predates it).
     /// Set on first claim; `POST /executions/:id/rebind` changes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub bound_version_id: Option<String>,
 
     /// Current execution status
@@ -528,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_names_its_release_only_while_bound() {
+    fn a_run_names_its_release_or_null_while_unbound() {
         let status = serde_json::json!({
             "executionId": "31f014b8-2755-43d5-a53a-729b495a9acc",
             "workflowName": "order",
