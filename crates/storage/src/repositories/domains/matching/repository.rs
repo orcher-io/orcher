@@ -939,32 +939,41 @@ impl MatchingStore for PgMatchingStore {
     }
 
     async fn reclaim_expired(&self, limit: i64) -> OrcherResult<u64> {
-        // Up to `limit` on each of this engine's databases: every engine
-        // sweeps its own, so between them they sweep every one. Every
-        // database without a scope or while ownership is unknown.
+        // Up to `limit` on each of this engine's databases, of the tasks of
+        // runs on its shards: every engine sweeps its own, so between them
+        // they sweep every one, once. Every task in every database without a
+        // scope or while ownership is unknown.
         let swept = scoped_pools::for_owned(
             self.shard_resolver.get().map(|r| r.as_ref()),
             &self.pool,
             self.claim_scope.get(),
         );
-        let mut reclaimed = 0;
-        for pool in swept.pools {
-            let res = sqlx::query(
-                r#"
+        let sql = format!(
+            r#"
             UPDATE matching_partitions
             SET status = 'ready', lease_owner = NULL, lease_expires_at = NULL
             WHERE task_id IN (
                 SELECT task_id FROM matching_partitions
                 WHERE status = 'claimed' AND lease_expires_at < NOW()
+                  AND {shard}
                 ORDER BY lease_expires_at
                 LIMIT $1
             )
             "#,
-            )
-            .bind(limit)
-            .execute(pool)
-            .await
-            .map_err(|e| OrcherError::internal(format!("matching reclaim failed: {e}")))?;
+            shard = crate::sharding::workflow_shard_predicate("matching_partitions.workflow_id", 2),
+        );
+        let (los, his, min, max) = swept.params;
+        let mut reclaimed = 0;
+        for pool in swept.pools {
+            let res = sqlx::query(&sql)
+                .bind(limit)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
+                .execute(pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("matching reclaim failed: {e}")))?;
             reclaimed += res.rows_affected();
         }
         Ok(reclaimed)
