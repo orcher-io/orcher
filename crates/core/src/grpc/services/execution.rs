@@ -20,8 +20,8 @@ use orcher_proto::orcher::v1::{
     ShutdownWorkerResponse, TaskHeartbeatAnswer,
 };
 use orcher_proto::orcher::v1::{
-    ActivationCheckpointAnswer, CheckpointWorkflowExecutionRequest,
-    CheckpointWorkflowExecutionResponse,
+    ActivationCheckpointAnswer, AppendRunStreamRequest, AppendRunStreamResponse,
+    CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
 };
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
@@ -5509,6 +5509,139 @@ impl ExecutionServiceTrait for ExecutionService {
 
         Ok(Response::new(RecordTaskHeartbeatResponse {
             cancel_requested,
+        }))
+    }
+
+    /// Append chunks to the streams of a running task's run.
+    ///
+    /// Taken only from the attempt the task is running: a token of an
+    /// attempt that timed out, was retried or finished is refused, as is an
+    /// append to a run that has ended, and then nothing is stored.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        identity = %request.get_ref().identity,
+        appends = request.get_ref().appends.len()
+    ))]
+    async fn append_run_stream(
+        &self,
+        request: Request<AppendRunStreamRequest>,
+    ) -> Result<Response<AppendRunStreamResponse>, Status> {
+        use crate::grpc::run_streams::{
+            stream_name, MAX_APPENDS_PER_CALL, MAX_CHUNK_BYTES, MAX_STREAM_NAME_BYTES,
+        };
+        use orcher_proto::prost::Message;
+        use orcher_storage::repositories::domains::workflow_execution::{
+            AppendOutcome, StreamAppend, StreamWriter,
+        };
+
+        authorize_op(
+            &request,
+            ServiceOperation::PollActivityTasks,
+            &request.get_ref().namespace,
+        )?;
+
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+
+        if req.task_token.is_empty() {
+            return Err(Status::invalid_argument("task_token is required"));
+        }
+        if req.appends.len() > MAX_APPENDS_PER_CALL {
+            return Err(Status::invalid_argument(format!(
+                "An append carries at most {MAX_APPENDS_PER_CALL} chunks; this one carried {}",
+                req.appends.len()
+            )));
+        }
+        let mut appends = Vec::with_capacity(req.appends.len());
+        for (i, append) in req.appends.into_iter().enumerate() {
+            if append.stream.len() > MAX_STREAM_NAME_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "Chunk {i}: stream names are at most {MAX_STREAM_NAME_BYTES} bytes"
+                )));
+            }
+            let sequence = i64::try_from(append.sequence).map_err(|_| {
+                Status::invalid_argument(format!("Chunk {i}: sequence is too large"))
+            })?;
+            let payload = append.data.unwrap_or_default().encode_to_vec();
+            if payload.len() > MAX_CHUNK_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "Chunk {i} is {} bytes; a stream chunk is at most {MAX_CHUNK_BYTES} bytes. \
+                     Send large output as the task's result, or split it into smaller chunks",
+                    payload.len()
+                )));
+            }
+            appends.push(StreamAppend {
+                stream: stream_name(&append.stream).to_string(),
+                sequence,
+                payload,
+            });
+        }
+
+        let token = crate::grpc::task_token::decode(&req.task_token)?;
+        let task = self
+            .task_execution_repository
+            .find_by_task_token(&token.raw)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to look up task execution for a stream append");
+                Status::unavailable(format!("Could not load the task: {}", e))
+            })?
+            // Another organisation's task reads as an unknown token.
+            .filter(|task| may_act_on_task(task, caller, &token))
+            .ok_or_else(|| {
+                Status::not_found("Task execution not found for the given task token")
+            })?;
+        if task.status != "started" {
+            return Err(Status::failed_precondition(format!(
+                "Task is not running (status: {})",
+                task.status
+            )));
+        }
+
+        let offsets = if appends.is_empty() {
+            Vec::new()
+        } else {
+            let writer = StreamWriter {
+                task_row_id: task.id.as_uuid(),
+                task_token: &token.raw,
+                task_id: &task.task_id,
+                attempt: task.attempt_number,
+            };
+            let outcome = self
+                .workflow_execution_repository
+                .append_run_stream(
+                    task.workflow_id.as_uuid(),
+                    &token.execution_id,
+                    writer,
+                    &appends,
+                )
+                .await
+                .map_err(|e| {
+                    error!(error = %e, task_id = %task.task_id, "Failed to append to a run stream");
+                    Status::unavailable(format!("Could not append to the stream: {e}"))
+                })?;
+            match outcome {
+                AppendOutcome::Appended(offsets) => offsets,
+                AppendOutcome::AttemptNotCurrent => {
+                    return Err(Status::failed_precondition(
+                        "Task is not running: this attempt has ended",
+                    ))
+                }
+                AppendOutcome::RunEnded => {
+                    return Err(Status::failed_precondition(
+                        "The run has ended; its streams take no more chunks",
+                    ))
+                }
+            }
+        };
+
+        Ok(Response::new(AppendRunStreamResponse {
+            offsets: offsets
+                .into_iter()
+                .map(|offset| u64::try_from(offset).unwrap_or_default())
+                .collect(),
+            cancel_requested: self.task_should_stop(&task).await,
         }))
     }
 
