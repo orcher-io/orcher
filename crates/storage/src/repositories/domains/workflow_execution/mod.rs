@@ -48,3 +48,6 @@ pub use repository::{
     WorkflowExecutionRepository, DEFAULT_IN_FLIGHT_BOUND_SECS, DEFAULT_JOURNAL_HOLD,
     START_REQUEST_INDEX, STILL_LIVE, VERIFY_LEASE_SECS, WORKFLOW_ID_HOLD_INDEX,
 };
+pub use repository::{
+    AppendOutcome, StreamAppend, StreamChunk, StreamRead, StreamWriter, RUN_STREAM_CHANNEL,
+};

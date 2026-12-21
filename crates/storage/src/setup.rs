@@ -95,7 +95,7 @@ use crate::migrations::sql::postgres::{
     V099_LONG_JOURNALS_READ_ONE_ENTRY, V100_RELEASE_CHECKS, V101_ACTOR_OPERATION_PRIORITY,
     V102_ACTIVATION_REFUSALS, V103_TASK_QUEUE_POLLERS, V104_FAIRNESS_KEYS,
     V105_OPEN_TASK_LOOKUP_BY_TASK, V106_IN_FLIGHT_BY_KEY, V107_TASK_EXECUTIONS_INDEX_DIET,
-    V108_KEYED_TASK_LOOKUPS, V109_CLAIM_BY_FAIRNESS_KEY, V110_ADMISSION_QUOTAS,
+    V108_KEYED_TASK_LOOKUPS, V109_CLAIM_BY_FAIRNESS_KEY, V110_ADMISSION_QUOTAS, V111_RUN_STREAMS,
     V112_TASK_RATE_LIMITS,
 };
 use crate::OrcherResult;
@@ -920,6 +920,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 110,
             description: "admission_quotas",
             sql: V110_ADMISSION_QUOTAS,
+        },
+        MigrationDef {
+            version: 111,
+            description: "run_streams",
+            sql: V111_RUN_STREAMS,
         },
         MigrationDef {
             version: 112,

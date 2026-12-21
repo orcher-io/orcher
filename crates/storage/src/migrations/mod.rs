@@ -545,6 +545,9 @@ pub mod sql {
         /// for quotas at admission.
         pub const V110_ADMISSION_QUOTAS: &str =
             include_str!("sql/postgres/V110__admission_quotas.sql");
+        /// V111 — run streams: chunks a running task appends to its run, read
+        /// by clients from an offset.
+        pub const V111_RUN_STREAMS: &str = include_str!("sql/postgres/V111__run_streams.sql");
         /// V112 — the rate limit a task counts against, the attempts each
         /// key has running, and the keys a provider refused.
         pub const V112_TASK_RATE_LIMITS: &str =

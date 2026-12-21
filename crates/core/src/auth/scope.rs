@@ -165,8 +165,6 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
         ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck") => WorkflowsRead,
         ("ReleaseService", "SetCurrentRelease" | "StartReleaseCheck") => WorkflowsWrite,
         ("WorkerService", "RegisterWorker" | "WorkerHeartbeat" | "DeregisterWorker") => WorkersRun,
-        // Clients store and read payloads too large to send inline, and so do
-        // workers (which payload storage, #219, grants as well).
         ("PayloadService", "DescribePayloadStorage" | "FetchPayload") => WorkflowsRead,
         ("PayloadService", "StorePayload") => WorkflowsWrite,
         ("ActorService", "InvokeOperation") => WorkflowsWrite,

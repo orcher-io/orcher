@@ -20,9 +20,13 @@ use crate::stale_plan::retry_on_stale_plan;
 mod activation_refusals;
 pub use activation_refusals::{ActivationRefusal, Refusal};
 mod release_checks;
+mod run_streams;
 pub use release_checks::{
     ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReplayJudgement, VerifyLease,
     VERIFY_LEASE_SECS,
+};
+pub use run_streams::{
+    AppendOutcome, StreamAppend, StreamChunk, StreamRead, StreamWriter, RUN_STREAM_CHANNEL,
 };
 
 /// Claim-time release routing, shared by every path that can claim work.
