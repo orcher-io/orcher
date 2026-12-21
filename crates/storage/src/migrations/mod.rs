@@ -559,6 +559,10 @@ pub mod sql {
         /// V114 — actor streams: chunks an actor operation appends to its
         /// instance, read by clients from an offset across operations.
         pub const V114_ACTOR_STREAMS: &str = include_str!("sql/postgres/V114__actor_streams.sql");
+        /// V116 — indexes over open runs, for the timeout watcher's workflow
+        /// sweeps.
+        pub const V116_SWEEPS_READ_OPEN_RUNS: &str =
+            include_str!("sql/postgres/V116__sweeps_read_open_runs.sql");
     }
 }
 
