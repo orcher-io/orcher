@@ -67,12 +67,11 @@ fn create_test_task_execution(
         attempt_number,
         status: status.to_string(),
         scheduled_at: now,
-        started_at: if status == "started" { Some(now) } else { None },
-        completed_at: if status == "failed" || status == "completed" {
-            Some(now)
-        } else {
-            None
-        },
+        // As the table's checks require: every status but `scheduled` has
+        // started, and an ended task has completed.
+        started_at: (status != "scheduled").then_some(now),
+        completed_at: matches!(status, "completed" | "failed" | "timed_out" | "cancelled")
+            .then_some(now),
         task_token: None,
         schedule_to_start_timeout_secs: Some(30),
         start_to_close_timeout_secs: Some(60),
@@ -642,7 +641,7 @@ async fn test_scheduler_retry_stats() {
 
     assert_eq!(stats.total_tasks, 6); // 1 + 2 + 3 = 6 total attempts
     assert_eq!(stats.unique_tasks, 3); // 3 unique task IDs
-    assert_eq!(stats.retried_tasks, 4); // 4 attempts with attempt_number > 1
+    assert_eq!(stats.retried_tasks, 3); // task 2's 2nd attempt, task 3's 2nd and 3rd
     assert_eq!(stats.max_attempts, 3);
     assert_eq!(stats.dlq_tasks, 1); // Only task 3 attempt 3 has DLQ reason
 }

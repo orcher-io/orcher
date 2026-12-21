@@ -487,7 +487,8 @@ impl TaskRetryScheduler {
                 COUNT(DISTINCT task_id) as unique_tasks,
                 SUM(CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END) as retried_tasks,
                 MAX(attempt_number) as max_attempts,
-                AVG(attempt_number) as avg_attempts,
+                -- AVG of an integer is NUMERIC: read as the f64 it is decoded into.
+                AVG(attempt_number)::float8 as avg_attempts,
                 COUNT(CASE WHEN metadata->>'dlq_reason' IS NOT NULL THEN 1 END) as dlq_tasks
             FROM task_executions
             WHERE workflow_id = $1 AND execution_id = $2
