@@ -370,3 +370,153 @@ async fn a_task_scheduled_alone_is_journaled_with_its_dispatch() {
     assert_eq!(entries, vec!["task-0".to_string()]);
     assert_eq!(dispatched, 1);
 }
+
+/// A ScheduleTask on the run's own queue, at `priority`.
+fn schedule_on(n: usize, task_queue: &str, priority: u32) -> Command {
+    Command {
+        command_type: CommandType::ScheduleTask as i32,
+        attributes: Some(command::Attributes::ScheduleTask(
+            ScheduleTaskCommandAttributes {
+                task_id: format!("task-{n}"),
+                task_type: "work".to_string(),
+                task_queue: task_queue.to_string(),
+                input: b"{}".to_vec(),
+                priority,
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+/// Whether a poll could still be handed the task `task_id`: its dispatch is
+/// pending in the outbox or waiting in its matching partition.
+async fn open_dispatches(pool: &PgPool, id: Uuid, task_id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_queue o WHERE o.workflow_id = $1 \
+         AND o.payload->>'task_id' = $2 \
+         AND (o.status IN ('pending', 'processing') OR EXISTS ( \
+             SELECT 1 FROM matching_partitions m WHERE m.task_id = o.task_id \
+             AND m.status = 'ready'))",
+    )
+    .bind(id)
+    .bind(task_id)
+    .fetch_one(pool)
+    .await
+    .expect("count open dispatches")
+}
+
+async fn run_queue(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT task_queue FROM workflow_executions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read the run's queue")
+}
+
+fn eager(slots: usize) -> orcher_core::workflows::commands::EagerReturn {
+    orcher_core::workflows::commands::EagerReturn::new(
+        "completing-worker",
+        slots,
+        4 * 1024 * 1024,
+        std::time::Duration::from_secs(10),
+        None,
+        Arc::new(orcher_core::fairness::FairnessGate::new()),
+    )
+}
+
+/// Of a run of tasks, those going back with the completion are started for
+/// its worker as they are written, the highest priority first, and leave no
+/// dispatch a poll could take; the rest wait for a poll as before
+/// (orcher-io/orcher#214).
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn tasks_going_back_eagerly_are_never_open_to_a_poll() {
+    let pool = pool().await;
+    let processor = processor(&pool).await;
+    let (id, execution_id) = workflow(&pool).await;
+    let queue = run_queue(&pool, id).await;
+    let eager = eager(1);
+
+    let result = processor
+        .process_commands_returning(
+            &id.to_string(),
+            &execution_id,
+            NAMESPACE,
+            vec![schedule_on(0, &queue, 0), schedule_on(1, &queue, 5)],
+            Some(&eager),
+        )
+        .await
+        .expect("schedule the tasks");
+    let started: Vec<_> = result
+        .eager_started
+        .iter()
+        .map(|s| {
+            (
+                s.task.task_id.clone(),
+                s.task.status.to_string(),
+                s.task.service_identity.clone(),
+            )
+        })
+        .collect();
+    let open = (
+        open_dispatches(&pool, id, "task-0").await,
+        open_dispatches(&pool, id, "task-1").await,
+    );
+    let (entries, _) = scheduled_entries(&pool, &execution_id).await;
+    clean_up(&pool, id, &execution_id).await;
+
+    assert_eq!(started.len(), 1, "one slot, one task back: {started:?}");
+    assert_eq!(started[0].0, "task-1", "the higher priority goes back");
+    assert_eq!(started[0].2.as_deref(), Some("completing-worker"));
+    assert_eq!(
+        open,
+        (1, 0),
+        "a task going back eagerly was left open to a poll"
+    );
+    assert_eq!(entries, vec!["task-0".to_string(), "task-1".to_string()]);
+}
+
+/// A task scheduled alone goes back the same way, and one on another queue,
+/// which its worker may not serve, is left to a poll.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_alone_goes_back_eagerly_only_on_the_runs_queue() {
+    let pool = pool().await;
+    let processor = processor(&pool).await;
+    let (id, execution_id) = workflow(&pool).await;
+    let queue = run_queue(&pool, id).await;
+    let eager = eager(4);
+
+    let own = processor
+        .process_commands_returning(
+            &id.to_string(),
+            &execution_id,
+            NAMESPACE,
+            vec![schedule_on(0, &queue, 0)],
+            Some(&eager),
+        )
+        .await
+        .expect("schedule on the run's queue");
+    let other = processor
+        .process_commands_returning(
+            &id.to_string(),
+            &execution_id,
+            NAMESPACE,
+            vec![schedule_on(1, "another-queue", 0)],
+            Some(&eager),
+        )
+        .await
+        .expect("schedule on another queue");
+    let open = (
+        open_dispatches(&pool, id, "task-0").await,
+        open_dispatches(&pool, id, "task-1").await,
+    );
+    clean_up(&pool, id, &execution_id).await;
+
+    assert_eq!(own.eager_started.len(), 1);
+    assert!(
+        other.eager_started.is_empty(),
+        "a task on another queue went back"
+    );
+    assert_eq!(open, (0, 1));
+}
