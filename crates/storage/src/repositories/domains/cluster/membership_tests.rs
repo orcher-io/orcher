@@ -229,3 +229,59 @@ async fn shards_owned_by_lists_only_this_nodes_shards() {
     );
     assert_eq!(repo.shards_owned_by("n2").await.unwrap(), vec![50]);
 }
+
+/// Renewing and releasing many shards at once keeps the one-shard rules: a
+/// shard renews only at the generation held, by its owner, and the shards
+/// missing from the answer are the ones this node was fenced out of.
+#[tokio::test]
+#[ignore] // Requires database with V028
+#[serial]
+async fn shards_renew_and_release_together() {
+    let repo = test_repo().await;
+    repo.upsert_member("node-a", "a:1").await.unwrap();
+    repo.upsert_member("node-b", "b:1").await.unwrap();
+    for shard in 1..=3 {
+        assert_eq!(
+            repo.acquire_shard(shard, "node-a", STALE_SECS)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+    }
+    // Shard 4 is node-b's.
+    repo.acquire_shard(4, "node-b", STALE_SECS).await.unwrap();
+
+    // Held at the wrong generation (2), and someone else's (4).
+    let held = [(1, 1), (2, 7), (3, 1), (4, 1)];
+    let mut renewed = repo.renew_shards("node-a", &held).await.unwrap();
+    renewed.sort();
+    assert_eq!(renewed, vec![1, 3]);
+    assert!(repo.renew_shards("node-a", &[]).await.unwrap().is_empty());
+
+    assert_eq!(repo.release_shards("node-a", &held).await.unwrap(), 2);
+    for shard in [1, 3] {
+        let row = repo.get_shard(shard).await.unwrap().unwrap();
+        assert_eq!(row.owner_node, None, "released");
+        assert_eq!(row.generation, 1, "a release keeps the generation");
+    }
+    assert_eq!(
+        repo.get_shard(2)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_node
+            .as_deref(),
+        Some("node-a"),
+        "not released at a generation not held"
+    );
+    assert_eq!(
+        repo.get_shard(4)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_node
+            .as_deref(),
+        Some("node-b"),
+        "another node's shard is left alone"
+    );
+}
