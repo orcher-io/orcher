@@ -46,6 +46,8 @@ pub async fn cancel_queued_tasks(
             pool,
             Some(workflow_id),
             BATCH,
+            // Keyed by its workflow: no shard filter to apply.
+            &(None, None, None, None),
         )
         .await?;
         let mut ended_now = 0;

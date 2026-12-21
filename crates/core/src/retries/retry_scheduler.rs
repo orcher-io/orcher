@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::retry_policy::{DlqReason, RetryDecision, RetryPolicyEvaluator};
 use orcher_storage::schema::types::execution::TaskExecution;
 use orcher_storage::sharding::pool_routing::ShardPoolResolver;
-use orcher_storage::sharding::ClaimScope;
+use orcher_storage::sharding::{workflow_shard_predicate, ClaimScope, ScopedPools};
 
 /// Workflow statuses after which none of a workflow's tasks is to be
 /// dispatched: neither a retry nor a first attempt found never dispatched.
@@ -89,15 +89,16 @@ impl TaskRetryScheduler {
         let _ = self.claim_scope.set(scope);
     }
 
-    /// Pools for a periodic sweep: those holding this engine's shards, or
-    /// every pool without a scope or while ownership is unknown.
-    fn owned_pools(&self) -> Vec<&PgPool> {
+    /// What a periodic sweep reads: the rows on this engine's shards, in the
+    /// databases holding them. Every row in every database without a scope
+    /// or while ownership is unknown. Engines sharing a database so split
+    /// its sweeps between them rather than each running all of them.
+    fn owned_scope(&self) -> ScopedPools<'_> {
         orcher_storage::sharding::scoped_pools::for_owned(
             self.shard_resolver.get().map(|r| r.as_ref()),
             &self.pool,
             self.claim_scope.get(),
         )
-        .pools
     }
 
     /// Pools to scan for an op keyed only by status/time (not the routing id): every
@@ -486,7 +487,8 @@ impl TaskRetryScheduler {
                 COUNT(DISTINCT task_id) as unique_tasks,
                 SUM(CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END) as retried_tasks,
                 MAX(attempt_number) as max_attempts,
-                AVG(attempt_number) as avg_attempts,
+                -- AVG of an integer is NUMERIC: read as the f64 it is decoded into.
+                AVG(attempt_number)::float8 as avg_attempts,
                 COUNT(CASE WHEN metadata->>'dlq_reason' IS NOT NULL THEN 1 END) as dlq_tasks
             FROM task_executions
             WHERE workflow_id = $1 AND execution_id = $2
@@ -535,7 +537,8 @@ impl TaskRetryScheduler {
     /// merges — a retry row lives on its workflow's shard. With no resolver this is a
     /// single pool, identical to before.
     pub async fn find_ready_retries(&self) -> OrcherResult<Vec<TaskExecution>> {
-        let sql = r#"
+        let sql = format!(
+            r#"
             -- The organization is the workflow's, as for a claim: the dispatch
             -- made from this row is stamped with it, and a row from before
             -- tasks were stamped carries none of its own.
@@ -572,9 +575,12 @@ impl TaskRetryScheduler {
                   WHERE w.id = t.workflow_id
                     AND w.status = ANY($3)
               )
+              AND {shard}
             ORDER BY t.scheduled_at ASC
             LIMIT 100
-            "#;
+            "#,
+            shard = workflow_shard_predicate("t.workflow_id", 4),
+        );
         let now = Timestamptz::now();
         // How long a row waits before this sweep looks at it again. Long enough
         // that a worker has a fair chance to claim it first, short enough that a
@@ -583,11 +589,19 @@ impl TaskRetryScheduler {
             .checked_sub(jiff::SignedDuration::from_secs(RETRY_DISPATCH_LEASE_SECS))
             .unwrap_or(now);
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.owned_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
                 .bind(now)
                 .bind(lease_cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -631,7 +645,8 @@ impl TaskRetryScheduler {
         grace: std::time::Duration,
         scheduled_since: Timestamptz,
     ) -> OrcherResult<Vec<TaskExecution>> {
-        let sql = r#"
+        let sql = format!(
+            r#"
             -- The organization is the workflow's, as for a claim: the dispatch
             -- made from this row is stamped with it, and a row from before
             -- tasks were stamped carries none of its own.
@@ -659,20 +674,31 @@ impl TaskRetryScheduler {
                   WHERE w.id = t.workflow_id
                     AND w.status = ANY($3)
               )
+              AND {shard}
             ORDER BY t.scheduled_at ASC
             LIMIT 100
-            "#;
+            "#,
+            shard = workflow_shard_predicate("t.workflow_id", 4),
+        );
         let now = Timestamptz::now();
         let cutoff = jiff::SignedDuration::try_from(grace)
             .ok()
             .and_then(|g| now.checked_sub(g))
             .unwrap_or(now);
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.owned_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
                 .bind(scheduled_since)
                 .bind(cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {

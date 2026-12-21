@@ -54,7 +54,9 @@ pub mod pool_routing;
 pub mod scoped_pools;
 pub mod write_fence;
 
-pub use claim_scope::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope};
+pub use claim_scope::{
+    shard_predicate, workflow_shard_predicate, ClaimBounds, ClaimParams, ClaimScope,
+};
 pub use pool_routing::ShardPoolResolver;
 pub use scoped_pools::{ScopedPools, SweepCursor};
 pub use write_fence::{is_ownership_lost, FenceToken, WriteFence, OWNERSHIP_LOST};
