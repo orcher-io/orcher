@@ -1967,9 +1967,15 @@ impl ExecutionService {
 
     /// Create a gRPC server for this service
     pub fn into_server(self) -> ExecutionServiceServer<Self> {
+        ExecutionServiceServer::from_arc(self.into_shared())
+    }
+
+    /// This service, shared: to serve it and also hand it to another
+    /// service that calls it, as worker sessions do.
+    pub fn into_shared(self) -> Arc<Self> {
         let service = Arc::new(self);
         let _ = service.this.set(Arc::downgrade(&service));
-        ExecutionServiceServer::from_arc(service)
+        service
     }
 
     /// Helper: Create empty task response
