@@ -567,6 +567,9 @@ pub mod sql {
         /// sweeps.
         pub const V116_SWEEPS_READ_OPEN_RUNS: &str =
             include_str!("sql/postgres/V116__sweeps_read_open_runs.sql");
+        /// V117 — run migration: runs on older releases move to the current
+        /// release when its code replays them, per a move policy.
+        pub const V117_RUN_MIGRATION: &str = include_str!("sql/postgres/V117__run_migration.sql");
     }
 }
 

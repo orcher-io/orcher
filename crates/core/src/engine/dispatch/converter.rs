@@ -100,6 +100,14 @@ impl Converter {
         execution: &WorkflowExecution,
         after: i64,
     ) -> OrcherResult<PollExecutionResponse> {
+        // A candidate activation (V117) is always whole: the worker replays
+        // the run's history from the start to show its code agrees with it,
+        // whatever it was sent before.
+        let after = if execution.moving_to.is_some() {
+            0
+        } else {
+            after
+        };
         debug!(
             execution_id = %execution.execution_id,
             workflow_id = %execution.id,
@@ -240,6 +248,10 @@ impl Converter {
             history_lineage: execution.lineage(),
             step_results_journaled: execution.step_results_journaled,
             history_after_entry_id: after,
+            candidate_from: execution
+                .moving_to
+                .as_ref()
+                .and(execution.bound_version_id.clone()),
         };
 
         debug!(

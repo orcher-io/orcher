@@ -262,6 +262,18 @@ pub fn release_routes() -> Router<AppState> {
             get(handlers::releases::get_release_check),
         )
         .route(
+            "/task-queues/:task_queue/releases/:version_id/move",
+            post(handlers::releases::move_runs),
+        )
+        .route(
+            "/task-queues/:task_queue/move-policy",
+            get(handlers::releases::get_move_policy),
+        )
+        .route(
+            "/task-queues/:task_queue/move-policy",
+            put(handlers::releases::set_move_policy),
+        )
+        .route(
             "/executions/:execution_id/rebind",
             post(handlers::releases::rebind_execution),
         )

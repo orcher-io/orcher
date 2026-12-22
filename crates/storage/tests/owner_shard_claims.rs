@@ -168,13 +168,33 @@ async fn a_claim_takes_only_runs_on_owned_shards() {
 
         let repo = repository(&databases, Some(owned));
         let first = repo
-            .claim_next_from(&task_queue, NAMESPACE, "w", 30, None, None, None, &[])
+            .claim_next_from(
+                &task_queue,
+                NAMESPACE,
+                "w",
+                30,
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .expect("claim")
             .expect("its own run");
         assert_eq!(first.id.as_uuid(), mine);
         let second = repo
-            .claim_next_from(&task_queue, NAMESPACE, "w", 30, None, None, None, &[])
+            .claim_next_from(
+                &task_queue,
+                NAMESPACE,
+                "w",
+                30,
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .expect("claim");
         assert!(second.is_none(), "the other shard's run is its owner's");

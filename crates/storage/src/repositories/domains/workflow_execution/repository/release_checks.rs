@@ -305,20 +305,50 @@ impl WorkflowExecutionRepository {
             }
             ReplayJudgement::Ended => (Vec::new(), None),
         };
-        let result = sqlx::query(
-            "UPDATE release_check_runs \
+        let judged: Option<(String, String)> = sqlx::query_as(
+            "UPDATE release_check_runs r \
              SET verdict = $2, old_branch_patches = $3, detail = $4, judged_at = now(), \
                  leased_until = NULL \
-             WHERE lease_token = $1 AND verdict IS NULL",
+             FROM release_checks c \
+             WHERE r.lease_token = $1 AND r.verdict IS NULL AND c.check_id = r.check_id \
+             RETURNING r.execution_id, c.version_id",
         )
         .bind(lease_token)
         .bind(judgement.verdict())
         .bind(&patches)
-        .bind(detail)
-        .execute(&self.pool)
+        .bind(&detail)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record a verdict: {e}")))?;
-        Ok(result.rows_affected() > 0)
+        let Some((execution_id, version_id)) = judged else {
+            return Ok(false);
+        };
+        // A run the checked release's code does not replay is never offered
+        // to that release (V117): pinned now, before the release is promoted,
+        // so no candidate activation has to find out again.
+        if matches!(judgement, ReplayJudgement::Diverged { .. }) {
+            // On the run's own database first; the rest only when it is not
+            // there.
+            for pool in self.pools_for_execution(&execution_id) {
+                let pinned = sqlx::query(
+                    "INSERT INTO release_pins \
+                         (execution_id, version_id, organization_id, source, detail) \
+                     SELECT execution_id, $2, organization_id, 'check', $3 \
+                     FROM workflow_executions WHERE execution_id = $1 \
+                     ON CONFLICT (execution_id, version_id) DO NOTHING",
+                )
+                .bind(&execution_id)
+                .bind(&version_id)
+                .bind(&detail)
+                .execute(pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("Failed to pin a run: {e}")))?;
+                if pinned.rows_affected() > 0 {
+                    break;
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// The latest check of `version_id` on this queue, with every run it

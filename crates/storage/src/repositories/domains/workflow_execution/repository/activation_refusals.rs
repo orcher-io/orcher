@@ -88,11 +88,50 @@ impl ActivationFence {
     /// the run was handed out again, or after it moved, says nothing about
     /// it now. A refusal of a run that has moved since the last one starts
     /// the count over.
+    ///
+    /// A refused candidate activation (V117) is not a blocked run: the run
+    /// stays on its own release, which replays it. It is pinned there instead,
+    /// so it is never offered to the refusing release again, and nothing is
+    /// recorded as a refusal of the run.
     pub async fn refused(
         mut self,
         activation: i64,
         refusal: &Refusal,
     ) -> OrcherResult<Option<DeferredResume>> {
+        let pinned = sqlx::query(
+            r#"
+            INSERT INTO release_pins (execution_id, version_id, organization_id, source, detail)
+            SELECT execution_id, moving_to, organization_id, 'candidate',
+                   jsonb_build_object(
+                       'kind', $3::text, 'step_id', $4::text, 'entry_id', $5::bigint,
+                       'description', $6::text, 'expected', $7::text, 'actual', $8::text,
+                       'worker_identity', $9::text)
+            FROM workflow_executions
+            WHERE execution_id = $1
+              AND activation_seq = $2
+              AND claimed_by IS NOT NULL
+              AND moving_to IS NOT NULL
+            ON CONFLICT (execution_id, version_id) DO NOTHING
+            "#,
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .bind(&refusal.kind)
+        .bind(&refusal.step_id)
+        .bind(refusal.entry_id)
+        .bind(&refusal.description)
+        .bind(&refusal.expected)
+        .bind(&refusal.actual)
+        .bind(&refusal.worker_identity)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to pin the run: {e}")))?
+        .rows_affected()
+            > 0
+            || self.moving(activation).await?;
+        if pinned {
+            return self.abandon(activation).await;
+        }
         sqlx::query(
             r#"
             INSERT INTO activation_refusals (
@@ -143,6 +182,23 @@ impl ActivationFence {
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record the refusal: {e}")))?;
         self.abandon(activation).await
+    }
+}
+
+impl ActivationFence {
+    /// Whether `activation`, still holding the run's claim, is a candidate
+    /// activation (V117).
+    async fn moving(&mut self, activation: i64) -> OrcherResult<bool> {
+        let moving: Option<bool> = sqlx::query_scalar(
+            "SELECT moving_to IS NOT NULL FROM workflow_executions \
+             WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by IS NOT NULL",
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to read the activation: {e}")))?;
+        Ok(moving.unwrap_or(false))
     }
 }
 

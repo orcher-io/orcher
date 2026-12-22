@@ -628,6 +628,7 @@ impl PollingManager {
                             // buffer, they are released with what it held
                             // rather than when their claims time out.
                             claimant_instance(request),
+                            request.candidates,
                         ),
                     )
                     .await;
@@ -877,6 +878,7 @@ impl PollingManager {
                         request.organization_id,
                         claimant_instance(request),
                         &request.step_ids,
+                        request.candidates,
                     ),
             )
             .await;
@@ -1664,6 +1666,7 @@ impl PollingManager {
                 request.organization_id,
                 &request.step_ids,
                 claimant_instance(&request),
+                request.candidates,
             )
             .await?;
 
@@ -1755,6 +1758,7 @@ fn prefetch_key(request: &PollExecutionRequest) -> PrefetchKey {
     )
     .with_version(request.version_id.as_deref())
     .with_step_ids(&request.step_ids)
+    .with_candidates(request.candidates)
 }
 
 /// A prefetched execution taken from its buffer and not yet handed out. Put
@@ -2088,6 +2092,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                false,
             )
             .await
             .unwrap()

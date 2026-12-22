@@ -3265,6 +3265,9 @@ impl ExecutionServiceTrait for ExecutionService {
         .with_worker_instance_id(Some(req.worker_instance_id.clone()))
         .with_step_ids(&req.supported_step_ids)
         .with_history_cached(req.history_cached)
+        // A worker that answers candidate activations may be handed runs
+        // bound to an older release, to move them to its own (V117).
+        .with_candidates(req.candidate_activations)
         // A worker that renews its claims can be given a short term: what it
         // never answers is handed out again within it.
         .with_claim_term_secs(self.renewing_claim_term_secs.filter(|_| req.renews_claims))
@@ -3276,6 +3279,25 @@ impl ExecutionServiceTrait for ExecutionService {
                 or_journal_up_to: held.or_journal_up_to,
             }
         }));
+
+        // A worker of the queue's current release that answers candidate
+        // activations is polling: runs on older releases wait for it rather
+        // than go to their own (V117). Recorded at most every few seconds;
+        // a failure costs only that wait, so it is logged and the poll goes on.
+        if req.candidate_activations && !req.version_id.trim().is_empty() {
+            if let Err(e) = self
+                .workflow_execution_repository
+                .saw_candidates(
+                    &req.task_queue,
+                    &req.namespace,
+                    &req.version_id,
+                    organization_id,
+                )
+                .await
+            {
+                warn!(error = %e, task_queue = %req.task_queue, "Failed to record candidate pollers");
+            }
+        }
 
         // Take a permit before polling, so work is only dispatched to a worker
         // with capacity. The guard holds it across the wait below and gives it
@@ -3532,6 +3554,7 @@ impl ExecutionServiceTrait for ExecutionService {
 
         let response = PollWorkflowExecutionResponse {
             verify_token: String::new(),
+            candidate_from: poll_response.candidate_from.clone().unwrap_or_default(),
             stream_entry_id: activation_token,
             workflow_id: poll_response.workflow_id.clone(),
             execution_id: poll_response.execution_id.clone(),
