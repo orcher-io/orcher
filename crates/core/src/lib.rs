@@ -13,12 +13,9 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub use orcher_common::error::{OrcherError, OrcherResult};
-pub use orcher_config::prelude::OrcherConfig;
 pub use orcher_monitoring;
 pub use orcher_storage;
 
-/// Configuration management.
-pub mod config;
 /// Core error types.
 pub mod error;
 mod types;
@@ -69,7 +66,6 @@ pub mod prelude {
     };
 
     pub use orcher_common::prelude::*;
-    pub use orcher_config::prelude::*;
 }
 
 /// Library version.

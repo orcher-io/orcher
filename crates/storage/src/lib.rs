@@ -45,9 +45,6 @@ pub mod stale_plan;
 /// Shard-ownership seams: shard → database pool, and node → owned shards
 pub mod sharding;
 
-/// Configuration management integration with orcher-config
-pub mod config;
-
 /// Storage utilities and helpers
 pub mod utils;
 

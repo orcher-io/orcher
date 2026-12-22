@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "crates/common",
-    "crates/config",
     "crates/storage",
     "crates/monitoring",
     "crates/dispatch",
@@ -103,9 +102,6 @@ validator = { version = "0.16", features = ["derive"] }
 
 [workspace.dependencies.orcher-common]
 path = "crates/common"
-
-[workspace.dependencies.orcher-config]
-path = "crates/config"
 
 [workspace.dependencies.orcher-storage]
 path = "crates/storage"

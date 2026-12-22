@@ -23,8 +23,7 @@ test-utils = ["dep:testcontainers", "dep:fake"]
 
 [dependencies]
 # Core ORCHER crates
-orcher-common = { workspace = true, features = ["test-utils"] }
-orcher-config = { workspace = true }
+orcher-common = { workspace = true, features = ["test-utils", "validation"] }
 
 # Core async runtime
 tokio = { workspace = true }
@@ -65,7 +64,6 @@ tracing = { workspace = true }
 # Utilities
 url = { workspace = true }
 hex = { workspace = true }
-urlencoding = "2.1"
 
 
 
