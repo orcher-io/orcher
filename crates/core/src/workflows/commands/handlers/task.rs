@@ -595,14 +595,19 @@ pub async fn handle_schedule_tasks_with_result(
 fn task_scheduled_payload(
     attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "task_id": attrs.task_id,
         "task_type": attrs.task_type,
         "input": {
             "task_queue": attrs.task_queue,
             "input": format!("{} bytes", attrs.input.len()),
         },
-    })
+    });
+    // The model call the task describes, unconverted, for an agent view.
+    if let Some(llm) = crate::workflows::journal::agent_view::llm_from_headers(&attrs.headers) {
+        payload[crate::workflows::journal::agent_view::LLM_FIELD] = llm;
+    }
+    payload
 }
 
 /// The user-facing log line of a task scheduled for eager hand-over.
@@ -1185,6 +1190,31 @@ mod tests {
             let told = crate::retries::retry_policy::stored_to_proto(&stored);
             assert_eq!(told, scheduled);
         }
+    }
+
+    /// A task's `orcher.llm` header is shown on its TaskScheduled entry as
+    /// plain JSON, beside the input, which stays a byte count; a task without
+    /// one shows no `llm`.
+    #[test]
+    fn a_scheduled_task_shows_its_llm_header() {
+        let mut attrs = orcher_proto::orcher::v1::ScheduleTaskCommandAttributes {
+            task_id: "ask_0".to_string(),
+            task_type: "ask".to_string(),
+            input: b"secret".to_vec(),
+            ..Default::default()
+        };
+        assert!(task_scheduled_payload(&attrs).get("llm").is_none());
+
+        attrs.headers.insert(
+            "orcher.llm".to_string(),
+            br#"{"kind":"llm","provider":"anthropic","model":"m"}"#.to_vec(),
+        );
+        let payload = task_scheduled_payload(&attrs);
+        assert_eq!(
+            payload["llm"],
+            serde_json::json!({"kind": "llm", "provider": "anthropic", "model": "m"})
+        );
+        assert_eq!(payload["input"]["input"], "6 bytes");
     }
 
     fn dur(seconds: i64, nanos: i32) -> Duration {
