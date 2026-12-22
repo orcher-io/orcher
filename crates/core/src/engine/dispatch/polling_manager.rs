@@ -9,6 +9,7 @@ use orcher_storage::repositories::domains::{
 };
 use std::sync::Arc;
 
+use orcher_storage::sharding::work_signals::{Waiting, WorkKey};
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
@@ -110,6 +111,14 @@ pub struct PollingManager {
     /// poll finds work whose wake it missed, at a scan per waiting poll per
     /// interval.
     retry_interval: Duration,
+}
+
+/// Resolves when `marked` does; never without marks to wait on.
+async fn marked_now(marked: std::pin::Pin<&mut Option<tokio::sync::futures::Notified<'_>>>) {
+    match marked.as_pin_mut() {
+        Some(marked) => marked.await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A workflow poll, as far as worker shutdowns are concerned.
@@ -708,6 +717,7 @@ impl PollingManager {
             .get_or_create(&request.task_queue, &request.namespace)
             .await;
 
+        let marks = self.run_marks(request);
         let deadline = Instant::now() + request.poll_timeout;
         let mut loop_count = 0u32;
         // Ends the wait below when a shutdown covering this poll is added.
@@ -727,6 +737,12 @@ impl PollingManager {
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // And to marks of the databases with new runs, which say where.
+            let marked = marks.as_ref().map(|marks| marks.notified());
+            tokio::pin!(marked);
+            if let Some(marked) = marked.as_mut().as_pin_mut() {
+                marked.enable();
+            }
 
             // A worker that has said it is shutting down is answered now, not
             // at the end of its poll timeout, and before it claims anything.
@@ -909,7 +925,9 @@ impl PollingManager {
                         task_queue = %request.task_queue,
                         "poll_with_postgres: notification received, retrying"
                     );
+                    self.woken_anywhere(request);
                 }
+                _ = marked_now(marked.as_mut()) => {}
                 _ = tokio::time::sleep(wait) => {
                     trace!(
                         task_queue = %request.task_queue,
@@ -947,6 +965,7 @@ impl PollingManager {
             .notifier
             .get_or_create(&request.task_queue, &request.namespace)
             .await;
+        let marks = self.run_marks(request);
         let deadline = Instant::now() + request.poll_timeout;
         let shutdown = crate::worker::shutdowns::ShutdownWatch::new(
             self.worker_shutdowns.get().map(|shutdowns| &**shutdowns),
@@ -959,6 +978,11 @@ impl PollingManager {
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let marked = marks.as_ref().map(|marks| marks.notified());
+            tokio::pin!(marked);
+            if let Some(marked) = marked.as_mut().as_pin_mut() {
+                marked.enable();
+            }
             if shutdown.is_shut_down() {
                 return Ok(None);
             }
@@ -1004,7 +1028,8 @@ impl PollingManager {
             }
             let wait = std::cmp::min(remaining, self.retry_interval);
             tokio::select! {
-                _ = &mut notified => {}
+                _ = &mut notified => self.woken_anywhere(request),
+                _ = marked_now(marked.as_mut()) => {}
                 _ = tokio::time::sleep(wait) => {}
                 _ = shutdown.wait() => {}
                 _ = &mut gone => return Ok(None),
@@ -1107,7 +1132,8 @@ impl PollingManager {
                     identity = %identity,
                     "Activation not delivered to its poll; handed back for the next one"
                 );
-                self.notify_work_available(&task_queue, &namespace).await;
+                self.notify_run_ready(&task_queue, &namespace, execution_id)
+                    .await;
             }
             Ok(None) => {}
             Err(e) => warn!(
@@ -1295,6 +1321,11 @@ impl PollingManager {
     /// manager.notify_work_available("orders-queue", "production").await;
     /// ```
     pub async fn notify_work_available(&self, task_queue: &str, namespace: &str) {
+        // Not knowing which database the work is on, every one may have it,
+        // here and on the other engines (#251).
+        if let Some(signals) = self.execution_repo.work_signals() {
+            signals.signal_anywhere(WorkKey::runs(namespace, task_queue));
+        }
         debug!(
             task_queue = %task_queue,
             namespace = %namespace,
@@ -1304,6 +1335,37 @@ impl PollingManager {
         self.notifier
             .notify_work_available(task_queue, namespace)
             .await;
+    }
+
+    /// Tell polls that the run `execution_id` on `task_queue` is ready to
+    /// be claimed. With work signals (#251), this marks the run's database
+    /// for the queue, here or, when another engine claims from it, there;
+    /// polls then read that database alone. Without them, as
+    /// [`Self::notify_work_available`].
+    pub async fn notify_run_ready(&self, task_queue: &str, namespace: &str, execution_id: &str) {
+        let signals = self.execution_repo.work_signals();
+        match (signals, uuid::Uuid::parse_str(execution_id)) {
+            (Some(signals), Ok(routing_id)) => signals.signal(
+                signals.database_of_run(routing_id),
+                WorkKey::runs(namespace, task_queue),
+            ),
+            _ => self.notify_work_available(task_queue, namespace).await,
+        }
+    }
+
+    /// The marks of `request`'s queue, when there are work signals.
+    fn run_marks(&self, request: &PollExecutionRequest) -> Option<Arc<Waiting>> {
+        self.execution_repo
+            .work_signals()
+            .map(|signals| signals.waiting(&WorkKey::runs(&request.namespace, &request.task_queue)))
+    }
+
+    /// A wake that does not say where the work is: every database may have
+    /// it.
+    fn woken_anywhere(&self, request: &PollExecutionRequest) {
+        if let Some(signals) = self.execution_repo.work_signals() {
+            signals.mark_all(&WorkKey::runs(&request.namespace, &request.task_queue));
+        }
     }
 
     /// Push a workflow continuation for direct dispatch.

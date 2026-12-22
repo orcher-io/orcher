@@ -1,0 +1,738 @@
+//! Which databases have new work, so a poll reads only those (#251).
+//!
+//! A poll for a queue reads every database it claims from, and before this it
+//! did so on every look: when woken by new work, and every 200 ms while idle.
+//! New work is on one database, so the other reads found nothing, and with
+//! four databases most of a poll's statements were empty. And a wake reached
+//! only the polls of the engine that made the work ready: work another engine
+//! wrote was found by the next timed look.
+//!
+//! Here each engine keeps, for each queue, which databases may have work for
+//! it. A database is marked when work is made ready there, and cleared only by
+//! a read of it that found nothing; a poll reads only the marked databases.
+//! Every database is marked when a queue is first polled, and every
+//! [`WorkSignals::full_look_every`] a poll reads them all anyway, so a mark
+//! that never came costs that long at most, never a stall.
+//!
+//! # Between engines
+//!
+//! Work an engine makes ready on a database it claims from is marked in its
+//! own memory: its own polls are the ones that claim it. Work made ready on a
+//! database another engine claims from is announced on that database with
+//! `NOTIFY` on [`WORK_CHANNEL`], and every engine `LISTEN`s on each database.
+//!
+//! A transaction that notifies takes a lock held across the whole database
+//! when it commits, so notifying commits run one at a time. So the
+//! announcement is never part of the work's own transaction: announcements
+//! are gathered for a few milliseconds ([`COALESCE`]) and sent in one short
+//! statement per database, each queue named once. Their number is capped per
+//! engine by the queues it signals, whatever the commit rate.
+//!
+//! An announcement is a hint. One that is lost, or sent while a listener was
+//! reconnecting, is covered by the full look; a listener that connects marks
+//! every database it listens on, for the announcements it may have missed.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgListener;
+use sqlx::PgPool;
+use tokio::sync::Notify;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use super::claim_scope::ClaimScope;
+use super::pool_routing::ShardPoolResolver;
+
+/// The channel work is announced on, on each database.
+pub const WORK_CHANNEL: &str = "orcher_work";
+
+/// How long announcements are gathered before they are sent.
+pub const COALESCE: Duration = Duration::from_millis(5);
+
+/// How often a poll reads every database it claims from, marked or not.
+pub const DEFAULT_FULL_LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// The databases a mask can tell apart. With more, every database counts as
+/// marked: polls read them all, as before.
+pub const MAX_DATABASES: usize = 64;
+
+/// How long a listener waits before connecting again after losing its
+/// connection.
+const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
+
+/// What kind of work, and for whom.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkKey {
+    /// Runs ready to be claimed from a workflow queue.
+    Runs {
+        /// The queue's namespace.
+        namespace: String,
+        /// The queue.
+        task_queue: String,
+    },
+}
+
+impl WorkKey {
+    /// Runs ready on `task_queue` in `namespace`.
+    pub fn runs(namespace: &str, task_queue: &str) -> Self {
+        Self::Runs {
+            namespace: namespace.to_string(),
+            task_queue: task_queue.to_string(),
+        }
+    }
+}
+
+/// An announcement as it is sent: the engine that sent it, so that engine
+/// skips its own, and the work.
+#[derive(Serialize, Deserialize)]
+struct Announcement {
+    from: Uuid,
+    key: WorkKey,
+}
+
+/// One queue's marks, and the polls waiting on it.
+///
+/// Marks are kept per kind of poll ([`PollClass`]): polls of one queue can
+/// differ in which runs they may take (their organization, release, step-id
+/// scheme, the worker process holding a run for itself), so one finding
+/// nothing on a database does not show it has nothing for another.
+#[derive(Debug)]
+pub struct Waiting {
+    classes: Mutex<HashMap<PollClass, ClassMarks>>,
+    notify: Notify,
+}
+
+#[derive(Debug)]
+struct ClassMarks {
+    marked: u64,
+    last_full_look: Instant,
+    last_read: Instant,
+}
+
+/// Which runs a poll may take, as a key: polls with the same class read and
+/// clear the same marks. See [`PollClass::of`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PollClass(u64);
+
+impl PollClass {
+    /// The class of a poll whose eligibility is `parts`.
+    pub fn of(parts: &impl Hash) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        parts.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
+
+/// How long a class nobody reads is kept: its worker process has gone.
+const CLASS_IDLE: Duration = Duration::from_secs(300);
+
+impl Waiting {
+    fn new() -> Self {
+        Self {
+            classes: Mutex::new(HashMap::new()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn mark(&self, mask: u64) {
+        for marks in self.classes.lock().expect("work signals lock").values_mut() {
+            marks.marked |= mask;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn mark_class(&self, class: PollClass, mask: u64) {
+        if let Some(marks) = self
+            .classes
+            .lock()
+            .expect("work signals lock")
+            .get_mut(&class)
+        {
+            marks.marked |= mask;
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Resolves when a database is marked for this queue. Like
+    /// [`Notify::notified`], it hears only marks made after it is enabled.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Take the marks a poll of `class` reads now: those of `wanted` that are
+    /// marked, or all of `wanted` when a full look is due.
+    fn take(&self, class: PollClass, wanted: u64, full_look_every: Duration) -> u64 {
+        let now = Instant::now();
+        let mut classes = self.classes.lock().expect("work signals lock");
+        classes.retain(|c, marks| *c == class || now.duration_since(marks.last_read) < CLASS_IDLE);
+        // Nothing is known of a class first seen: every database may have
+        // work for it.
+        let marks = classes.entry(class).or_insert(ClassMarks {
+            marked: u64::MAX,
+            last_full_look: now,
+            last_read: now,
+        });
+        marks.last_read = now;
+        let taken = if now.duration_since(marks.last_full_look) >= full_look_every {
+            marks.last_full_look = now;
+            wanted
+        } else {
+            marks.marked & wanted
+        };
+        marks.marked &= !taken;
+        taken
+    }
+}
+
+fn bit(database: usize) -> u64 {
+    if database >= MAX_DATABASES {
+        u64::MAX
+    } else {
+        1u64 << database
+    }
+}
+
+/// Announcements waiting to be sent to one database.
+#[derive(Default)]
+struct Outgoing {
+    keys: Mutex<HashSet<WorkKey>>,
+    ready: Notify,
+}
+
+/// Which databases have new work, for each queue this engine polls, and the
+/// announcements to and from the other engines. See the module docs.
+pub struct WorkSignals {
+    instance: Uuid,
+    /// Every database, in the resolver's order, which is the order their
+    /// marks are kept in.
+    resolver: Option<Arc<dyn ShardPoolResolver>>,
+    single: Option<PgPool>,
+    scope: OnceLock<Arc<dyn ClaimScope>>,
+    queues: DashMap<WorkKey, Arc<Waiting>>,
+    outgoing: Vec<Outgoing>,
+    full_look_every: Duration,
+}
+
+impl std::fmt::Debug for WorkSignals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkSignals")
+            .field("instance", &self.instance)
+            .field("databases", &self.database_count())
+            .field("queues", &self.queues.len())
+            .finish()
+    }
+}
+
+impl WorkSignals {
+    /// Marks for the databases `resolver` routes to, in its order.
+    pub fn new(resolver: Arc<dyn ShardPoolResolver>, full_look_every: Duration) -> Self {
+        let count = resolver.all_pools().len();
+        Self::build(Some(resolver), None, count, full_look_every)
+    }
+
+    /// Marks for a deployment with one database.
+    pub fn single(pool: PgPool, full_look_every: Duration) -> Self {
+        Self::build(None, Some(pool), 1, full_look_every)
+    }
+
+    fn build(
+        resolver: Option<Arc<dyn ShardPoolResolver>>,
+        single: Option<PgPool>,
+        count: usize,
+        full_look_every: Duration,
+    ) -> Self {
+        Self {
+            instance: Uuid::new_v4(),
+            resolver,
+            single,
+            scope: OnceLock::new(),
+            queues: DashMap::new(),
+            outgoing: (0..count).map(|_| Outgoing::default()).collect(),
+            full_look_every,
+        }
+    }
+
+    /// The shards this engine claims from, so work on a database it claims
+    /// from is marked here and work elsewhere is announced. Without it every
+    /// database counts as one this engine claims from, as in a single-engine
+    /// deployment, and nothing is announced.
+    pub fn set_claim_scope(&self, scope: Arc<dyn ClaimScope>) {
+        let _ = self.scope.set(scope);
+    }
+
+    /// How often a poll reads every database, marked or not.
+    pub fn full_look_every(&self) -> Duration {
+        self.full_look_every
+    }
+
+    fn pools(&self) -> Vec<&PgPool> {
+        match (&self.resolver, &self.single) {
+            (Some(resolver), _) => resolver.all_pools(),
+            (None, Some(pool)) => vec![pool],
+            (None, None) => Vec::new(),
+        }
+    }
+
+    fn database_count(&self) -> usize {
+        self.outgoing.len()
+    }
+
+    /// The position of `pool` among the databases, if it is one of them.
+    pub fn database_of(&self, pool: &PgPool) -> Option<usize> {
+        if self.resolver.is_none() {
+            return Some(0);
+        }
+        self.pools().iter().position(|p| std::ptr::eq(*p, pool))
+    }
+
+    /// The database a run is on, by its routing id.
+    pub fn database_of_run(&self, routing_id: Uuid) -> usize {
+        match &self.resolver {
+            Some(resolver) => {
+                let pool = resolver.pool_for_workflow(None, routing_id);
+                self.database_of(pool).unwrap_or(0)
+            }
+            None => 0,
+        }
+    }
+
+    /// The databases this engine claims from, as a mask; every one when that
+    /// is not known.
+    fn claimed_here(&self) -> u64 {
+        let (Some(scope), Some(resolver)) = (self.scope.get(), &self.resolver) else {
+            return u64::MAX;
+        };
+        let ranges = scope.owned_ranges();
+        if ranges.is_empty() {
+            return u64::MAX;
+        }
+        let all = resolver.all_pools();
+        resolver
+            .pools_for_ranges(&ranges)
+            .into_iter()
+            .filter_map(|pool| all.iter().position(|p| std::ptr::eq(*p, pool)))
+            .fold(0, |mask, i| mask | bit(i))
+    }
+
+    /// One queue's marks.
+    pub fn waiting(&self, key: &WorkKey) -> Arc<Waiting> {
+        if let Some(waiting) = self.queues.get(key) {
+            return waiting.clone();
+        }
+        self.queues
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Waiting::new()))
+            .clone()
+    }
+
+    /// Work for `key` is ready on `database`: mark it here, and announce it
+    /// to the other engines unless this engine claims from that database.
+    pub fn signal(&self, database: usize, key: WorkKey) {
+        if let Some(waiting) = self.queues.get(&key) {
+            waiting.mark(bit(database));
+        }
+        if self.claimed_here() & bit(database) != 0 {
+            return;
+        }
+        if let Some(outgoing) = self.outgoing.get(database) {
+            outgoing.keys.lock().expect("work signals lock").insert(key);
+            outgoing.ready.notify_one();
+        }
+    }
+
+    /// Work for `key` may be ready on any database: mark them all here, and
+    /// announce it on every database another engine claims from. For a
+    /// signal that does not say where the work is.
+    pub fn signal_anywhere(&self, key: WorkKey) {
+        self.mark_all(&key);
+        let claimed_here = self.claimed_here();
+        for (database, outgoing) in self.outgoing.iter().enumerate() {
+            if claimed_here & bit(database) == 0 {
+                outgoing
+                    .keys
+                    .lock()
+                    .expect("work signals lock")
+                    .insert(key.clone());
+                outgoing.ready.notify_one();
+            }
+        }
+    }
+
+    /// Work for `key` may be ready on any database: mark them all here. For
+    /// a wake that does not say where the work is.
+    pub fn mark_all(&self, key: &WorkKey) {
+        if let Some(waiting) = self.queues.get(key) {
+            waiting.mark(u64::MAX);
+        }
+    }
+
+    fn mark_database_everywhere(&self, database: usize) {
+        for waiting in self.queues.iter() {
+            waiting.mark(bit(database));
+        }
+    }
+
+    /// The databases among `pools` a poll of `class` for `key` reads now:
+    /// the marked ones, or all of them on a full look. Their marks are taken
+    /// off; hand each read's outcome to the [`Read`], which puts back the
+    /// mark of any database not found empty.
+    pub fn read<'p>(&self, key: &WorkKey, class: PollClass, pools: Vec<&'p PgPool>) -> Read<'p> {
+        let waiting = self.waiting(key);
+        // A database another engine claims from is read only by a sweep,
+        // which is there for when that engine has stopped claiming: it is
+        // read whenever a sweep reads it, marked or not.
+        let claimed_here = self.claimed_here();
+        let indexed: Vec<(&'p PgPool, Option<usize>)> = pools
+            .into_iter()
+            .map(|pool| {
+                let database = self
+                    .database_of(pool)
+                    .filter(|d| *d < MAX_DATABASES && claimed_here & bit(*d) != 0);
+                (pool, database)
+            })
+            .collect();
+        let wanted = indexed
+            .iter()
+            .filter_map(|(_, database)| database.map(bit))
+            .fold(0, |mask, b| mask | b);
+        let taken = waiting.take(class, wanted, self.full_look_every);
+        let chosen = indexed
+            .into_iter()
+            // One whose marks are not kept here is always read.
+            .filter(|(_, database)| database.is_none_or(|d| taken & bit(d) != 0))
+            .collect();
+        Read {
+            waiting: Some((waiting, class)),
+            pools: chosen,
+            empty: 0,
+            taken,
+        }
+    }
+
+    /// Start sending announcements and listening for the other engines'.
+    /// Runs until the process ends.
+    pub fn start(self: &Arc<Self>) {
+        for (database, pool) in self.pools().into_iter().enumerate() {
+            let pool = pool.clone();
+            let this = self.clone();
+            tokio::spawn({
+                let pool = pool.clone();
+                let this = this.clone();
+                async move { this.send_loop(database, pool).await }
+            });
+            tokio::spawn(async move { this.listen_loop(database, pool).await });
+        }
+    }
+
+    async fn send_loop(self: Arc<Self>, database: usize, pool: PgPool) {
+        let Some(outgoing) = self.outgoing.get(database) else {
+            return;
+        };
+        loop {
+            outgoing.ready.notified().await;
+            tokio::time::sleep(COALESCE).await;
+            let keys: Vec<WorkKey> = outgoing
+                .keys
+                .lock()
+                .expect("work signals lock")
+                .drain()
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let payloads: Vec<String> = keys
+                .into_iter()
+                .filter_map(|key| {
+                    serde_json::to_string(&Announcement {
+                        from: self.instance,
+                        key,
+                    })
+                    .ok()
+                })
+                .collect();
+            if let Err(e) =
+                sqlx::query("SELECT pg_notify($1, payload) FROM unnest($2::text[]) AS payload")
+                    .bind(WORK_CHANNEL)
+                    .bind(&payloads)
+                    .execute(&pool)
+                    .await
+            {
+                // A hint: the other engines' full looks find the work.
+                warn!(database, error = %e, "could not announce new work to other engines");
+            }
+        }
+    }
+
+    async fn listen_loop(self: Arc<Self>, database: usize, pool: PgPool) {
+        loop {
+            match PgListener::connect_with(&pool).await {
+                Ok(mut listener) => match listener.listen(WORK_CHANNEL).await {
+                    Ok(()) => {
+                        // Anything announced while not listening was missed.
+                        self.mark_database_everywhere(database);
+                        loop {
+                            match listener.recv().await {
+                                Ok(notification) => self.heard(database, notification.payload()),
+                                Err(e) => {
+                                    warn!(database, error = %e, "work listener lost its connection");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => warn!(database, error = %e, "could not listen for new work"),
+                },
+                Err(e) => warn!(database, error = %e, "could not connect a work listener"),
+            }
+            self.mark_database_everywhere(database);
+            tokio::time::sleep(RECONNECT_PAUSE).await;
+        }
+    }
+
+    fn heard(&self, database: usize, payload: &str) {
+        match serde_json::from_str::<Announcement>(payload) {
+            Ok(announcement) if announcement.from == self.instance => {}
+            Ok(announcement) => {
+                if let Some(waiting) = self.queues.get(&announcement.key) {
+                    waiting.mark(bit(database));
+                }
+            }
+            Err(e) => debug!(database, error = %e, "ignored an announcement it could not read"),
+        }
+    }
+}
+
+/// The databases one poll reads, and what it found there. Dropped, it puts
+/// back the mark of every database it took one from that was not reported
+/// empty: one that had work may have more, and one that was not read, or
+/// whose read failed, was not shown to be empty.
+pub struct Read<'p> {
+    waiting: Option<(Arc<Waiting>, PollClass)>,
+    pools: Vec<(&'p PgPool, Option<usize>)>,
+    empty: u64,
+    taken: u64,
+}
+
+impl<'p> Read<'p> {
+    /// Every one of `pools`, with no marks: for a repository without work
+    /// signals, whose polls read every database as before.
+    pub fn every(pools: Vec<&'p PgPool>) -> Self {
+        Self {
+            waiting: None,
+            pools: pools.into_iter().map(|pool| (pool, None)).collect(),
+            empty: 0,
+            taken: 0,
+        }
+    }
+
+    /// The databases to read, in order.
+    pub fn pools(&self) -> Vec<&'p PgPool> {
+        self.pools.iter().map(|(pool, _)| *pool).collect()
+    }
+
+    /// Whether there is nothing to read.
+    pub fn is_empty(&self) -> bool {
+        self.pools.is_empty()
+    }
+
+    /// A read of `pool` found nothing.
+    pub fn found_nothing(&mut self, pool: &PgPool) {
+        if let Some((_, Some(database))) = self.pools.iter().find(|(p, _)| std::ptr::eq(*p, pool)) {
+            self.empty |= bit(*database);
+        }
+    }
+}
+
+impl Drop for Read<'_> {
+    fn drop(&mut self) {
+        let back = self.taken & !self.empty;
+        if let (Some((waiting, class)), true) = (&self.waiting, back != 0) {
+            waiting.mark_class(*class, back);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four databases, 0-3, with shards `0..16` in blocks of four.
+    #[derive(Debug)]
+    struct Four(Vec<PgPool>);
+
+    impl ShardPoolResolver for Four {
+        fn pool_for_workflow(&self, _: Option<Uuid>, id: Uuid) -> &PgPool {
+            &self.0[(id.as_u128() % 4) as usize]
+        }
+        fn all_pools(&self) -> Vec<&PgPool> {
+            self.0.iter().collect()
+        }
+        fn shard_of(&self, _: Uuid) -> i32 {
+            0
+        }
+        fn pools_for_shard(&self, shard: i32) -> Vec<&PgPool> {
+            vec![&self.0[(shard / 4) as usize]]
+        }
+    }
+
+    #[derive(Debug)]
+    struct Owns(Vec<(i32, i32)>);
+
+    impl ClaimScope for Owns {
+        fn owned_ranges(&self) -> Vec<(i32, i32)> {
+            self.0.clone()
+        }
+    }
+
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    fn signals(full_look_every: Duration) -> (Arc<Four>, WorkSignals) {
+        // Lazy pools never connect: these tests only compare which pool.
+        let pool = || PgPool::connect_lazy("postgres://localhost/none").unwrap();
+        let four = Arc::new(Four(vec![pool(), pool(), pool(), pool()]));
+        let signals = WorkSignals::new(four.clone(), full_look_every);
+        (four, signals)
+    }
+
+    fn key() -> WorkKey {
+        WorkKey::runs("ns", "queue")
+    }
+
+    fn class(n: u8) -> PollClass {
+        PollClass::of(&n)
+    }
+
+    /// The databases a read of `class` picks, finding each of them empty.
+    fn read_empty(four: &Four, signals: &WorkSignals, class: PollClass) -> Vec<usize> {
+        let mut read = signals.read(&key(), class, four.all_pools());
+        let picked = read.pools();
+        for pool in &picked {
+            read.found_nothing(pool);
+        }
+        indexes(four, &picked)
+    }
+
+    fn indexes(four: &Four, pools: &[&PgPool]) -> Vec<usize> {
+        pools
+            .iter()
+            .map(|p| four.0.iter().position(|d| std::ptr::eq(d, *p)).unwrap())
+            .collect()
+    }
+
+    fn outgoing(signals: &WorkSignals, database: usize) -> usize {
+        signals.outgoing[database].keys.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_poll_reads_every_database_first_then_none_until_one_is_marked() {
+        let (four, signals) = signals(NEVER);
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 1, 2, 3]);
+        assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
+        signals.signal(2, key());
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![2]);
+        assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
+    }
+
+    #[tokio::test]
+    async fn a_database_not_found_empty_is_read_again() {
+        let (four, signals) = signals(NEVER);
+        read_empty(&four, &signals, class(1));
+        signals.signal(1, key());
+        signals.signal(3, key());
+        {
+            // Took work from 1 and never read 3: both may have more.
+            let read = signals.read(&key(), class(1), four.all_pools());
+            assert_eq!(indexes(&four, &read.pools()), vec![1, 3]);
+        }
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![1, 3]);
+        assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
+    }
+
+    #[tokio::test]
+    async fn each_kind_of_poll_keeps_its_own_marks() {
+        let (four, signals) = signals(NEVER);
+        read_empty(&four, &signals, class(1));
+        read_empty(&four, &signals, class(2));
+        signals.signal(0, key());
+        // A poll that may take other runs finding none on 0 does not show
+        // 0 has none for this one.
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0]);
+        assert_eq!(read_empty(&four, &signals, class(2)), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_does_not_say_where_marks_every_database() {
+        let (four, signals) = signals(NEVER);
+        read_empty(&four, &signals, class(1));
+        signals.mark_all(&key());
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_full_look_reads_every_database_marked_or_not() {
+        let (four, signals) = signals(Duration::from_millis(20));
+        read_empty(&four, &signals, class(1));
+        assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn work_is_announced_only_on_databases_another_engine_claims_from() {
+        let (four, signals) = signals(NEVER);
+        // Shards 4-11: databases 1 and 2.
+        signals.set_claim_scope(Arc::new(Owns(vec![(4, 11)])));
+        signals.signal(1, key());
+        signals.signal(3, key());
+        assert_eq!(
+            (0..4).map(|d| outgoing(&signals, d)).collect::<Vec<_>>(),
+            vec![0, 0, 0, 1]
+        );
+        signals.signal_anywhere(WorkKey::runs("ns", "other"));
+        assert_eq!(
+            (0..4).map(|d| outgoing(&signals, d)).collect::<Vec<_>>(),
+            vec![1, 0, 0, 2]
+        );
+        // And a sweep's read of another engine's database is never skipped.
+        read_empty(&four, &signals, class(1));
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 3]);
+    }
+
+    #[tokio::test]
+    async fn an_announcement_marks_its_database_unless_this_engine_sent_it() {
+        let (four, signals) = signals(NEVER);
+        read_empty(&four, &signals, class(1));
+        let own = serde_json::to_string(&Announcement {
+            from: signals.instance,
+            key: key(),
+        })
+        .unwrap();
+        signals.heard(1, &own);
+        assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
+        let other = serde_json::to_string(&Announcement {
+            from: Uuid::new_v4(),
+            key: key(),
+        })
+        .unwrap();
+        signals.heard(1, &other);
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn a_mark_wakes_the_polls_waiting_on_the_queue() {
+        let (_four, signals) = signals(NEVER);
+        let waiting = signals.waiting(&key());
+        let notified = waiting.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        signals.signal(1, key());
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("woken by the mark");
+    }
+}

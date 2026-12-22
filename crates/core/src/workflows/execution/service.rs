@@ -817,7 +817,11 @@ impl WorkflowExecutionService {
             // The outbox wake reaches task pollers, not the workflow polls.
             if let Some(ref polling_manager) = self.polling_manager {
                 polling_manager
-                    .notify_work_available(&created.task_queue, &created.namespace)
+                    .notify_run_ready(
+                        &created.task_queue,
+                        &created.namespace,
+                        &created.execution_id,
+                    )
                     .await;
             }
         }
