@@ -97,7 +97,7 @@ use crate::migrations::sql::postgres::{
     V105_OPEN_TASK_LOOKUP_BY_TASK, V106_IN_FLIGHT_BY_KEY, V107_TASK_EXECUTIONS_INDEX_DIET,
     V108_KEYED_TASK_LOOKUPS, V109_CLAIM_BY_FAIRNESS_KEY, V110_ADMISSION_QUOTAS, V111_RUN_STREAMS,
     V112_TASK_RATE_LIMITS, V113_PAYLOAD_STORAGE, V114_ACTOR_STREAMS,
-    V115_OUTBOX_CLAIM_READS_PENDING_ROWS,
+    V115_OUTBOX_CLAIM_READS_PENDING_ROWS, V116_SWEEPS_READ_OPEN_RUNS,
 };
 use crate::OrcherResult;
 use sqlx::migrate::MigrateDatabase;
@@ -946,6 +946,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 115,
             description: "outbox_claim_reads_pending_rows",
             sql: V115_OUTBOX_CLAIM_READS_PENDING_ROWS,
+        },
+        MigrationDef {
+            version: 116,
+            description: "sweeps_read_open_runs",
+            sql: V116_SWEEPS_READ_OPEN_RUNS,
         },
     ]
 }

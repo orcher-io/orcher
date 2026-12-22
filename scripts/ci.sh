@@ -134,6 +134,7 @@ GUARDS=(
   "Dispatch — a workflow poll that may not wait still claims what is ready|--test poll_without_waiting -- --ignored --test-threads=1"
   "Heartbeats — the heartbeats of several running tasks are found and recorded together|--test batched_heartbeats -- --ignored --test-threads=1"
   "Timeouts — a run timeout ends the run and is retried by a fresh run, the execution timeout bounds every run and is never retried, an unanswered activation is handed on after its task timeout|--test start_timeouts -- --ignored --test-threads=1"
+  "Timeouts — the workflow timeout and cancel-deadline sweeps read open runs, not the history of ended ones|--test sweeps_read_open_runs -- --ignored --test-threads=1"
   "Events — an event one workflow sends another is replayed by the target once, on any shard|--test workflow_sent_event -- --ignored --test-threads=1"
   "Events — an event a client sends with a request id is delivered once per run, however often or concurrently the request is repeated, by SendEvent and by an event-with-start finding the workflow running; another request id, or none, is another event|--test event_delivery_once -- --ignored --test-threads=1"
   "Upgrades — a column added under a live pool breaks no claim and no journal read or write|--test additive_migration -- --ignored --test-threads=1"

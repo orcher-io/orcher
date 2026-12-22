@@ -563,6 +563,10 @@ pub mod sql {
         /// only pending rows.
         pub const V115_OUTBOX_CLAIM_READS_PENDING_ROWS: &str =
             include_str!("sql/postgres/V115__outbox_claim_reads_pending_rows.sql");
+        /// V116 — indexes over open runs, for the timeout watcher's workflow
+        /// sweeps.
+        pub const V116_SWEEPS_READ_OPEN_RUNS: &str =
+            include_str!("sql/postgres/V116__sweeps_read_open_runs.sql");
     }
 }
 
