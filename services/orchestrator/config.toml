@@ -69,7 +69,7 @@ reclaim_interval_secs = 10
 
 # Enable notification-based wake-ups for efficient polling
 # When enabled, Services are notified immediately when work becomes available,
-# reducing latency from poll_timeout_secs to <100ms (600x improvement).
+# instead of when their poll times out (poll_timeout_secs).
 # Disable for testing or if you suspect notification issues.
 # Default: true
 enable_notifications = true

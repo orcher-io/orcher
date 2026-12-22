@@ -46,7 +46,7 @@ impl Converter {
     ///
     /// When a cache is provided, the converter will use incremental journal
     /// loading - only fetching new entries since the last cached event_id.
-    /// This significantly reduces database load for frequently-polled executions.
+    /// A frequently polled execution then reads only its new entries.
     ///
     /// # Arguments
     ///

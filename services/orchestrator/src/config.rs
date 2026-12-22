@@ -420,7 +420,7 @@ pub struct PollingConfig {
 
     /// Enable notification-based wake-ups for efficient polling
     /// When enabled, Services are notified immediately when work becomes
-    /// available, reducing latency from poll_timeout_secs to <100ms.
+    /// available, instead of when their poll times out (poll_timeout_secs).
     #[serde(default = "default_enable_notifications")]
     pub enable_notifications: bool,
 
@@ -493,13 +493,11 @@ pub struct PollingConfig {
 
     /// Batch claim size for workflow execution polling
     /// When enabled (> 1), claims multiple workflow executions in a single
-    /// database query, dramatically reducing contention when multiple workers
-    /// are polling for work.
+    /// database query, so workers polling together contend less for rows.
     ///
     /// Benefits:
     /// - Reduces database round-trips: 1 query claims N workflows vs N queries
     /// - Reduces lock contention: fewer concurrent SELECT FOR UPDATE operations
-    /// - Better scaling: 4-8x improvement in multi-worker scenarios
     ///
     /// Recommended values:
     /// - 1: Disabled (legacy single-claim behavior)
