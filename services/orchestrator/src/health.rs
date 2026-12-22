@@ -101,12 +101,6 @@ impl HealthManager {
         self.state.write().await.ready = ready;
     }
 
-    /// Set the liveness state
-    #[allow(dead_code)]
-    pub async fn set_live(&self, live: bool) {
-        self.state.write().await.live = live;
-    }
-
     /// The engine's background jobs: while the engine runs, one ending makes
     /// it neither ready nor live.
     pub fn with_jobs(mut self, jobs: Arc<Loops>) -> Self {
@@ -444,14 +438,6 @@ mod tests {
         manager.set_ready(true).await;
         let state = manager.state.read().await;
         assert!(state.ready);
-    }
-
-    #[tokio::test]
-    async fn test_set_live() {
-        let manager = HealthManager::new();
-        manager.set_live(false).await;
-        let state = manager.state.read().await;
-        assert!(!state.live);
     }
 
     #[tokio::test]

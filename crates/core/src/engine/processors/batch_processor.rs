@@ -536,7 +536,6 @@ impl BatchProcessor {
 
 // Minimal struct for loading job info
 #[derive(sqlx::FromRow)]
-#[allow(dead_code)]
 struct BatchJob {
     id: Uuid,
     /// Organisation the operation acts within, recorded when it was created.

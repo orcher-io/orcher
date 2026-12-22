@@ -472,17 +472,6 @@ fn heartbeat_status(status: i32, in_progress: i32) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
-fn proto_status_to_db_status(status: i32) -> &'static str {
-    match status {
-        s if s == WorkerRegistrationStatus::Healthy as i32 => "idle",
-        s if s == WorkerRegistrationStatus::Degraded as i32 => "busy",
-        s if s == WorkerRegistrationStatus::Draining as i32 => "draining",
-        s if s == WorkerRegistrationStatus::Unhealthy as i32 => "error",
-        _ => "idle",
-    }
-}
-
 /// Convert in-memory WorkerInfo to storage Worker entity for DB persistence
 /// The registration a replica needs, rebuilt from a persisted worker row —
 /// the inverse of [`worker_info_to_entity`].

@@ -132,13 +132,6 @@ impl TimerWheelConfig {
             max_duration: Duration::from_secs(24 * 60 * 60), // 24 hours
         }
     }
-
-    /// Calculate the duration covered by one full wheel rotation at a given level
-    #[allow(dead_code)]
-    fn level_duration(&self, level: usize) -> Duration {
-        let ticks_per_rotation = self.slots.pow(level as u32 + 1);
-        self.tick_duration * ticks_per_rotation as u32
-    }
 }
 
 /// A single level in the hierarchical timer wheel
