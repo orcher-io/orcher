@@ -1520,14 +1520,6 @@ impl From<TaskExecutionRow> for TaskExecution {
 struct WorkflowExecutionTimeoutRow {
     id: uuid::Uuid,
     execution_id: String,
-    #[allow(dead_code)]
-    workflow_id: Option<String>,
-    #[allow(dead_code)]
-    task_queue: String,
-    #[allow(dead_code)]
-    namespace: String,
-    #[allow(dead_code)]
-    submitted_at: Timestamptz,
     timeout_secs: Option<i32>,
     run_timeout_secs: Option<i32>,
     retry_count: i32,

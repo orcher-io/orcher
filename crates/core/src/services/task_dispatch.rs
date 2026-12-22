@@ -2,7 +2,6 @@
 
 use crate::engine::dispatch::PollingManager;
 use crate::engine::queues::OutboxTask;
-use crate::engine::state::high_perf_cache::HighPerfCache;
 use orcher_common::error::{OrcherError, OrcherResult};
 use orcher_storage::repositories::domains::journal::JournalRepository;
 use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
@@ -40,9 +39,6 @@ pub struct TaskDispatchService {
     workflow_execution_repo: Option<Arc<WorkflowExecutionRepository>>,
     /// Journal repository (fast-path)
     journal_repo: Option<Arc<JournalRepository>>,
-    /// Workflow state cache (fast-path)
-    #[allow(dead_code)]
-    state_cache: Option<Arc<HighPerfCache>>,
     /// Matching store (partitioned task delivery). When set, a `DispatchTask` is
     /// transferred into its `(namespace, task_queue)` matching partition instead of the
     /// legacy task-dispatch path — the emitter side of the matching layer. Unset ⇒
@@ -68,7 +64,6 @@ impl TaskDispatchService {
             polling_manager,
             workflow_execution_repo: None,
             journal_repo: None,
-            state_cache: None,
             matching_store: std::sync::OnceLock::new(),
             task_polling_manager: std::sync::OnceLock::new(),
         }
@@ -78,16 +73,11 @@ impl TaskDispatchService {
     ///
     /// # Arguments
     /// * `polling_manager` - Manager with WaitersRegistry for sync-match
-    /// * `state_cache` - High-performance cache for fast-path optimization
-    pub fn with_sync_match(
-        polling_manager: Arc<PollingManager>,
-        state_cache: Arc<HighPerfCache>,
-    ) -> Self {
+    pub fn with_sync_match(polling_manager: Arc<PollingManager>) -> Self {
         Self {
             polling_manager,
             workflow_execution_repo: None,
             journal_repo: None,
-            state_cache: Some(state_cache),
             matching_store: std::sync::OnceLock::new(),
             task_polling_manager: std::sync::OnceLock::new(),
         }

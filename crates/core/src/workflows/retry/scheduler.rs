@@ -214,14 +214,6 @@ struct WorkflowFailedPayload {
     workflow_id: String,
     execution_id: String,
     namespace: String,
-    #[allow(dead_code)]
-    workflow_name: String,
-    #[allow(dead_code)]
-    error: Option<String>,
-    #[allow(dead_code)]
-    retry_count: i32,
-    #[allow(dead_code)]
-    max_retries: i32,
 }
 
 impl WorkflowRetryScheduler {

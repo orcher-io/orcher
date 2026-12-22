@@ -31,8 +31,6 @@ pub enum ValidationError {
 /// Migration safety checker
 pub struct MigrationValidator {
     unsafe_keywords: HashSet<String>,
-    #[allow(dead_code)]
-    required_patterns: Vec<String>,
 }
 
 impl MigrationValidator {
@@ -43,10 +41,7 @@ impl MigrationValidator {
         unsafe_keywords.insert("TRUNCATE".to_string());
         unsafe_keywords.insert("DELETE FROM".to_string());
 
-        Self {
-            unsafe_keywords,
-            required_patterns: vec!["CREATE".to_string(), "ALTER".to_string()],
-        }
+        Self { unsafe_keywords }
     }
 
     /// Validate single migration
@@ -122,7 +117,6 @@ mod tests {
     fn test_validator_creation() {
         let validator = MigrationValidator::new();
         assert!(!validator.unsafe_keywords.is_empty());
-        assert!(!validator.required_patterns.is_empty());
     }
 
     #[test]

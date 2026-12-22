@@ -126,8 +126,6 @@ impl PrefetchKey {
 struct QueueBuffer {
     executions: VecDeque<WorkflowExecution>,
     last_claim_at: Instant,
-    #[allow(dead_code)]
-    claimed_by: String,
     /// Only one worker can attempt a batch claim at a time.
     refill_in_progress: AtomicBool,
     /// Signalled when a batch claim finishes, for the polls that lost the
@@ -136,11 +134,10 @@ struct QueueBuffer {
 }
 
 impl QueueBuffer {
-    fn new(claimed_by: String) -> Self {
+    fn new() -> Self {
         Self {
             executions: VecDeque::new(),
             last_claim_at: Instant::now(),
-            claimed_by,
             refill_in_progress: AtomicBool::new(false),
             refilled: Arc::new(tokio::sync::Notify::new()),
         }
@@ -224,7 +221,7 @@ impl WorkPrefetchBuffer {
     pub fn put_back(&self, key: &PrefetchKey, execution: WorkflowExecution) {
         self.buffers
             .entry(key.clone())
-            .or_insert_with(|| QueueBuffer::new("pending".to_string()))
+            .or_insert_with(QueueBuffer::new)
             .executions
             .push_front(execution);
     }
@@ -246,7 +243,7 @@ impl WorkPrefetchBuffer {
         let buffer = self
             .buffers
             .entry(key.clone())
-            .or_insert_with(|| QueueBuffer::new("pending".to_string()));
+            .or_insert_with(QueueBuffer::new);
 
         // Try to acquire the refill lock
         if buffer.try_start_refill() {
@@ -348,7 +345,7 @@ impl WorkPrefetchBuffer {
             let mut buffer = self
                 .buffers
                 .entry(key.clone())
-                .or_insert_with(|| QueueBuffer::new(identity.to_string()));
+                .or_insert_with(QueueBuffer::new);
 
             buffer.mark_claimed();
 

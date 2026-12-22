@@ -481,19 +481,6 @@ mod tests {
         created_at: String,
     }
 
-    impl TestQueryableEntity {
-        #[allow(dead_code)]
-        fn new(name: String, status: String, priority: i32) -> Self {
-            Self {
-                id: TaskId::new_v4(),
-                name,
-                status,
-                priority,
-                created_at: "2023-01-01T00:00:00Z".to_string(),
-            }
-        }
-    }
-
     impl Validatable for TestQueryableEntity {
         fn validate(&self) -> ValidationResult {
             ValidationResult::new()

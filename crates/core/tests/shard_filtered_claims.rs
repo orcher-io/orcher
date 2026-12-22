@@ -334,5 +334,4 @@ async fn a_database_without_owned_shards_is_read_only_on_a_sweep() {
 
 // Keeps the unused-import warning honest if OutboxTask/OutboxTaskType stop being
 // needed by the seeding helper.
-#[allow(dead_code)]
 fn _type_anchor(_: OutboxTask, _: OutboxTaskType) {}

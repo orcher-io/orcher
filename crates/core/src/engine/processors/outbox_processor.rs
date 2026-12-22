@@ -958,7 +958,12 @@ mod tests {
     }
 
     async fn create_test_pool() -> PgPool {
-        todo!("Test pool creation")
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        PgPool::connect(&url)
+            .await
+            .expect("connect to the test database")
     }
 
     #[tokio::test]

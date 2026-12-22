@@ -332,11 +332,9 @@ pub struct WorkflowExecutionService {
     execution_repository: Arc<WorkflowExecutionRepository>,
 
     /// Journal service for execution history
-    #[allow(dead_code)]
     journal_service: Arc<JournalService>,
 
     /// Outbox queue for atomic dispatch
-    #[allow(dead_code)]
     outbox_queue: Arc<OutboxQueue>,
 
     /// Event bus for publishing lifecycle events
@@ -344,16 +342,6 @@ pub struct WorkflowExecutionService {
 
     /// Polling manager for notifying waiting services
     polling_manager: Option<Arc<crate::engine::dispatch::PollingManager>>,
-
-    /// Message queue reference (optional, retained for API compatibility)
-    ///
-    /// NOTE: This field is no longer used for direct publishing in start_workflow.
-    /// The transactional outbox pattern (OutboxProcessor → TaskDispatchService)
-    /// now handles all workflow dispatch to ensure exactly-once semantics.
-    /// See docs/bugs/MULTI_WORKER_SCALING_BUG.md for details.
-    ///
-    /// This field is kept for backward compatibility with the public API.
-    #[allow(dead_code)]
 
     /// Workflow execution logs repository for user-facing logs
     logs_repository: Arc<WorkflowExecutionLogsRepository>,
@@ -1221,37 +1209,6 @@ impl WorkflowExecutionService {
             "the batch's workflow ids changed hands on each of {PASSES} attempts to start it; \
              try again"
         )))
-    }
-
-    /// Queue workflow execution for service pickup
-    ///
-    /// ⚠️ DEPRECATED: This method is no longer used.
-    ///
-    /// Use `create_with_outbox_task` in the repository for atomic execution + outbox task creation.
-    /// This ensures atomicity and prevents orphan executions or lost dispatches.
-    ///
-    /// # Task #5: Atomic Outbox Transaction
-    ///
-    /// This method has been replaced by the atomic transaction approach in `start_workflow`.
-    /// Keeping this for backward compatibility but it should not be called.
-    #[deprecated(
-        since = "0.1.0",
-        note = "Use create_with_outbox_task for atomic transaction"
-    )]
-    #[allow(dead_code)]
-    async fn queue_workflow_execution(
-        &self,
-        execution: &WorkflowExecution,
-        _task_queue: &str,
-    ) -> OrcherResult<()> {
-        warn!(
-            execution_id = %execution.execution_id,
-            "queue_workflow_execution called but is deprecated - use atomic transaction instead"
-        );
-
-        // This method is deprecated and should not be used
-        // The atomic approach in start_workflow is now the standard
-        Ok(())
     }
 
     /// Publish workflow started event to EventBus
