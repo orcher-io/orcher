@@ -896,12 +896,6 @@ impl From<OrcherError> for CoreError {
     }
 }
 
-impl From<orcher_config::error::ConfigError> for CoreError {
-    fn from(err: orcher_config::error::ConfigError) -> Self {
-        Self::Configuration(err.to_string())
-    }
-}
-
 impl From<orcher_events::error::EventError> for CoreError {
     fn from(err: orcher_events::error::EventError) -> Self {
         Self::Event(EventError::StoreFailed(err.to_string()))

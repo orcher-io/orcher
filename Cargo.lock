@@ -2470,16 +2470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "orcher-config"
-version = "0.7.15"
-dependencies = [
- "orcher-common",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "orcher-core"
 version = "0.7.15"
 dependencies = [
@@ -2501,7 +2491,6 @@ dependencies = [
  "object_store",
  "orcher-cluster",
  "orcher-common",
- "orcher-config",
  "orcher-dispatch",
  "orcher-events",
  "orcher-monitoring",
@@ -2672,7 +2661,6 @@ dependencies = [
  "hex",
  "jiff",
  "orcher-common",
- "orcher-config",
  "rand 0.8.5",
  "rmp-serde",
  "serde",

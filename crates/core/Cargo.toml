@@ -13,7 +13,6 @@ categories = ["asynchronous", "concurrency", "web-programming"]
 [dependencies]
 # Foundation crates
 orcher-common = { path = "../common" }
-orcher-config = { path = "../config" }
 orcher-storage = { path = "../storage" }
 orcher-monitoring = { path = "../monitoring" }
 orcher-dispatch = { path = "../dispatch" }
