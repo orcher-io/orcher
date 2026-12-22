@@ -27,8 +27,6 @@ mod types;
 pub mod actor;
 /// Who a caller is: the one authentication seam for every API.
 pub mod auth;
-/// Workflow chronicle — search and query layer for execution history.
-pub mod chronicle;
 /// Coordination engine (outbox, timers, dispatch, state).
 pub mod engine;
 /// Event sourcing infrastructure.

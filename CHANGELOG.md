@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.15](https://github.com/orcher-io/orcher/compare/v0.7.14...v0.7.15) (2026-12-22)
+
+
+### Features
+
+* durable run streams (append from tasks, read from an offset) ([#217](https://github.com/orcher-io/orcher/issues/217)) ([c2fcb74](https://github.com/orcher-io/orcher/commit/c2fcb74ecd96e76f782225f51dea31b4fc482749))
+* external payload storage (PayloadService, Postgres and object store backends) ([#219](https://github.com/orcher-io/orcher/issues/219)) ([cacbc30](https://github.com/orcher-io/orcher/commit/cacbc30b48c0e9ae77296551b5aab70e9a9781ac))
+* keep a task's input on its TaskScheduled journal entry ([#247](https://github.com/orcher-io/orcher/issues/247)) ([42a0d38](https://github.com/orcher-io/orcher/commit/42a0d38ca94044db8d6a286accc2cb8af964eb02))
+* name the release a run is bound to ([#241](https://github.com/orcher-io/orcher/issues/241)) ([c87fe96](https://github.com/orcher-io/orcher/commit/c87fe965853537f214415f6c0664ff9055787a76))
+* per-task rate limits for provider limits ([#222](https://github.com/orcher-io/orcher/issues/222)) ([b4f8a10](https://github.com/orcher-io/orcher/commit/b4f8a10a5775789c9d9cf0a509d71b90326454b2))
+* store a task's cost with its currency ([#244](https://github.com/orcher-io/orcher/issues/244)) ([a93cabc](https://github.com/orcher-io/orcher/commit/a93cabcd80fb086a8be6e3a438302456e563fd5e))
+* store task usage and the orcher.llm header for an agent view ([#238](https://github.com/orcher-io/orcher/issues/238)) ([38b3db6](https://github.com/orcher-io/orcher/commit/38b3db680ad935bf7d6306c76b009c882ea7c5db))
+* streams for actor instances (append from operations, read across operations) ([#237](https://github.com/orcher-io/orcher/issues/237)) ([2037a00](https://github.com/orcher-io/orcher/commit/2037a005a763f180df75f6decc0def8b2065a651))
+
 ## [0.7.14](https://github.com/orcher-io/orcher/compare/v0.7.13...v0.7.14) (2026-12-21)
 
 

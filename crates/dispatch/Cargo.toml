@@ -20,15 +20,12 @@ orcher-common = { path = "../common" }
 orcher-monitoring = { path = "../monitoring" }
 orcher-storage = { path = "../storage" }
 
-# Redis (optional, for shard coordinator)
-
 # Async runtime
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 async-trait.workspace = true
 
 # Concurrency
 dashmap = { workspace = true }
-parking_lot = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
@@ -37,13 +34,8 @@ serde_json = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
-# Error handling
-thiserror = { workspace = true }
-
 # Utilities
 uuid = { workspace = true }
-itertools = "0.13"
-hostname = "0.4"
 
 [dev-dependencies]
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
