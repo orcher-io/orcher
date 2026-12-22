@@ -6644,6 +6644,17 @@ impl WorkflowExecutionRepository {
         .await
     }
 
+    /// Whether the run `execution_id` is on `pool`'s database.
+    async fn execution_is_on(&self, pool: &PgPool, execution_id: &str) -> OrcherResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE execution_id = $1)",
+        )
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to look for a run: {e}")))
+    }
+
     /// The claim of [`claim_execution_by_id_from`](Self::claim_execution_by_id_from)
     /// and [`claim_one_of_from`](Self::claim_one_of_from): the same row
     /// changes under the same rules, and only how the run is picked differs.
@@ -6888,6 +6899,20 @@ impl WorkflowExecutionRepository {
                 break;
             }
             read.found_nothing(pool);
+            // A claim of one run that missed on the database its id names,
+            // where the run nearly always is, asks whether it is there:
+            // then it was not claimable, as when another poll took it first,
+            // and the other databases are not read for it. They were, one
+            // statement each, for every such miss (#266). A run whose id
+            // names another database than its own is still looked for there.
+            if let ClaimedBy::Id(id) = &claimed {
+                if std::ptr::eq(pool, *read.pools().first().expect("this pool"))
+                    && read.pools().len() > 1
+                    && self.execution_is_on(pool, id).await?
+                {
+                    break;
+                }
+            }
         }
 
         if let Some(ref exec) = execution {
