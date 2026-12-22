@@ -223,36 +223,37 @@ async fn each_database_scans_only_for_its_own_tasks() {
         }
     }
 
-    let before = engine.scans().await;
-    for (token, run) in &tokens {
-        let task = engine
+    // Each database's tasks looked up alone, then together: no other
+    // database is read for them. Counted as whether a database scanned at
+    // all, which does not hang on how many scans a plan takes.
+    for db in 0..DATABASES {
+        let own = &tokens[db * TASKS..(db + 1) * TASKS];
+        let before = engine.scans().await;
+        for (token, run) in own {
+            let task = engine
+                .tasks
+                .find_by_task_token_of(token, run)
+                .await
+                .expect("look the task up")
+                .expect("the task is found by its token");
+            assert_eq!(task.task_token.as_deref(), Some(token.as_str()));
+        }
+        let found = engine
             .tasks
-            .find_by_task_token_of(token, run)
+            .find_by_task_tokens_of(own)
             .await
-            .expect("look the task up")
-            .expect("the task is found by its token");
-        assert_eq!(task.task_token.as_deref(), Some(token.as_str()));
+            .expect("look the tasks up together");
+        assert_eq!(found.len(), own.len(), "every task is found in the batch");
+        let after = engine.scans().await;
+        let made: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
+        let scanned: Vec<usize> = (0..DATABASES).filter(|d| made[*d] > 0).collect();
+        assert_eq!(
+            scanned,
+            vec![db],
+            "looking up database {db}'s tasks should scan it alone; by database \
+             the scans were {made:?}"
+        );
     }
-    let found = engine
-        .tasks
-        .find_by_task_tokens_of(&tokens)
-        .await
-        .expect("look the tasks up together");
-    assert_eq!(
-        found.len(),
-        tokens.len(),
-        "every task is found in the batch"
-    );
-    let after = engine.scans().await;
-
-    let made: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
-    // One scan per task alone, and one for the database's tasks together.
-    let own = TASKS as i64 + 1;
-    assert!(
-        made.iter().all(|n| *n <= own),
-        "each database should scan at most {own} times for its own {TASKS} tasks; \
-         by database the scans were {made:?}"
-    );
     engine.close().await;
 }
 
