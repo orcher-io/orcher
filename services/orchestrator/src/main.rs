@@ -242,6 +242,11 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(missed) = env_number("ORCHER_WORKER_LIVENESS_MISSED_REFRESHES").filter(|n| *n > 0) {
         config.worker_liveness.missed_refreshes = missed as u32;
     }
+    // Serve the worker stream transport beside polling.
+    if let Ok(on) = std::env::var("ORCHER_WORKER_SESSIONS_ENABLED") {
+        config.worker_sessions.enabled =
+            matches!(on.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on");
+    }
     // How soon a worker process that drops its connections has its claims
     // released; 0 turns it off.
     if let Some(ms) = env_number("ORCHER_WORKER_DISCONNECT_GRACE_MS").filter(|n| *n >= 0) {
@@ -2614,7 +2619,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         orcher_core::grpc::services::release::ReleaseServiceImpl::new(
             workflow_execution_repo.clone(),
         ),
-    );
+    )
+    .with_worker_sessions(config.worker_sessions.enabled.then(|| {
+        orcher_core::grpc::services::worker_session::SessionSettings {
+            resume_window: std::time::Duration::from_millis(
+                config.worker_liveness.disconnect_grace_ms,
+            ),
+            ..Default::default()
+        }
+    }));
     // External payload storage. Its references can be in any database a run
     // or an actor state is in.
     let payload_storage = {

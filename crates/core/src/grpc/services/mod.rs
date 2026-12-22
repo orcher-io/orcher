@@ -31,6 +31,9 @@ pub mod query;
 /// Handles RegisterWorker, WorkerHeartbeat, and DeregisterWorker RPCs.
 pub mod worker;
 
+/// Worker sessions: the stream transport, work pushed against worker credits.
+pub mod worker_session;
+
 /// Live query dispatch infrastructure for querying running workflows.
 pub mod query_dispatch;
 

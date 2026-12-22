@@ -34,6 +34,8 @@ pub struct OrchestratorConfig {
     #[serde(default)]
     pub worker_liveness: WorkerLivenessConfig,
     #[serde(default)]
+    pub worker_sessions: WorkerSessionsConfig,
+    #[serde(default)]
     pub background_jobs: BackgroundJobsConfig,
     #[serde(default)]
     pub security: SecurityConfig,
@@ -905,6 +907,18 @@ pub struct WorkerLivenessConfig {
     /// it. 0 turns this off. 2000 by default.
     #[serde(default = "default_worker_disconnect_grace_ms")]
     pub disconnect_grace_ms: u64,
+}
+
+/// Worker sessions: the stream transport (`WorkerSession.Open`), over which
+/// a worker holds one connection and the engine pushes work against the
+/// credits it grants. Polling is served either way and stays supported.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerSessionsConfig {
+    /// Serve `WorkerSession`. Off by default: `Open` is then answered
+    /// UNIMPLEMENTED, and a worker that asks for the stream polls instead.
+    /// `ORCHER_WORKER_SESSIONS_ENABLED` sets it.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 fn default_worker_disconnect_grace_ms() -> u64 {

@@ -3,6 +3,7 @@
 use crate::config::{ServerConfig, TlsServerConfig};
 use crate::health::HealthManager;
 use anyhow::{Context, Result};
+use std::sync::Arc;
 
 use orcher_core::grpc::auth_layer::AuthLayer;
 use orcher_core::grpc::services::execution::ExecutionService;
@@ -35,6 +36,8 @@ pub struct GrpcServerManager {
     payload_service: Option<orcher_core::payloads::PayloadServiceImpl>,
     /// In-process connections to serve beside the socket's, for the REST API.
     loopback: Option<orcher_core::grpc::loopback::LoopbackIncoming>,
+    /// Serve worker sessions, with these settings.
+    worker_sessions: Option<orcher_core::grpc::services::worker_session::SessionSettings>,
 }
 
 impl GrpcServerManager {
@@ -66,12 +69,24 @@ impl GrpcServerManager {
             release_service: None,
             payload_service: None,
             loopback: None,
+            worker_sessions: None,
         }
     }
 
     /// Also serve the release service: current releases and release checks.
     pub fn with_release_service(mut self, release_service: ReleaseServiceImpl) -> Self {
         self.release_service = Some(release_service);
+        self
+    }
+
+    /// Also serve worker sessions (`WorkerSession`), the stream transport,
+    /// with `settings`; `None` leaves them unserved, so `Open` is answered
+    /// UNIMPLEMENTED and workers poll.
+    pub fn with_worker_sessions(
+        mut self,
+        settings: Option<orcher_core::grpc::services::worker_session::SessionSettings>,
+    ) -> Self {
+        self.worker_sessions = settings;
         self
     }
 
@@ -174,9 +189,25 @@ impl GrpcServerManager {
             .as_ref()
             .map(|exec| exec.worker_liveness());
 
-        if let Some(exec) = self.execution_service {
-            routes_builder.add_service(sized!(exec.into_server()));
+        let execution = self.execution_service.map(ExecutionService::into_shared);
+        if let Some(exec) = &execution {
+            routes_builder.add_service(sized!(
+                orcher_proto::orcher::v1::execution_service_server::ExecutionServiceServer::from_arc(
+                    Arc::clone(exec)
+                )
+            ));
             service_names.push("ExecutionService");
+        }
+        // Worker sessions hand work out through the same services as polls.
+        if let (Some(settings), Some(exec)) = (self.worker_sessions, &execution) {
+            let sessions = orcher_core::grpc::services::worker_session::WorkerSessionService::new(
+                Arc::clone(exec),
+                self.actor_service.clone(),
+                self.worker_service.clone(),
+                settings,
+            );
+            routes_builder.add_service(sized!(sessions.into_server()));
+            service_names.push("WorkerSession");
         }
         if let Some(wf) = self.workflow_service {
             routes_builder.add_service(sized!(wf.into_server()));
@@ -571,6 +602,7 @@ mod tests {
             release_service: None,
             payload_service: None,
             loopback: None,
+            worker_sessions: None,
         };
         manager
             .start(shutdown)
