@@ -1107,22 +1107,18 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         {
             // Sync-match: hand work straight to a waiting worker, in-process.
             let routing_config = config.polling.to_routing_config();
-            info!("╔══════════════════════════════════════════════════════════════════╗");
-            info!("║                      SYNC-MATCH ENABLED                          ║");
-            info!("╠══════════════════════════════════════════════════════════════════╣");
-            info!("║  Mode: Direct dispatch to waiting workers                        ║");
-            info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!(
-                "║  Max waiters/queue: {:>6}                                        ║",
-                routing_config.max_waiters_per_queue
-            );
             if prefetch_enabled {
                 info!(
-                    "║  Prefetch batch size: {:>3}                                        ║",
-                    config.polling.batch_claim_size
+                    max_waiters_per_queue = routing_config.max_waiters_per_queue,
+                    prefetch_batch_size = config.polling.batch_claim_size,
+                    "Workflow sync-match enabled"
+                );
+            } else {
+                info!(
+                    max_waiters_per_queue = routing_config.max_waiters_per_queue,
+                    "Workflow sync-match enabled"
                 );
             }
-            info!("╚══════════════════════════════════════════════════════════════════╝");
 
             let manager = PollingManager::with_sync_match(
                 workflow_execution_repo.clone(),
@@ -1884,13 +1880,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let task_dispatch_service = if config.polling.use_sync_match {
         {
             // Sync-match: direct handoff to a waiting worker.
-            let _routing_config = config.polling.to_routing_config();
-            info!("╔══════════════════════════════════════════════════════════════════╗");
-            info!("║                TASK DISPATCH WITH SYNC-MATCH                     ║");
-            info!("╠══════════════════════════════════════════════════════════════════╣");
-            info!("║  Mode: Direct dispatch to waiting workers                        ║");
-            info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!("╚══════════════════════════════════════════════════════════════════╝");
+            info!("Task sync-match enabled");
 
             Arc::new(
                 TaskDispatchService::with_sync_match(polling_manager.clone(), state_cache.clone())
@@ -1912,34 +1902,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1);
 
-        info!("╔══════════════════════════════════════════════════════════════════╗");
-        info!("║                   SHARDING CONFIGURATION                         ║");
-        info!("╠══════════════════════════════════════════════════════════════════╣");
         if sharding_enabled {
-            info!("║  SHARDING: ENABLED                                              ║");
             info!(
-                "║  Shard Count: {:>4}                                              ║",
-                shard_count
+                shard_count,
+                "Task queue sharding enabled; workers must set ORCHER_SHARDING_ENABLED=true, \
+                 the same ORCHER_SHARD_COUNT and ORCHER_ASSIGNED_SHARDS"
             );
-            info!("║  Queue Pattern: task_queue:namespace:shard:N                    ║");
-            info!("╠══════════════════════════════════════════════════════════════════╣");
-            info!("║  Workers MUST set:                                               ║");
-            info!("║    ORCHER_SHARDING_ENABLED=true                                  ║");
-            info!(
-                "║    ORCHER_SHARD_COUNT={}                                          ║",
-                shard_count
-            );
-            info!("║    ORCHER_ASSIGNED_SHARDS=<comma-separated shard IDs>            ║");
         } else {
-            warn!("║  SHARDING: DISABLED                                             ║");
-            warn!("║  Queue Pattern: task_queue:namespace                             ║");
-            warn!("╠══════════════════════════════════════════════════════════════════╣");
-            warn!("║  If workers have ORCHER_SHARDING_ENABLED=true, they will NOT     ║");
-            warn!("║                                                                   ║");
-            warn!("║  To enable sharding, restart orchestrator with:                  ║");
-            warn!("║    ORCHER_SHARDING_ENABLED=true ORCHER_SHARD_COUNT=N             ║");
+            info!("Task queue sharding disabled; workers must not set ORCHER_SHARDING_ENABLED");
         }
-        info!("╚══════════════════════════════════════════════════════════════════╝");
 
         Arc::new(TaskDispatchService::new(polling_manager.clone()))
     };

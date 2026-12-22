@@ -1191,7 +1191,7 @@ impl JournalRepository {
 
     /// Delete all journal entries for a workflow execution
     ///
-    /// ⚠️ WARNING: This deletes immutable journal entries. Use with extreme caution.
+    /// This deletes immutable journal entries. Use with extreme caution.
     /// Typically only used for testing or data cleanup.
     ///
     /// # Arguments

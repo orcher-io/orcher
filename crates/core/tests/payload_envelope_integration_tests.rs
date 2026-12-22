@@ -32,8 +32,6 @@ fn test_plain_json_pass_through() {
     assert_eq!(result["orderId"], "ORD-12345");
     assert_eq!(result["amount"], 99.99);
     assert_eq!(result["currency"], "USD");
-
-    println!("✅ Plain JSON passed through correctly");
 }
 
 #[test]
@@ -48,8 +46,6 @@ fn test_payload_envelope_detection() {
         "data": [123, 34, 107, 101, 121, 34, 58, 34, 118, 97, 108, 117, 101, 34, 125]
     });
     assert!(is_payload_envelope(&envelope));
-
-    println!("✅ Envelope detection working correctly");
 }
 
 #[test]
@@ -73,8 +69,6 @@ fn test_payload_envelope_unwrapping() {
     // Should NOT have envelope fields
     assert!(result.get("metadata").is_none());
     assert!(result.get("data").is_none());
-
-    println!("✅ Payload envelope unwrapped correctly");
 }
 
 #[test]
@@ -96,8 +90,6 @@ fn test_typescript_sdk_envelope() {
     assert_eq!(result["customerId"], "CUST-123");
     assert_eq!(result["items"][0], "widget");
     assert_eq!(result["items"][1], "gadget");
-
-    println!("✅ TypeScript SDK envelope handled correctly");
 }
 
 #[test]
@@ -116,8 +108,6 @@ fn test_base64_encoded_envelope() {
 
     assert_eq!(result["userId"], "USER-999");
     assert_eq!(result["action"], "login");
-
-    println!("✅ Base64-encoded envelope decoded correctly");
 }
 
 #[test]
@@ -163,8 +153,6 @@ fn test_complex_nested_object() {
 
     // Verify Unicode is preserved
     assert_eq!(result["order"]["metadata"]["campaign"], "春季セール");
-
-    println!("✅ Complex nested object with Unicode handled correctly");
 }
 
 #[test]
@@ -185,8 +173,6 @@ fn test_envelope_with_complex_nested_data() {
     assert_eq!(result["user"]["name"], "Bob");
     assert_eq!(result["settings"]["theme"], "dark");
     assert_eq!(result["settings"]["language"], "en");
-
-    println!("✅ Envelope with complex nested data unwrapped correctly");
 }
 
 #[test]
@@ -209,8 +195,6 @@ fn test_backward_compatibility_all_formats() {
             .unwrap_or_else(|_| panic!("Test case {} should succeed", i));
         assert_eq!(result, *test_case, "Test case {} should pass through", i);
     }
-
-    println!("✅ All plain JSON formats maintain backward compatibility");
 }
 
 #[test]
@@ -236,8 +220,6 @@ fn test_roundtrip_consistency() {
 
     // Should match original
     assert_eq!(decoded, original_data);
-
-    println!("✅ Roundtrip consistency verified");
 }
 
 #[test]
@@ -251,8 +233,6 @@ fn test_empty_and_null_handling() {
     let null_val = json!(null);
     let result = decode_input_payload(&null_val).expect("Should handle null");
     assert_eq!(result, null_val);
-
-    println!("✅ Empty and null values handled correctly");
 }
 
 #[test]
@@ -280,6 +260,4 @@ fn test_malformed_envelope_handling() {
         "data": [1, 2, 3]
     });
     assert!(!is_payload_envelope(&bad_envelope3));
-
-    println!("✅ Malformed envelopes handled gracefully");
 }

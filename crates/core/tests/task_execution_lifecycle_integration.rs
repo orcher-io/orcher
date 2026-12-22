@@ -456,11 +456,6 @@ async fn test_triple_write_pattern() {
         .iter()
         .any(|e| e.event_type == "TaskCompleted"));
 
-    println!("✓ Triple-write pattern verified:");
-    println!("  - task_executions: {}", task_check.status);
-    println!("  - execution_log: {:?}", log_check.status);
-    println!("  - journal entries: {}", journal_check.len());
-
     ctx.cleanup(workflow_id).await;
     ctx.close().await;
 }
@@ -569,10 +564,6 @@ async fn test_task_retry_multiple_attempts() {
         .iter()
         .any(|t| t.attempt_number == 2 && t.status == "completed"));
 
-    println!("✓ Retry scenario verified:");
-    println!("  - Attempt 1: failed");
-    println!("  - Attempt 2: completed");
-
     ctx.cleanup(workflow_id).await;
     ctx.close().await;
 }
@@ -656,10 +647,6 @@ async fn test_query_tasks_by_status_across_workflows() {
 
     assert!(started.iter().any(|t| t.id == task2.id));
 
-    println!("✓ Query by status verified:");
-    println!("  - Scheduled tasks: {}", scheduled.len());
-    println!("  - Started tasks: {}", started.len());
-
     ctx.cleanup(workflow_id_1).await;
     ctx.cleanup(workflow_id_2).await;
     ctx.close().await;
@@ -711,10 +698,6 @@ async fn test_task_execution_with_heartbeat() {
     assert!(updated.last_heartbeat_at.is_some());
     assert_eq!(updated.heartbeat_details, Some(heartbeat_details));
     assert_eq!(updated.status, "started");
-
-    println!("✓ Heartbeat verified:");
-    println!("  - Last heartbeat: {:?}", updated.last_heartbeat_at);
-    println!("  - Status unchanged: {}", updated.status);
 
     ctx.cleanup(workflow_id).await;
     ctx.close().await;

@@ -205,7 +205,7 @@ async fn test_workflow_continuation_task_completion() {
     let workflow_id = Uuid::new_v4();
 
     // Create workflow with specific task queue and namespace
-    let workflow = create_test_workflow(&pool, workflow_id, "test-queue", "test-namespace").await;
+    create_test_workflow(&pool, workflow_id, "test-queue", "test-namespace").await;
 
     // Simulate task completion (this is what ExecutionService does)
     let entry = simulate_task_completion(&pool, workflow_id, "test-task-1").await;
@@ -224,11 +224,6 @@ async fn test_workflow_continuation_task_completion() {
 
     assert_eq!(retrieved.step_name, "test-task-1");
     assert_eq!(retrieved.status, ExecutionLogStatus::Completed);
-
-    println!(
-        "✅ Task completion stored for workflow {} on queue {}:{}",
-        workflow.id, workflow.namespace, workflow.task_queue
-    );
 }
 
 #[tokio::test]
@@ -238,8 +233,7 @@ async fn test_workflow_continuation_task_failure() {
     let workflow_id = Uuid::new_v4();
 
     // Create workflow
-    let workflow =
-        create_test_workflow(&pool, workflow_id, "test-queue-fail", "test-namespace").await;
+    create_test_workflow(&pool, workflow_id, "test-queue-fail", "test-namespace").await;
 
     // Simulate task failure
     let entry = simulate_task_failure(&pool, workflow_id, "test-task-fail").await;
@@ -260,11 +254,6 @@ async fn test_workflow_continuation_task_failure() {
     assert_eq!(retrieved.step_name, "test-task-fail");
     assert_eq!(retrieved.status, ExecutionLogStatus::Failed);
     assert!(retrieved.error_message.is_some());
-
-    println!(
-        "✅ Task failure stored for workflow {} on queue {}:{}",
-        workflow.id, workflow.namespace, workflow.task_queue
-    );
 }
 
 #[tokio::test]
@@ -274,8 +263,7 @@ async fn test_workflow_continuation_multiple_tasks() {
     let workflow_id = Uuid::new_v4();
 
     // Create workflow
-    let workflow =
-        create_test_workflow(&pool, workflow_id, "test-queue-multi", "test-namespace").await;
+    create_test_workflow(&pool, workflow_id, "test-queue-multi", "test-namespace").await;
 
     // Complete multiple tasks for the same workflow
     for i in 1..=3 {
@@ -296,11 +284,6 @@ async fn test_workflow_continuation_multiple_tasks() {
         assert_eq!(entry.step_name, format!("test-task-{}", i + 1));
         assert_eq!(entry.status, ExecutionLogStatus::Completed);
     }
-
-    println!(
-        "✅ Multiple tasks completed for workflow {} - all notifications would be sent",
-        workflow.id
-    );
 }
 
 #[tokio::test]
@@ -314,13 +297,9 @@ async fn test_workflow_continuation_different_queues() {
     for queue in queues {
         let workflow_id = Uuid::new_v4();
         let workflow = create_test_workflow(&pool, workflow_id, queue, "test-namespace").await;
+        assert_eq!(workflow.task_queue, queue);
 
         simulate_task_completion(&pool, workflow_id, "test-task").await;
-
-        println!(
-            "✅ Task completed for workflow {} on queue {} - notification would be sent to queue {}",
-            workflow.id, queue, workflow.task_queue
-        );
     }
 }
 
@@ -335,13 +314,9 @@ async fn test_workflow_continuation_different_namespaces() {
     for namespace in namespaces {
         let workflow_id = Uuid::new_v4();
         let workflow = create_test_workflow(&pool, workflow_id, "test-queue", namespace).await;
+        assert_eq!(workflow.namespace, namespace);
 
         simulate_task_completion(&pool, workflow_id, "test-task").await;
-
-        println!(
-            "✅ Task completed for workflow {} in namespace {} - notification would be sent to {}:{}",
-            workflow.id, namespace, workflow.namespace, workflow.task_queue
-        );
     }
 }
 
@@ -352,8 +327,7 @@ async fn test_task_completion_and_failure_mixed() {
     let workflow_id = Uuid::new_v4();
 
     // Create workflow
-    let workflow =
-        create_test_workflow(&pool, workflow_id, "test-queue-mixed", "test-namespace").await;
+    create_test_workflow(&pool, workflow_id, "test-queue-mixed", "test-namespace").await;
 
     // Complete some tasks successfully
     simulate_task_completion(&pool, workflow_id, "task-success-1").await;
@@ -386,9 +360,4 @@ async fn test_task_completion_and_failure_mixed() {
 
     assert_eq!(completed_count, 3, "Should have 3 completed tasks");
     assert_eq!(failed_count, 1, "Should have 1 failed task");
-
-    println!(
-        "✅ Mixed task results stored for workflow {} - all notifications sent (both successes and failures)",
-        workflow.id
-    );
 }

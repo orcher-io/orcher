@@ -760,7 +760,7 @@ impl PollingManager {
                 debug!(
                     execution_id = %execution_id,
                     task_queue = %request.task_queue,
-                    "⚡ poll_with_postgres: continuation hit, targeted claim"
+                    "poll_with_postgres: continuation hit, targeted claim"
                 );
 
                 // Targeted claim by execution_id (indexed, fast)
@@ -785,7 +785,7 @@ impl PollingManager {
                         debug!(
                             execution_id = %execution.execution_id,
                             workflow_name = %execution.workflow_name,
-                            "⚡ poll_with_postgres: continuation claimed (skipped scan query)"
+                            "poll_with_postgres: continuation claimed (skipped scan query)"
                         );
                         let response = self.deliver(&execution, request).await?;
                         return Ok(Some(response));
@@ -1636,7 +1636,7 @@ impl PollingManager {
             namespace = %request.namespace,
             identity = %request.identity,
             batch_size = batch_size,
-            "🔷 POLL_BATCH ENTRY - Starting batch poll for workflow executions"
+            "Starting batch poll for workflow executions"
         );
 
         // Use batch claiming from the claimer
@@ -1661,7 +1661,7 @@ impl PollingManager {
                 task_queue = %request.task_queue,
                 namespace = %request.namespace,
                 elapsed_ms = poll_start.elapsed().as_millis(),
-                "🔷 POLL_BATCH: No executions available"
+                "No executions available"
             );
             return Ok(vec![]);
         }
@@ -1674,7 +1674,7 @@ impl PollingManager {
                     debug!(
                         execution_id = %response.execution_id,
                         journal_entries = response.journal.len(),
-                        "🔷 POLL_BATCH: Converted execution to response"
+                        "Converted execution to response"
                     );
                     responses.push(response);
                 }
@@ -1683,14 +1683,14 @@ impl PollingManager {
                     error!(
                         execution_id = %execution.execution_id,
                         error = %e,
-                        "🔷 POLL_BATCH: Failed to convert execution to response, releasing claim"
+                        "Failed to convert execution to response, releasing claim"
                     );
                     // Release the claim since we can't process it
                     if let Err(release_err) = self.release_claim(&execution.execution_id).await {
                         error!(
                             execution_id = %execution.execution_id,
                             error = %release_err,
-                            "🔷 POLL_BATCH: Failed to release claim after conversion error"
+                            "Failed to release claim after conversion error"
                         );
                     }
                 }
@@ -1703,7 +1703,7 @@ impl PollingManager {
             requested = batch_size,
             claimed = responses.len(),
             elapsed_ms = poll_start.elapsed().as_millis(),
-            "🔷 POLL_BATCH EXIT - Returning {} poll responses",
+            "Returning {} poll responses",
             responses.len()
         );
 

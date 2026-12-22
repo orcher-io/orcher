@@ -310,7 +310,7 @@ async fn test_concurrent_set_and_release_race_condition() {
             info!(
                 iteration = i,
                 exec_id = %exec_id,
-                "🔴 RACE DETECTED: pending_requeue=true, claimed_by=None (would be orphaned without Reclaimer)"
+                "Race detected: pending_requeue=true, claimed_by=None (would be orphaned without Reclaimer)"
             );
         }
 
