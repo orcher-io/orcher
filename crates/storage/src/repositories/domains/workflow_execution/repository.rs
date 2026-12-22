@@ -1823,6 +1823,46 @@ impl WorkflowExecutionRepository {
         ordered
     }
 
+    /// The databases a claim by execution ids reads, in order.
+    ///
+    /// A claim of one run reads its own database first
+    /// ([`Self::pools_for_execution`]). A claim of one of a worker's held runs
+    /// reads the databases of those runs, and, when it may take an unheld run
+    /// instead, the databases this engine claims from
+    /// ([`Self::poll_scope`]): those holding its shards, and another in turn
+    /// on a sweep poll. It read every database, from the first, on every
+    /// poll of every engine (#245). A held run made before runs were routed
+    /// by their execution id may be on another database than its id names;
+    /// such a run is still handed out, by the claims that read its database.
+    fn pools_for_claim(&self, claimed: &ClaimedBy<'_>) -> Vec<&PgPool> {
+        let (execution_ids, or_journal_up_to) = match claimed {
+            ClaimedBy::Id(id) => return self.pools_for_execution(id),
+            ClaimedBy::OneOf {
+                execution_ids,
+                or_journal_up_to,
+                ..
+            } => (*execution_ids, *or_journal_up_to),
+        };
+        if self.scan_pools().len() <= 1 {
+            return self.scan_pools();
+        }
+        let mut pools: Vec<&PgPool> = Vec::new();
+        for id in execution_ids {
+            if let Ok(id) = Uuid::parse_str(id) {
+                crate::sharding::pool_routing::push_distinct(&mut pools, self.pool_for(None, id));
+            }
+        }
+        if or_journal_up_to > 0 {
+            for pool in self.poll_scope().pools {
+                crate::sharding::pool_routing::push_distinct(&mut pools, pool);
+            }
+        }
+        if pools.is_empty() {
+            return self.scan_pools();
+        }
+        pools
+    }
+
     /// Pools to scan for a lookup that isn't keyed by the routing id (e.g. by
     /// `execution_id`): every shard pool when a resolver is set, else the single pool.
     fn scan_pools(&self) -> Vec<&PgPool> {
@@ -6544,7 +6584,7 @@ impl WorkflowExecutionRepository {
             fence_free = fence_free("workflow_executions"),
         );
         let mut execution: Option<WorkflowExecution> = None;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_claim(&claimed) {
             let query = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                 .bind(identity)
                 .bind(claim_timeout_at);

@@ -281,6 +281,68 @@ async fn each_database_scans_only_for_its_own_runs() {
     }
 }
 
+/// A worker's poll for one of the runs it holds reads only those runs'
+/// databases, when it may not take another run instead.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_poll_for_held_runs_reads_only_their_databases() {
+    prepare().await;
+
+    let engine = Engine::new().await;
+    let mut held: Vec<Vec<String>> = vec![Vec::new(); DATABASES];
+    for _ in 0..RUNS {
+        let run = new_run();
+        held[engine.database_of(run.id.as_uuid())].push(run.execution_id.clone());
+        engine.create(&run).await;
+    }
+    assert!(
+        held.iter().all(|runs| !runs.is_empty()),
+        "every database should hold a run: rerun"
+    );
+    engine.close().await;
+
+    const POLLS: i64 = 3;
+    let before = settled_scans().await;
+    let engine = Engine::new().await;
+    // Each poll names the runs of one database only.
+    for runs in &held {
+        for _ in 0..POLLS {
+            engine
+                .runs
+                .claim_one_of_from(
+                    runs,
+                    0,
+                    NAME,
+                    NAMESPACE,
+                    "worker",
+                    60,
+                    None,
+                    None,
+                    None,
+                    &[],
+                )
+                .await
+                .expect("poll for held runs");
+        }
+    }
+    engine.close().await;
+    let after = settled_scans().await;
+
+    let made: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
+    for (db, scans) in made.iter().enumerate() {
+        // A claimed run is read again by the claim's own lookups, so allow
+        // a few scans per poll; a poll that read another database's runs
+        // would add the polls of the other three databases.
+        let bound = POLLS * 3;
+        assert!(
+            *scans <= bound,
+            "database {db} made {scans} scans of the runs table for {POLLS} polls naming \
+             its own runs, so at most {bound} were expected; by database the scans were \
+             {made:?}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn a_run_whose_execution_id_is_not_its_routing_id_is_still_found() {
