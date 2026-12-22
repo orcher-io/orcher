@@ -15,6 +15,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::schema::types::coordination::{OutboxTask, OutboxTaskType, QueueMetrics};
+use crate::sharding::pool_routing::ShardPoolResolver;
 use crate::sharding::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope};
 
 /// Outbox queue repository for task dispatch operations
@@ -24,6 +25,9 @@ pub struct OutboxRepository {
     /// Restricts claims to this node's shards. Absent ⇒ claim everything, which
     /// is every single-node deployment and the behaviour that predates this.
     claim_scope: Arc<std::sync::OnceLock<Arc<dyn ClaimScope>>>,
+    /// Which of the resolver's databases `pool` is, so a claim can tell
+    /// whether this node's shards are on it. Absent ⇒ every poll reads it.
+    database: Arc<std::sync::OnceLock<(Arc<dyn ShardPoolResolver>, usize)>>,
 }
 
 impl OutboxRepository {
@@ -32,7 +36,44 @@ impl OutboxRepository {
         Self {
             pool,
             claim_scope: Arc::new(std::sync::OnceLock::new()),
+            database: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Name the database this repository reads: position `index` in
+    /// `resolver`'s pools. With a claim scope as well, the claim then skips
+    /// this database while it holds none of this node's shards, but for a
+    /// sweep poll now and then, which covers a shard no node believes it owns
+    /// (#246).
+    pub fn set_database(&self, resolver: Arc<dyn ShardPoolResolver>, index: usize) {
+        let _ = self.database.set((resolver, index));
+    }
+
+    /// Whether this poll reads the database at all. Every poll does, unless
+    /// this node's shards are known and none of them is on this database: then
+    /// only a sweep poll does. Each engine polled every database's outbox ten
+    /// times a second, though only the engine owning a database's shards
+    /// claims there; the rest found nothing (#246).
+    fn reads_this_poll(&self) -> bool {
+        let (Some(scope), Some((resolver, index))) = (self.claim_scope.get(), self.database.get())
+        else {
+            return true;
+        };
+        let ranges = scope.owned_ranges();
+        if ranges.is_empty() {
+            return true;
+        }
+        let Some(this) = resolver.all_pools().get(*index).copied() else {
+            return true;
+        };
+        if resolver
+            .pools_for_ranges(&ranges)
+            .iter()
+            .any(|pool| std::ptr::eq(*pool, this))
+        {
+            return true;
+        }
+        scope.should_sweep()
     }
 
     /// Restrict this repository's claims to the shards `scope` reports.
@@ -317,7 +358,7 @@ impl OutboxRepository {
             .map(|t| t.to_string())
             .filter(|t| !exclude_types.contains(&t.as_str()))
             .collect();
-        if include_types.is_empty() || batch_size == 0 {
+        if include_types.is_empty() || batch_size == 0 || !self.reads_this_poll() {
             return Ok(Vec::new());
         }
 
