@@ -17,6 +17,9 @@ default = ["prometheus"]
 # The Prometheus exporter
 prometheus = ["dep:metrics-prometheus", "dep:prometheus"]
 
+# Reading recorded metrics back in tests (`metrics::testing`)
+testing = ["dep:metrics-util"]
+
 [dependencies]
 # ORCHER crates
 orcher-common = { workspace = true }
@@ -28,6 +31,7 @@ tokio = { workspace = true }
 metrics = "0.24"
 metrics-prometheus = { version = "0.8", optional = true }
 prometheus = { version = "0.13", optional = true }
+metrics-util = { version = "0.18", default-features = false, features = ["debugging"], optional = true }
 
 # Tracing (industry standard)
 tracing = { workspace = true }
@@ -40,6 +44,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+metrics-util = { version = "0.18", default-features = false, features = ["debugging"] }
 
 
 [package.metadata.docs.rs]

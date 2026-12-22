@@ -108,6 +108,10 @@ chrono-tz = { workspace = true }
 # Caching
 moka = { version = "0.12", features = ["future"] }
 
+[dev-dependencies]
+# Reads recorded metrics back in tests.
+orcher-monitoring = { path = "../monitoring", features = ["testing"] }
+
 [lib]
 name = "orcher_core"
 path = "src/lib.rs"

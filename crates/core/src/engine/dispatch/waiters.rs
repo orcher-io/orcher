@@ -3,6 +3,7 @@
 use crate::engine::state::types::WorkflowExecutionState;
 use dashmap::DashMap;
 use orcher_common::types::dispatch::polling::PollExecutionResponse;
+use orcher_monitoring::metrics::sync_match as prom;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -177,32 +178,37 @@ impl WaitersMetrics {
 
     /// Record a successful registration
     #[inline]
-    pub fn record_registered(&self) {
+    pub fn record_registered(&self, namespace: &str, task_queue: &str) {
         self.registered.fetch_add(1, Ordering::Relaxed);
+        prom::track_waiter_registered(task_queue, namespace);
     }
 
-    /// Record a successful dispatch (sync-match)
+    /// Record a successful dispatch (sync-match) to a waiter that waited `waited`
     #[inline]
-    pub fn record_served(&self) {
+    pub fn record_served(&self, namespace: &str, task_queue: &str, waited: Duration) {
         self.served.fetch_add(1, Ordering::Relaxed);
+        prom::track_waiter_served(task_queue, namespace, waited);
     }
 
-    /// Record an expired waiter
+    /// Record a waiter whose wait ended without work, after waiting `waited`
     #[inline]
-    pub fn record_expired(&self) {
+    pub fn record_expired(&self, namespace: &str, task_queue: &str, waited: Duration) {
         self.expired.fetch_add(1, Ordering::Relaxed);
+        prom::track_waiter_expired(task_queue, namespace, waited);
     }
 
     /// Record a rejected registration (queue full)
     #[inline]
-    pub fn record_rejected(&self) {
+    pub fn record_rejected(&self, namespace: &str, task_queue: &str) {
         self.rejected.fetch_add(1, Ordering::Relaxed);
+        prom::track_waiter_rejected(task_queue, namespace);
     }
 
     /// Record a dispatch failure (channel closed)
     #[inline]
-    pub fn record_dispatch_failure(&self) {
+    pub fn record_dispatch_failure(&self, namespace: &str, task_queue: &str) {
         self.dispatch_failures.fetch_add(1, Ordering::Relaxed);
+        prom::track_waiter_dispatch_failure(task_queue, namespace);
     }
 
     /// Record an explicit unregistration
@@ -361,14 +367,17 @@ impl WaitersRegistry {
         // Check queue limit, counting only waiters still waiting: one whose
         // wait ended without anyone taking it out leaves room here.
         if queue.len() >= self.max_waiters_per_queue {
-            let before = queue.len();
-            queue.retain(|w| !w.is_expired() && !w.is_closed());
-            for _ in queue.len()..before {
-                self.metrics.record_expired();
-            }
+            queue.retain(|w| {
+                let waiting = !w.is_expired() && !w.is_closed();
+                if !waiting {
+                    self.metrics
+                        .record_expired(namespace, task_queue, w.registered_at.elapsed());
+                }
+                waiting
+            });
         }
         if queue.len() >= self.max_waiters_per_queue {
-            self.metrics.record_rejected();
+            self.metrics.record_rejected(namespace, task_queue);
             warn!(
                 namespace = %namespace,
                 task_queue = %task_queue,
@@ -392,8 +401,9 @@ impl WaitersRegistry {
 
         // Push to back (FIFO ordering)
         queue.push_back(waiter);
+        prom::update_waiter_queue_depth(task_queue, namespace, queue.len());
 
-        self.metrics.record_registered();
+        self.metrics.record_registered(namespace, task_queue);
 
         trace!(
             namespace = %namespace,
@@ -454,14 +464,17 @@ impl WaitersRegistry {
         // Check queue limit, counting only waiters still waiting: one whose
         // wait ended without anyone taking it out leaves room here.
         if queue.len() >= self.max_waiters_per_queue {
-            let before = queue.len();
-            queue.retain(|w| !w.is_expired() && !w.is_closed());
-            for _ in queue.len()..before {
-                self.metrics.record_expired();
-            }
+            queue.retain(|w| {
+                let waiting = !w.is_expired() && !w.is_closed();
+                if !waiting {
+                    self.metrics
+                        .record_expired(namespace, task_queue, w.registered_at.elapsed());
+                }
+                waiting
+            });
         }
         if queue.len() >= self.max_waiters_per_queue {
-            self.metrics.record_rejected();
+            self.metrics.record_rejected(namespace, task_queue);
             warn!(
                 namespace = %namespace,
                 task_queue = %task_queue,
@@ -485,8 +498,9 @@ impl WaitersRegistry {
 
         // Push to back (FIFO ordering)
         queue.push_back(waiter);
+        prom::update_waiter_queue_depth(task_queue, namespace, queue.len());
 
-        self.metrics.record_registered();
+        self.metrics.record_registered(namespace, task_queue);
 
         trace!(
             namespace = %namespace,
@@ -639,7 +653,8 @@ impl WaitersRegistry {
 
             // Skip expired waiters
             if waiter.is_expired() {
-                self.metrics.record_expired();
+                self.metrics
+                    .record_expired(namespace, task_queue, waiter.registered_at.elapsed());
                 trace!(
                     wait_id = %waiter.wait_id,
                     worker_id = %waiter.worker_id,
@@ -650,7 +665,7 @@ impl WaitersRegistry {
 
             // Skip closed channels (worker disconnected)
             if waiter.is_closed() {
-                self.metrics.record_dispatch_failure();
+                self.metrics.record_dispatch_failure(namespace, task_queue);
                 trace!(
                     wait_id = %waiter.wait_id,
                     worker_id = %waiter.worker_id,
@@ -663,7 +678,12 @@ impl WaitersRegistry {
             let worker_id = waiter.worker_id.clone();
             match waiter.sender.send(work) {
                 Ok(()) => {
-                    self.metrics.record_served();
+                    self.metrics.record_served(
+                        namespace,
+                        task_queue,
+                        waiter.registered_at.elapsed(),
+                    );
+                    prom::update_waiter_queue_depth(task_queue, namespace, queue.len());
                     debug!(
                         namespace = %namespace,
                         task_queue = %task_queue,
@@ -676,14 +696,14 @@ impl WaitersRegistry {
                 }
                 Err(returned_work) => {
                     // Channel closed between check and send (race)
-                    self.metrics.record_dispatch_failure();
+                    self.metrics.record_dispatch_failure(namespace, task_queue);
                     warn!(
                         wait_id = %waiter.wait_id,
                         worker_id = %worker_id,
                         "Dispatch failed: channel closed during send"
                     );
                     // Continue with next waiter, using the returned work
-                    return self.try_dispatch_inner(queue, returned_work);
+                    return self.try_dispatch_inner(queue, returned_work, namespace, task_queue);
                 }
             }
         }
@@ -695,6 +715,8 @@ impl WaitersRegistry {
         &self,
         queue: &mut VecDeque<Waiter>,
         work: RoutedTask,
+        namespace: &str,
+        task_queue: &str,
     ) -> Result<String, RoutedTask> {
         loop {
             let waiter = match queue.pop_front() {
@@ -703,24 +725,30 @@ impl WaitersRegistry {
             };
 
             if waiter.is_expired() {
-                self.metrics.record_expired();
+                self.metrics
+                    .record_expired(namespace, task_queue, waiter.registered_at.elapsed());
                 continue;
             }
 
             if waiter.is_closed() {
-                self.metrics.record_dispatch_failure();
+                self.metrics.record_dispatch_failure(namespace, task_queue);
                 continue;
             }
 
             let worker_id = waiter.worker_id.clone();
             match waiter.sender.send(work) {
                 Ok(()) => {
-                    self.metrics.record_served();
+                    self.metrics.record_served(
+                        namespace,
+                        task_queue,
+                        waiter.registered_at.elapsed(),
+                    );
+                    prom::update_waiter_queue_depth(task_queue, namespace, queue.len());
                     return Ok(worker_id);
                 }
                 Err(returned_work) => {
-                    self.metrics.record_dispatch_failure();
-                    return self.try_dispatch_inner(queue, returned_work);
+                    self.metrics.record_dispatch_failure(namespace, task_queue);
+                    return self.try_dispatch_inner(queue, returned_work, namespace, task_queue);
                 }
             }
         }
@@ -869,7 +897,9 @@ impl WaitersRegistry {
         // Try to send
         match waiter.sender.send(work) {
             Ok(()) => {
-                self.metrics.record_served();
+                self.metrics
+                    .record_served(namespace, task_queue, waiter.registered_at.elapsed());
+                prom::update_waiter_queue_depth(task_queue, namespace, queue.len());
                 debug!(
                     namespace = %namespace,
                     task_queue = %task_queue,
@@ -880,7 +910,7 @@ impl WaitersRegistry {
                 Ok(())
             }
             Err(returned_work) => {
-                self.metrics.record_dispatch_failure();
+                self.metrics.record_dispatch_failure(namespace, task_queue);
                 Err(returned_work)
             }
         }
@@ -961,13 +991,14 @@ impl WaitersRegistry {
 
             // Skip expired waiters
             if waiter.is_expired() {
-                self.metrics.record_expired();
+                self.metrics
+                    .record_expired(namespace, task_queue, waiter.registered_at.elapsed());
                 continue;
             }
 
             // Skip closed channels
             if waiter.is_closed() {
-                self.metrics.record_dispatch_failure();
+                self.metrics.record_dispatch_failure(namespace, task_queue);
                 continue;
             }
 
@@ -977,7 +1008,12 @@ impl WaitersRegistry {
 
             match waiter.sender.send(work) {
                 Ok(()) => {
-                    self.metrics.record_served();
+                    self.metrics.record_served(
+                        namespace,
+                        task_queue,
+                        waiter.registered_at.elapsed(),
+                    );
+                    prom::update_waiter_queue_depth(task_queue, namespace, queue.len());
                     debug!(
                         namespace = %namespace,
                         task_queue = %task_queue,
@@ -988,7 +1024,7 @@ impl WaitersRegistry {
                 }
                 Err(returned_work) => {
                     // Channel closed during send - try next waiter
-                    self.metrics.record_dispatch_failure();
+                    self.metrics.record_dispatch_failure(namespace, task_queue);
                     // Recover the SharedPollResponse from the returned RoutedTask
                     let recovered =
                         orcher_common::types::dispatch::polling::SharedPollResponse::new(
@@ -1019,6 +1055,7 @@ impl WaitersRegistry {
             queue.retain(|w| w.wait_id != wait_id);
             if queue.len() < original_len {
                 self.metrics.record_unregistered();
+                prom::update_waiter_queue_depth(task_queue, namespace, queue.len());
                 trace!(
                     namespace = %namespace,
                     task_queue = %task_queue,
@@ -1054,18 +1091,26 @@ impl WaitersRegistry {
 
         // Iterate through all queues
         for mut entry in self.waiters.iter_mut() {
-            let queue = entry.value_mut();
+            let (key, queue) = entry.pair_mut();
             let before = queue.len();
 
             // Remove expired and closed waiters
-            queue.retain(|w| !w.is_expired() && !w.is_closed());
+            queue.retain(|w| {
+                let waiting = !w.is_expired() && !w.is_closed();
+                if !waiting {
+                    self.metrics.record_expired(
+                        &key.namespace,
+                        &key.task_queue,
+                        w.registered_at.elapsed(),
+                    );
+                }
+                waiting
+            });
 
             let removed = before - queue.len();
             total_expired += removed;
-
-            // Record metrics for each expired
-            for _ in 0..removed {
-                self.metrics.record_expired();
+            if removed > 0 {
+                prom::update_waiter_queue_depth(&key.task_queue, &key.namespace, queue.len());
             }
         }
 
@@ -1114,6 +1159,60 @@ mod tests {
     use jiff::SignedDuration;
     use orcher_common::types::time::Timestamptz;
     use std::time::Duration;
+
+    /// Registering, handing work to, refusing and unregistering waiters is
+    /// what the waiter metrics count, per queue.
+    #[test]
+    fn the_registry_records_its_waiters_in_the_metrics() {
+        use orcher_monitoring::metrics::sync_match::names;
+        use orcher_monitoring::metrics::testing::Recorded;
+
+        let recorded = Recorded::capture(|| {
+            let registry = WaitersRegistry::new(2);
+            let (_a, _rx_a) = registry
+                .register("ns", "q", "worker-a", Duration::from_secs(30))
+                .unwrap();
+            let (b, _rx_b) = registry
+                .register("ns", "q", "worker-b", Duration::from_secs(30))
+                .unwrap();
+            assert!(registry
+                .register("ns", "q", "worker-c", Duration::from_secs(30))
+                .is_none());
+            registry
+                .try_dispatch("ns", "q", RoutedTask::new(create_test_response("exec-1")))
+                .unwrap();
+            registry.unregister("ns", "q", b);
+        });
+        assert_eq!(recorded.counter(names::WAITER_REGISTERED_TOTAL), 2);
+        assert_eq!(recorded.counter(names::WAITER_REJECTED_TOTAL), 1);
+        assert_eq!(recorded.counter(names::WAITER_SERVED_TOTAL), 1);
+        assert_eq!(
+            recorded.histogram_count(names::WAITER_WAIT_DURATION_SECONDS),
+            1
+        );
+        assert_eq!(recorded.gauge(names::WAITER_QUEUE_DEPTH), Some(0.0));
+        assert_eq!(
+            recorded.label(names::WAITER_QUEUE_DEPTH, "namespace"),
+            Some("ns".into())
+        );
+    }
+
+    /// A waiter cleaned up after its wait ended is counted as expired.
+    #[test]
+    fn cleaning_up_records_the_expired_waiters() {
+        use orcher_monitoring::metrics::sync_match::names;
+        use orcher_monitoring::metrics::testing::Recorded;
+
+        let recorded = Recorded::capture(|| {
+            let registry = WaitersRegistry::new(10);
+            let (_id, _rx) = registry
+                .register("ns", "q", "worker-a", Duration::ZERO)
+                .unwrap();
+            assert_eq!(registry.cleanup_expired(), 1);
+        });
+        assert_eq!(recorded.counter(names::WAITER_EXPIRED_TOTAL), 1);
+        assert_eq!(recorded.gauge(names::WAITER_QUEUE_DEPTH), Some(0.0));
+    }
 
     /// A full queue makes room by dropping the waiters no longer waiting
     /// before it refuses one that is.

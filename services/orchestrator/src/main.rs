@@ -666,13 +666,16 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
         // Register before serving so we're in the live set from the start.
         match cluster.register(&address).await {
-            Ok(()) => info!(
-                node_id = %node_id,
-                address = %address,
-                heartbeat_secs,
-                forwarding,
-                "cluster membership + fencing enabled"
-            ),
+            Ok(()) => {
+                orcher_monitoring::metrics::sharding::record_registration(&node_id);
+                info!(
+                    node_id = %node_id,
+                    address = %address,
+                    heartbeat_secs,
+                    forwarding,
+                    "cluster membership + fencing enabled"
+                );
+            }
             Err(e) => warn!(error = %e, "cluster: initial member registration failed (continuing)"),
         }
 
@@ -695,6 +698,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // abandoned, so a slow database cannot pile sweeps up behind it.
         let sweep_bound = Duration::from_millis((heartbeat_secs * 1000 / 2).max(500));
         let membership_loop = engine_loops.spawn("cluster membership", async move {
+            use orcher_monitoring::metrics::sharding as sharding_metrics;
             let interval = Duration::from_secs(heartbeat_secs);
             let mut tick = tokio::time::interval(interval);
             // A late tick is not made up with a burst of them: the next one
@@ -711,8 +715,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                             // register(), which would mark it active again, and
                             // no shard maintenance, which would renew shards it
                             // has handed over.
-                            if let Err(e) = hb.heartbeat().await {
-                                warn!(error = %e, "cluster: heartbeat failed");
+                            match hb.heartbeat().await {
+                                Ok(()) => sharding_metrics::record_heartbeat_success(&this_node),
+                                Err(e) => {
+                                    sharding_metrics::record_heartbeat_failed(&this_node);
+                                    warn!(error = %e, "cluster: heartbeat failed");
+                                }
                             }
                             if let Err(e) = hb.refresh().await {
                                 warn!(error = %e, "cluster: membership refresh failed");
@@ -723,8 +731,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                         // register() is an idempotent upsert — doubles as heartbeat and
                         // re-creates our row if a reaper removed it.
                         let registered = hb.register(&addr).await;
-                        if let Err(e) = &registered {
-                            warn!(error = %e, "cluster: heartbeat failed");
+                        match &registered {
+                            Ok(()) => sharding_metrics::record_heartbeat_success(&this_node),
+                            Err(e) => {
+                                sharding_metrics::record_heartbeat_failed(&this_node);
+                                warn!(error = %e, "cluster: heartbeat failed");
+                            }
                         }
                         let refreshed = hb.refresh().await;
                         if let Err(e) = &refreshed {
@@ -748,6 +760,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                         // (orcher-io/orcher#220).
                         if !maintaining.swap(true, std::sync::atomic::Ordering::AcqRel) {
                             let own = own.clone();
+                            let node = this_node.clone();
                             let running = LoopTaskRunning(maintaining.clone());
                             tokio::spawn(async move {
                                 let _running = running;
@@ -755,6 +768,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                                 if let Err(e) = own.maintain().await {
                                     warn!(error = %e, "cluster: shard maintenance failed");
                                 }
+                                sharding_metrics::update_owned_shards(&node, own.held_count());
                                 let took = started.elapsed();
                                 if took > interval {
                                     warn!(
@@ -2481,6 +2495,41 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         format = "prometheus",
         "Prometheus metrics recorder installed"
     );
+
+    // The primary pool's connections (in use, idle, total, max) and whether
+    // it answers a query, every 15 seconds.
+    {
+        let pool = pool.clone();
+        let monitor = {
+            let (sized, idle) = (pool.clone(), pool.clone());
+            orcher_monitoring::metrics::storage::DbPoolMonitor::from_pool_fns(
+                move || sized.size(),
+                move || u32::try_from(idle.num_idle()).unwrap_or(u32::MAX),
+                pg_max_connections,
+            )
+        };
+        let mut pool_metrics_shutdown = shutdown.subscribe();
+        engine_loops.spawn("database pool metrics", async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        monitor.collect();
+                        let answered = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            sqlx::query("SELECT 1").execute(&pool),
+                        )
+                        .await;
+                        monitor.record_health_check(matches!(answered, Ok(Ok(_))));
+                        orcher_monitoring::metrics::storage::update_last_health_check(
+                            monitor.seconds_since_last_health_check(),
+                        );
+                    }
+                    _ = pool_metrics_shutdown.recv() => break,
+                }
+            }
+        });
+    }
 
     // Create health manager with OrchestrationSystem integration and Prometheus registry
     let health = Arc::new(

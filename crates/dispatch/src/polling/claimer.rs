@@ -178,6 +178,7 @@ impl Claimer {
             "Starting claim with explicit timeout wrapper"
         );
 
+        let started = std::time::Instant::now();
         let claim_result = self
             .bounded(identity, claim_timeout, {
                 let repo = self.execution_repo.clone();
@@ -212,6 +213,11 @@ impl Claimer {
                     task_queue = %task_queue,
                     namespace = %namespace,
                     "Claim query completed successfully"
+                );
+                orcher_monitoring::metrics::polling::record_claim_latency(
+                    task_queue,
+                    started.elapsed(),
+                    result.is_some(),
                 );
                 result
             }
@@ -542,6 +548,7 @@ impl Claimer {
             "Starting batch claim with explicit timeout wrapper"
         );
 
+        let started = std::time::Instant::now();
         let claim_result = self
             .bounded(identity, claim_timeout, {
                 let repo = self.execution_repo.clone();
@@ -579,6 +586,16 @@ impl Claimer {
                     namespace = %namespace,
                     claimed_count = result.len(),
                     "Batch claim query completed successfully"
+                );
+                orcher_monitoring::metrics::polling::record_claim_latency(
+                    task_queue,
+                    started.elapsed(),
+                    !result.is_empty(),
+                );
+                orcher_monitoring::metrics::polling::record_batch_claim(
+                    task_queue,
+                    batch_size.max(0) as usize,
+                    result.len(),
                 );
                 result
             }

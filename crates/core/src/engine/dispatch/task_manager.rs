@@ -271,6 +271,10 @@ impl TaskPollingManager {
         namespace: &str,
         task: SyncMatchedTask,
     ) -> bool {
+        use orcher_monitoring::metrics::sync_match as prom;
+
+        let started = Instant::now();
+        prom::record_sync_match_attempt(task_queue, namespace);
         let key = TaskQueueKey::from_refs(namespace, task_queue);
 
         if let Some(mut queue) = self.task_waiters.get_mut(&key) {
@@ -281,6 +285,7 @@ impl TaskPollingManager {
                 }
                 match waiter.sender.send(task) {
                     Ok(()) => {
+                        prom::record_sync_match_success(task_queue, namespace, started.elapsed());
                         debug!(
                             task_queue = %task_queue,
                             namespace = %namespace,
@@ -299,6 +304,7 @@ impl TaskPollingManager {
         }
 
         // No sync-match — fall back to wake notification
+        prom::record_sync_match_miss(task_queue, namespace);
         let woken = self.waiters_registry.wake_waiters(namespace, task_queue);
         if woken == 0 {
             let notifier = self.notifier.clone();
@@ -621,6 +627,32 @@ mod tests {
         PgPool::connect(&database_url)
             .await
             .expect("Failed to connect to test database")
+    }
+
+    /// A task offered with no poller waiting is counted as a sync-match
+    /// attempt and a miss, and left for a poller to claim.
+    #[test]
+    fn an_offer_with_no_poller_waiting_is_counted_as_a_miss() {
+        use orcher_monitoring::metrics::sync_match::names;
+        use orcher_monitoring::metrics::testing::Recorded;
+
+        let recorded = Recorded::capture_async(async {
+            // Never connects: an offer reads nothing from the database.
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/unused")
+                .expect("a lazy pool");
+            let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
+            let manager = TaskPollingManager::new(Arc::new(OutboxQueue::new(repo)));
+            let task = SyncMatchedTask {
+                payload: serde_json::json!({}),
+                outbox_task_id: uuid::Uuid::new_v4(),
+                created_at: orcher_common::types::time::Timestamptz::now(),
+            };
+            assert!(!manager.try_sync_match_task("q", "ns", task));
+        });
+        assert_eq!(recorded.counter(names::SYNC_MATCH_TOTAL), 1);
+        assert_eq!(recorded.counter(names::SYNC_MATCH_MISS_TOTAL), 1);
+        assert_eq!(recorded.counter(names::SYNC_MATCH_SUCCESS_TOTAL), 0);
     }
 
     /// A poll that waits out its timeout with nothing to claim leaves no

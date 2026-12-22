@@ -2142,7 +2142,9 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.15.5",
+ "indexmap 2.12.1",
  "metrics",
+ "ordered-float",
 ]
 
 [[package]]
@@ -2568,6 +2570,7 @@ version = "0.7.15"
 dependencies = [
  "metrics",
  "metrics-prometheus",
+ "metrics-util",
  "orcher-common",
  "prometheus",
  "serde",
@@ -2689,6 +2692,15 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+]
+
+[[package]]
+name = "ordered-float"
+version = "4.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bb71e1b3fa6ca1c61f383464aaf2bb0e2f8e772a1f01d486832464de363b951"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
