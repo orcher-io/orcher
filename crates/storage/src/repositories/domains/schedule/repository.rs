@@ -66,12 +66,6 @@ impl ScheduleRepository {
         &self.pool
     }
 
-    /// Generate cache key for a schedule ID
-    #[allow(dead_code)]
-    fn cache_key(id: &ScheduleId) -> String {
-        format!("schedule:{}", id)
-    }
-
     // ========================================================================
     // Schedule claiming (FOR UPDATE SKIP LOCKED)
     // ========================================================================

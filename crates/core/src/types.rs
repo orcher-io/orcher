@@ -204,7 +204,6 @@ pub struct SecurityContext {
     pub permissions: Vec<String>,
     /// Authentication token (redacted in logs)
     #[serde(skip_serializing)]
-    #[allow(dead_code)]
     pub auth_token: Option<String>,
 }
 

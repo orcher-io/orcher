@@ -1046,36 +1046,9 @@ impl PollingConfig {
         .filter_map(|(name, set)| set.then_some(name))
         .collect()
     }
-
-    /// Check if sync-match dispatch is enabled
-    #[allow(dead_code)]
-    pub fn is_sync_match_enabled(&self) -> bool {
-        self.use_sync_match
-    }
 }
 
 impl OrchestratorConfig {
-    /// Create a configuration optimized for development and testing
-    ///
-    /// This configuration uses shorter timeouts and more aggressive reclaim
-    /// intervals to speed up failure recovery during development.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let config = OrchestratorConfig::for_development();
-    /// // claim_timeout_secs: 60 (vs 300 in production)
-    /// // reclaim_interval_secs: 5 (vs 10 in production)
-    /// ```
-    #[allow(dead_code)]
-    pub fn for_development() -> Self {
-        let mut config = Self::default();
-        config.polling.claim_timeout_secs = 60; // 1 minute
-        config.polling.reclaim_interval_secs = 5; // 5 seconds - aggressive reclaim
-        config.polling.poll_timeout_secs = 30; // 30 seconds
-        config
-    }
-
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents =
             std::fs::read_to_string(path.as_ref()).context("Failed to read config file")?;
@@ -1501,15 +1474,6 @@ mod tests {
         let expected_reclaim_interval = if cfg!(debug_assertions) { 5 } else { 10 };
         assert_eq!(config.reclaim_interval_secs, expected_reclaim_interval);
         assert!(config.enable_notifications);
-    }
-
-    #[test]
-    fn test_for_development_config() {
-        let config = OrchestratorConfig::for_development();
-        assert_eq!(config.polling.claim_timeout_secs, 60);
-        assert_eq!(config.polling.reclaim_interval_secs, 5); // Aggressive reclaim for dev
-        assert_eq!(config.polling.poll_timeout_secs, 30);
-        assert!(config.validate().is_ok());
     }
 
     /// The shipped example is a working configuration.

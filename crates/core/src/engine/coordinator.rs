@@ -4,8 +4,8 @@ use crate::engine::queues::{
     OutboxQueue, OutboxTask, OutboxTaskType, TaskStatus, TimerQueue, TimerTask, TimerTaskType,
 };
 use crate::engine::state::{
-    CacheConfig, CacheInvalidator, CacheStats, EventType, InvalidatorConfig, LockConfig,
-    StateReconstructor, WorkflowExecutionState, WorkflowStateCache, WorkflowStateLock,
+    CacheConfig, CacheInvalidator, CacheStats, InvalidatorConfig, LockConfig, StateReconstructor,
+    WorkflowExecutionState, WorkflowStateCache, WorkflowStateLock,
 };
 use jiff::SignedDuration;
 use orcher_common::error::{OrcherError, OrcherResult};
@@ -1146,30 +1146,6 @@ impl WorkflowCoordinator {
     // ========================================================================
     // Helper Methods
     // ========================================================================
-
-    /// DEPRECATED: This method is no longer used.
-    ///
-    /// Orchestration events (WorkflowStarted, TaskScheduled, etc.) are now written
-    /// ONLY to workflow_execution_journal, not to execution_log.
-    ///
-    /// execution_log is now used exclusively for step result caching:
-    /// - Task results (from ctx.execute_task)
-    /// - Closure results (from ctx.execute)
-    ///
-    /// This prevents dual-write complexity and aligns with event sourcing best practices.
-    #[deprecated(note = "Orchestration events should only go to workflow_execution_journal")]
-    #[allow(dead_code)]
-    async fn record_event(
-        &self,
-        _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        _workflow_id: Uuid,
-        _event_type: EventType,
-        _payload: Option<Value>,
-    ) -> OrcherResult<()> {
-        // No-op: orchestration events are now written directly to workflow_execution_journal
-        // by the respective coordinator methods (via journal.append or outbox operations)
-        Ok(())
-    }
 
     /// Write a user-facing log entry to workflow_execution_logs
     ///

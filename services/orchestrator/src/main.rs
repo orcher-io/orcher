@@ -1893,7 +1893,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             info!("╚══════════════════════════════════════════════════════════════════╝");
 
             Arc::new(
-                TaskDispatchService::with_sync_match(polling_manager.clone(), state_cache.clone())
+                TaskDispatchService::with_sync_match(polling_manager.clone())
                     .with_repositories(workflow_execution_repo.clone(), journal_repo.clone()),
             )
         }

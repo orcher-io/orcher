@@ -46,10 +46,6 @@ struct CachedEntry {
     /// The workflow state
     state: WorkflowExecutionState,
 
-    /// When this entry was cached
-    #[allow(dead_code)]
-    cached_at: Timestamptz,
-
     /// Number of times this entry has been accessed
     access_count: u64,
 
@@ -67,7 +63,6 @@ impl CachedEntry {
 
         Self {
             state,
-            cached_at: now,
             access_count: 0,
             last_accessed: now,
             memory_size,
