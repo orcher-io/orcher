@@ -1604,8 +1604,16 @@ impl WorkflowServiceTrait for WorkflowService {
 
         // --- Perform the reset ---
 
-        // The run that replaces it, with the same workflow identity.
-        let new_execution_id = orcher_common::types::identifiers::new_record_id().to_string();
+        // The run that replaces it, with the same workflow identity. It is
+        // written in one transaction with the old run, so it routes to the old
+        // run's database; its execution id is its routing id, so it is found
+        // there by that id (#245).
+        let new_execution_id = self
+            .workflow_execution_repository
+            .id_beside(execution.id.as_uuid(), |_| {
+                orcher_common::types::identifiers::new_record_id()
+            })
+            .to_string();
 
         let mut new_execution =
             orcher_storage::schema::types::execution::WorkflowExecution::builder()
@@ -1683,12 +1691,6 @@ impl WorkflowServiceTrait for WorkflowService {
         // holds it.
         new_execution.organization_id = execution.organization_id;
         new_execution.holds_workflow_id = execution.holds_workflow_id;
-        new_execution.id = orcher_common::types::identifiers::ExecutionId::from_uuid(
-            self.workflow_execution_repository
-                .id_beside(execution.id.as_uuid(), |_| {
-                    orcher_common::types::identifiers::new_record_id()
-                }),
-        );
 
         // One transaction ends the old run, seeds the new one's journal,
         // creates it with its outbox task, and journals the reset in the old
