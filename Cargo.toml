@@ -15,7 +15,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.7.14"
+version = "0.7.15"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["ORCHER Contributors"]
@@ -59,10 +59,6 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], defau
 
 # Database and storage
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "macros"] }
-redis = { version = "0.32.7", features = ["tokio-comp", "streams", "cluster", "connection-manager"] }
-
-# Connection pooling
-deadpool-redis = "0.22"
 
 # Security and cryptography
 jsonwebtoken = "9.2"
@@ -92,11 +88,9 @@ dashmap = "5.5"
 utoipa = { version = "4.2", features = ["axum_extras", "uuid"] }
 
 # Additional server dependencies
-parking_lot = "0.12"
 bytes = "1.7"
 
 # Compression and streaming
-flate2 = "1.0"
 
 # Distributed systems
 
