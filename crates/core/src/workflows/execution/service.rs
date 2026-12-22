@@ -514,13 +514,16 @@ impl WorkflowExecutionService {
         parent_execution_id: Option<String>,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<WorkflowExecution> {
-        self.start_workflow_with_id(
-            orcher_common::types::identifiers::new_record_id().to_string(),
-            start,
-            parent_execution_id,
-            organization_id,
-        )
-        .await
+        let execution_id = self
+            .execution_repository
+            .new_run_id(
+                organization_id,
+                &start.namespace,
+                start.workflow_id.as_deref(),
+            )
+            .to_string();
+        self.start_workflow_with_id(execution_id, start, parent_execution_id, organization_id)
+            .await
     }
 
     /// The row of a new run of `start`, not yet written: the one place a run
@@ -612,11 +615,16 @@ impl WorkflowExecutionService {
         execution.holds_workflow_id = holds_workflow_id;
         if let (Some(wf_id), true) = (workflow_id, holds_workflow_id) {
             execution.id = orcher_common::types::identifiers::ExecutionId::from_uuid(
+                // The execution id first, so a run started under an id
+                // chosen by `new_run_id` keeps it as its routing id.
                 self.execution_repository.id_beside_workflow_id(
                     organization_id,
                     namespace,
                     wf_id,
-                    |_| orcher_common::types::identifiers::new_record_id(),
+                    |n| match (n, Uuid::parse_str(&execution_id)) {
+                        (0, Ok(id)) => id,
+                        _ => orcher_common::types::identifiers::new_record_id(),
+                    },
                 ),
             );
         }
@@ -657,6 +665,28 @@ impl WorkflowExecutionService {
         // dropped one look identical.
         timeouts.apply_to(&mut execution);
         execution
+    }
+
+    /// An execution id for a child of `parent_execution_id` under
+    /// `child_workflow_id`: one that is also its routing id and lands beside
+    /// that workflow id's runs, as a top-level start's does, so the child is
+    /// found on its own database by its execution id (#245). The child
+    /// belongs to its parent's organization, which places the workflow id.
+    pub async fn new_child_run_id(
+        &self,
+        parent_execution_id: &str,
+        namespace: &str,
+        child_workflow_id: &str,
+    ) -> OrcherResult<String> {
+        let parent = self
+            .execution_repository
+            .find_by_execution_id(parent_execution_id)
+            .await?
+            .ok_or_else(|| OrcherError::not_found("parent execution", parent_execution_id))?;
+        Ok(self
+            .execution_repository
+            .new_run_id(parent.organization_id, namespace, Some(child_workflow_id))
+            .to_string())
     }
 
     /// [`start_workflow`](Self::start_workflow) under an execution id the

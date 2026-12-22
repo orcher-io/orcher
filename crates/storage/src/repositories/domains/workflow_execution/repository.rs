@@ -1796,6 +1796,33 @@ impl WorkflowExecutionRepository {
         }
     }
 
+    /// The databases to try for the run `execution_id` names, in order: the
+    /// one it routes to first, then the rest. A run's routing id is its
+    /// execution id ([`WorkflowExecution::new`], [`Self::new_run_id`]), so the
+    /// first is the run's own database and the rest are only tried when the
+    /// row isn't there: a run made before runs were routed by their execution
+    /// id, or one whose execution id isn't a UUID. Trying every database in
+    /// turn put a statement on each database before the run's own, and every
+    /// run's statements on the first database (#245).
+    fn pools_for_execution(&self, execution_id: &str) -> Vec<&PgPool> {
+        let pools = self.scan_pools();
+        let Some(routed) = Uuid::parse_str(execution_id)
+            .ok()
+            .filter(|_| pools.len() > 1)
+            .map(|id| self.pool_for(None, id))
+        else {
+            return pools;
+        };
+        let mut ordered = Vec::with_capacity(pools.len());
+        ordered.push(routed);
+        ordered.extend(
+            pools
+                .into_iter()
+                .filter(|pool| !std::ptr::eq(*pool, routed)),
+        );
+        ordered
+    }
+
     /// Pools to scan for a lookup that isn't keyed by the routing id (e.g. by
     /// `execution_id`): every shard pool when a resolver is set, else the single pool.
     fn scan_pools(&self) -> Vec<&PgPool> {
@@ -2268,7 +2295,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<Option<WorkflowExecution>> {
         debug!(execution_id = %execution_id, "Finding workflow execution by execution_id");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let row = sqlx::query_as::<_, WorkflowExecutionRow>(concat!(
                 "SELECT ",
                 crate::repositories::columns::workflow_executions!(),
@@ -2801,6 +2828,26 @@ impl WorkflowExecutionRepository {
         self.id_beside(anchor, candidate)
     }
 
+    /// An execution id for a new run, which is also its routing id: one that
+    /// lands beside the runs of `workflow_id` when the run will hold it (see
+    /// [`Self::id_beside_workflow_id`]), else a fresh one. Every run made with
+    /// one is found on its own database, without trying the others (#245).
+    pub fn new_run_id(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        workflow_id: Option<&str>,
+    ) -> Uuid {
+        match workflow_id {
+            Some(workflow_id) => {
+                self.id_beside_workflow_id(organization_id, namespace, workflow_id, |_| {
+                    orcher_common::types::identifiers::new_record_id()
+                })
+            }
+            None => orcher_common::types::identifiers::new_record_id(),
+        }
+    }
+
     /// A routing id for a new run that lands on the database the run routed
     /// by `anchor` is on: the first of `candidate(0)`, `candidate(1)`, … that
     /// does. A run that has to be written in one transaction with another, as
@@ -3027,8 +3074,10 @@ impl WorkflowExecutionRepository {
             WHERE execution_id = $4
             "#
         );
-        for pool in self.scan_pools() {
-            sqlx::query(&sql)
+        // An execution id names one run, on one database: the rest are not
+        // tried once it is found.
+        for pool in self.pools_for_execution(execution_id) {
+            let done = sqlx::query(&sql)
                 .bind(status)
                 .bind(started_at)
                 .bind(completed_at)
@@ -3041,6 +3090,9 @@ impl WorkflowExecutionRepository {
                         e
                     ))
                 })?;
+            if done.rows_affected() > 0 {
+                break;
+            }
         }
 
         Ok(())
@@ -3054,7 +3106,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow execution progress");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done =
                 sqlx::query("UPDATE workflow_executions SET progress = $1 WHERE execution_id = $2")
                     .bind(&progress)
@@ -3085,7 +3137,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow execution result");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -3560,7 +3612,7 @@ impl WorkflowExecutionRepository {
               AND status NOT IN {ENDED}
             "#
         );
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(&sql)
                 .bind(execution_id)
                 .bind(error)
@@ -3586,7 +3638,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow execution step counts");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                         r#"
                         UPDATE workflow_executions
@@ -3619,7 +3671,7 @@ impl WorkflowExecutionRepository {
     pub async fn update_duration(&self, execution_id: &str, duration_ms: i64) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, duration_ms = %duration_ms, "Updating workflow execution duration");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -3654,7 +3706,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow labels");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -3697,7 +3749,7 @@ impl WorkflowExecutionRepository {
         reason: &str,
         deadline: Option<Timestamptz>,
     ) -> OrcherResult<Option<CancelRequestTarget>> {
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             // `NOW()` is fixed for the transaction, so the request time equals it
             // exactly when this statement set it.
             let row: Option<(Uuid, String, String, bool)> = sqlx::query_as(
@@ -3800,7 +3852,7 @@ impl WorkflowExecutionRepository {
         info!(execution_id = %execution_id, "Cancelling workflow execution");
 
         let mut result = sqlx::postgres::PgQueryResult::default();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query(&format!(
                 r#"
                         UPDATE workflow_executions
@@ -3840,7 +3892,7 @@ impl WorkflowExecutionRepository {
     pub async fn terminate(&self, execution_id: &str) -> OrcherResult<bool> {
         info!(execution_id = %execution_id, "Terminating workflow execution");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let result = sqlx::query(&format!(
                 r#"
                 UPDATE workflow_executions
@@ -4583,7 +4635,7 @@ impl WorkflowExecutionRepository {
         let version_id = version_id.filter(|v| !v.trim().is_empty());
 
         let mut moved = false;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let result = sqlx::query(
                 "UPDATE workflow_executions SET bound_version_id = $1, updated_at = NOW() \
                  WHERE execution_id = $2 \
@@ -5145,7 +5197,7 @@ impl WorkflowExecutionRepository {
     pub async fn release_claim(&self, execution_id: &str) -> OrcherResult<()> {
         // Keyed by the globally-unique execution_id, not the routing id: try
         // each shard pool until one holds the row.
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let released = sqlx::query(
                 r#"
                 UPDATE workflow_executions
@@ -5238,7 +5290,7 @@ impl WorkflowExecutionRepository {
         );
 
         let mut result = sqlx::postgres::PgQueryResult::default();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -5300,7 +5352,7 @@ impl WorkflowExecutionRepository {
         );
 
         let mut result = sqlx::postgres::PgQueryResult::default();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -5360,7 +5412,7 @@ impl WorkflowExecutionRepository {
     /// next claim replays everything, wake-up included.
     pub async fn release_claim_to_resume(&self, execution_id: &str) -> OrcherResult<Resume> {
         let bound = self.in_flight_bound_secs();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             match release_claim_to_resume_on(
                 pool,
                 "execution_id = $1",
@@ -5437,7 +5489,7 @@ impl WorkflowExecutionRepository {
                AND ($6::uuid IS NULL OR organization_id = $6) AND {}",
             fence_free("workflow_executions")
         );
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let moved = sqlx::query(&sql)
                 .bind(execution_id)
                 .bind(activation)
@@ -5543,7 +5595,7 @@ impl WorkflowExecutionRepository {
         // If a concurrent transaction sets pending_requeue=true AFTER this runs,
         // the flag will remain true and be picked up by the background recovery job.
         let mut result: Option<(bool, String, String)> = None;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query_as(
                         r#"
                         WITH old_state AS (
@@ -6184,7 +6236,7 @@ impl WorkflowExecutionRepository {
     /// it is waiting to be claimed; `None` if it is claimed, finished,
     /// cancelled or not found.
     pub async fn unclaimed_owner(&self, execution_id: &str) -> OrcherResult<Option<Option<Uuid>>> {
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let owner: Option<Option<Uuid>> = sqlx::query_scalar(
                 "SELECT organization_id FROM workflow_executions \
                  WHERE execution_id = $1 AND claimed_at IS NULL AND cancelled_at IS NULL \
@@ -6587,7 +6639,7 @@ impl WorkflowExecutionRepository {
         }
 
         let mut row: Option<StateRow> = None;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             row = sqlx::query_as(
                 r#"
                 SELECT status, claimed_by, claim_timeout_at, cancelled_at
@@ -7314,7 +7366,7 @@ impl WorkflowExecutionRepository {
             WHERE execution_id = $3
             "#;
         let mut affected = 0u64;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let result = sqlx::query(sql)
                 .bind(retry_count)
                 .bind(next_retry_at)
@@ -7328,6 +7380,9 @@ impl WorkflowExecutionRepository {
                     ))
                 })?;
             affected += result.rows_affected();
+            if affected > 0 {
+                break;
+            }
         }
 
         if affected == 0 {
@@ -7377,7 +7432,7 @@ impl WorkflowExecutionRepository {
             )::text
             FROM due
             "#;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let updated = sqlx::query(sql)
                 .bind(next_retry_at)
                 .bind(execution_id)
@@ -7565,7 +7620,7 @@ impl WorkflowExecutionRepository {
     /// touching `max_retries`, which a reset carries forward as the policy.
     /// Only a failed or timed-out run is touched.
     pub async fn settle_failure(&self, execution_id: &str) -> OrcherResult<()> {
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                 UPDATE workflow_executions

@@ -468,8 +468,19 @@ pub async fn handle_restart_fresh(
         )
         .await?;
 
-    // Create new execution with same workflow_id
-    let new_execution_id = orcher_common::types::identifiers::new_record_id().to_string();
+    // Create new execution with same workflow_id. Its execution id is its
+    // routing id, beside the workflow id's runs while it holds the id, so it
+    // is found on its own database by that id (#245).
+    let new_execution_id = workflow_execution_repository
+        .new_run_id(
+            current_execution.organization_id,
+            &current_execution.namespace,
+            current_execution
+                .workflow_id
+                .as_deref()
+                .filter(|_| current_execution.holds_workflow_id),
+        )
+        .to_string();
 
     let mut new_execution = WorkflowExecution::builder()
         .execution_id(new_execution_id.clone())
@@ -537,19 +548,6 @@ pub async fn handle_restart_fresh(
     // marked restarted_fresh above and holds nothing.
     new_execution.organization_id = current_execution.organization_id;
     new_execution.holds_workflow_id = current_execution.holds_workflow_id;
-    if let (true, Some(wf_id)) = (
-        current_execution.holds_workflow_id,
-        &current_execution.workflow_id,
-    ) {
-        new_execution.id = orcher_common::types::identifiers::ExecutionId::from_uuid(
-            workflow_execution_repository.id_beside_workflow_id(
-                current_execution.organization_id,
-                &current_execution.namespace,
-                wf_id,
-                |_| orcher_common::types::identifiers::new_record_id(),
-            ),
-        );
-    }
 
     // Create new execution with outbox task for dispatch
     let outbox_payload = serde_json::json!({

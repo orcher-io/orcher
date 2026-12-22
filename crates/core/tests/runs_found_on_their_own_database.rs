@@ -1,0 +1,309 @@
+//! A run is found on its own database by its execution id.
+//!
+//! With more than one database, a run's rows live on the database its routing
+//! id hashes to. Requests name a run by its execution id, which used to be a
+//! second id with no relation to the routing one, so every statement keyed by
+//! it tried each database in turn, starting with the first, until one held
+//! the run. A run on the last of four databases cost a statement on all four,
+//! and the first database ran a statement for every run in the cluster
+//! (orcher-io/orcher#245).
+//!
+//! A new run's execution id is now its routing id, and those statements try
+//! the run's own database first. The test spreads runs over four databases,
+//! runs a few of those statements for each, and counts the scans of
+//! `workflow_executions` each database made meanwhile: each database scans
+//! only for its own runs. A run made before, whose execution id is not its
+//! routing id, is still found by trying the others.
+//!
+//! Requires PostgreSQL. The statistics are reported when a connection ends, so
+//! the engine's pools are closed before they are read. Run with:
+//!
+//! ```bash
+//! export TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/orcher_test"
+//! cargo test -p orcher-core --test runs_found_on_their_own_database -- --ignored --test-threads=1
+//! ```
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use orcher_cluster::{MultiPoolRouter, ShardRouter};
+use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
+use orcher_storage::schema::types::execution::WorkflowExecution;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const DATABASES: usize = 4;
+/// Runs spread over the databases; with this many, each database holds some
+/// but for a vanishing chance, which the test reports rather than passes.
+const RUNS: usize = 24;
+const NAMESPACE: &str = "runs-found-on-their-own-database";
+const NAME: &str = "runs_found_on_their_own_database";
+
+fn options() -> PgConnectOptions {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+        "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+    });
+    PgConnectOptions::from_str(&url).expect("TEST_DATABASE_URL")
+}
+
+/// The name of database `db`: the test database first, then three beside it.
+fn database_name(db: usize) -> String {
+    let base = options()
+        .get_database()
+        .unwrap_or("orcher_test")
+        .to_string();
+    if db == 0 {
+        base
+    } else {
+        format!("{base}_route_shard_{db}")
+    }
+}
+
+async fn connect(db: usize) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options().database(&database_name(db)))
+        .await
+        .expect("connect to a test database")
+}
+
+/// Every database, created and migrated on first use.
+async fn prepare() {
+    let first = connect(0).await;
+    for db in 1..DATABASES {
+        let name = database_name(db);
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+                .bind(&name)
+                .fetch_one(&first)
+                .await
+                .expect("look for a database");
+        if !exists {
+            sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+                .execute(&first)
+                .await
+                .expect("create a database");
+        }
+    }
+    first.close().await;
+    for db in 0..DATABASES {
+        let pool = connect(db).await;
+        orcher_storage::setup::run_migrations(&pool)
+            .await
+            .expect("migrate a database");
+        sqlx::query("DELETE FROM workflow_executions WHERE workflow_name = $1")
+            .bind(NAME)
+            .execute(&pool)
+            .await
+            .expect("clear earlier runs");
+        pool.close().await;
+    }
+}
+
+/// The engine's view of the databases: one pool each, a router over them and
+/// the repository routed by it.
+struct Engine {
+    pools: Vec<PgPool>,
+    router: Arc<MultiPoolRouter>,
+    runs: WorkflowExecutionRepository,
+}
+
+impl Engine {
+    async fn new() -> Self {
+        let mut pools = Vec::new();
+        for db in 0..DATABASES {
+            pools.push(connect(db).await);
+        }
+        let router = Arc::new(MultiPoolRouter::with_vshards(pools.clone(), 64));
+        let runs = WorkflowExecutionRepository::new(pools[0].clone());
+        runs.set_shard_resolver(router.clone());
+        Self {
+            pools,
+            router,
+            runs,
+        }
+    }
+
+    /// The database the router puts routing id `id` on.
+    fn database_of(&self, id: Uuid) -> usize {
+        let pool = ShardRouter::pool_for_workflow(self.router.as_ref(), &id.to_string());
+        ShardRouter::all_pools(self.router.as_ref())
+            .iter()
+            .position(|p| std::ptr::eq(*p, pool))
+            .expect("the router picks one of its pools")
+    }
+
+    async fn create(&self, run: &WorkflowExecution) {
+        self.runs
+            .create_with_outbox_task(
+                run,
+                serde_json::json!({ "execution_id": run.execution_id }),
+                format!("{NAME}:{}", run.execution_id),
+                NAME,
+            )
+            .await
+            .expect("create a run");
+    }
+
+    async fn close(self) {
+        for pool in self.pools {
+            pool.close().await;
+        }
+    }
+}
+
+fn new_run() -> WorkflowExecution {
+    let mut run = WorkflowExecution::builder()
+        .workflow_name(NAME.to_string())
+        .workflow_version("1".to_string())
+        .namespace(NAMESPACE.to_string())
+        .parameters(serde_json::json!({}))
+        .build();
+    run.task_queue = NAME.to_string();
+    run
+}
+
+/// Scans of `workflow_executions` database `db` has made so far.
+async fn scans(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(idx_scan, 0) + COALESCE(seq_scan, 0) \
+         FROM pg_stat_user_tables WHERE relname = 'workflow_executions'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the run statistics")
+}
+
+/// [`scans`] of every database once they have stopped moving: a backend
+/// reports what it did when it ends, a moment after it closes.
+async fn settled_scans() -> Vec<i64> {
+    let mut readers = Vec::new();
+    for db in 0..DATABASES {
+        readers.push(connect(db).await);
+    }
+    let mut last = Vec::new();
+    for reader in &readers {
+        last.push(scans(reader).await);
+    }
+    let mut steady = 0;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut now = Vec::new();
+        for reader in &readers {
+            now.push(scans(reader).await);
+        }
+        steady = if now == last { steady + 1 } else { 0 };
+        last = now;
+        if steady == 3 {
+            for reader in readers {
+                reader.close().await;
+            }
+            return last;
+        }
+    }
+    panic!("the run statistics never settled");
+}
+
+/// The statements this test runs for each run, all keyed by its execution id.
+const STATEMENTS: i64 = 5;
+
+async fn address(runs: &WorkflowExecutionRepository, execution_id: &str) {
+    let found = runs
+        .find_by_execution_id(execution_id)
+        .await
+        .expect("look the run up");
+    assert!(
+        found.is_some(),
+        "run {execution_id} is found by its execution id"
+    );
+    runs.update_progress(execution_id, serde_json::json!({ "step": 1 }))
+        .await
+        .expect("record progress");
+    runs.update_duration(execution_id, 5)
+        .await
+        .expect("record a duration");
+    runs.release_claim_to_resume(execution_id)
+        .await
+        .expect("wake the run");
+    runs.release_claim(execution_id)
+        .await
+        .expect("release the run's claim");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn each_database_scans_only_for_its_own_runs() {
+    prepare().await;
+
+    let engine = Engine::new().await;
+    let mut runs = Vec::new();
+    let mut held = [0i64; DATABASES];
+    for _ in 0..RUNS {
+        let run = new_run();
+        let id = run.id.as_uuid();
+        assert_eq!(
+            id.to_string(),
+            run.execution_id,
+            "a new run's routing id is its execution id"
+        );
+        let db = engine.database_of(id);
+        held[db] += 1;
+        engine.create(&run).await;
+        runs.push(run.execution_id);
+    }
+    assert!(
+        held.iter().all(|&n| n > 0),
+        "every database should hold a run, but {RUNS} runs landed {held:?}: rerun"
+    );
+    engine.close().await;
+
+    let before = settled_scans().await;
+    let engine = Engine::new().await;
+    for execution_id in &runs {
+        address(&engine.runs, execution_id).await;
+    }
+    engine.close().await;
+    let after = settled_scans().await;
+
+    let made: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
+    for db in 0..DATABASES {
+        let own = held[db] * STATEMENTS;
+        assert!(
+            made[db] <= own,
+            "database {db} made {} scans of the runs table for {} runs of its own, \
+             {STATEMENTS} statements each, so at most {own} were expected; by database \
+             the scans were {made:?} for runs {held:?}",
+            made[db],
+            held[db],
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_run_whose_execution_id_is_not_its_routing_id_is_still_found() {
+    prepare().await;
+
+    let engine = Engine::new().await;
+    let mut run = new_run();
+    let home = engine.database_of(run.id.as_uuid());
+    // A routing id on another database than its execution id points to, as
+    // a run made before runs were routed by their execution id has.
+    let elsewhere = std::iter::repeat_with(Uuid::new_v4)
+        .find(|id| engine.database_of(*id) != home)
+        .expect("an id on another database");
+    run.id = orcher_common::types::identifiers::ExecutionId::from_uuid(elsewhere);
+    engine.create(&run).await;
+
+    address(&engine.runs, &run.execution_id).await;
+    let found = engine
+        .runs
+        .find_by_execution_id(&run.execution_id)
+        .await
+        .expect("look the run up")
+        .expect("the run is found");
+    assert_eq!(found.progress, Some(serde_json::json!({ "step": 1 })));
+    engine.close().await;
+}
