@@ -1491,6 +1491,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         )
     };
 
+    // Each database's outbox processor claims only this node's shards, and
+    // reads a database holding none of them only on a sweep poll (#246).
+    if let (Some(scope), Some(resolver)) = (&claim_scope, &shard_resolver) {
+        orchestration_system.set_claim_scope(scope.clone(), resolver.clone());
+    }
+
     // Which databases have new runs for each queue, so a waiting poll reads
     // only those, and announcements of runs made ready on a database another
     // engine claims from (orcher-io/orcher#251).

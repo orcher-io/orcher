@@ -592,6 +592,11 @@ fn task_scheduled_payload(
         "input": {
             "task_queue": attrs.task_queue,
             "input": format!("{} bytes", attrs.input.len()),
+            // The input as the workflow's data converter wrote it, sealed if
+            // it is encrypted and a reference if external storage holds it,
+            // as a StepCompleted entry holds the task's result. Payload
+            // limits bound it when the workflow schedules the task.
+            "value": crate::workflows::journal::result_value(&attrs.input),
         },
     });
     // The model call the task describes, unconverted, for an agent view.
@@ -1206,6 +1211,26 @@ mod tests {
             serde_json::json!({"kind": "llm", "provider": "anthropic", "model": "m"})
         );
         assert_eq!(payload["input"]["input"], "6 bytes");
+        assert_eq!(payload["input"]["value"], "secret");
+    }
+
+    /// A scheduled task's entry holds its input as written: JSON as JSON,
+    /// no input as `null`.
+    #[test]
+    fn a_scheduled_task_shows_its_input() {
+        let mut attrs = orcher_proto::orcher::v1::ScheduleTaskCommandAttributes {
+            input: br#"{"prompt":"hi","sealed":false}"#.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            task_scheduled_payload(&attrs)["input"]["value"],
+            serde_json::json!({"prompt": "hi", "sealed": false})
+        );
+        attrs.input.clear();
+        assert_eq!(
+            task_scheduled_payload(&attrs)["input"]["value"],
+            serde_json::Value::Null
+        );
     }
 
     fn dur(seconds: i64, nanos: i32) -> Duration {

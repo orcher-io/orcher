@@ -164,6 +164,9 @@ pub struct OrchestrationSystem {
     shard_timer_processors: Vec<Arc<TimerProcessor>>,
     /// Handles for the per-shard processor tasks.
     shard_handles: Arc<RwLock<Vec<JoinHandle<()>>>>,
+    /// The outbox repository of each database, primary first, in the order
+    /// the shard router lists the databases.
+    outbox_repos: Vec<Arc<orcher_storage::repositories::domains::coordination::OutboxRepository>>,
 
     /// Shutdown signal
     shutdown_tx: Arc<RwLock<Option<tokio::sync::broadcast::Sender<()>>>>,
@@ -207,6 +210,7 @@ impl OrchestrationSystem {
         let coordination_repo = Arc::new(CoordinationRepository::new(pool.clone()));
 
         let outbox_repo = Arc::new(OutboxRepository::new(pool.clone()));
+        let mut outbox_repos = vec![outbox_repo.clone()];
         let outbox_queue = crate::engine::queues::OutboxQueue::new(outbox_repo);
         let outbox_processor = Arc::new(OutboxProcessor::new(
             outbox_queue,
@@ -249,9 +253,9 @@ impl OrchestrationSystem {
         let mut shard_timer_processors = Vec::with_capacity(shard_pools.len());
         for sp in &shard_pools {
             let shard_coord = Arc::new(CoordinationRepository::new(sp.clone()));
-            let obx = crate::engine::queues::OutboxQueue::new(Arc::new(OutboxRepository::new(
-                sp.clone(),
-            )));
+            let shard_outbox = Arc::new(OutboxRepository::new(sp.clone()));
+            outbox_repos.push(shard_outbox.clone());
+            let obx = crate::engine::queues::OutboxQueue::new(shard_outbox);
             shard_outbox_processors.push(Arc::new(OutboxProcessor::new(
                 obx,
                 shard_coord,
@@ -281,6 +285,7 @@ impl OrchestrationSystem {
             shard_outbox_processors,
             shard_timer_processors,
             shard_handles: Arc::new(RwLock::new(Vec::new())),
+            outbox_repos,
             shutdown_tx: Arc::new(RwLock::new(Some(shutdown_tx))),
         };
 
@@ -315,6 +320,30 @@ impl OrchestrationSystem {
     /// Get coordinator metrics
     pub async fn coordinator_metrics(&self) -> crate::engine::coordinator::CoordinatorMetrics {
         self.coordinator.get_metrics().await
+    }
+
+    /// Restrict the outbox processors' claims to this node's shards: each
+    /// database's processor claims only rows on this node's shards, and reads
+    /// a database holding none of them only on a sweep poll. `resolver` lists
+    /// the databases in the order this system was built with, primary first.
+    ///
+    /// Every engine claimed from every database's outbox, unfiltered, ten
+    /// times a second, so the claims grew with engines times databases while
+    /// one engine owned each database's shards (#246).
+    pub fn set_claim_scope(
+        &self,
+        scope: Arc<dyn orcher_storage::sharding::ClaimScope>,
+        resolver: Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
+    ) {
+        let databases = resolver.all_pools().len();
+        for (index, repo) in self.outbox_repos.iter().enumerate() {
+            repo.set_claim_scope(scope.clone());
+            // Named only when the router lists the same databases, so a
+            // mismatch reads every database as before rather than the wrong one.
+            if databases == self.outbox_repos.len() {
+                repo.set_database(resolver.clone(), index);
+            }
+        }
     }
 
     /// Get a reference to the outbox processor

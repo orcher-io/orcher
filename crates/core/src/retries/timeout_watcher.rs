@@ -3,7 +3,9 @@
 use orcher_common::error::{OrcherError, OrcherResult};
 use orcher_common::types::identifiers::{ExecutionId, TaskExecutionId, WorkflowId};
 use orcher_common::types::time::Timestamptz;
-use orcher_storage::repositories::domains::workflow_execution::repository::EXECUTION_EXPIRES_AT;
+use orcher_storage::repositories::domains::workflow_execution::repository::{
+    EXECUTION_EXPIRES_AT, OPEN_RUN_STATUSES,
+};
 use orcher_storage::schema::types::execution::{
     TaskExecution, EXECUTION_TIMED_OUT_FAILURE_TYPE, RUN_TIMED_OUT_FAILURE_TYPE,
 };
@@ -818,8 +820,7 @@ impl TimeoutWatcher {
                    NOT COALESCE({expires} + ($1 || ' seconds')::interval < $2, FALSE)
                        AS run_deadline
             FROM workflow_executions
-            WHERE status NOT IN ('completed', 'failed', 'cancelled', 'terminated', 'timed_out',
-                                 'restarted_fresh', 'reset')
+            WHERE status IN {open}
               AND ({expires} + ($1 || ' seconds')::interval < $2
                    OR (run_timeout_secs IS NOT NULL
                        AND COALESCE(start_after, submitted_at)
@@ -830,6 +831,7 @@ impl TimeoutWatcher {
             LIMIT $3
             "#,
             expires = EXECUTION_EXPIRES_AT,
+            open = OPEN_RUN_STATUSES,
             shard = shard_predicate("workflow_executions", 4),
         );
         let mut timed_out: Vec<WorkflowExecutionTimeoutRow> = Vec::new();
@@ -886,8 +888,7 @@ impl TimeoutWatcher {
                 SELECT id FROM workflow_executions
                 WHERE cancel_deadline IS NOT NULL
                   AND cancel_deadline < $1
-                  AND (status NOT IN ('completed', 'failed', 'cancelled', 'terminated',
-                                      'timed_out', 'restarted_fresh', 'reset')
+                  AND (status IN {open}
                        OR (status IN ('failed', 'timed_out') AND retries_settled_at IS NULL
                            AND retry_count < max_retries AND next_retry_at IS NOT NULL))
                   AND {shard}
@@ -897,6 +898,7 @@ impl TimeoutWatcher {
             )
             RETURNING execution_id
             "#,
+            open = OPEN_RUN_STATUSES,
             shard = shard_predicate("workflow_executions", 3),
         );
         let now = Timestamptz::now();

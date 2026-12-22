@@ -1074,7 +1074,9 @@ fn usage() -> orcher_proto::orcher::v1::TaskUsage {
         input_tokens: 1200,
         output_tokens: 345,
         finish_reason: "tool_calls".to_string(),
-        cost_micro_usd: 4567,
+        cost_micros: 4567,
+        currency: "EUR".to_string(),
+        ..Default::default()
     }
 }
 
@@ -1101,7 +1103,8 @@ async fn a_completion_stores_what_the_attempt_used() {
             "input_tokens": 1200,
             "output_tokens": 345,
             "finish_reason": "tool_calls",
-            "cost_micro_usd": 4567,
+            "cost_micros": 4567,
+            "currency": "EUR",
         }))
     );
 
@@ -1173,6 +1176,36 @@ async fn a_long_finish_reason_is_refused() {
         .await
         .expect_err("refused");
     assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
+    assert_eq!(attempt_status(&engine.pool, &token).await.0, "started");
+
+    engine.cleanup(&[id]).await;
+}
+
+/// A cost without its currency is the caller's to fix, like a long finish
+/// reason: refused as an invalid argument, the attempt left running.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_cost_without_a_currency_is_refused() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-no-currency").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = failure(&token, "ModelError");
+    request.get_mut().usage = Some(orcher_proto::orcher::v1::TaskUsage {
+        currency: String::new(),
+        ..usage()
+    });
+    let refusal = engine
+        .service
+        .fail_task_execution(request)
+        .await
+        .expect_err("refused");
+    assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
+    assert!(
+        refusal.message().contains("currency"),
+        "{}",
+        refusal.message()
+    );
     assert_eq!(attempt_status(&engine.pool, &token).await.0, "started");
 
     engine.cleanup(&[id]).await;

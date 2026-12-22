@@ -1403,6 +1403,16 @@ pub const STILL_LIVE: &str = "(status NOT IN ('completed', 'failed', 'cancelled'
      OR (status IN ('failed', 'timed_out') AND retries_settled_at IS NULL \
          AND retry_count < max_retries AND next_retry_at IS NOT NULL))";
 
+/// SQL list: the statuses of a run that has not ended, every status V003's
+/// check allows but the seven a run ends in (completed, failed, cancelled,
+/// terminated, timed_out, restarted_fresh, reset). Sweeps that run every few
+/// seconds name these, as `status IN {OPEN_RUN_STATUSES}`, rather than leave
+/// the ended ones out: Postgres reads the statuses named through an index on
+/// status, and a `NOT IN` it can only check row by row, so a sweep phrased
+/// that way read every run the database ever held (V116).
+pub const OPEN_RUN_STATUSES: &str =
+    "('pending', 'queued', 'running', 'paused', 'retrying', 'waiting')";
+
 /// SQL expression: when the workflow's execution timeout runs out, NULL if it
 /// has none. The deadline every run of the workflow shares (V067); a run
 /// written before V067 has none of its own and is measured from its own
