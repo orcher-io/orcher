@@ -169,9 +169,12 @@ fn describe_orcher_metrics() {
             "Retry backoff duration in seconds"
         );
 
-        // Sync-match and Task Router metrics for optimized dispatch
-        // Call the dedicated function that registers all sync-match metrics
+        // The families with describe functions of their own.
         crate::metrics::describe_sync_match_metrics();
+        crate::metrics::polling::describe_polling_metrics();
+        crate::metrics::storage::describe_db_pool_metrics();
+        crate::metrics::sharding::describe_sharding_metrics();
+        crate::metrics::async_writer::describe_async_writer_metrics();
     }
 }
 

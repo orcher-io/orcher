@@ -159,42 +159,26 @@ pub fn record_claim_latency(task_queue: &str, duration: Duration, success: bool)
         "success" => success.to_string()
     )
     .record(duration.as_secs_f64());
-
-    if duration.as_millis() > 100 {
-        warn!(
-            task_queue = %task_queue,
-            duration_ms = duration.as_millis(),
-            success = success,
-            "Slow claim operation detected"
-        );
-    }
 }
 
-pub fn update_poll_queue_depth(task_queue: &str, namespace: &str, depth: u64) {
-    gauge!(
-        names::POLL_QUEUE_DEPTH,
-        "task_queue" => task_queue.to_string(),
-        "namespace" => namespace.to_string()
-    )
-    .set(depth as f64);
-}
-
+/// One more poll waiting on the queue.
 pub fn increment_poll_queue_depth(task_queue: &str, namespace: &str) {
     gauge!(
         names::POLL_QUEUE_DEPTH,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string()
     )
-    .set(1.0);
+    .increment(1.0);
 }
 
+/// One poll fewer waiting on the queue.
 pub fn decrement_poll_queue_depth(task_queue: &str, namespace: &str) {
     gauge!(
         names::POLL_QUEUE_DEPTH,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string()
     )
-    .set(-1.0);
+    .decrement(1.0);
 }
 
 pub fn record_batch_claim(task_queue: &str, requested: usize, claimed: usize) {
@@ -355,40 +339,37 @@ impl Drop for PollDurationGuard {
     }
 }
 
-/// RAII guard that records claim latency on drop.
-pub struct ClaimGuard {
-    task_queue: String,
-    start: Instant,
-    success: bool,
-}
-
-impl ClaimGuard {
-    pub fn new(task_queue: &str) -> Self {
-        Self {
-            task_queue: task_queue.to_string(),
-            start: Instant::now(),
-            success: false,
-        }
-    }
-
-    pub fn success(&mut self) {
-        self.success = true;
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.start.elapsed()
-    }
-}
-
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        record_claim_latency(&self.task_queue, self.start.elapsed(), self.success);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::testing::Recorded;
+
+    #[test]
+    fn a_finished_poll_leaves_the_queue_depth_where_it_was() {
+        let recorded = Recorded::capture(|| {
+            let outer = PollDurationGuard::new("q", "ns");
+            {
+                let mut inner = PollDurationGuard::new("q", "ns");
+                inner.success();
+            }
+            drop(outer);
+        });
+        // Two polls came and went: the depth is back to none, not -1.
+        assert_eq!(recorded.gauge(names::POLL_QUEUE_DEPTH), Some(0.0));
+        assert_eq!(recorded.counter(names::POLL_TOTAL), 2);
+        assert_eq!(recorded.counter(names::POLL_SUCCESS_TOTAL), 1);
+    }
+
+    #[test]
+    fn claims_record_their_latency_and_batch_size() {
+        let recorded = Recorded::capture(|| {
+            record_claim_latency("q", Duration::from_millis(3), true);
+            record_batch_claim("q", 10, 4);
+        });
+        assert_eq!(recorded.histogram_count(names::CLAIM_DURATION_SECONDS), 1);
+        assert_eq!(recorded.histogram_count(names::BATCH_CLAIM_SIZE), 1);
+        assert_eq!(recorded.gauge(names::BATCH_CLAIM_SUCCESS_RATIO), Some(0.4));
+    }
 
     #[test]
     fn test_poll_outcome_as_str() {
@@ -433,13 +414,6 @@ mod tests {
         guard.success();
         assert!(guard.elapsed() >= Duration::ZERO);
         // Guard will record metrics on drop
-    }
-
-    #[test]
-    fn test_claim_guard() {
-        let mut guard = ClaimGuard::new("test-queue");
-        guard.success();
-        assert!(guard.elapsed() >= Duration::ZERO);
     }
 
     #[tokio::test]

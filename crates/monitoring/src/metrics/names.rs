@@ -66,9 +66,6 @@ pub mod db_pool {
     pub const CONNECTIONS_TOTAL: &str = "orcher_db_connections_total";
     /// active / max
     pub const UTILIZATION_RATIO: &str = "orcher_db_pool_utilization_ratio";
-    pub const ACQUISITIONS_TOTAL: &str = "orcher_db_pool_acquisitions_total";
-    pub const ACQUISITION_TIMEOUTS_TOTAL: &str = "orcher_db_pool_acquisition_timeouts_total";
-    pub const ACQUISITION_DURATION_SECONDS: &str = "orcher_db_pool_acquisition_duration_seconds";
     pub const QUERY_DURATION_SECONDS: &str = "orcher_db_query_duration_seconds";
     pub const QUERIES_TOTAL: &str = "orcher_db_queries_total";
     pub const QUERY_ERRORS_TOTAL: &str = "orcher_db_query_errors_total";

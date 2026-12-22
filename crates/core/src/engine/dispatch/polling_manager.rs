@@ -1459,6 +1459,16 @@ impl PollingManager {
                     .position(|entry| entry.for_poll(organization_id) && free(entry))
             })?;
         let entry = queue.remove(position)?;
+        if let Some(holder) = entry.preferred_worker.as_deref() {
+            // Affinity: whether the process holding the run's journal took it.
+            use orcher_monitoring::metrics::sync_match as prom;
+            prom::record_affinity_attempt(task_queue, namespace);
+            if holder == worker_instance {
+                prom::record_affinity_success(task_queue, namespace, entry.queued_at.elapsed());
+            } else {
+                prom::record_affinity_miss(task_queue, namespace);
+            }
+        }
         trace!(
             execution_id = %entry.execution_id,
             worker_instance = %worker_instance,
@@ -1815,6 +1825,48 @@ mod tests {
         };
         assert_eq!(held.taken().execution_id, "b");
         assert!(prefetch.try_get(&key).is_none());
+    }
+
+    /// A continuation held for the worker keeping its run's journal counts
+    /// as an affinity hit when that worker takes it, and a miss when another
+    /// does after the hold.
+    #[tokio::test]
+    async fn held_continuations_record_affinity_hits_and_misses() {
+        use orcher_monitoring::metrics::sync_match::names;
+        use orcher_monitoring::metrics::testing::Recorded;
+
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let manager = PollingManager::new(
+            Arc::new(WorkflowExecutionRepository::new(pool.clone())),
+            Arc::new(JournalRepository::new(pool)),
+            300,
+        )
+        .with_journal_holder_hold(Duration::ZERO);
+
+        let recorded = Recorded::capture(|| {
+            manager.push_continuation("q", "ns", "run-1", Some("holder".to_string()));
+            assert_eq!(
+                manager.try_pop_continuation("q", "ns", "holder").as_deref(),
+                Some("run-1")
+            );
+            manager.push_continuation("q", "ns", "run-2", Some("holder".to_string()));
+            assert_eq!(
+                manager
+                    .try_pop_continuation("q", "ns", "someone-else")
+                    .as_deref(),
+                Some("run-2")
+            );
+            manager.push_continuation("q", "ns", "run-3", None);
+            assert_eq!(
+                manager
+                    .try_pop_continuation("q", "ns", "someone-else")
+                    .as_deref(),
+                Some("run-3")
+            );
+        });
+        assert_eq!(recorded.counter(names::AFFINITY_ROUTE_TOTAL), 2);
+        assert_eq!(recorded.counter(names::AFFINITY_ROUTE_SUCCESS_TOTAL), 1);
+        assert_eq!(recorded.counter(names::AFFINITY_ROUTE_MISS_TOTAL), 1);
     }
 
     /// The claim query timeout a deployment configures is the one its claims
