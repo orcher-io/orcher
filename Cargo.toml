@@ -163,7 +163,3 @@ codegen-units = 16
 incremental = false
 debug = false
 strip = true  # Strip symbols for smaller binaries
-
-# Until orcher-proto with TaskUsage.currency is released (orcher-io/protos#97).
-[patch.crates-io]
-orcher-proto = { git = "https://github.com/orcher-io/protos", branch = "orcher/task-cost-currency" }

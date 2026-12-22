@@ -2831,8 +2831,9 @@ dependencies = [
 
 [[package]]
 name = "orcher-proto"
-version = "0.31.0"
-source = "git+https://github.com/orcher-io/protos?branch=orcher%2Ftask-cost-currency#d9a1800bc4c2a07f0ea6bf38350d0638eeb42864"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f3483a162fdc39e1592ff9166ebf5c7afdeb66b8a56043d8acb8f5eeae7bbfb"
 dependencies = [
  "prost 0.13.5",
  "prost-types 0.13.5",
@@ -5684,7 +5685,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
