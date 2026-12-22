@@ -22,6 +22,8 @@ struct Fake {
     drained: Mutex<bool>,
     deregistered: Notify,
     deregistrations: Mutex<Vec<String>>,
+    /// The queue of every registration.
+    registered_queues: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -105,11 +107,24 @@ impl Delivery for Fake {
         )))
     }
 
+    async fn register_handlers(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
+
     async fn register(
         &self,
         _caller: &Caller,
         _hello: &SessionHello,
+        task_queue: &str,
     ) -> Result<Option<String>, Status> {
+        self.registered_queues
+            .lock()
+            .unwrap()
+            .push(task_queue.to_string());
         Ok(Some("registration-1".into()))
     }
 
@@ -515,6 +530,12 @@ async fn a_refused_queue_ends_the_session() {
 async fn a_closed_session_is_deregistered() {
     let fake = Arc::new(Fake::default());
     let (worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.registered_queues.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "not registered in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let deregistered = fake.deregistered.notified();
     drop(worker);
     tokio::time::timeout(Duration::from_secs(5), deregistered)
@@ -523,5 +544,30 @@ async fn a_closed_session_is_deregistered() {
     assert_eq!(
         *fake.deregistrations.lock().unwrap(),
         vec!["registration-1".to_string()]
+    );
+}
+
+/// The worker is registered once, at its first credit, under the queue that
+/// credit names, as a polling worker registers under the queue it polls.
+#[tokio::test]
+async fn the_worker_is_registered_under_its_first_credited_queue() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, hello()).await;
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 1 }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        fake.registered_queues.lock().unwrap().is_empty(),
+        "registered before any credit"
+    );
+    worker
+        .grant(vec![tasks("orders", 2), tasks("billing", 1)])
+        .await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *fake.registered_queues.lock().unwrap(),
+        vec!["orders".to_string()]
     );
 }

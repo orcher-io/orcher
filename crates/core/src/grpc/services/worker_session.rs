@@ -168,12 +168,17 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         message: worker_message::Message,
     ) -> Result<Option<session_reply::Answer>, Status>;
 
-    /// Register the worker and its actor handlers. Returns the worker
-    /// registration's id, if it was registered.
+    /// Register the worker's actor handlers, if it declared any.
+    async fn register_handlers(&self, caller: &Caller, hello: &SessionHello) -> Result<(), Status>;
+
+    /// Register the worker as serving `task_queue` (empty for a worker that
+    /// serves only actors). Returns the registration's id, if it was
+    /// registered.
     async fn register(
         &self,
         caller: &Caller,
         hello: &SessionHello,
+        task_queue: &str,
     ) -> Result<Option<String>, Status>;
 
     /// Report the worker's load against its registration.
@@ -381,11 +386,7 @@ impl Delivery for Engine {
         Ok(Some(answer))
     }
 
-    async fn register(
-        &self,
-        caller: &Caller,
-        hello: &SessionHello,
-    ) -> Result<Option<String>, Status> {
+    async fn register_handlers(&self, caller: &Caller, hello: &SessionHello) -> Result<(), Status> {
         if !hello.actor_handlers.is_empty() {
             self.actors()?
                 .register_handlers(caller.request(RegisterHandlersRequest {
@@ -395,6 +396,15 @@ impl Delivery for Engine {
                 }))
                 .await?;
         }
+        Ok(())
+    }
+
+    async fn register(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        task_queue: &str,
+    ) -> Result<Option<String>, Status> {
         let Some(workers) = &self.workers else {
             return Ok(None);
         };
@@ -402,7 +412,7 @@ impl Delivery for Engine {
             .register_worker(caller.request(RegisterWorkerRequest {
                 service_id: hello.worker_instance_id.clone(),
                 identity: hello.identity.clone(),
-                task_queue: String::new(),
+                task_queue: task_queue.to_string(),
                 namespace: hello.namespace.clone(),
                 capabilities: hello.capabilities.clone(),
                 metadata: hello.metadata.clone(),
@@ -864,7 +874,12 @@ fn retryable(status: &Status) -> bool {
 struct Session<S> {
     shared: Arc<Shared>,
     inbound: S,
+    /// The worker's registration: made at its first credit, under the queue
+    /// that credit names, as a polling worker registers under the queue it
+    /// polls. `None` until then, or when the engine keeps no registry.
     registration_id: Option<String>,
+    /// Whether the worker has been registered (or registering was tried).
+    registered: bool,
     ledgers: HashMap<(WorkKind, String), Arc<Ledger>>,
     presences: Vec<PollPresence>,
     serving: JoinSet<()>,
@@ -876,7 +891,8 @@ impl<S> Session<S>
 where
     S: Stream<Item = Result<WorkerMessage, Status>> + Send + Unpin + 'static,
 {
-    /// Read the hello, register the worker and send `accepted`.
+    /// Read the hello, register the worker's actor handlers and send
+    /// `accepted`.
     async fn open(
         delivery: Arc<dyn Delivery>,
         caller: Caller,
@@ -894,7 +910,7 @@ where
             ));
         };
         let hello = accept_hello(&caller, hello)?;
-        let registration_id = delivery.register(&caller, &hello).await?;
+        delivery.register_handlers(&caller, &hello).await?;
         let accepted = SessionAccepted {
             session_id: Uuid::new_v4().to_string(),
             resumed: false,
@@ -926,7 +942,8 @@ where
         Ok(Self {
             shared,
             inbound,
-            registration_id,
+            registration_id: None,
+            registered: false,
             ledgers: HashMap::new(),
             presences: Vec::new(),
             serving: JoinSet::new(),
@@ -985,6 +1002,14 @@ where
             M::Hello(_) => Err(Status::invalid_argument("a session has one hello")),
             M::Credits(grant) => {
                 for credit in grant.credits {
+                    if !self.registered && credit.grant > 0 {
+                        self.registered = true;
+                        self.registration_id = self
+                            .shared
+                            .delivery
+                            .register(&self.shared.caller, &self.shared.hello, &credit.task_queue)
+                            .await?;
+                    }
                     self.credit(credit)?;
                 }
                 Ok(())
