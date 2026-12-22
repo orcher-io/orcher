@@ -321,7 +321,9 @@ impl WorkflowExecution {
         let execution_id = orcher_common::types::identifiers::new_record_id();
 
         Self {
-            id: ExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
+            // A run's routing id is its execution id, so the database holding
+            // it follows from the id every request names it by (#245).
+            id: ExecutionId::from_uuid(execution_id),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
             moving_to: None,
@@ -647,9 +649,15 @@ impl WorkflowExecutionBuilder {
         let execution_id = self
             .execution_id
             .unwrap_or_else(|| orcher_common::types::identifiers::new_record_id().to_string());
+        // A run's routing id is its execution id, so the database holding it
+        // follows from the id every request names it by (#245). An execution
+        // id that isn't a UUID gets a routing id of its own, and is found by
+        // trying every database.
+        let id = uuid::Uuid::parse_str(&execution_id)
+            .unwrap_or_else(|_| orcher_common::types::identifiers::new_record_id());
 
         WorkflowExecution {
-            id: ExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
+            id: ExecutionId::from_uuid(id),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
             moving_to: None,

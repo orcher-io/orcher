@@ -209,7 +209,10 @@ impl ChildWorkflowManager {
         // execution carry the same one. The record used to get an id of its
         // own that no execution ever had, so a finished run could not be
         // traced back to its record — or through it, to its parent.
-        let child_execution_id = orcher_common::types::identifiers::new_record_id().to_string();
+        let child_execution_id = self
+            .workflow_execution_service
+            .new_child_run_id(parent_execution_id, namespace, child_workflow_id)
+            .await?;
 
         // Append ChildWorkflowExecutionInitiated to parent journal
         // This gets the initiated_event_id we need

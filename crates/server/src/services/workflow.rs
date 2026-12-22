@@ -1111,6 +1111,7 @@ impl WorkflowService {
             workflow_version: entity.workflow_version.clone(),
             namespace: entity.namespace.clone(),
             task_queue: entity.task_queue.clone(),
+            bound_version_id: entity.bound_version_id.clone(),
             status: Self::parse_status(&entity.status),
             submitted_at: entity.submitted_at,
             started_at: entity.started_at,

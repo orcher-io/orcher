@@ -704,7 +704,6 @@ impl CommandProcessor {
                     &self.journal_service,
                     &self.task_execution_repository,
                     &self.coordinator,
-                    &self.polling_manager,
                     &self.logs_repository,
                     workflow_id,
                     execution_id,

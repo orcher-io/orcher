@@ -52,6 +52,7 @@
 pub mod claim_scope;
 pub mod pool_routing;
 pub mod scoped_pools;
+pub mod work_signals;
 pub mod write_fence;
 
 pub use claim_scope::{

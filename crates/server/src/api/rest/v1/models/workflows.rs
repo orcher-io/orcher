@@ -116,6 +116,13 @@ pub struct ExecutionStatusResponse {
     /// Task queue its tasks are dispatched on
     pub task_queue: String,
 
+    /// The release the run is bound to: only workers of that release take
+    /// its next steps. `null` while unbound, when any release may take it
+    /// (written out, so a client can tell it from an engine that predates it).
+    /// Set on first claim; `POST /executions/:id/rebind` changes it.
+    #[serde(default)]
+    pub bound_version_id: Option<String>,
+
     /// Current execution status
     pub status: ExecutionStatus,
 
@@ -519,6 +526,36 @@ mod tests {
         without.workflow_id = None;
         let written = serde_json::to_value(&without).unwrap();
         assert!(written.get("workflowId").is_none());
+    }
+
+    #[test]
+    fn a_run_names_its_release_or_null_while_unbound() {
+        let status = serde_json::json!({
+            "executionId": "31f014b8-2755-43d5-a53a-729b495a9acc",
+            "workflowName": "order",
+            "workflowVersion": "1.0",
+            "namespace": "default",
+            "taskQueue": "orders",
+            "boundVersionId": "build-41",
+            "status": "RUNNING",
+            "submittedAt": "2026-01-01T00:00:00Z",
+            "tags": {}
+        });
+        let parsed: ExecutionStatusResponse = serde_json::from_value(status).unwrap();
+        assert_eq!(parsed.bound_version_id.as_deref(), Some("build-41"));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["boundVersionId"],
+            "build-41"
+        );
+
+        // Unbound: any release may take it, and the field says so with `null`
+        let mut unbound = parsed;
+        unbound.bound_version_id = None;
+        let written = serde_json::to_value(&unbound).unwrap();
+        assert_eq!(
+            written.get("boundVersionId"),
+            Some(&serde_json::Value::Null)
+        );
     }
 
     #[test]

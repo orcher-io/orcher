@@ -96,7 +96,7 @@ impl EventDelivery {
 
         if let Some(polling) = &self.wake {
             polling
-                .notify_work_available(&run.task_queue, &run.namespace)
+                .notify_run_ready(&run.task_queue, &run.namespace, &run.execution_id)
                 .await;
         }
         Ok(appended)

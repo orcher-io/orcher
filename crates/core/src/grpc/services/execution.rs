@@ -1574,7 +1574,7 @@ impl ExecutionService {
                     preferred_worker,
                 );
                 self.polling_manager
-                    .notify_work_available(&resume.task_queue, &resume.namespace)
+                    .notify_run_ready(&resume.task_queue, &resume.namespace, execution_id)
                     .await;
             }
             Ok(None) => {}
@@ -1868,7 +1868,7 @@ impl ExecutionService {
                         None,
                     );
                     self.polling_manager
-                        .notify_work_available(&resume.task_queue, &resume.namespace)
+                        .notify_run_ready(&resume.task_queue, &resume.namespace, execution_id)
                         .await;
                 }
                 self.capacity_registry.release_activation(
@@ -1935,7 +1935,7 @@ impl ExecutionService {
         }
         if !ended && settled.claimed_by.is_none() {
             self.polling_manager
-                .notify_work_available(&settled.task_queue, namespace)
+                .notify_run_ready(&settled.task_queue, namespace, execution_id)
                 .await;
         }
     }
@@ -2785,7 +2785,7 @@ impl ExecutionService {
                 preferred_worker,
             );
             self.polling_manager
-                .notify_work_available(&resume.task_queue, &resume.namespace)
+                .notify_run_ready(&resume.task_queue, &resume.namespace, &req.execution_id)
                 .await;
         }
 
@@ -7106,7 +7106,7 @@ impl ExecutionService {
 
         // Notify polling manager to wake a waiting poller
         self.polling_manager
-            .notify_work_available(task_queue, namespace)
+            .notify_run_ready(task_queue, namespace, execution_id)
             .await;
 
         trace!(
