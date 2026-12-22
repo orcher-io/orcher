@@ -185,6 +185,57 @@ missed_refreshes = 3
 # Default: 2000
 disconnect_grace_ms = 2000
 
+# Workflow Retry Configuration
+# Automatically schedules retries for failed workflows
+[workflow_retry]
+# Enable automatic workflow retry scheduling
+enabled = true
+# How often to poll for failed workflows (seconds)
+poll_interval_secs = 30
+# Maximum number of workflows to process per poll
+batch_size = 50
+# Schedule a retry as soon as a workflow fails, as well as at each poll.
+# Default: false
+enable_realtime_notifications = false
+# Default maximum retry attempts for workflows
+default_max_attempts = 3
+# Default initial backoff duration (seconds)
+default_initial_backoff_secs = 1
+# Default backoff multiplier for exponential backoff
+default_backoff_multiplier = 2.0
+# Default maximum backoff duration (seconds)
+default_max_backoff_secs = 300
+
+# Child Reconciler Configuration
+# Reports every child workflow's ending to its parent (cancellations, timeouts
+# and terminations included) and applies parent close policies
+[child_reconciler]
+# Enable the sweep
+enabled = true
+# Seconds between passes
+poll_interval_secs = 5
+# Open children examined per pass
+batch_size = 500
+
+# Background Jobs Configuration
+[background_jobs]
+# Enable metrics aggregation job
+metrics_enabled = true
+# Interval between metrics aggregation runs (seconds)
+metrics_interval_secs = 3600
+# Enable data retention job
+retention_enabled = true
+# Interval between retention runs (seconds)
+retention_interval_secs = 86400
+
+# Data retention periods (in days)
+[background_jobs.retention_days]
+workflow_executions = 90
+execution_logs = 30
+journal_entries = 90
+task_executions = 90
+outbox_queue = 7
+
 # How large a gRPC message and a single payload may be.
 [limits]
 # Largest gRPC message the engine sends or accepts. An activation carries every

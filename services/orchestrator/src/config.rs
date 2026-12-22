@@ -19,10 +19,8 @@ pub struct OrchestratorConfig {
     #[serde(default)]
     pub health: HealthConfig,
     // Every section has a default, so a file that leaves sections out means
-    // "the defaults", the same as an empty one.
-    // Without this a file had to name each section merely to say nothing
-    // about it, and the shipped config.toml failed to parse the first time
-    // it was read.
+    // "the defaults", the same as an empty one, and need not name a section
+    // merely to say nothing about it.
     #[serde(default)]
     pub polling: PollingConfig,
     #[serde(default)]
@@ -1476,6 +1474,14 @@ mod tests {
         let expected_reclaim_interval = if cfg!(debug_assertions) { 5 } else { 10 };
         assert_eq!(config.reclaim_interval_secs, expected_reclaim_interval);
         assert!(config.enable_notifications);
+    }
+
+    /// The shipped example is a working configuration.
+    #[test]
+    fn the_example_config_loads_and_validates() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml");
+        let config = OrchestratorConfig::load_from_file(path).expect("example config loads");
+        config.validate().expect("example config validates");
     }
 
     #[test]
