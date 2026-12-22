@@ -399,7 +399,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Statement cache capacity optimization:
     // Each connection caches prepared statements to avoid repeated query planning.
     // Default is 100, but we increase to 256 for high-throughput claim queries.
-    // This reduces query planning overhead from ~20ms to <1ms for repeated queries.
+    // A repeated query then skips planning.
     let connect_options = config
         .storage
         .database_url
@@ -1093,7 +1093,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             info!("╠══════════════════════════════════════════════════════════════════╣");
             info!("║  Mode: Direct dispatch to waiting workers                        ║");
             info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!("║  Expected latency: P99 < 1ms for sync-matched tasks              ║");
             info!(
                 "║  Max waiters/queue: {:>6}                                        ║",
                 routing_config.max_waiters_per_queue
@@ -1869,7 +1868,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             info!("╠══════════════════════════════════════════════════════════════════╣");
             info!("║  Mode: Direct dispatch to waiting workers                        ║");
             info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!("║  Expected: 80%+ sync-match rate, P99 < 1ms dispatch latency      ║");
             info!("╚══════════════════════════════════════════════════════════════════╝");
 
             Arc::new(

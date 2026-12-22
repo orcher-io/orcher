@@ -2254,8 +2254,8 @@ impl WorkflowExecutionRepository {
     }
 
     /// Batch-create multiple workflow executions with outbox tasks and journal entries
-    /// in a single database transaction. This is 5-10x faster than calling
-    /// `create_with_outbox_task` N times because it uses 1 commit instead of N.
+    /// in a single database transaction: one commit instead of the N that calling
+    /// `create_with_outbox_task` N times takes.
     ///
     /// Each run is written exactly as [`create_with_outbox_task`] writes one
     /// — the same statements, through [`insert_new_run`] — on its own task
@@ -5991,8 +5991,7 @@ impl WorkflowExecutionRepository {
     /// Claim multiple executions in a single query (batch claiming)
     ///
     /// This method claims up to `limit` workflow executions atomically in a single
-    /// database round-trip. This dramatically reduces contention when multiple
-    /// workers are polling for work.
+    /// database round-trip, so workers polling together contend less for rows.
     ///
     /// ## Performance Impact
     ///
@@ -6391,7 +6390,7 @@ impl WorkflowExecutionRepository {
     /// This is a fast claim operation that directly claims a specific execution
     /// by its execution_id. Used when the execution_id is already known (e.g., from Redis BRPOP).
     ///
-    /// This is FAST (< 10ms) because it's a simple UPDATE by execution_id (indexed).
+    /// It is a single UPDATE by execution_id, which is indexed.
     ///
     /// # Arguments
     ///
@@ -6407,7 +6406,6 @@ impl WorkflowExecutionRepository {
     ///
     /// # ORCHER Terminology
     /// - "Service" claims work (not "Worker")
-    /// - Used with Redis matching layer for optimal performance
     ///
     /// Scoped to `organization_id` as [`claim_and_get_next`](Self::claim_and_get_next) is:
     /// a continuation names an execution, but not whose it is.

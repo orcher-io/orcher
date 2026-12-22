@@ -1,7 +1,6 @@
 //! Centralized logging initialization for ORCHER services
 //!
-//! This module provides a unified, production-ready logging infrastructure for all
-//! ORCHER services. It eliminates code duplication across services and ensures
+//! This module provides the logging setup shared by all ORCHER services. It eliminates code duplication across services and ensures
 //! consistent logging behavior throughout the platform.
 //!
 //! # Features

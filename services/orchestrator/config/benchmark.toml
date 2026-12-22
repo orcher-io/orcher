@@ -85,7 +85,7 @@ claim_query_timeout_ms = 5000
 
 # Batch claim size: 10
 # Claims multiple workflow executions in a single database query.
-# This dramatically reduces contention when multiple workers are polling.
+# Workers polling together then contend less for rows.
 # - 1: Disabled (legacy single-claim behavior)
 # - 5-10: Good for moderate load
 # - 10-20: Good for high load with many workers

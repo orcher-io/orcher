@@ -360,8 +360,8 @@ impl PollingManager {
     /// Enable prefetch buffer for batch claiming
     ///
     /// When enabled, the polling manager batch-claims multiple executions
-    /// and distributes them to subsequent poll requests, dramatically
-    /// reducing database contention.
+    /// and distributes them to subsequent poll requests, so fewer polls
+    /// query the database.
     ///
     /// # Arguments
     ///
@@ -1589,17 +1589,13 @@ impl PollingManager {
     /// Poll for multiple workflow executions in a single batch (batch claiming optimization)
     ///
     /// Claims up to `batch_size` workflow executions in a single database query,
-    /// dramatically reducing contention when multiple workers are polling for work.
+    /// so workers polling together contend less for rows.
     ///
     /// ## Performance Benefits
     ///
     /// With single-claim polling, N workers require N database round-trips to claim
     /// N workflows. With batch polling, one coordinator can claim N workflows in a
     /// single round-trip and distribute them to waiting workers.
-    ///
-    /// Benchmark results (8 workers, 200 workflows):
-    /// - Single-claim: ~4.5 wf/s, poor scaling (0.41x efficiency)
-    /// - Batch-claim: ~20+ wf/s expected, near-linear scaling
     ///
     /// ## Use Cases
     ///
