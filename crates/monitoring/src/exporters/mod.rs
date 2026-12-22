@@ -1,17 +1,9 @@
-//! Exporters for Prometheus, Jaeger, and OTLP backends.
+//! The Prometheus exporter.
 
-pub mod jaeger;
-pub mod multi;
-pub mod otlp;
 pub mod prometheus;
 
-pub use jaeger::{JaegerConfig, JaegerExporter};
-pub use multi::{ExporterGroup, MultiExporter};
-pub use otlp::{OtlpConfig, OtlpExporter, OtlpProtocol};
 pub use prometheus::{PrometheusConfig, PrometheusExporter};
 
-pub use jaeger::setup_jaeger_tracer;
-pub use otlp::setup_otlp_exporter;
 pub use prometheus::setup_prometheus_exporter;
 
 use crate::error::MonitoringError;
