@@ -1198,6 +1198,7 @@ mod tests {
             step_results_journaled: true,
             history_after_entry_id: 0,
             client_workflow_id: String::new(),
+            candidate_from: None,
         }
     }
 

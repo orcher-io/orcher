@@ -219,7 +219,17 @@ async fn one_workflow_claim_in_n_takes_the_oldest_tier() {
     let mut claimed = Vec::new();
     for _ in 0..OLDEST_FIRST_EVERY {
         let run = repo
-            .claim_next_from(&task_queue, NAMESPACE, "w", 30, None, None, None, &[])
+            .claim_next_from(
+                &task_queue,
+                NAMESPACE,
+                "w",
+                30,
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .expect("claim")
             .expect("a run");

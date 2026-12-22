@@ -115,6 +115,7 @@ async fn run_the_engine(pool: &PgPool, repos: &Repositories, task_queue: &str, r
             None,
             Some("additive-migration-process"),
             &[],
+            false,
         )
         .await
         .unwrap_or_else(|e| panic!("{round}: claim a workflow activation: {e}"))

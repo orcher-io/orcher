@@ -1,10 +1,12 @@
 //! Release Handlers
 //!
 //! Operator endpoints for workflow versioning. A worker declares the code
-//! release it runs; an execution binds to the release that first claimed it and
-//! never moves. These endpoints cover the three questions that leaves open:
+//! release it runs; an execution binds to the release that first claimed it,
+//! and moves to the queue's current release only when its move policy says so
+//! and the current release's code replays it. These endpoints cover:
 //!
 //! * **where does new work go** while two releases are deployed side by side
+//! * **whether open runs move** to the current release (the move policy)
 //! * **what is still running** on a release I want to retire
 //! * **how do I unstick** an execution bound to a release nobody runs any more
 //!
@@ -343,4 +345,159 @@ pub async fn get_release_check(
         query.namespace,
         check,
     )))
+}
+
+/// A queue's move policy, and the workflow types on it that override it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovePolicyResponse {
+    pub task_queue: String,
+    pub namespace: String,
+    /// `checked`, `pinned` or `manual`.
+    pub policy: &'static str,
+    /// Workflow types whose policy is not the queue's.
+    pub workflow_types: std::collections::BTreeMap<String, &'static str>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMovePolicyRequest {
+    /// `checked`, `pinned` or `manual`. `null` clears a workflow type's
+    /// policy, and sets a queue's to `checked`.
+    pub policy: Option<String>,
+    /// The workflow type to set it for; absent for the queue's.
+    pub workflow_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveRunsResponse {
+    pub task_queue: String,
+    pub namespace: String,
+    pub version_id: String,
+    /// Runs moved to the release.
+    pub moved: u64,
+    /// Runs the check found replay that recorded more history since, so were
+    /// left where they are. A new check judges them again.
+    pub changed_since_check: u64,
+}
+
+fn policy_response(
+    task_queue: String,
+    namespace: String,
+    policies: orcher_storage::repositories::domains::workflow_execution::MovePolicies,
+) -> MovePolicyResponse {
+    MovePolicyResponse {
+        task_queue,
+        namespace,
+        policy: policies.queue.as_str(),
+        workflow_types: policies
+            .workflow_types
+            .into_iter()
+            .map(|(workflow_type, policy)| (workflow_type, policy.as_str()))
+            .collect(),
+    }
+}
+
+/// `GET /task-queues/:task_queue/move-policy`
+///
+/// Whether runs bound to older releases move to the queue's current one.
+pub async fn get_move_policy(
+    State(state): State<AppState>,
+    Path(task_queue): Path<String>,
+    Query(query): Query<QueueQuery>,
+) -> Result<Json<MovePolicyResponse>> {
+    let policies = state
+        .execution_repository()
+        .move_policy(
+            &task_queue,
+            &query.namespace,
+            orcher_core::grpc::tenant::current_organization(),
+        )
+        .await
+        .map_err(|e| ServerError::Internal(e.to_string()))?;
+    Ok(Json(policy_response(task_queue, query.namespace, policies)))
+}
+
+/// `PUT /task-queues/:task_queue/move-policy`
+///
+/// Set the queue's move policy, or a workflow type's on it: `checked` moves a
+/// run at its next activation if the current release's code replays it,
+/// `pinned` keeps runs on the release they started on, `manual` moves them
+/// only with `POST .../releases/:version_id/move`.
+pub async fn set_move_policy(
+    State(state): State<AppState>,
+    Path(task_queue): Path<String>,
+    Query(query): Query<QueueQuery>,
+    Json(body): Json<SetMovePolicyRequest>,
+) -> Result<Json<MovePolicyResponse>> {
+    use orcher_storage::repositories::domains::workflow_execution::MovePolicy;
+    let policy = match body.policy.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(name) => Some(MovePolicy::parse(name).ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "unknown move policy '{name}': use checked, pinned or manual"
+            ))
+        })?),
+    };
+    let policies = state
+        .execution_repository()
+        .set_move_policy(
+            &task_queue,
+            &query.namespace,
+            body.workflow_type.as_deref(),
+            policy,
+            orcher_core::grpc::tenant::current_organization(),
+        )
+        .await
+        .map_err(|e| ServerError::Internal(e.to_string()))?;
+    info!(
+        task_queue = %task_queue,
+        namespace = %query.namespace,
+        workflow_type = ?body.workflow_type,
+        policy = ?policy,
+        "Move policy set"
+    );
+    Ok(Json(policy_response(task_queue, query.namespace, policies)))
+}
+
+/// `POST /task-queues/:task_queue/releases/:version_id/move`
+///
+/// Move to the release every open run its latest finished check found it
+/// replays: how a queue under `manual` moves runs. A run that recorded more
+/// history since it was checked is left where it is.
+pub async fn move_runs(
+    State(state): State<AppState>,
+    Path((task_queue, version_id)): Path<(String, String)>,
+    Query(query): Query<QueueQuery>,
+) -> Result<Json<MoveRunsResponse>> {
+    let moved = state
+        .execution_repository()
+        .move_checked_runs(
+            &task_queue,
+            &query.namespace,
+            &version_id,
+            orcher_core::grpc::tenant::current_organization(),
+        )
+        .await
+        .map_err(|e| ServerError::Internal(e.to_string()))?
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "Release '{version_id}' has no finished check on task queue '{task_queue}'"
+            ))
+        })?;
+    info!(
+        task_queue = %task_queue,
+        namespace = %query.namespace,
+        version_id = %version_id,
+        moved = moved.moved,
+        "Runs moved to a release"
+    );
+    Ok(Json(MoveRunsResponse {
+        task_queue,
+        namespace: query.namespace,
+        version_id,
+        moved: moved.moved,
+        changed_since_check: moved.changed_since_check,
+    }))
 }

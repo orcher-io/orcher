@@ -50,6 +50,7 @@ async fn create_test_workflow(
 
     let workflow = WorkflowExecution {
         bound_version_id: None,
+        moving_to: None,
         id: workflow_id.into(),
         execution_id: format!("test-exec-{}", workflow_id),
         registry_id: None,

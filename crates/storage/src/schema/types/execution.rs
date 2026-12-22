@@ -106,13 +106,21 @@ pub struct WorkflowExecution {
     #[serde(default)]
     pub workflow_type: String,
     pub workflow_version: String,
-    /// The code release this execution is pinned to, set on first claim and
-    /// never changed (V034). `None` means unbound — claimable by any release.
+    /// The code release this execution is bound to, set on first claim
+    /// (V034). `None` means unbound — claimable by any release. It changes
+    /// only when the run moves: to the queue's current release, with the
+    /// completion of an activation whose worker replayed its history there
+    /// (V117), or by an operator.
     ///
-    /// Read-only for most callers: the claim statement owns writing it. The one
-    /// exception is reset, which must carry it onto a successor that replays
-    /// this execution's journal.
+    /// Read-only for most callers: the claim and the completion own writing
+    /// it. The one exception is reset, which must carry it onto a successor
+    /// that replays this execution's journal.
     pub bound_version_id: Option<String>,
+    /// The release this execution's current activation moves it to if it
+    /// completes: set by a claim that hands the run to a worker of another
+    /// release (a candidate activation, V117), `None` otherwise.
+    #[serde(default)]
+    pub moving_to: Option<String>,
     pub namespace: String,
     /// pending | queued | running | paused | completed | failed | cancelled | timed_out | retrying | waiting
     pub status: String,
@@ -316,6 +324,7 @@ impl WorkflowExecution {
             id: ExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
+            moving_to: None,
             execution_id: execution_id.to_string(),
             workflow_id: None,
             registry_id: None,
@@ -643,6 +652,7 @@ impl WorkflowExecutionBuilder {
             id: ExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
+            moving_to: None,
             execution_id,
             workflow_id: self.workflow_id,
             registry_id: self.registry_id,

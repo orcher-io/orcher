@@ -21,6 +21,8 @@ use crate::stale_plan::retry_on_stale_plan;
 mod activation_refusals;
 pub use activation_refusals::{ActivationRefusal, Refusal};
 mod release_checks;
+mod run_migration;
+pub use run_migration::{MovePolicies, MovePolicy, MovedRuns};
 mod run_streams;
 pub use release_checks::{
     ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReplayJudgement, VerifyLease,
@@ -32,13 +34,23 @@ pub use run_streams::{
 
 /// Claim-time release routing, shared by every path that can claim work.
 ///
-/// Two rules in one predicate:
+/// Three rules in one predicate:
 ///
 /// * a **bound** execution goes only to a worker declaring the same release, so
-///   it never replays against code its journal was not written by
+///   it never replays against code its journal was not written by — unless it
+///   is moving (below), when its own release leaves it to the current one
 /// * an **unbound** execution goes to the queue's *current* release, so a
 ///   rollout is steerable and the outgoing release drains monotonically rather
 ///   than taking new work until the moment its workers stop
+/// * an execution bound to an **older** release may go to a worker of the
+///   current release that answers candidate activations (`candidates`, an SQL
+///   boolean), when the move policy of its queue and workflow type is
+///   `checked` and it is not pinned to its release against the current one
+///   (V117). Such a claim is a candidate activation: its completion moves the
+///   run, its refusal pins it. While such workers poll the queue (within
+///   [`CANDIDATE_LIVENESS_SECS`]), the run's own release does not take it, so
+///   it moves at its next activation; when none do, its own release serves
+///   it, so a current release without them stalls nothing
 ///
 /// With no current release configured the second rule disappears: the COALESCE
 /// falls back to the caller's own release, which trivially matches, so a queue
@@ -63,9 +75,40 @@ pub use run_streams::{
 /// carries an `organization_id` of its own, so an unqualified reference inside
 /// the subquery would resolve to the policy row's owner and compare it with
 /// itself — always true, and silently back to matching any tenant's policy.
-fn release_predicate(version: &str, ns: &str, queue: &str) -> String {
+fn release_predicate(version: &str, ns: &str, queue: &str, candidates: &str) -> String {
+    let policy = |release: &str| {
+        format!(
+            "COALESCE( \
+               (SELECT p.move_policy FROM workflow_type_move_policies p \
+                 WHERE p.namespace = {ns} AND p.task_queue = {queue} \
+                   AND p.workflow_type = workflow_executions.workflow_type \
+                   AND p.organization_id \
+                       IS NOT DISTINCT FROM workflow_executions.organization_id), \
+               {release}.move_policy) = 'checked'"
+        )
+    };
+    let unpinned = |release: &str| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM release_pins x \
+                          WHERE x.execution_id = workflow_executions.execution_id \
+                            AND x.version_id = {release}.current_version_id)"
+        )
+    };
+    let queue_release = |alias: &str| {
+        format!(
+            "task_queue_releases {alias} \
+              WHERE {alias}.namespace = {ns} AND {alias}.task_queue = {queue} \
+                AND {alias}.organization_id \
+                    IS NOT DISTINCT FROM workflow_executions.organization_id"
+        )
+    };
     format!(
-        "((bound_version_id IS NOT NULL AND {version} IS NOT DISTINCT FROM bound_version_id) \
+        "((bound_version_id IS NOT NULL AND {version} IS NOT DISTINCT FROM bound_version_id \
+           AND NOT EXISTS (SELECT 1 FROM {moving_on} \
+                             AND m.current_version_id IS NOT NULL \
+                             AND m.current_version_id <> workflow_executions.bound_version_id \
+                             AND m.candidates_seen_at > NOW() - make_interval(secs => {liveness}) \
+                             AND {moving_policy} AND {moving_unpinned})) \
            OR (bound_version_id IS NULL \
                AND COALESCE( \
                      (SELECT r.current_version_id FROM task_queue_releases r \
@@ -73,7 +116,47 @@ fn release_predicate(version: &str, ns: &str, queue: &str) -> String {
                          AND r.organization_id \
                              IS NOT DISTINCT FROM workflow_executions.organization_id), \
                      {version} \
-                   ) IS NOT DISTINCT FROM {version}))"
+                   ) IS NOT DISTINCT FROM {version}) \
+           OR ({candidates} AND bound_version_id IS NOT NULL AND {version} IS NOT NULL \
+               AND {version} <> bound_version_id \
+               AND EXISTS (SELECT 1 FROM {candidate_on} \
+                             AND c.current_version_id = {version} \
+                             AND {candidate_policy} AND {candidate_unpinned})))",
+        moving_on = queue_release("m"),
+        moving_policy = policy("m"),
+        moving_unpinned = unpinned("m"),
+        candidate_on = queue_release("c"),
+        candidate_policy = policy("c"),
+        candidate_unpinned = unpinned("c"),
+        liveness = CANDIDATE_LIVENESS_SECS,
+    )
+}
+
+/// How recently a worker of a queue's current release that answers candidate
+/// activations must have polled for runs on older releases to wait for it
+/// (V117). Past it, their own release serves them, so a current release with
+/// no such workers stalls nothing.
+pub const CANDIDATE_LIVENESS_SECS: i64 = 30;
+
+/// `b` as an SQL literal.
+fn sql_bool(b: bool) -> &'static str {
+    if b {
+        "TRUE"
+    } else {
+        "FALSE"
+    }
+}
+
+/// The `SET` assignment that records, on a claim by a worker of the release
+/// bound at `version`, the release the activation would move the run to: the
+/// worker's, when the run is bound to another (a candidate activation, which
+/// only [`release_predicate`] lets through), and none otherwise. Applying the
+/// activation's completion rebinds the run to it ([`ActivationFence::applied`]).
+fn moving_to(version: &str, row: &str) -> String {
+    format!(
+        "moving_to = CASE WHEN {row}bound_version_id IS NOT NULL \
+                           AND {version} IS DISTINCT FROM {row}bound_version_id \
+                      THEN {version} ELSE NULL END"
     )
 }
 
@@ -197,6 +280,7 @@ struct WorkflowExecutionRow {
     /// so the column was write-only: the claim statement set and filtered it,
     /// but nothing in Rust could read it back.
     bound_version_id: Option<String>,
+    moving_to: Option<String>,
     // Identifiers
     id: Uuid,
     execution_id: String,
@@ -349,6 +433,7 @@ impl From<WorkflowExecutionRow> for WorkflowExecution {
         WorkflowExecution {
             id: ExecutionId::from_uuid(row.id),
             bound_version_id: row.bound_version_id,
+            moving_to: row.moving_to,
             execution_id: row.execution_id,
             workflow_id: row.workflow_id,
             registry_id: row.registry_id,
@@ -641,6 +726,10 @@ pub struct WorkflowExecutionRepository {
     /// Turns between fairness keys on each queue with a backlog, shared by
     /// the repository's clones.
     fair_turns: std::sync::Arc<crate::repositories::fair_turns::FairTurns>,
+    /// When this engine last recorded, per queue and release, that workers
+    /// answering candidate activations poll it (V117): so it records that at
+    /// most every few seconds, however often they poll.
+    candidates_seen: std::sync::Arc<run_migration::CandidatesSeen>,
 }
 
 /// The rows a claim on queue `$3` in namespace `$4` may take, as
@@ -1292,7 +1381,17 @@ impl ActivationFence {
                 claimed_on_node =
                     CASE WHEN before.pending_requeue THEN NULL ELSE we.claimed_on_node END,
                 pending_requeue = FALSE,
-                pending_requeue_at = NULL
+                pending_requeue_at = NULL,
+                -- A candidate activation applied: its worker's code replayed
+                -- the run's history and went on from it, so the run moves to
+                -- that worker's release, in the statement that records the
+                -- activation (V117). Only the current claim's: one recorded
+                -- after a newer claim moved nothing.
+                bound_version_id = CASE
+                    WHEN we.activation_seq = $2 AND we.moving_to IS NOT NULL THEN we.moving_to
+                    ELSE we.bound_version_id
+                END,
+                moving_to = CASE WHEN we.activation_seq = $2 THEN NULL ELSE we.moving_to END
             FROM before
             WHERE we.execution_id = $1
             RETURNING before.pending_requeue, we.task_queue, we.namespace
@@ -1697,6 +1796,7 @@ impl WorkflowExecutionRepository {
             starvation_guard: Default::default(),
             handout_gate: Default::default(),
             fair_turns: Default::default(),
+            candidates_seen: Default::default(),
         }
     }
 
@@ -4552,7 +4652,11 @@ impl WorkflowExecutionRepository {
                  (organization_id, namespace, task_queue, current_version_id, updated_at) \
              VALUES ($1, $2, $3, $4, now()) \
              ON CONFLICT (organization_id, namespace, task_queue) \
-             DO UPDATE SET current_version_id = EXCLUDED.current_version_id, updated_at = now()",
+             DO UPDATE SET current_version_id = EXCLUDED.current_version_id, updated_at = now(), \
+                 candidates_seen_at = CASE \
+                     WHEN task_queue_releases.current_version_id \
+                          IS NOT DISTINCT FROM EXCLUDED.current_version_id \
+                     THEN task_queue_releases.candidates_seen_at END",
         )
         .bind(organization_id)
         .bind(namespace)
@@ -4800,6 +4904,7 @@ impl WorkflowExecutionRepository {
             organization_id,
             None,
             &[],
+            false,
         )
         .await
     }
@@ -4814,6 +4919,11 @@ impl WorkflowExecutionRepository {
     /// `orcher.v1.StepIdScheme` numbers them; empty for a worker that reports
     /// none. They decide which runs it may claim and bind a run's scheme on
     /// its first claim ([`step_id_predicate`], [`step_id_binding`]).
+    ///
+    /// `candidates`: the worker answers candidate activations, so it may also
+    /// be handed a run bound to an older release when its own release is the
+    /// queue's current one and the move policy moves the run
+    /// ([`release_predicate`], V117).
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_next_from(
         &self,
@@ -4825,6 +4935,7 @@ impl WorkflowExecutionRepository {
         organization_id: Option<Uuid>,
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
+        candidates: bool,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         debug!(
             task_queue = %task_queue,
@@ -4938,6 +5049,9 @@ impl WorkflowExecutionRepository {
                 -- release cannot move an in-flight execution onto new code —
                 -- which is the divergence the binding exists to prevent.
                 bound_version_id = COALESCE(we.bound_version_id, $9),
+                -- A run bound to another release is a candidate activation:
+                -- its completion moves the run to this worker's release.
+                {moving_to},
                 -- And bind the step-id scheme and history lineage, also on
                 -- first claim only.
                 {bind_step_ids},
@@ -4965,7 +5079,8 @@ impl WorkflowExecutionRepository {
                     ),
                     shard = shard_predicate("workflow_executions", 5),
                     due = START_DUE,
-                    release = release_predicate("$9", "$4", "$3"),
+                    release = release_predicate("$9", "$4", "$3", sql_bool(candidates)),
+                    moving_to = moving_to("$9", "we."),
                     step_ids = step_id_predicate("$12"),
                     bind_step_ids = step_id_binding("$12", "we."),
                     fence_free = fence_free("we"),
@@ -5811,6 +5926,7 @@ impl WorkflowExecutionRepository {
         organization_id: Option<Uuid>,
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
+        candidates: bool,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         self.claim_next_from(
             task_queue,
@@ -5821,6 +5937,7 @@ impl WorkflowExecutionRepository {
             organization_id,
             worker_instance_id,
             step_ids,
+            candidates,
         )
         .await
     }
@@ -5899,6 +6016,7 @@ impl WorkflowExecutionRepository {
             organization_id,
             &[],
             None,
+            false,
         )
         .await
     }
@@ -5957,6 +6075,7 @@ impl WorkflowExecutionRepository {
         organization_id: Option<Uuid>,
         step_ids: &[i16],
         worker_instance_id: Option<&str>,
+        candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         use orcher_common::types::time::Timestamptz;
 
@@ -6060,6 +6179,7 @@ impl WorkflowExecutionRepository {
                 -- Bind on first claim, never rebind. Also missing here before, so
                 -- anything claimed in a batch was never bound at all.
                 bound_version_id = COALESCE(we.bound_version_id, $7),
+                {moving_to},
                 {bind_step_ids},
                 -- A new activation, numbered as the single claim numbers it.
                 -- A prefetched execution keeps the number it was claimed
@@ -6083,7 +6203,8 @@ impl WorkflowExecutionRepository {
             "#
                 ),
                 due = START_DUE,
-                release = release_predicate("$7", "$4", "$3"),
+                release = release_predicate("$7", "$4", "$3", sql_bool(candidates)),
+                moving_to = moving_to("$7", "we."),
                 step_ids = step_id_predicate("$9"),
                 bind_step_ids = step_id_binding("$9", "we."),
                 fence_free = fence_free("we"),
@@ -6402,10 +6523,13 @@ impl WorkflowExecutionRepository {
             // ones. A continuation is handed to a specific worker, so a
             // mismatch is unlikely rather than impossible; guarding it keeps
             // the rule true of every path that can claim.
+            // Never a candidate: a targeted claim continues a run where it
+            // is, and only a scanning claim offers a run to another release.
             release = release_predicate(
                 "$4",
                 "workflow_executions.namespace",
-                "workflow_executions.task_queue"
+                "workflow_executions.task_queue",
+                "FALSE"
             ),
             step_ids = step_id_predicate("$8"),
             // Held for the process that keeps its journal, as every claim.
@@ -6436,6 +6560,7 @@ impl WorkflowExecutionRepository {
                     SELECT MAX(j.event_id) FROM workflow_execution_journal j
                     WHERE j.execution_id = workflow_executions.execution_id),
                 bound_version_id = COALESCE(bound_version_id, $4),
+                {moving_to},
                 {bind_step_ids},
                 -- A new activation, numbered as every claim numbers it.
                 activation_seq = activation_seq + 1,
@@ -6498,6 +6623,7 @@ impl WorkflowExecutionRepository {
                 ),
             },
             claimable = claimable,
+            moving_to = moving_to("$4", ""),
             bind_step_ids = step_id_binding("$8", ""),
             fence_free = fence_free("workflow_executions"),
         );
@@ -8880,7 +9006,17 @@ mod tests {
 
         // Use the polling-friendly alias
         let claimed = repo
-            .claim_execution_for_poll("test-queue", "test", "service-1", 60, None, None, None, &[])
+            .claim_execution_for_poll(
+                "test-queue",
+                "test",
+                "service-1",
+                60,
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap();
 

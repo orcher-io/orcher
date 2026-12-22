@@ -48,6 +48,12 @@ pub struct PollExecutionRequest {
     /// the default, takes any run.
     #[serde(default)]
     pub only_held_runs: Option<HeldRuns>,
+    /// The worker answers candidate activations
+    /// (`PollWorkflowExecutionRequest.candidate_activations`): it may be
+    /// handed a run bound to an older release, to move it to its own, which
+    /// is the queue's current one (V117). False, the default, takes runs of
+    /// its own release and unbound ones only.
+    pub candidates: bool,
 }
 
 /// The runs a poll may be handed while its worker has every live-run place
@@ -90,7 +96,14 @@ impl PollExecutionRequest {
             history_cached: false,
             claim_term_secs: None,
             only_held_runs: None,
+            candidates: false,
         }
+    }
+
+    /// For a worker that answers candidate activations, or not.
+    pub fn with_candidates(mut self, candidates: bool) -> Self {
+        self.candidates = candidates;
+        self
     }
 
     /// The claim term for what this poll takes, where the run sets none;
@@ -195,6 +208,11 @@ pub struct PollExecutionResponse {
     /// sent before.
     #[serde(default)]
     pub history_after_entry_id: i64,
+    /// Set for a candidate activation (V117): the release the run is bound
+    /// to, which it leaves for the polling worker's if the worker completes
+    /// the activation.
+    #[serde(default)]
+    pub candidate_from: Option<String>,
     /// The workflow id clients know the run by: the one it was started with,
     /// or, for a run started without one, its `execution_id`, as the start
     /// response reported. `workflow_id` is the engine's own id for the run.
