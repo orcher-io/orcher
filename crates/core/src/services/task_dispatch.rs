@@ -12,14 +12,7 @@ use tracing::{debug, info, warn};
 /// Outcome of a dispatch operation
 #[derive(Debug, Clone)]
 pub enum DispatchOutcome {
-    /// Fast-path: Worker received complete response immediately at dispatch time
-    FastPathMatched {
-        /// ID of the worker that received the work
-        worker_id: String,
-        /// Redis stream entry ID for tracking
-        stream_entry_id: String,
-    },
-    /// Sync-match: Worker received work directly without polling Redis
+    /// Sync-match: Worker received work directly, without a claim
     SyncMatched {
         /// ID of the worker that received the work
         worker_id: String,
@@ -29,11 +22,9 @@ pub enum DispatchOutcome {
         /// ID of the worker that received the work
         worker_id: String,
     },
-    /// Normal path: Work queued to Redis/PostgreSQL
-    Queued {
-        /// Redis stream entry ID if queued to streams
-        stream_entry_id: Option<String>,
-    },
+    /// Normal path: no worker was waiting, so the work waits in PostgreSQL
+    /// for a poller to claim it
+    Queued,
 }
 
 /// Service responsible for dispatching tasks to workers
@@ -41,7 +32,7 @@ pub enum DispatchOutcome {
 /// This service encapsulates the logic for:
 /// - Fast-path dispatch with cached state (sub-ms latency)
 /// - Sync-match dispatch to waiting workers
-/// - Legacy: Redis Lists or PostgreSQL-only polling
+/// - Polling: pollers claim the work from PostgreSQL
 pub struct TaskDispatchService {
     /// Polling manager for PostgreSQL-based notifications
     polling_manager: Arc<PollingManager>,
@@ -72,7 +63,6 @@ impl TaskDispatchService {
     ///
     /// # Arguments
     /// * `polling_manager` - Manager for PostgreSQL polling and notifications
-    /// * `redis_queue` - Optional Redis queue for fast task delivery
     pub fn new(polling_manager: Arc<PollingManager>) -> Self {
         Self {
             polling_manager,
@@ -174,11 +164,8 @@ impl TaskDispatchService {
         execution_id: &str,
     ) -> OrcherResult<DispatchOutcome> {
         // Durability is the outbox row, written in the same PostgreSQL
-        // transaction as the workflow state that produced this task. A Redis
-        // Streams XADD used to run first, but it could never have been the
-        // durable record: it cannot commit atomically with that transaction, and
-        // nothing ever read the stream back. The match and the wake below are
-        // in-process, so removing the write leaves delivery unchanged.
+        // transaction as the workflow state that produced this task. The match
+        // and the wake below are in-process.
 
         // Step 2: Check if sync-match is enabled and workers are waiting
         let has_waiting_worker = if self.polling_manager.is_sync_match_enabled() {
@@ -210,20 +197,15 @@ impl TaskDispatchService {
                 "Queued for polling (no waiting workers)"
             );
 
-            Ok(DispatchOutcome::Queued {
-                // No stream entry: the durable record is the outbox row. Other
-                // call sites already pass None/empty here; the field is vestigial
-                // and goes with the rest of the Streams plumbing.
-                stream_entry_id: None,
-            })
+            // The durable record is the outbox row.
+            Ok(DispatchOutcome::Queued)
         }
     }
 
     /// Dispatch a workflow step execution
     ///
-    /// This handles `DispatchStep` tasks by:
-    /// 1. Pushing to Redis matching queue (if available)
-    /// 2. Notifying PostgreSQL pollers
+    /// This handles `DispatchStep` tasks by
+    /// notifying the PostgreSQL pollers of its queue.
     ///
     /// # Arguments
     /// * `task` - The outbox task containing workflow dispatch information
@@ -411,9 +393,7 @@ impl TaskDispatchService {
             "DispatchStep" => {
                 // Sync-match: hand the step straight to a worker that is already
                 // waiting, instead of leaving it for the next poll. Gated on the
-                // capability itself — the polling manager having a waiters registry
-                // — rather than on a Redis client being present, which is what it
-                // used to key off even though the handoff was always in-process.
+                // capability itself: the polling manager having a waiters registry.
                 if self.polling_manager.is_sync_match_enabled() {
                     // Extract execution details from payload
                     let payload = &task.payload;
@@ -468,7 +448,7 @@ impl TaskDispatchService {
                         }
                     }
                 } else {
-                    // Legacy: Use Redis Lists or PostgreSQL-only
+                    // No sync-match: leave the step for pollers to claim
                     debug!(
                         task_id = %task.task_id,
                         workflow_id = %task.workflow_id,
@@ -521,20 +501,12 @@ mod tests {
 
     #[test]
     fn test_dispatch_outcome_variants() {
-        let outcome = DispatchOutcome::FastPathMatched {
-            worker_id: "worker-1".to_string(),
-            stream_entry_id: "1234-0".to_string(),
-        };
-        assert!(matches!(outcome, DispatchOutcome::FastPathMatched { .. }));
-
         let outcome = DispatchOutcome::SyncMatched {
             worker_id: "worker-2".to_string(),
         };
         assert!(matches!(outcome, DispatchOutcome::SyncMatched { .. }));
 
-        let outcome = DispatchOutcome::Queued {
-            stream_entry_id: Some("5678-0".to_string()),
-        };
-        assert!(matches!(outcome, DispatchOutcome::Queued { .. }));
+        let outcome = DispatchOutcome::Queued;
+        assert!(matches!(outcome, DispatchOutcome::Queued));
     }
 }

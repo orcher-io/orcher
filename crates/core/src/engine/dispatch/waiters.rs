@@ -91,35 +91,10 @@ impl RoutedTask {
     }
 }
 
-/// A wake notification sent to waiters when work is available
-///
-/// This is a lightweight signal that tells waiters to check Redis Streams
-/// for work, avoiding the need to build full responses at dispatch time.
-#[derive(Debug, Clone)]
-pub struct WakeNotification {
-    /// The execution ID that has work available
-    pub execution_id: String,
-    /// The stream entry ID for quick lookup
-    pub stream_entry_id: String,
-    /// When the notification was sent
-    pub sent_at: Instant,
-}
-
-impl WakeNotification {
-    /// Create a new wake notification
-    pub fn new(execution_id: impl Into<String>, stream_entry_id: impl Into<String>) -> Self {
-        Self {
-            execution_id: execution_id.into(),
-            stream_entry_id: stream_entry_id.into(),
-            sent_at: Instant::now(),
-        }
-    }
-}
-
 /// A worker registered as waiting for work
 ///
 /// Contains a oneshot sender that allows direct dispatch of work
-/// without going through Redis/PostgreSQL.
+/// without a claim from PostgreSQL.
 pub struct Waiter {
     /// Unique identifier for this wait operation
     pub wait_id: Uuid,
@@ -137,7 +112,7 @@ pub struct Waiter {
     pub timeout_at: Instant,
 
     /// Wake notification channel (alternative to full dispatch)
-    /// When set, the waiter can be woken up to poll Redis immediately
+    /// When set, the waiter can be woken up to claim immediately
     pub wake_notify: Option<Arc<Notify>>,
 }
 
@@ -261,7 +236,7 @@ impl WaitersMetrics {
 ///
 /// Each queue has a maximum number of waiters to prevent memory exhaustion.
 /// When a queue is full, new registrations are rejected and the worker
-/// falls back to standard Redis polling.
+/// falls back to claiming from PostgreSQL.
 ///
 /// ## Thread Safety
 ///
@@ -274,14 +249,13 @@ impl WaitersMetrics {
 /// In addition to full sync-match dispatch, the registry supports a lightweight
 /// "wake" notification pattern:
 ///
-/// 1. Dispatch publishes to Redis Streams first (durability)
-/// 2. Dispatch calls `wake_waiters()` with just the execution_id
-/// 3. All waiters on that queue are notified to check Redis immediately
-/// 4. This achieves low latency without building full responses at dispatch time
+/// 1. Dispatch commits the work to PostgreSQL first (durability)
+/// 2. Dispatch calls `wake_waiters()` for the queue
+/// 3. All waiters on that queue are woken to claim immediately
 ///
 /// This avoids claim conflicts because:
 /// - Dispatch doesn't claim or build responses
-/// - Workers claim when they actually process (after Redis poll)
+/// - Workers claim when they wake
 pub struct WaitersRegistry {
     /// Map of task queue -> FIFO queue of waiters
     waiters: DashMap<TaskQueueKey, VecDeque<Waiter>>,
@@ -336,7 +310,7 @@ impl WaitersRegistry {
     /// # Returns
     ///
     /// * `Some((wait_id, receiver))` - Successfully registered; wait on receiver
-    /// * `None` - Queue is full; fall back to Redis polling
+    /// * `None` - Queue is full; fall back to claiming from PostgreSQL
     ///
     /// # Example
     ///
@@ -530,29 +504,22 @@ impl WaitersRegistry {
     /// Wake all waiters on a task queue to check for work
     ///
     /// This is a lightweight notification that tells all waiting workers
-    /// to immediately check Redis Streams for work. Unlike `try_dispatch`,
+    /// to claim work immediately. Unlike `try_dispatch`,
     /// this doesn't require building a full response or claiming executions.
     ///
     /// ## Use Case
     ///
-    /// After publishing to Redis Streams, call this to wake waiters:
+    /// After committing new work, call this to wake waiters:
     ///
     /// ```rust,ignore
-    /// // 1. Publish to Redis Streams (durability)
-    /// let stream_id = streams_client.publish(...).await?;
-    ///
-    /// // 2. Wake waiters to check immediately
     /// registry.wake_waiters("production", "orders-queue");
-    ///
-    /// // Waiters will wake up and poll Redis, finding the new work
+    /// // Waiters wake up and claim the new work
     /// ```
     ///
     /// ## Benefits
     ///
     /// - No claim conflicts (workers claim when they process)
     /// - No need to build responses at dispatch time
-    /// - Very low latency (~microseconds)
-    /// - Works with existing Redis Streams flow
     ///
     /// # Arguments
     ///
@@ -580,7 +547,7 @@ impl WaitersRegistry {
                     namespace = %namespace,
                     task_queue = %task_queue,
                     waiter_count,
-                    "Woke one waiter to check Redis"
+                    "Woke one waiter to claim"
                 );
 
                 return 1;
@@ -617,7 +584,7 @@ impl WaitersRegistry {
     /// # Returns
     ///
     /// * `Ok(worker_id)` - Work dispatched to worker
-    /// * `Err(work)` - No waiter available; work returned for Redis queueing
+    /// * `Err(work)` - No waiter available; the work is returned to the caller
     ///
     /// # Example
     ///
@@ -625,10 +592,10 @@ impl WaitersRegistry {
     /// let work = RoutedTask::new(response);
     /// match registry.try_dispatch("production", "orders-queue", work) {
     ///     Ok(worker_id) => {
-    ///         // Sync-matched! XACK the Redis entry.
+    ///         // Sync-matched: the worker has the work.
     ///     }
     ///     Err(work) => {
-    ///         // No waiter, leave in Redis for polling.
+    ///         // No waiter: the work stays for a poller to claim.
     ///     }
     /// }
     /// ```
@@ -1190,7 +1157,6 @@ mod tests {
             claimed_at: Timestamptz::now(),
             claim_timeout_at: Timestamptz::now() + SignedDuration::from_secs(300),
             claimed_by: "test-worker".to_string(),
-            stream_entry_id: None,
             parent_execution_id: None,
             activation_seq: 1,
             step_id_scheme: None,

@@ -25,7 +25,6 @@ pub mod names {
     pub const STATE_CACHE_SIZE: &str = "orcher_state_cache_size";
     pub const AFFINITY_LEASE_COUNT: &str = "orcher_affinity_lease_count";
     pub const AFFINITY_LEASE_EXPIRED_TOTAL: &str = "orcher_affinity_lease_expired_total";
-    pub const REDIS_FALLBACK_TOTAL: &str = "orcher_sync_match_redis_fallback_total";
     pub const FAST_PATH_SUCCESS_TOTAL: &str = "orcher_fast_path_success_total";
     /// Which path actually delivered a task to a polling worker.
     /// `path` label ∈ {sync_match, claimed, legacy_claimed}.
@@ -161,11 +160,6 @@ pub fn describe_sync_match_metrics() {
     );
 
     describe_counter!(
-        names::REDIS_FALLBACK_TOTAL,
-        "Number of times sync-match fell back to Redis queuing"
-    );
-
-    describe_counter!(
         names::FAST_PATH_SUCCESS_TOTAL,
         "Number of fast-path dispatches with cached state (no DB read at poll time)"
     );
@@ -215,13 +209,6 @@ pub fn record_sync_match_success(task_queue: &str, namespace: &str, latency: Dur
 pub fn record_sync_match_miss(task_queue: &str, namespace: &str) {
     counter!(
         names::SYNC_MATCH_MISS_TOTAL,
-        "task_queue" => task_queue.to_string(),
-        "namespace" => namespace.to_string()
-    )
-    .increment(1);
-
-    counter!(
-        names::REDIS_FALLBACK_TOTAL,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string()
     )

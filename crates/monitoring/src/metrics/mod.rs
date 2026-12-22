@@ -30,9 +30,7 @@ pub use names::{
 pub use polling::names as polling_names;
 pub use polling::{
     describe_polling_metrics, record_batch_claim, record_claim_latency, record_poll_latency,
-    record_postgres_fallback, record_push_to_claim_latency, record_redis_pop_latency,
-    record_redis_push_latency, record_redis_retry, track_poll_operation, update_poll_queue_depth,
-    ClaimGuard, PollDurationGuard, PollOutcome, RedisPopGuard,
+    track_poll_operation, update_poll_queue_depth, ClaimGuard, PollDurationGuard, PollOutcome,
 };
 pub use sharding::names as sharding_names;
 pub use sharding::{

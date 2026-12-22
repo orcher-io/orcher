@@ -33,13 +33,10 @@ pub trait StateStorage: Send + Sync {
     async fn list_keys(&self, pattern: &str) -> OrcherResult<Vec<String>>;
 }
 
-/// Two-tier actor state storage using Redis + PostgreSQL
+/// Actor state storage backed by PostgreSQL
 ///
-/// This implementation provides:
-/// - Fast access via Redis cache
-/// - Durable persistence via PostgreSQL (using repository pattern)
-/// - Automatic cache-aside pattern
-/// - Fault tolerance (falls back to PostgreSQL if Redis fails)
+/// Every read and write goes to the repository, which is the only place that
+/// knows a state's current `version` for optimistic locking.
 ///
 /// ## Key Format
 ///
@@ -47,14 +44,9 @@ pub trait StateStorage: Send + Sync {
 ///
 /// Example: `actor:ShoppingCart:user-123:cart`
 pub struct ActorStateStorage {
-    /// PostgreSQL repository — the only store. There was a Redis cache in front
-    /// of this; it was removed because the read path could not use it. Reads must
-    /// return an accurate `version` for optimistic locking, which only the
-    /// repository has, so `get_state` always went to PostgreSQL and the cache
-    /// only ever absorbed writes.
-    ///
-    /// A cache here is still worth having — but an in-process, version-aware one,
-    /// which is a different design, not a reconnected Redis.
+    /// PostgreSQL repository, the only store. A cache in front of it would
+    /// have to be version-aware, because reads must return an accurate
+    /// `version` for optimistic locking.
     repository: Arc<ActorStateRepository>,
 
     /// Whether to enable write-through to PostgreSQL

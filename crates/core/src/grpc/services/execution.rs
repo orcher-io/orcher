@@ -75,8 +75,6 @@ use uuid::Uuid;
 
 use super::task_completions::TaskCompletion;
 
-// Import Queue trait for Redis workflow re-queue support
-
 // Long-polling configuration constants
 // Reduced from 60s to 5s for better responsiveness and lower latency
 const DEFAULT_POLL_TIMEOUT_SECS: i64 = 5;
@@ -3530,18 +3528,17 @@ impl ExecutionServiceTrait for ExecutionService {
         // Build response
         // The activation token rides in `stream_entry_id`, the one field every
         // SDK hands back on completion exactly as it received it; see
-        // `activation_token`. The Redis stream id it was named for is no longer
-        // produced. An activation numbered 0 did not come from a claim, and is
+        // `activation_token`. The field keeps its old name on the wire. An
+        // activation numbered 0 did not come from a claim, and is
         // sent no token rather than one no completion could ever match.
-        let activation_token = (poll_response.activation_seq > 0)
-            .then(|| {
-                crate::grpc::activation_token::encode(
-                    &poll_response.execution_id,
-                    poll_response.activation_seq,
-                )
-            })
-            .or_else(|| poll_response.stream_entry_id.clone())
-            .unwrap_or_default();
+        let activation_token = if poll_response.activation_seq > 0 {
+            crate::grpc::activation_token::encode(
+                &poll_response.execution_id,
+                poll_response.activation_seq,
+            )
+        } else {
+            String::new()
+        };
 
         // The claim's term, which the worker renews within while the
         // activation runs (CheckpointWorkflowExecution). Sent only with an
@@ -6936,9 +6933,8 @@ impl ExecutionService {
 
     /// Re-queue workflow execution for continuation after task completion
     ///
-    /// This method pushes the workflow execution back to the Redis matching queue
-    /// so that the SDK can poll and resume the workflow. This is the critical
-    /// missing piece that enables workflow resume after tasks complete.
+    /// Releases the run's claim and hands it to a poller, so a worker picks it
+    /// up, replays its journal and carries on from the tasks that finished.
     ///
     /// # Arguments
     ///
@@ -6949,18 +6945,14 @@ impl ExecutionService {
     /// 1. Task completes → `complete_task_execution()`
     /// 2. Check if all tasks done → `check_should_requeue_workflow()`
     /// 3. If all done → `requeue_workflow_for_continuation()` ← this method
-    /// 4. Push execution_id to Redis matching queue
-    /// 5. Notify polling manager
+    /// 4. Release the claim and push the run onto the in-memory continuation queue
+    /// 5. Notify the polling manager
     /// 6. SDK polls → finds workflow → replays journal → continues execution
-    ///
-    /// # Redis Queue Key Format
-    ///
-    /// Uses same format as workflow start: `{task_queue}:{namespace}`
     ///
     /// # Fallback
     ///
-    /// If Redis is unavailable, the notification to polling manager still happens,
-    /// and PostgreSQL-based polling fallback will eventually pick up the workflow.
+    /// If the wake-up fails, the run's row is still claimable, and the next
+    /// poll of its queue claims it from PostgreSQL.
     async fn requeue_workflow_for_continuation(&self, workflow_id: Uuid) -> OrcherResult<()> {
         // Query workflow execution to get execution_id, namespace, and task_queue
         let workflow_execution = self
@@ -7085,7 +7077,7 @@ impl ExecutionService {
         }
 
         // Fast path: push to in-memory continuation queue for direct dispatch
-        // This skips Redis round-trip and the expensive claim scan query.
+        // The poller takes it without running the claim scan query.
         // Hold it for the worker process that keeps this run's journal (the
         // journal holder), whose polls take it first.
         let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
@@ -7101,7 +7093,7 @@ impl ExecutionService {
             execution_id = %execution_id,
             task_queue = %task_queue,
             preferred_worker = ?preferred_worker,
-            "⚡ Requeue: pushed to continuation queue (skips Redis)"
+            "Requeue: pushed to continuation queue"
         );
 
         // Notify polling manager to wake a waiting poller

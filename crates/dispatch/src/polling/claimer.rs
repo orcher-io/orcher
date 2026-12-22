@@ -334,8 +334,8 @@ impl Claimer {
         }
     }
 
-    /// Fast path for when the execution_id is already known (e.g. from Redis BRPOP) --
-    /// just an UPDATE by primary key, typically < 10ms.
+    /// Fast path for when the execution_id is already known (e.g. from the
+    /// continuation queue): a single UPDATE by primary key.
     pub async fn claim_by_execution_id(
         &self,
         execution_id: &str,
