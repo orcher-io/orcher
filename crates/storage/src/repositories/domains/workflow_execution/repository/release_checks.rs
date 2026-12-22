@@ -327,8 +327,10 @@ impl WorkflowExecutionRepository {
         // to that release (V117): pinned now, before the release is promoted,
         // so no candidate activation has to find out again.
         if matches!(judgement, ReplayJudgement::Diverged { .. }) {
-            for pool in self.scan_pools() {
-                sqlx::query(
+            // On the run's own database first; the rest only when it is not
+            // there.
+            for pool in self.pools_for_execution(&execution_id) {
+                let pinned = sqlx::query(
                     "INSERT INTO release_pins \
                          (execution_id, version_id, organization_id, source, detail) \
                      SELECT execution_id, $2, organization_id, 'check', $3 \
@@ -341,6 +343,9 @@ impl WorkflowExecutionRepository {
                 .execute(pool)
                 .await
                 .map_err(|e| OrcherError::internal(format!("Failed to pin a run: {e}")))?;
+                if pinned.rows_affected() > 0 {
+                    break;
+                }
             }
         }
         Ok(true)

@@ -5092,6 +5092,7 @@ impl WorkflowExecutionRepository {
             version_id,
             step_ids,
             worker_instance_id,
+            candidates,
         ));
         let mut read = self.read_for(namespace, task_queue, class, pools);
         if read.is_empty() {
@@ -6279,7 +6280,7 @@ impl WorkflowExecutionRepository {
             pools,
         } = self.poll_scope();
         // Of those, the databases that may have new runs for the queue (#251).
-        let class = PollClass::of(&("batch", organization_id, version_id, step_ids));
+        let class = PollClass::of(&("batch", organization_id, version_id, step_ids, candidates));
         let mut read = self.read_for(namespace, task_queue, class, pools);
         let pools = read.pools();
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
