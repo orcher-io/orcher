@@ -64,7 +64,6 @@ tracing = { workspace = true }
 # Utilities
 url = { workspace = true }
 hex = { workspace = true }
-urlencoding = "2.1"
 
 
 
