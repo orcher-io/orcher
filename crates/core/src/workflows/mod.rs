@@ -7,7 +7,7 @@ pub mod execution;
 pub mod journal;
 pub mod retry;
 
-// Re-export main types for backward compatibility
+// Re-export main types
 pub use commands::{CommandProcessingResult, CommandProcessor};
 pub use execution::{stored_priority, MAX_PRIORITY};
 pub use execution::{

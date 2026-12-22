@@ -57,9 +57,8 @@ pub use run_streams::{
 /// falls back to the caller's own release, which trivially matches, so a queue
 /// that never sets one behaves exactly as before.
 ///
-/// Built once and shared on purpose. This filter previously lived in one of
-/// three claim queries, which made it enforced in tests and bypassable in
-/// production; a single builder makes that divergence hard to reintroduce.
+/// Built once and shared on purpose: every claim query uses this builder, so
+/// none of them can enforce the filter in tests and skip it in production.
 ///
 /// The first branch is guarded on `bound_version_id IS NOT NULL` deliberately.
 /// A worker that declares nothing binds `version` to NULL, and
@@ -277,9 +276,7 @@ pub struct PendingRequeueWorkflow {
 /// Intermediate type for deserializing from SQL (sqlx::FromRow)
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct WorkflowExecutionRow {
-    /// The release this execution is pinned to (V034). Previously absent here,
-    /// so the column was write-only: the claim statement set and filtered it,
-    /// but nothing in Rust could read it back.
+    /// The release this execution is pinned to (V034).
     bound_version_id: Option<String>,
     moving_to: Option<String>,
     // Identifiers
@@ -5835,7 +5832,7 @@ impl WorkflowExecutionRepository {
         );
 
         // Atomically release claim, read AND clear pending_requeue flag using CTE
-        // This fixes a TOCTOU race where:
+        // Doing both in one statement closes a TOCTOU race where:
         // 1. complete_workflow_execution starts release_claim_and_check_requeue
         // 2. complete_task_execution sets pending_requeue = true (in another transaction)
         // 3. release_claim_and_check_requeue reads pending_requeue = false (before other tx commits)
@@ -6079,8 +6076,7 @@ impl WorkflowExecutionRepository {
     // ============================================================================
     // Polling-Friendly Method Aliases
     // ============================================================================
-    // These methods provide more intuitive names for the polling/queueing system
-    // while maintaining backward compatibility with existing claim methods.
+    // Polling names for the claim methods above.
 
     /// Claim an execution for polling (alias for claim_and_get_next)
     ///
@@ -8593,7 +8589,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_atomic() {
-        // Task #5: Test atomic creation of workflow execution + outbox task
+        // Test atomic creation of workflow execution + outbox task
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8655,7 +8651,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_idempotency() {
-        // Task #5: Test idempotency - duplicate key should not fail
+        // Test idempotency - duplicate key should not fail
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8704,7 +8700,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_rollback_on_error() {
-        // Task #5: Test transaction rollback if outbox creation fails
+        // Test transaction rollback if outbox creation fails
         // This is harder to test directly, but we can verify that if the transaction
         // fails, neither the execution nor the outbox task are created
 
@@ -8757,7 +8753,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_prevents_orphans() {
-        // Task #5: Verify that we cannot have orphan executions
+        // Verify that we cannot have orphan executions
         // (execution created but no outbox task) with the atomic approach
 
         let pool = create_test_pool().await;
@@ -8806,13 +8802,13 @@ mod tests {
     }
 
     // ========================================================================
-    // Task #9: Unit Tests for Claim/Release Operations
+    // Unit Tests for Claim/Release Operations
     // ========================================================================
 
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_success() {
-        // Task #9: Test successful claiming of next available execution
+        // Test successful claiming of next available execution
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8848,7 +8844,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_skip_locked() {
-        // Task #9: Test that SELECT FOR UPDATE SKIP LOCKED works
+        // Test that SELECT FOR UPDATE SKIP LOCKED works
         // When one service claims, another service should skip it
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -8890,7 +8886,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_filters_by_task_queue() {
-        // Task #9: Test that claim filters by task queue
+        // Test that claim filters by task queue
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8942,7 +8938,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_respects_priority() {
-        // Task #9: Test that claims respect priority ordering
+        // Test that claims respect priority ordering
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8993,7 +8989,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_success() {
-        // Task #9: Test releasing a claim
+        // Test releasing a claim
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -9038,7 +9034,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_allows_reclaim() {
-        // Task #9: Test that releasing allows another service to claim
+        // Test that releasing allows another service to claim
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -9078,7 +9074,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims() {
-        // Task #9: Test releasing stale claims from crashed services
+        // Test releasing stale claims from crashed services
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -9330,7 +9326,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims_preserves_active() {
-        // Task #9: Test that active claims are not released
+        // Test that active claims are not released
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -9373,7 +9369,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims_multiple() {
-        // Task #9: Test releasing multiple stale claims at once
+        // Test releasing multiple stale claims at once
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 

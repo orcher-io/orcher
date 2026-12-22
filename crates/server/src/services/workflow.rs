@@ -9,7 +9,7 @@
 //! ```text
 //! API Handlers → WorkflowService → Repositories → Database
 //!                              ↓
-//!                         gRPC Client → Orchestrator Service (Week 2)
+//!                         gRPC Client → Orchestrator Service
 //! ```
 //!
 //! The service layer:
@@ -55,8 +55,8 @@ pub struct LogStreamFilters {
 ///
 /// This service manages workflow execution operations including submission,
 /// status tracking, result retrieval, and cancellation. It uses database
-/// repositories for persistence and will integrate with the orchestrator
-/// gRPC service in Week 2.
+/// repositories for persistence and, when a client is configured, the
+/// orchestrator's gRPC service.
 #[derive(Clone)]
 pub struct WorkflowService {
     /// Repository for workflow execution persistence

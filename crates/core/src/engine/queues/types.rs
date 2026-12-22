@@ -7,13 +7,6 @@ pub use orcher_storage::schema::types::coordination::{
     DeadLetterTask, OutboxTask, OutboxTaskType, QueueMetrics, TaskStatus, TimerTask, TimerTaskType,
 };
 
-// Legacy aliases for backward compatibility
-#[deprecated(since = "0.2.0", note = "Use OutboxTask from orcher_storage instead")]
-pub type OutboxQueueTask = OutboxTask;
-
-#[deprecated(since = "0.2.0", note = "Use TimerTask from orcher_storage instead")]
-pub type TimerQueueTask = TimerTask;
-
 #[cfg(test)]
 mod tests {
     use super::*;

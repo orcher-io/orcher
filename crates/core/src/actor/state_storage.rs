@@ -119,10 +119,10 @@ impl ActorStateStorage {
             }
         }
 
-        // PostgreSQL disabled — nothing else stores actor state, so there is
-        // nothing to return. Previously this fell through to the cache, which
-        // could only ever answer with `version: 0` and so was unusable for the
-        // optimistic locking every caller relies on.
+        // PostgreSQL disabled: nothing else stores actor state, so there is
+        // nothing to return. The cache can't stand in: it only answers with
+        // `version: 0`, which breaks the optimistic locking every caller
+        // relies on.
         Ok(None)
     }
 

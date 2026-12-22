@@ -383,9 +383,9 @@ impl TimerRepository {
     ///
     /// A timer is retried until it fires. Its workflow is parked on it, so a
     /// timer given up on is a workflow that never wakes; and what makes a fire
-    /// fail is the engine's own storage, not anything the workflow did. It
-    /// used to be put back due at once, so a fault lasting a moment spent all
-    /// its attempts in milliseconds and the workflow waited forever.
+    /// fail is the engine's own storage, not anything the workflow did. Put back
+    /// due at once, a fault lasting a moment would spend all its attempts in
+    /// milliseconds and the workflow would wait forever.
     ///
     /// Only a timer this attempt still holds is put back: one the stuck-timer
     /// sweep has released, and another processor may since have claimed, is

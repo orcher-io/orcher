@@ -2870,7 +2870,7 @@ impl WorkflowServiceTrait for WorkflowService {
         }
 
         // Every namespace the batch starts in, each checked as a single
-        // start's is. Only the first workflow's used to be.
+        // start's is, not only the first workflow's.
         let mut namespaces: Vec<&str> = starts.iter().map(|s| s.run.namespace.as_str()).collect();
         namespaces.sort_unstable();
         namespaces.dedup();

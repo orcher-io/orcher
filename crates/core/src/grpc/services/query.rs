@@ -986,10 +986,8 @@ impl QueryServiceTrait for QueryService {
         }
 
         // Resolve the execution and prove it is the caller's before reading a
-        // line of it. Previously the `execution_id` branch below resolved
-        // nothing at all — the id went straight to the logs repository — so an
-        // execution id was sufficient authority to read another organisation's
-        // application logs, which routinely carry business data.
+        // line of it. An execution id alone is not authority to read another
+        // organisation's application logs, which routinely carry business data.
         let execution_id = self
             .owned_execution(&req.namespace, &req.workflow_id, &req.execution_id, caller)
             .await?
@@ -1161,8 +1159,8 @@ impl QueryServiceTrait for QueryService {
 mod tests {
     use super::*;
 
-    /// `TaskQueue = '…'` filters by task queue; it used to be
-    /// taken for a label and match nothing.
+    /// `TaskQueue = '…'` filters by task queue rather than being taken for a
+    /// label that matches nothing.
     #[test]
     fn a_search_names_the_task_queue_as_a_filter() {
         let search = QueryService::parse_search_query(
