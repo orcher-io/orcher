@@ -1148,13 +1148,12 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
         // path — which would break a plpgsql $$...$$ body.
         let outside_a_transaction = runs_outside_a_transaction(migration.sql);
 
-        // Any failure stops the run. Errors mentioning "already exists" or
-        // "duplicate key" used to be logged as ignorable and the migration
-        // reported as skipped — but a skipped migration was never recorded, and
-        // in the transactional path the whole migration was rolled back, so
-        // every statement after the one that tripped never ran, on every boot,
-        // silently. Migrations here are written to be re-runnable; one that
-        // collides with existing schema is drift, and drift has to be seen.
+        // Any failure stops the run, "already exists" and "duplicate key"
+        // included. Skipping such a migration would leave it unrecorded, and in
+        // the transactional path rolled back, so every statement after the one
+        // that tripped would silently never run. Migrations here are written to
+        // be re-runnable; one that collides with existing schema is drift, and
+        // drift has to be seen.
         let failed = |e: sqlx::Error| {
             error!("Migration V{:03} failed: {}", migration.version, e);
             orcher_common::error::OrcherError::internal(format!(
@@ -1422,9 +1421,8 @@ pub async fn run_migrations_with_config(config: &PostgresConfig) -> OrcherResult
 /// Refuse to run against a schema this build does not match.
 ///
 /// Migrations are applied by the `orcher-migrate` tool (and by the k8s bundle's
-/// migration Job), not by the engine at startup. Nothing previously checked
-/// that they had actually been run, so a service would boot happily against a
-/// schema missing the columns its code expects and fail later at the point of
+/// migration Job), not by the engine at startup. Without this check a service
+/// would boot happily against a schema missing the columns its code expects and fail later at the point of
 /// use — as a query error, a missing table, or a feature that silently does
 /// nothing. Those look exactly like product defects and cost hours to
 /// misdiagnose as such.
@@ -1923,7 +1921,7 @@ mod tests {
 
     /// A shard database behind this build refuses the start, as the primary
     /// does, and says which database it is; once it is migrated, the start
-    /// goes ahead. Only the primary used to be checked.
+    /// goes ahead.
     #[tokio::test]
     #[ignore] // Requires PostgreSQL: TEST_DATABASE_URL
     async fn a_shard_behind_this_build_refuses_the_start() {

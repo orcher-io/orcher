@@ -1,7 +1,6 @@
 //! gRPC service layer.
 
 pub mod service_auth;
-pub mod streaming;
 
 /// Cached authentication validator for API key validation
 pub mod auth;

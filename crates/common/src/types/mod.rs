@@ -6,7 +6,7 @@ pub mod organization;
 pub mod task;
 pub mod time;
 
-// Re-export identifier types for convenience and backward compatibility
+// Re-export identifier types
 pub use identifiers::{
     ApiKeyId, ExecutionId, OrganizationId, OrganizationInvitationId, OrganizationMemberId,
     SessionId, TaskExecutionId, TaskId, UserId, WorkflowId,

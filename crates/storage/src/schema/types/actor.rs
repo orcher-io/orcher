@@ -84,7 +84,7 @@ impl ActorState {
     /// name and key wrote the same one — so a fallback would hand one
     /// tenant's old state to whichever asked first, the very leak the scoped
     /// key closes. The price is that an organisation starts from empty state
-    /// for keys it last wrote before the fix; an operator who knows the owner
+    /// for keys written before keys were scoped; an operator who knows the owner
     /// can move a row by rewriting its key.
     pub fn build_key(
         organization_id: Option<uuid::Uuid>,
