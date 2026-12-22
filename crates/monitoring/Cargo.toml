@@ -12,32 +12,17 @@ categories = ["development-tools", "web-programming", "asynchronous"]
 readme = "README.md"
 
 [features]
-default = ["prometheus", "tracing-export", "health-checks"]
+default = ["prometheus"]
 
-# Core monitoring features
+# The Prometheus exporter
 prometheus = ["dep:metrics-prometheus", "dep:prometheus"]
-tracing-export = ["dep:tracing-opentelemetry", "dep:opentelemetry"]
-health-checks = []
-
-# Optional features
-system-metrics = ["dep:sysinfo"]
-test-utils = []
-# Gates integration-only config/validation code (used by integration tests).
-integration = []
-
-# Feature combinations
-full = ["prometheus", "tracing-export", "health-checks", "system-metrics"]
 
 [dependencies]
 # ORCHER crates
 orcher-common = { workspace = true }
-orcher-config = { workspace = true, optional = true }
-orcher-storage = { workspace = true, optional = true }
 
 # Async runtime
 tokio = { workspace = true }
-futures = { workspace = true }
-async-trait = { workspace = true }
 
 # Metrics (industry standard)
 metrics = "0.24"
@@ -47,26 +32,12 @@ prometheus = { version = "0.13", optional = true }
 # Tracing (industry standard)
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
-tracing-opentelemetry = { version = "0.22", optional = true }
-opentelemetry = { version = "0.21", features = ["trace"], optional = true }
 
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-
-# Configuration and validation
-url = { workspace = true }
-parking_lot = "0.12"
-
-# HTTP utilities for tracing context propagation
-http = "0.2"
-
-# System metrics (optional)
-sysinfo = { version = "0.29", optional = true }
-hostname = "0.3"
 
 [dev-dependencies]
 
