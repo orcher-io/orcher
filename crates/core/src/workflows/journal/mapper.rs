@@ -338,7 +338,14 @@ impl JournalMapper {
             .as_str()
             .unwrap_or("default")
             .to_string();
-        let input = attrs["input"].to_string().into_bytes();
+        // The input as it was scheduled; an entry from before inputs were
+        // kept holds only their size.
+        let input = match attrs["input"].get("value") {
+            Some(Value::Null) => Vec::new(),
+            Some(Value::String(text)) => text.clone().into_bytes(),
+            Some(value) => value.to_string().into_bytes(),
+            None => attrs["input"].to_string().into_bytes(),
+        };
 
         Ok(Some(Attributes::TaskScheduled(
             TaskScheduledEventAttributes {
@@ -1039,6 +1046,40 @@ mod tests {
         } else {
             panic!("Expected WorkflowExecutionFailed attributes");
         }
+    }
+
+    /// A TaskScheduled entry's kept input comes back as the bytes the
+    /// workflow scheduled: JSON as JSON, a string as its text.
+    #[test]
+    fn a_task_scheduled_entry_gives_back_its_input() {
+        let mapper = JournalMapper::new();
+        let entry = |input: Value| StorageJournalEntry {
+            id: 1,
+            workflow_id: "wf-1".to_string(),
+            execution_id: "exec-1".to_string(),
+            event_id: 3,
+            event_type: "TaskScheduled".to_string(),
+            timestamp: Timestamptz::now(),
+            payload: json!({"task_id": "ask_0", "task_type": "ask", "input": input}),
+            version: 1,
+            task_id: 1,
+            created_at: Timestamptz::now(),
+            shard_id: None,
+            organization_id: None,
+        };
+        let input_of = |input: Value| match mapper.to_proto(&entry(input)).unwrap().attributes {
+            Some(Attributes::TaskScheduled(attrs)) => attrs.input,
+            other => panic!("expected TaskScheduled attributes, got {other:?}"),
+        };
+        assert_eq!(
+            input_of(json!({"input": "13 bytes", "value": {"prompt": "hi"}})),
+            br#"{"prompt":"hi"}"#.to_vec()
+        );
+        assert_eq!(
+            input_of(json!({"input": "5 bytes", "value": "plain"})),
+            b"plain".to_vec()
+        );
+        assert!(input_of(json!({"input": "0 bytes", "value": null})).is_empty());
     }
 
     #[test]
