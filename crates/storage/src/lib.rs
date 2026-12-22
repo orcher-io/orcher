@@ -33,7 +33,7 @@ pub mod traits;
 /// Database migrations and schema versioning
 pub mod migrations;
 
-/// Backend implementations for PostgreSQL and Redis
+/// The PostgreSQL backend
 pub mod backends;
 
 /// Repository implementations for domain entities
