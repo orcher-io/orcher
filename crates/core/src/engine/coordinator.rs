@@ -168,6 +168,10 @@ pub struct WorkflowCoordinator {
     /// it moves the dispatch to the task pollers at once. Absent → the dispatch
     /// waits for the processor's next poll (up to its polling interval).
     outbox_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    /// Marks of which databases have new outbox rows (#251): a committed
+    /// dispatch marks its own database, here or, announced, on the engine
+    /// that claims from it. Unset ⇒ the first database's processor is woken.
+    work_signals: std::sync::OnceLock<Arc<orcher_storage::sharding::work_signals::WorkSignals>>,
 
     /// Whether a task dispatch is put in its matching partition by the
     /// transaction that schedules it; see
@@ -256,6 +260,7 @@ impl WorkflowCoordinator {
             task_dispatch_service: std::sync::OnceLock::new(),
             timer_wake: std::sync::OnceLock::new(),
             outbox_wake: std::sync::OnceLock::new(),
+            work_signals: std::sync::OnceLock::new(),
             dispatch_into_matching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shard_ownership: std::sync::OnceLock::new(),
             shard_router: std::sync::OnceLock::new(),
@@ -934,8 +939,16 @@ impl WorkflowCoordinator {
         // Unless it is already in its matching partition, where the pollers
         // woken below take it.
         if !self.dispatches_into_matching(task_type) {
-            if let Some(wake) = self.outbox_wake.get() {
-                wake.notify_one();
+            match self.work_signals.get() {
+                Some(signals) => signals.signal(
+                    signals.database_of_run(workflow_id),
+                    orcher_storage::sharding::work_signals::WorkKey::Outbox,
+                ),
+                None => {
+                    if let Some(wake) = self.outbox_wake.get() {
+                        wake.notify_one();
+                    }
+                }
             }
         }
 
@@ -1346,6 +1359,15 @@ impl WorkflowCoordinator {
         let _ = self.outbox_wake.set(wake);
     }
 
+    /// Mark a committed dispatch's own database with `signals` instead of
+    /// waking the first database's processor (#251).
+    pub fn set_work_signals(
+        &self,
+        signals: Arc<orcher_storage::sharding::work_signals::WorkSignals>,
+    ) {
+        let _ = self.work_signals.set(signals);
+    }
+
     /// Put each task dispatch in its matching partition in the transaction
     /// that schedules it (called once at startup), rather than leaving it in
     /// the outbox for the outbox processor to transfer.
@@ -1515,6 +1537,13 @@ impl Clone for WorkflowCoordinator {
                 let lock = std::sync::OnceLock::new();
                 if let Some(wake) = self.outbox_wake.get() {
                     let _ = lock.set(wake.clone());
+                }
+                lock
+            },
+            work_signals: {
+                let lock = std::sync::OnceLock::new();
+                if let Some(signals) = self.work_signals.get() {
+                    let _ = lock.set(signals.clone());
                 }
                 lock
             },

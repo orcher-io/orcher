@@ -813,7 +813,12 @@ impl WorkflowExecutionService {
         } else {
             // Wake the outbox processor so it picks up the new task without
             // waiting for its next poll interval.
-            self.outbox_queue.notify_new_tasks();
+            // With marks of where rows are (#251), the run's own database is
+            // marked for the processor that claims from it instead.
+            // The repository marked it as it committed.
+            if self.execution_repository.work_signals().is_none() {
+                self.outbox_queue.notify_new_tasks();
+            }
             // The outbox wake reaches task pollers, not the workflow polls.
             if let Some(ref polling_manager) = self.polling_manager {
                 polling_manager

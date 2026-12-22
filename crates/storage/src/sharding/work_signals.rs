@@ -75,6 +75,8 @@ pub enum WorkKey {
         /// The queue.
         task_queue: String,
     },
+    /// Rows ready to be claimed from a database's outbox.
+    Outbox,
 }
 
 impl WorkKey {
@@ -278,7 +280,8 @@ impl WorkSignals {
         }
     }
 
-    fn database_count(&self) -> usize {
+    /// How many databases the marks are kept for.
+    pub fn database_count(&self) -> usize {
         self.outgoing.len()
     }
 
@@ -414,6 +417,34 @@ impl WorkSignals {
         }
     }
 
+    /// Whether a reader of `class` reads `database` for `key` now: when it
+    /// is marked, or on a full look. Its mark is taken off; the returned
+    /// [`DatabaseRead`] puts it back unless told the read found nothing. For
+    /// a reader of one database, such as that database's outbox processor.
+    pub fn read_database(&self, key: &WorkKey, class: PollClass, database: usize) -> DatabaseRead {
+        let waiting = self.waiting(key);
+        // As in [`Self::read`]: a database another engine claims from is
+        // read only by a sweep, whenever the sweep reads it.
+        if database >= MAX_DATABASES || self.claimed_here() & bit(database) == 0 {
+            // Its marks are not kept here: always read.
+            return DatabaseRead {
+                waiting,
+                class,
+                taken: 0,
+                due: true,
+                empty: false,
+            };
+        }
+        let taken = waiting.take(class, bit(database), self.full_look_every);
+        DatabaseRead {
+            waiting,
+            class,
+            taken,
+            due: taken != 0,
+            empty: false,
+        }
+    }
+
     /// Start sending announcements and listening for the other engines'.
     /// Runs until the process ends.
     pub fn start(self: &Arc<Self>) {
@@ -544,6 +575,36 @@ impl<'p> Read<'p> {
     pub fn found_nothing(&mut self, pool: &PgPool) {
         if let Some((_, Some(database))) = self.pools.iter().find(|(p, _)| std::ptr::eq(*p, pool)) {
             self.empty |= bit(*database);
+        }
+    }
+}
+
+/// One reader's read of one database, from [`WorkSignals::read_database`].
+/// Dropped, it puts the database's mark back unless the read found nothing.
+pub struct DatabaseRead {
+    waiting: Arc<Waiting>,
+    class: PollClass,
+    taken: u64,
+    due: bool,
+    empty: bool,
+}
+
+impl DatabaseRead {
+    /// Whether the database is to be read now.
+    pub fn is_due(&self) -> bool {
+        self.due
+    }
+
+    /// The read found nothing.
+    pub fn found_nothing(&mut self) {
+        self.empty = true;
+    }
+}
+
+impl Drop for DatabaseRead {
+    fn drop(&mut self) {
+        if self.taken != 0 && !self.empty {
+            self.waiting.mark_class(self.class, self.taken);
         }
     }
 }
@@ -734,5 +795,47 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
             .expect("woken by the mark");
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_one_database_reads_it_only_when_marked() {
+        let (_four, signals) = signals(NEVER);
+        let reader = class(9);
+        let mut first = signals.read_database(&WorkKey::Outbox, reader, 2);
+        assert!(first.is_due(), "nothing is known yet: read it");
+        first.found_nothing();
+        drop(first);
+        assert!(!signals.read_database(&WorkKey::Outbox, reader, 2).is_due());
+        // Another database's work does not mark this one.
+        signals.signal(1, WorkKey::Outbox);
+        assert!(!signals.read_database(&WorkKey::Outbox, reader, 2).is_due());
+        signals.signal(2, WorkKey::Outbox);
+        {
+            // Took a row: there may be more.
+            let read = signals.read_database(&WorkKey::Outbox, reader, 2);
+            assert!(read.is_due());
+        }
+        let mut again = signals.read_database(&WorkKey::Outbox, reader, 2);
+        assert!(again.is_due());
+        again.found_nothing();
+        drop(again);
+        assert!(!signals.read_database(&WorkKey::Outbox, reader, 2).is_due());
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_a_database_claimed_elsewhere_is_left_to_its_sweep() {
+        let (_four, signals) = signals(NEVER);
+        // Shards 4..11 are on databases 1 and 2.
+        signals.set_claim_scope(Arc::new(Owns(vec![(4, 11)])));
+        let reader = class(9);
+        let mut claimed = signals.read_database(&WorkKey::Outbox, reader, 1);
+        claimed.found_nothing();
+        drop(claimed);
+        assert!(!signals.read_database(&WorkKey::Outbox, reader, 1).is_due());
+        for _ in 0..2 {
+            let mut elsewhere = signals.read_database(&WorkKey::Outbox, reader, 3);
+            assert!(elsewhere.is_due(), "its sweep decides when it is read");
+            elsewhere.found_nothing();
+        }
     }
 }
