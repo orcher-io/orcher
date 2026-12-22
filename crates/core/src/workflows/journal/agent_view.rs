@@ -43,6 +43,27 @@ pub fn llm_from_headers(headers: &HashMap<String, Vec<u8>>) -> Option<Value> {
     }
 }
 
+/// The currency a cost without one was reported in: `cost_micro_usd`, the
+/// deprecated field, is always US dollars.
+const LEGACY_CURRENCY: &str = "USD";
+
+/// The cost of a reported [`TaskUsage`] and its currency: `cost_micros` with
+/// `currency`, or else the deprecated `cost_micro_usd` in US dollars.
+#[allow(deprecated)]
+fn cost(usage: &TaskUsage) -> (u64, &str) {
+    if usage.cost_micros == 0 && usage.cost_micro_usd > 0 {
+        (usage.cost_micro_usd, LEGACY_CURRENCY)
+    } else {
+        (usage.cost_micros, usage.currency.as_str())
+    }
+}
+
+/// Whether `currency` is written as an ISO 4217 code: three upper-case
+/// ASCII letters.
+fn is_currency_code(currency: &str) -> bool {
+    currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_uppercase())
+}
+
 /// Why a reported [`TaskUsage`] cannot be stored, if it cannot.
 pub fn check_usage(usage: &TaskUsage) -> Result<(), String> {
     if usage.finish_reason.len() > MAX_FINISH_REASON_BYTES {
@@ -51,17 +72,31 @@ pub fn check_usage(usage: &TaskUsage) -> Result<(), String> {
             usage.finish_reason.len()
         ));
     }
+    let (cost_micros, currency) = cost(usage);
+    if cost_micros > 0 && currency.is_empty() {
+        return Err(
+            "usage.cost_micros is set without usage.currency; give its ISO 4217 code, such as \"USD\""
+                .to_string(),
+        );
+    }
+    if !currency.is_empty() && !is_currency_code(currency) {
+        return Err(format!(
+            "usage.currency {currency:?} is not an ISO 4217 code: three upper-case letters, such as \"USD\""
+        ));
+    }
     Ok(())
 }
 
 /// A reported [`TaskUsage`] as its event stores it. Every field is written,
 /// 0 or empty meaning not known, so a reader finds the same shape always.
 pub fn usage_to_json(usage: &TaskUsage) -> Value {
+    let (cost_micros, currency) = cost(usage);
     serde_json::json!({
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "finish_reason": usage.finish_reason,
-        "cost_micro_usd": usage.cost_micro_usd,
+        "cost_micros": cost_micros,
+        "currency": currency,
     })
 }
 
@@ -69,15 +104,27 @@ pub fn usage_to_json(usage: &TaskUsage) -> Value {
 pub fn usage_from_attributes(attrs: &Value) -> Option<TaskUsage> {
     let usage = attrs.get(USAGE_FIELD)?.as_object()?;
     let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let text = |key: &str| {
+        usage
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    // An entry written before costs had a currency holds US dollars.
+    let (cost_micros, currency) = match number("cost_micros") {
+        0 if number("cost_micro_usd") > 0 => {
+            (number("cost_micro_usd"), LEGACY_CURRENCY.to_string())
+        }
+        cost_micros => (cost_micros, text("currency")),
+    };
     Some(TaskUsage {
         input_tokens: number("input_tokens"),
         output_tokens: number("output_tokens"),
-        finish_reason: usage
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        cost_micro_usd: number("cost_micro_usd"),
+        finish_reason: text("finish_reason"),
+        cost_micros,
+        currency,
+        ..Default::default()
     })
 }
 
@@ -129,11 +176,55 @@ mod tests {
             input_tokens: 1200,
             output_tokens: 345,
             finish_reason: "tool_calls".into(),
-            cost_micro_usd: 4567,
+            cost_micros: 4567,
+            currency: "EUR".into(),
+            ..Default::default()
         };
         let attrs = serde_json::json!({ USAGE_FIELD: usage_to_json(&usage) });
+        assert_eq!(attrs[USAGE_FIELD]["currency"], "EUR");
         assert_eq!(usage_from_attributes(&attrs), Some(usage));
         assert_eq!(usage_from_attributes(&serde_json::json!({})), None);
+    }
+
+    /// A cost in the deprecated field is US dollars, stored and read back
+    /// as `cost_micros` with "USD"; so is an entry written with it.
+    #[test]
+    #[allow(deprecated)]
+    fn a_cost_in_micro_usd_is_read_as_usd() {
+        let usage = TaskUsage {
+            cost_micro_usd: 9,
+            ..Default::default()
+        };
+        assert!(check_usage(&usage).is_ok());
+        let stored = usage_to_json(&usage);
+        assert_eq!(stored["cost_micros"], 9);
+        assert_eq!(stored["currency"], "USD");
+
+        let old_entry = serde_json::json!({ USAGE_FIELD: {"cost_micro_usd": 9} });
+        let read = usage_from_attributes(&old_entry).expect("read");
+        assert_eq!((read.cost_micros, read.currency.as_str()), (9, "USD"));
+    }
+
+    /// A cost needs its currency, written as an ISO 4217 code.
+    #[test]
+    fn a_cost_needs_a_currency_code() {
+        let cost = |currency: &str| TaskUsage {
+            cost_micros: 10,
+            currency: currency.into(),
+            ..Default::default()
+        };
+        assert!(check_usage(&cost("USD")).is_ok());
+        let refusal = check_usage(&cost("")).expect_err("no currency");
+        assert!(refusal.contains("currency"), "{refusal}");
+        for wrong in ["usd", "US", "USDT", "U$D"] {
+            assert!(check_usage(&cost(wrong)).is_err(), "{wrong}");
+        }
+        // A currency with no cost is no harm.
+        assert!(check_usage(&TaskUsage {
+            currency: "EUR".into(),
+            ..Default::default()
+        })
+        .is_ok());
     }
 
     /// A finish reason past the limit is refused with the limit named.
