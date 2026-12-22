@@ -473,7 +473,7 @@ pub async fn handle_schedule_tasks_with_result(
                 plan.schedule_to_start_timeout_secs,
                 plan.start_to_close_timeout_secs,
                 plan.heartbeat_timeout_secs,
-                None, // headers
+                crate::workflows::task_headers::to_stored(&attrs.headers),
                 task_metadata(attrs),
                 task_priority(attrs),
             )
@@ -768,7 +768,7 @@ async fn record_and_dispatch(
                 schedule_to_start_timeout_secs,
                 start_to_close_timeout_secs,
                 heartbeat_timeout_secs,
-                None, // headers
+                crate::workflows::task_headers::to_stored(&attrs.headers),
                 task_metadata(attrs),
                 task_priority(attrs),
             )
@@ -807,7 +807,7 @@ async fn record_and_dispatch(
             schedule_to_start_timeout_secs,
             start_to_close_timeout_secs,
             heartbeat_timeout_secs,
-            None, // headers
+            crate::workflows::task_headers::to_stored(&attrs.headers),
             task_metadata(attrs),
             task_priority(attrs),
         )
