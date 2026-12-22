@@ -369,3 +369,83 @@ async fn a_run_whose_execution_id_is_not_its_routing_id_is_still_found() {
     assert_eq!(found.progress, Some(serde_json::json!({ "step": 1 })));
     engine.close().await;
 }
+
+/// A start's lookups, made together in one statement a database, find what
+/// they found made one at a time: the run of an earlier start with the same
+/// request id, the open run holding the workflow id, and its latest run,
+/// wherever each is (#266).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_starts_lookups_together_find_what_they_find_apart() {
+    prepare().await;
+    let engine = Engine::new().await;
+    let workflow_id = format!("{NAME}-{}", Uuid::new_v4().simple());
+    let request_id = format!("request-{}", Uuid::new_v4().simple());
+
+    // An earlier run of the workflow id, closed, on a database of its own,
+    // as a run from before runs of an id were kept together could be.
+    let mut earlier = new_run();
+    earlier.workflow_id = Some(workflow_id.clone());
+    earlier.status = "completed".to_string();
+    engine.create(&earlier).await;
+    // The run holding the id now, beside the id.
+    let mut holder = new_run();
+    let id = engine.runs.new_run_id(None, NAMESPACE, Some(&workflow_id));
+    holder.id = orcher_common::types::identifiers::ExecutionId::from_uuid(id);
+    holder.execution_id = id.to_string();
+    holder.workflow_id = Some(workflow_id.clone());
+    holder.holds_workflow_id = true;
+    engine.create(&holder).await;
+    // A run another start made with the request id.
+    let mut requested = new_run();
+    requested.start_request_id = Some(request_id.clone());
+    engine.create(&requested).await;
+
+    let together = engine
+        .runs
+        .start_lookups(None, NAMESPACE, Some(&workflow_id), Some(&request_id))
+        .await
+        .expect("look up the start");
+    let by_request = engine
+        .runs
+        .find_by_start_request(None, NAMESPACE, &request_id)
+        .await
+        .expect("look up the request");
+    let holding = engine
+        .runs
+        .open_run_holding(None, NAMESPACE, &workflow_id)
+        .await
+        .expect("look up the holder");
+    let latest = engine
+        .runs
+        .latest_run_named(None, NAMESPACE, &workflow_id)
+        .await
+        .expect("look up the latest run");
+    let id = |run: &Option<WorkflowExecution>| run.as_ref().map(|r| r.execution_id.clone());
+    assert_eq!(
+        id(&together.by_request),
+        Some(requested.execution_id.clone())
+    );
+    assert_eq!(id(&together.by_request), id(&by_request));
+    assert_eq!(id(&together.holder), Some(holder.execution_id.clone()));
+    assert_eq!(id(&together.holder), id(&holding));
+    assert_eq!(id(&together.latest), Some(holder.execution_id.clone()));
+    assert_eq!(id(&together.latest), id(&latest));
+
+    // Only what is given is looked up.
+    let request_only = engine
+        .runs
+        .start_lookups(None, NAMESPACE, None, Some(&request_id))
+        .await
+        .expect("look up the request alone");
+    assert_eq!(id(&request_only.by_request), Some(requested.execution_id));
+    assert!(request_only.holder.is_none() && request_only.latest.is_none());
+    let id_only = engine
+        .runs
+        .start_lookups(None, NAMESPACE, Some(&workflow_id), None)
+        .await
+        .expect("look up the workflow id alone");
+    assert!(id_only.by_request.is_none());
+    assert_eq!(id(&id_only.holder), Some(holder.execution_id));
+    engine.close().await;
+}
