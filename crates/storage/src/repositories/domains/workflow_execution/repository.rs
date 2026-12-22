@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::schema::types::execution::WorkflowExecution;
 use crate::sharding::pool_routing::ShardPoolResolver;
 use crate::sharding::scoped_pools;
+use crate::sharding::work_signals::{PollClass, Read, WorkKey, WorkSignals};
 use crate::sharding::{shard_predicate, ClaimScope, ScopedPools, SweepCursor, WriteFence};
 use crate::stale_plan::retry_on_stale_plan;
 
@@ -614,6 +615,10 @@ pub struct WorkflowExecutionRepository {
     claim_scope: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ClaimScope>>>,
     /// Which other database the next sweep poll reads.
     sweep_cursor: SweepCursor,
+    /// Which databases have new runs for each queue, so a poll reads only
+    /// those (#251). Absent ⇒ every poll reads every database it claims
+    /// from, as before.
+    work_signals: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<WorkSignals>>>,
     /// Refuses status writes from an owner that has been superseded. Absent ⇒
     /// writes are unguarded, which is every single-node deployment.
     write_fence: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn WriteFence>>>,
@@ -683,10 +688,10 @@ fn starvation_tier(oldest_tier_only: bool) -> String {
 
 /// Connections the engine holds for good on a pool: the change listeners
 /// (`PgListener::connect_with` takes a pool connection and keeps it) of the
-/// state cache invalidator, the workflow retry scheduler and the worker
-/// shutdowns. Not available to anything else, so not counted as room for
-/// activation fences.
-pub const LISTENER_CONNECTIONS: u32 = 3;
+/// state cache invalidator, the workflow retry scheduler, the worker
+/// shutdowns and the work signals (#251). Not available to anything else, so
+/// not counted as room for activation fences.
+pub const LISTENER_CONNECTIONS: u32 = 4;
 
 /// How many activation fences a pool of `max_connections` may hold at once.
 ///
@@ -1682,6 +1687,7 @@ impl WorkflowExecutionRepository {
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
             sweep_cursor: SweepCursor::default(),
+            work_signals: std::sync::Arc::new(std::sync::OnceLock::new()),
             write_fence: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_node: std::sync::Arc::new(std::sync::OnceLock::new()),
             starvation_guard: Default::default(),
@@ -1704,6 +1710,33 @@ impl WorkflowExecutionRepository {
         gate: std::sync::Arc<dyn crate::repositories::handout_gate::HandoutGate>,
     ) {
         self.handout_gate.set(gate);
+    }
+
+    /// Read, on each poll, only the databases `signals` has marked for the
+    /// poll's queue, and every one of them each full look (#251). Shared by
+    /// the repository's clones; a second call is ignored.
+    pub fn set_work_signals(&self, signals: std::sync::Arc<WorkSignals>) {
+        let _ = self.work_signals.set(signals);
+    }
+
+    /// The work signals set with [`Self::set_work_signals`].
+    pub fn work_signals(&self) -> Option<&std::sync::Arc<WorkSignals>> {
+        self.work_signals.get()
+    }
+
+    /// Of `pools`, the databases a poll of `class` for `task_queue` reads
+    /// now: those marked for it, or every one without work signals.
+    fn read_for<'p>(
+        &self,
+        namespace: &str,
+        task_queue: &str,
+        class: PollClass,
+        pools: Vec<&'p PgPool>,
+    ) -> Read<'p> {
+        match self.work_signals.get() {
+            Some(signals) => signals.read(&WorkKey::runs(namespace, task_queue), class, pools),
+            None => Read::every(pools),
+        }
     }
 
     /// Restrict this repository's workflow claims to the shards `scope` reports.
@@ -4929,6 +4962,21 @@ impl WorkflowExecutionRepository {
             params: (los, his, min, max),
             pools,
         } = self.poll_scope();
+        // Of those, the databases that may have new runs for the queue: a
+        // database is read again only once work is made ready there (#251).
+        // Marks are kept per kind of poll: which runs this one may take.
+        let class = PollClass::of(&(
+            "next",
+            organization_id,
+            version_id,
+            step_ids,
+            worker_instance_id,
+        ));
+        let mut read = self.read_for(namespace, task_queue, class, pools);
+        if read.is_empty() {
+            return Ok(None);
+        }
+        let pools = read.pools();
         // One claim in N takes from the tier holding the queue's oldest run,
         // so lower priorities are never starved; when that finds nothing,
         // the claim is made as any other.
@@ -4940,7 +4988,7 @@ impl WorkflowExecutionRepository {
         // Which keys to try, in turn, when several have ready work on this
         // queue; `None` for the queue's plain order.
         let fair_order = self
-            .fair_order(task_queue, namespace, organization_id, &blocked)
+            .fair_order(task_queue, namespace, organization_id, &blocked, &pools)
             .await;
         for &oldest_tier_only in turns {
             // A guard turn takes the oldest tier in the queue's plain order;
@@ -5123,6 +5171,11 @@ impl WorkflowExecutionRepository {
                         );
                         return Ok(Some(execution_row.into()));
                     }
+                    // The plain order, untiered, takes any run this poll may:
+                    // finding none, the database has none for it.
+                    if key.is_none() && !oldest_tier_only {
+                        read.found_nothing(pool);
+                    }
                 }
                 if let Some(key) = &key {
                     self.fair_turns
@@ -5143,13 +5196,19 @@ impl WorkflowExecutionRepository {
         namespace: &str,
         organization_id: Option<Uuid>,
         blocked: &[String],
+        pools: &[&PgPool],
     ) -> Option<Vec<String>> {
         if self
             .fair_turns
             .stale(organization_id, namespace, task_queue)
         {
+            // From the databases the claim reads, which are those that may
+            // have runs for it: it takes no run elsewhere. Read from every
+            // database, the keys cost a statement on each per engine and
+            // queue at every refresh (#251). A key with runs only on others
+            // is served by the plain order until a refresh reads them.
             match self
-                .ready_keys(task_queue, namespace, organization_id)
+                .ready_keys_in(task_queue, namespace, organization_id, pools)
                 .await
             {
                 Ok(keys) => self
@@ -5176,6 +5235,18 @@ impl WorkflowExecutionRepository {
         task_queue: &str,
         namespace: &str,
         organization_id: Option<Uuid>,
+    ) -> OrcherResult<Vec<(String, i32)>> {
+        self.ready_keys_in(task_queue, namespace, organization_id, &self.scan_pools())
+            .await
+    }
+
+    /// [`Self::ready_keys`] on `pools` only.
+    async fn ready_keys_in(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+        pools: &[&PgPool],
     ) -> OrcherResult<Vec<(String, i32)>> {
         let key = crate::repositories::handout_gate::effective_key_sql("t.");
         // The queue's claimable runs, numbered for this statement: the
@@ -5206,7 +5277,7 @@ impl WorkflowExecutionRepository {
             "#,
         );
         let mut found: std::collections::BTreeMap<String, i32> = Default::default();
-        for pool in self.scan_pools() {
+        for &pool in pools {
             let rows: Vec<(String, Option<i32>)> = sqlx::query_as(&sql)
                 .bind(task_queue)
                 .bind(namespace)
@@ -6078,6 +6149,10 @@ impl WorkflowExecutionRepository {
             params: (los, his, min, max),
             pools,
         } = self.poll_scope();
+        // Of those, the databases that may have new runs for the queue (#251).
+        let class = PollClass::of(&("batch", organization_id, version_id, step_ids));
+        let mut read = self.read_for(namespace, task_queue, class, pools);
+        let pools = read.pools();
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
         for &oldest_tier_only in turns {
             let sql = format!(
@@ -6224,6 +6299,11 @@ impl WorkflowExecutionRepository {
                         e
                     ))
                 })?;
+                // Untiered and from the queue's head, an empty batch shows
+                // the database has nothing this poll may take.
+                if batch.is_empty() && !oldest_tier_only && offset == 0 {
+                    read.found_nothing(pool);
+                }
                 rows.extend(batch);
             }
         }
@@ -6584,7 +6664,32 @@ impl WorkflowExecutionRepository {
             fence_free = fence_free("workflow_executions"),
         );
         let mut execution: Option<WorkflowExecution> = None;
-        for pool in self.pools_for_claim(&claimed) {
+        // A poll for held runs reads, of their databases and its own, those
+        // that may have new runs for its queue (#251); a claim of one run
+        // reads where that run is.
+        let pools = self.pools_for_claim(&claimed);
+        let mut read = match &claimed {
+            ClaimedBy::OneOf {
+                task_queue,
+                namespace,
+                or_journal_up_to,
+                ..
+            } => {
+                // Not the held runs themselves, which change from poll to
+                // poll: one becoming ready marks its database.
+                let class = PollClass::of(&(
+                    "one_of",
+                    organization_id,
+                    version_id,
+                    step_ids,
+                    worker_instance_id,
+                    *or_journal_up_to,
+                ));
+                self.read_for(namespace, task_queue, class, pools)
+            }
+            ClaimedBy::Id(_) => Read::every(pools),
+        };
+        for pool in read.pools() {
             let query = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                 .bind(identity)
                 .bind(claim_timeout_at);
@@ -6633,6 +6738,7 @@ impl WorkflowExecutionRepository {
                 execution = Some(row.into());
                 break;
             }
+            read.found_nothing(pool);
         }
 
         if let Some(ref exec) = execution {

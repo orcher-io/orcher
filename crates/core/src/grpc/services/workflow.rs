@@ -1778,7 +1778,11 @@ impl WorkflowServiceTrait for WorkflowService {
         // Tell pollers the new run is there.
         if let Some(ref polling_manager) = self.polling_manager {
             polling_manager
-                .notify_work_available(&new_execution.task_queue, &new_execution.namespace)
+                .notify_run_ready(
+                    &new_execution.task_queue,
+                    &new_execution.namespace,
+                    &new_execution.execution_id,
+                )
                 .await;
         }
 
@@ -2238,8 +2242,12 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
 
         if let Some(ref pm) = self.polling_manager {
-            pm.notify_work_available(&execution.task_queue, &execution.namespace)
-                .await;
+            pm.notify_run_ready(
+                &execution.task_queue,
+                &execution.namespace,
+                &execution.execution_id,
+            )
+            .await;
         }
 
         // Wait for the worker to respond (with timeout)
@@ -2395,8 +2403,12 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
 
         if let Some(ref pm) = self.polling_manager {
-            pm.notify_work_available(&execution.task_queue, &execution.namespace)
-                .await;
+            pm.notify_run_ready(
+                &execution.task_queue,
+                &execution.namespace,
+                &execution.execution_id,
+            )
+            .await;
         }
 
         // Wait for the worker to respond (with timeout)

@@ -509,6 +509,21 @@ pub struct PollingConfig {
     /// Default: 10
     #[serde(default = "default_batch_claim_size")]
     pub batch_claim_size: i32,
+
+    /// How often a waiting workflow poll reads every database it claims
+    /// from, in milliseconds. Between those reads it reads only the
+    /// databases where runs were made ready for its queue, by this engine or,
+    /// announced with `NOTIFY`, by another (orcher-io/orcher#251). This bounds
+    /// how late a poll finds a run whose announcement was lost. 0 turns the
+    /// marks off: every poll reads every database, as before.
+    ///
+    /// Default: 1000
+    #[serde(default = "default_full_look_every_ms")]
+    pub full_look_every_ms: u64,
+}
+
+fn default_full_look_every_ms() -> u64 {
+    orcher_storage::sharding::work_signals::DEFAULT_FULL_LOOK_EVERY.as_millis() as u64
 }
 
 fn default_claim_timeout_secs() -> u64 {
@@ -986,6 +1001,7 @@ impl Default for PollingConfig {
             affinity_max_lease_secs: None,
             routing_cleanup_interval_secs: default_routing_cleanup_interval_secs(),
             batch_claim_size: default_batch_claim_size(),
+            full_look_every_ms: default_full_look_every_ms(),
         }
     }
 }

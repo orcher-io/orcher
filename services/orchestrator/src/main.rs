@@ -253,6 +253,12 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
         config.polling.claim_query_timeout_ms = ms as u64;
     }
 
+    // How often a waiting workflow poll reads every database; 0 turns the
+    // marks of where runs are ready off.
+    if let Some(ms) = env_number("ORCHER_FULL_LOOK_EVERY_MS").filter(|n| *n >= 0) {
+        config.polling.full_look_every_ms = ms as u64;
+    }
+
     // How large a message and a payload may be.
     if let Some(bytes) = env_number("ORCHER_GRPC_MAX_MESSAGE_BYTES").filter(|n| *n > 0) {
         config.limits.grpc_max_message_bytes = bytes as usize;
@@ -1484,6 +1490,21 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             router as std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
         )
     };
+
+    // Which databases have new runs for each queue, so a waiting poll reads
+    // only those, and announcements of runs made ready on a database another
+    // engine claims from (orcher-io/orcher#251).
+    if let (Some(resolver), true) = (&shard_resolver, config.polling.full_look_every_ms > 0) {
+        let signals = Arc::new(orcher_storage::sharding::work_signals::WorkSignals::new(
+            resolver.clone(),
+            std::time::Duration::from_millis(config.polling.full_look_every_ms),
+        ));
+        if let Some(scope) = &claim_scope {
+            signals.set_claim_scope(scope.clone());
+        }
+        signals.start();
+        workflow_execution_repo.set_work_signals(signals);
+    }
 
     // A schedule's fires are kept beside it on the primary database; the runs
     // they started are looked for wherever the router put them.
