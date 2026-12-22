@@ -319,6 +319,30 @@ impl TaskExecutionRepository {
         }
     }
 
+    /// The databases to try for a task of the run whose routing id is
+    /// `workflow_id`, in order: the run's own first, then the rest, which
+    /// are only tried when the task isn't there. A task is written beside its
+    /// run. Trying every database in turn put a statement on each database
+    /// before the task's own, for every completion and heartbeat (#251).
+    fn pools_for_workflow_id(&self, workflow_id: &str) -> Vec<&PgPool> {
+        let pools = self.scan_pools();
+        let Some(routed) = Uuid::parse_str(workflow_id)
+            .ok()
+            .filter(|_| pools.len() > 1)
+            .map(|id| self.pool_for(id))
+        else {
+            return pools;
+        };
+        let mut ordered = Vec::with_capacity(pools.len());
+        ordered.push(routed);
+        ordered.extend(
+            pools
+                .into_iter()
+                .filter(|pool| !std::ptr::eq(*pool, routed)),
+        );
+        ordered
+    }
+
     /// Which of `ids` are task executions still scheduled — not yet taken by
     /// any poll — on whichever database holds them.
     pub async fn still_scheduled(&self, ids: &[Uuid]) -> OrcherResult<Vec<Uuid>> {
@@ -1813,6 +1837,69 @@ impl TaskExecutionRepository {
         &self,
         task_tokens: &[String],
     ) -> OrcherResult<Vec<TaskExecution>> {
+        let mut found = Vec::new();
+        for pool in self.scan_pools() {
+            found.extend(self.find_by_task_tokens_on(pool, task_tokens).await?);
+        }
+        Ok(found)
+    }
+
+    /// [`Self::find_by_task_tokens`] for tokens each paired with the routing
+    /// id of its task's run, as the token carries it: each run's own database
+    /// is read first, and the others only for tokens not found there.
+    pub async fn find_by_task_tokens_of(
+        &self,
+        task_tokens: &[(String, String)],
+    ) -> OrcherResult<Vec<TaskExecution>> {
+        let pools = self.scan_pools();
+        if pools.len() <= 1 {
+            let raw: Vec<String> = task_tokens.iter().map(|(raw, _)| raw.clone()).collect();
+            return self.find_by_task_tokens(&raw).await;
+        }
+        // Each database's tokens, in the order the databases are listed.
+        let mut routed: Vec<Vec<String>> = vec![Vec::new(); pools.len()];
+        for (raw, workflow_id) in task_tokens {
+            let first = self.pools_for_workflow_id(workflow_id)[0];
+            if let Some(i) = pools.iter().position(|p| std::ptr::eq(*p, first)) {
+                routed[i].push(raw.clone());
+            }
+        }
+        let mut found = Vec::new();
+        for (pool, tokens) in pools.iter().zip(&routed) {
+            if !tokens.is_empty() {
+                found.extend(self.find_by_task_tokens_on(pool, tokens).await?);
+            }
+        }
+        let missing: Vec<String> = task_tokens
+            .iter()
+            .map(|(raw, _)| raw)
+            .filter(|raw| {
+                !found
+                    .iter()
+                    .any(|t: &TaskExecution| t.task_token.as_deref() == Some(raw.as_str()))
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            for (i, pool) in pools.iter().enumerate() {
+                let elsewhere: Vec<String> = missing
+                    .iter()
+                    .filter(|raw| !routed[i].contains(raw))
+                    .cloned()
+                    .collect();
+                if !elsewhere.is_empty() {
+                    found.extend(self.find_by_task_tokens_on(pool, &elsewhere).await?);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    async fn find_by_task_tokens_on(
+        &self,
+        pool: &PgPool,
+        task_tokens: &[String],
+    ) -> OrcherResult<Vec<TaskExecution>> {
         if task_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -1830,25 +1917,42 @@ impl TaskExecutionRepository {
             LEFT JOIN workflow_executions w ON w.id = t.workflow_id
             WHERE t.task_token = ANY($1)
             "#;
-        let mut found = Vec::new();
-        for pool in self.scan_pools() {
-            let rows: Vec<TaskExecutionRow> = sqlx::query_as(sql)
-                .bind(task_tokens)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    error!("Failed to find task executions by task_token: {}", e);
-                    OrcherError::internal(format!("Failed to find task executions: {}", e))
-                })?;
-            found.extend(rows.into_iter().map(TaskExecution::from));
-        }
-        Ok(found)
+        let rows: Vec<TaskExecutionRow> = sqlx::query_as(sql)
+            .bind(task_tokens)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                error!("Failed to find task executions by task_token: {}", e);
+                OrcherError::internal(format!("Failed to find task executions: {}", e))
+            })?;
+        Ok(rows.into_iter().map(TaskExecution::from).collect())
     }
 
     /// Find task execution by task token
     pub async fn find_by_task_token(
         &self,
         task_token: &str,
+    ) -> OrcherResult<Option<TaskExecution>> {
+        self.find_by_task_token_in(task_token, self.scan_pools())
+            .await
+    }
+
+    /// [`Self::find_by_task_token`] for a token naming the routing id of its
+    /// task's run, `workflow_id`, as a token does: the run's own database is
+    /// read first.
+    pub async fn find_by_task_token_of(
+        &self,
+        task_token: &str,
+        workflow_id: &str,
+    ) -> OrcherResult<Option<TaskExecution>> {
+        self.find_by_task_token_in(task_token, self.pools_for_workflow_id(workflow_id))
+            .await
+    }
+
+    async fn find_by_task_token_in(
+        &self,
+        task_token: &str,
+        pools: Vec<&PgPool>,
     ) -> OrcherResult<Option<TaskExecution>> {
         debug!("Finding task execution by task_token: {}", task_token);
 
@@ -1882,7 +1986,7 @@ impl TaskExecutionRepository {
             LEFT JOIN workflow_executions w ON w.id = t.workflow_id
             WHERE t.task_token = $1
             "#;
-        for pool in self.scan_pools() {
+        for pool in pools {
             let row: Option<TaskExecutionRow> = sqlx::query_as(sql)
                 .bind(task_token)
                 .fetch_optional(pool)

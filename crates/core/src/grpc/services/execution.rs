@@ -4471,7 +4471,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // result the task table never recorded.
         let task_exec = match self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await
         {
             Ok(Some(found)) if may_act_on_task(&found, caller, &token) => found,
@@ -4874,7 +4874,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // Find task execution record by task_token and mark as failed
         let task_execution_lookup_result = self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await;
 
         if let Ok(Some(found)) = task_execution_lookup_result.as_ref() {
@@ -5267,7 +5267,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // 2. Mark task execution as cancelled
         let task_exec = match self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await
         {
             // Another organisation's task reads as absent, so the reply cannot
@@ -5430,7 +5430,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // 2. Look up task execution by token
         let task = self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await
             .map_err(|e| {
                 // Unavailable, as the other task RPCs answer a failed lookup:
@@ -5575,7 +5575,7 @@ impl ExecutionServiceTrait for ExecutionService {
         let token = crate::grpc::task_token::decode(&req.task_token)?;
         let task = self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await
             .map_err(|e| {
                 error!(error = %e, "Failed to look up task execution for a stream append");
@@ -5698,10 +5698,13 @@ impl ExecutionServiceTrait for ExecutionService {
             }
         }
 
-        let raw: Vec<String> = decoded.iter().map(|(_, token)| token.raw.clone()).collect();
+        let raw: Vec<(String, String)> = decoded
+            .iter()
+            .map(|(_, token)| (token.raw.clone(), token.workflow_id.clone()))
+            .collect();
         let tasks = match self
             .task_execution_repository
-            .find_by_task_tokens(&raw)
+            .find_by_task_tokens_of(&raw)
             .await
         {
             Ok(tasks) => tasks,
