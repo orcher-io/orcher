@@ -123,7 +123,6 @@ impl E2ETestHarness {
     fn simulate_crash(&self) {
         // In real scenario, this would kill the process
         // For testing, we just continue with a "fresh" replay
-        println!("💥 CRASH SIMULATED - Workflow state lost, DB persisted");
     }
 
     /// Load all step results (simulates replay after crash)
@@ -183,7 +182,6 @@ async fn test_closure_result_persistence_with_crash_simulation() {
     // =========================================================================
     // STEP 1: Initial workflow execution
     // =========================================================================
-    println!("📝 STEP 1: Execute workflow with closures");
 
     // Execute first closure
     harness
@@ -224,7 +222,6 @@ async fn test_closure_result_persistence_with_crash_simulation() {
     // =========================================================================
     // STEP 3: Restart and replay - closures should NOT re-execute
     // =========================================================================
-    println!("🔄 STEP 2: Restart workflow and replay from execution_log");
 
     let replay_results = harness
         .load_step_results()
@@ -264,7 +261,6 @@ async fn test_closure_result_persistence_with_crash_simulation() {
     // =========================================================================
     // STEP 4: Continue workflow execution with new closures
     // =========================================================================
-    println!("▶️  STEP 3: Continue execution with new closure");
 
     harness
         .execute_closure(
@@ -283,8 +279,6 @@ async fn test_closure_result_persistence_with_crash_simulation() {
         .expect("Failed to load final results");
     assert_eq!(final_results.len(), 3, "Expected 3 closures total");
 
-    println!("✅ Closure crash recovery test PASSED");
-
     harness.cleanup().await;
 }
 
@@ -296,8 +290,6 @@ async fn test_closure_result_persistence_with_crash_simulation() {
 #[ignore] // Requires test database
 async fn test_multiple_closure_results_different_types() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Execute multiple closures with different data types");
 
     // String result
     harness
@@ -347,8 +339,6 @@ async fn test_multiple_closure_results_different_types() {
         );
     }
 
-    println!("✅ Multiple closure types test PASSED");
-
     harness.cleanup().await;
 }
 
@@ -360,8 +350,6 @@ async fn test_multiple_closure_results_different_types() {
 #[ignore] // Requires test database
 async fn test_mixed_step_types_in_execution_log() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Execute workflow with mixed tasks and closures");
 
     // Closure 1
     harness
@@ -450,8 +438,6 @@ async fn test_mixed_step_types_in_execution_log() {
     assert_eq!(task2.execution_attempt, 2, "Expected attempt 2");
     assert_eq!(task2.retry_count, 1, "Expected retry_count 1");
 
-    println!("✅ Mixed tasks and closures test PASSED");
-
     harness.cleanup().await;
 }
 
@@ -463,8 +449,6 @@ async fn test_mixed_step_types_in_execution_log() {
 #[ignore] // Requires test database
 async fn test_failed_step_result_storage() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test failed closure persistence");
 
     // Successful closure
     harness
@@ -514,8 +498,6 @@ async fn test_failed_step_result_storage() {
     assert!(failed.error_details.is_some());
     assert!(failed.result.is_none());
 
-    println!("✅ Failed closure persistence test PASSED");
-
     harness.cleanup().await;
 }
 
@@ -527,8 +509,6 @@ async fn test_failed_step_result_storage() {
 #[ignore] // Requires test database
 async fn test_idempotent_upsert_behavior() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test idempotent upsert behavior");
 
     // First execution
     harness
@@ -565,8 +545,6 @@ async fn test_idempotent_upsert_behavior() {
     assert_eq!(result["version"], 2, "Expected version 2 (latest)");
     assert_eq!(result["data"], "second", "Expected 'second' data (latest)");
 
-    println!("✅ Idempotent upsert test PASSED");
-
     harness.cleanup().await;
 }
 
@@ -578,8 +556,6 @@ async fn test_idempotent_upsert_behavior() {
 #[ignore] // Requires test database
 async fn test_workflow_timeline_query_with_metadata() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test workflow timeline with complete metadata");
 
     let base_time = Timestamptz::now();
 
@@ -643,8 +619,6 @@ async fn test_workflow_timeline_query_with_metadata() {
     assert!(step_names.contains(&"fetch_user".to_string()));
     assert!(step_names.contains(&"send_notification".to_string()));
 
-    println!("✅ Workflow timeline metadata test PASSED");
-
     harness.cleanup().await;
 }
 
@@ -656,8 +630,6 @@ async fn test_workflow_timeline_query_with_metadata() {
 #[ignore] // Requires test database
 async fn test_large_payload_storage() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test large payload handling");
 
     // Create large result (e.g., API response with many records)
     let large_data: Vec<serde_json::Value> = (0..500)
@@ -698,8 +670,6 @@ async fn test_large_payload_storage() {
     assert_eq!(result["total_count"], 500);
     assert_eq!(result["items"].as_array().unwrap().len(), 500);
 
-    println!("✅ Large payload test PASSED");
-
     harness.cleanup().await;
 }
 
@@ -716,8 +686,6 @@ async fn test_concurrent_workflow_isolation() {
     let pool = PgPool::connect(&database_url)
         .await
         .expect("Failed to connect to test database");
-
-    println!("📝 Test concurrent workflow executions");
 
     // Create multiple workflow executions
     let workflow_ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
@@ -786,8 +754,6 @@ async fn test_concurrent_workflow_isolation() {
             .await
             .ok();
     }
-
-    println!("✅ Concurrent workflows test PASSED");
 }
 
 // ============================================================================
@@ -798,8 +764,6 @@ async fn test_concurrent_workflow_isolation() {
 #[ignore] // Requires test database
 async fn test_query_performance_benchmark() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test query performance with many steps");
 
     let step_count = 100;
 
@@ -841,10 +805,7 @@ async fn test_query_performance_benchmark() {
 
     assert_eq!(results.len(), step_count, "Expected {} steps", step_count);
 
-    println!("Query took: {:?} for {} steps", duration, step_count);
     assert!(duration.as_millis() < 1000, "Query should complete in < 1s");
-
-    println!("✅ Query performance test PASSED");
 
     harness.cleanup().await;
 }
@@ -857,8 +818,6 @@ async fn test_query_performance_benchmark() {
 #[ignore] // Requires test database
 async fn test_partial_execution_state_persistence() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test crash recovery with partial execution");
 
     // =========================================================================
     // Step 1: Execute first 3 steps
@@ -887,7 +846,6 @@ async fn test_partial_execution_state_persistence() {
     // =========================================================================
     // Step 2: Restart and replay - first 3 steps should be loaded from DB
     // =========================================================================
-    println!("🔄 Restarting after crash...");
 
     let replay_results = harness.load_step_results().await.unwrap();
     assert_eq!(replay_results.len(), 3, "Replay: Expected 3 steps from DB");
@@ -912,7 +870,6 @@ async fn test_partial_execution_state_persistence() {
     // =========================================================================
     // Step 3: Continue with remaining steps (should not re-execute 1-3)
     // =========================================================================
-    println!("▶️  Continuing execution with remaining steps...");
 
     harness
         .execute_closure("step4", serde_json::json!({"value": 4}))
@@ -926,53 +883,5 @@ async fn test_partial_execution_state_persistence() {
     let final_results = harness.load_step_results().await.unwrap();
     assert_eq!(final_results.len(), 5, "Final: Expected 5 steps total");
 
-    println!("✅ Partial execution crash recovery test PASSED");
-
     harness.cleanup().await;
-}
-
-// ============================================================================
-// Test Summary
-// ============================================================================
-
-#[cfg(test)]
-mod test_summary {
-    //! Execution Log Storage Test Coverage:
-    //!
-    //! ✅ Test 1: Closure result persistence with crash simulation
-    //! ✅ Test 2: Multiple closure results with different data types
-    //! ✅ Test 3: Mixed step types (tasks, closures, side effects)
-    //! ✅ Test 4: Failed step result storage and error tracking
-    //! ✅ Test 5: Idempotent upsert on conflict
-    //! ✅ Test 6: Workflow timeline query with complete metadata
-    //! ✅ Test 7: Large JSONB payload handling (500+ items)
-    //! ✅ Test 8: Concurrent workflow isolation
-    //! ✅ Test 9: Query performance benchmark (100+ steps, < 1s)
-    //! ✅ Test 10: Partial execution state persistence
-    //!
-    //! Note: These tests focus on the storage layer only. They directly
-    //! write to and read from the execution_log table to validate:
-    //! - Repository operations (store, retrieve, query)
-    //! - Data integrity and serialization
-    //! - Query performance
-    //! - Concurrent access patterns
-    //!
-    //! For full end-to-end closure crash recovery testing including
-    //! SDK → Server → Storage flow, see durable_closure_e2e_tests.rs
-    //!
-    //! Prerequisites:
-    //! - Set TEST_DATABASE_URL environment variable
-    //! - Run database migrations: cargo sqlx migrate run
-    //! - PostgreSQL must be running and accessible
-    //!
-    //! Run all storage tests:
-    //! ```bash
-    //! export TEST_DATABASE_URL="postgres://user:pass@localhost/orcher_test"
-    //! cargo test --test execution_log_storage_tests -- --ignored --test-threads=1
-    //! ```
-    //!
-    //! Run specific test:
-    //! ```bash
-    //! cargo test --test execution_log_storage_tests test_large_payload_storage -- --ignored
-    //! ```
 }

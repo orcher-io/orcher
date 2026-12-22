@@ -263,11 +263,6 @@ async fn test_task_completed_event_appended_to_journal() {
     assert!(completed_entry.payload.get("execution_attempt").is_some());
     assert!(completed_entry.payload.get("duration_ms").is_some());
     assert!(completed_entry.payload.get("completed_at").is_some());
-
-    println!(
-        "✅ TaskCompleted event appended to journal with event_id {}",
-        completed_entry.event_id
-    );
 }
 
 #[tokio::test]
@@ -304,11 +299,6 @@ async fn test_task_failed_event_appended_to_journal() {
     assert!(failed_entry.payload.get("error_details").is_some());
     assert!(failed_entry.payload.get("execution_attempt").is_some());
     assert!(failed_entry.payload.get("failed_at").is_some());
-
-    println!(
-        "✅ TaskFailed event appended to journal with event_id {}",
-        failed_entry.event_id
-    );
 }
 
 #[tokio::test]
@@ -332,11 +322,6 @@ async fn test_journal_event_ids_are_sequential() {
     assert!(event2.event_id > event1);
     assert!(event3 > event2.event_id);
     assert!(event4.event_id > event3);
-
-    println!(
-        "✅ Event IDs are sequential: {} → {} → {} → {}",
-        event1, event2.event_id, event3, event4.event_id
-    );
 }
 
 #[tokio::test]
@@ -400,10 +385,6 @@ async fn test_journal_reconstruct_complete_task_lifecycle() {
             .as_str(),
         task_failure_failed.payload.get("task_id").unwrap().as_str()
     );
-
-    println!("✅ Journal contains complete task lifecycle:");
-    println!("  TaskScheduled(task-success) → TaskCompleted(task-success)");
-    println!("  TaskScheduled(task-failure) → TaskFailed(task-failure)");
 }
 
 #[tokio::test]
@@ -458,11 +439,6 @@ async fn test_multiple_tasks_same_workflow_journal() {
     assert_eq!(scheduled_count, 5);
     assert_eq!(completed_count, 3); // Tasks 1, 3, 5
     assert_eq!(failed_count, 2); // Tasks 2, 4
-
-    println!("✅ Journal contains events for all 5 tasks:");
-    println!("  - {} TaskScheduled events", scheduled_count);
-    println!("  - {} TaskCompleted events", completed_count);
-    println!("  - {} TaskFailed events", failed_count);
 }
 
 #[tokio::test]
@@ -503,15 +479,6 @@ async fn test_journal_event_attributes_completeness() {
     // Verify timestamp is valid RFC3339
     let completed_at = attrs.get("completed_at").unwrap().as_str().unwrap();
     Timestamptz::parse_rfc3339(completed_at).expect("Invalid timestamp format");
-
-    println!("✅ TaskCompleted event has all required attributes:");
-    println!("  - task_id: {:?}", attrs.get("task_id"));
-    println!(
-        "  - execution_attempt: {:?}",
-        attrs.get("execution_attempt")
-    );
-    println!("  - duration_ms: {:?}", attrs.get("duration_ms"));
-    println!("  - completed_at: {}", completed_at);
 }
 
 #[tokio::test]
@@ -556,14 +523,12 @@ async fn test_journal_event_sourcing_pattern() {
     for entry in &journal {
         match entry.event_type.as_str() {
             "TaskScheduled" => {
-                let task_id = entry.payload.get("task_id").unwrap().as_str().unwrap();
-                println!("Replay: Task scheduled - {}", task_id);
+                assert!(entry.payload.get("task_id").unwrap().is_string());
             }
             "TaskCompleted" => {
                 let task_id = entry.payload.get("task_id").unwrap().as_str().unwrap();
                 let result = entry.payload.get("result").unwrap();
                 task_results.insert(task_id.to_string(), result.clone());
-                println!("Replay: Task completed - {}", task_id);
             }
             _ => {}
         }
@@ -573,9 +538,4 @@ async fn test_journal_event_sourcing_pattern() {
     assert_eq!(task_results.len(), 2);
     assert!(task_results.contains_key("fetch-user"));
     assert!(task_results.contains_key("send-email"));
-
-    println!("✅ Journal supports durable execution event sourcing:");
-    println!("  - Complete event history captured");
-    println!("  - Workflow can be replayed from journal");
-    println!("  - Task results reconstructed: {:?}", task_results.keys());
 }

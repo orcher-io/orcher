@@ -2403,7 +2403,7 @@ impl ExecutionService {
             execution_id = %execution_id,
             task_id = %task_id,
             task_type = %task_type,
-            "⚡ Returning sync-matched task to worker (0 DB reads on poll side)"
+            "Returning sync-matched task to worker (0 DB reads on poll side)"
         );
 
         let response = PollTaskExecutionResponse {
@@ -2678,7 +2678,7 @@ impl ExecutionService {
             execution_id = %req.execution_id,
             namespace = %req.namespace,
             command_count = commands_count,
-            "🔵 RPC_ENTRY: About to call CommandProcessor.process_commands_with_result (eager task return enabled)"
+            "About to call CommandProcessor.process_commands_with_result (eager task return enabled)"
         );
 
         // Eager task return: tasks this step schedules on the queue the run's
@@ -3685,7 +3685,7 @@ impl ExecutionServiceTrait for ExecutionService {
             execution_id = %req.execution_id,
             command_count = req.commands.len(),
             namespace = %req.namespace,
-            "🔵 RPC_ENTRY: Received CompleteWorkflowExecution request"
+            "Received CompleteWorkflowExecution request"
         );
 
         // Log each command type for debugging
@@ -3698,7 +3698,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 execution_id = %req.execution_id,
                 command_index = idx,
                 command_type = %cmd_type,
-                "🔵 RPC_ENTRY: Command in request"
+                "Command in request"
             );
         }
 
@@ -4344,7 +4344,7 @@ impl ExecutionServiceTrait for ExecutionService {
         warn!(
             task_queue = %req.task_queue,
             namespace = %req.namespace,
-            "⚠️  TaskPollingManager not configured, using legacy polling (CPU spinning!)"
+            "TaskPollingManager not configured, using legacy polling (CPU spinning!)"
         );
 
         let Some(ref coordinator) = self.workflow_coordinator else {
@@ -7654,7 +7654,7 @@ mod tests {
         }
 
         let test_cases = vec![
-            // ✅ Should inject: normal task with object result
+            // Should inject: normal task with object result
             TestCase {
                 name: "Normal task with object result",
                 step_name: "charge_card_0".to_string(),
@@ -7662,7 +7662,7 @@ mod tests {
                 result: Some(serde_json::json!({"charge_id": "ch_123"})),
                 should_inject: true,
             },
-            // ✅ Should inject: task with null result (unit type)
+            // Should inject: task with null result (unit type)
             TestCase {
                 name: "Task with null result (unit type)",
                 step_name: "send_email_1".to_string(),
@@ -7670,7 +7670,7 @@ mod tests {
                 result: Some(serde_json::json!(null)),
                 should_inject: true,
             },
-            // ✅ Should inject: task with empty object
+            // Should inject: task with empty object
             TestCase {
                 name: "Task with empty object",
                 step_name: "update_state_2".to_string(),
@@ -7678,7 +7678,7 @@ mod tests {
                 result: Some(serde_json::json!({})),
                 should_inject: true,
             },
-            // ✅ Should inject: failed task with result
+            // Should inject: failed task with result
             TestCase {
                 name: "Failed task with result",
                 step_name: "validate_input_3".to_string(),
@@ -7686,7 +7686,7 @@ mod tests {
                 result: Some(serde_json::json!({"error": "validation_error"})),
                 should_inject: true,
             },
-            // ❌ Should NOT inject: internal event
+            // Should NOT inject: internal event
             TestCase {
                 name: "Internal event",
                 step_name: "event:task_scheduled:abc123".to_string(),
@@ -7694,7 +7694,7 @@ mod tests {
                 result: Some(serde_json::json!(null)),
                 should_inject: false,
             },
-            // ❌ Should NOT inject: missing result
+            // Should NOT inject: missing result
             TestCase {
                 name: "Task with no result",
                 step_name: "incomplete_task_4".to_string(),

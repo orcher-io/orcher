@@ -152,8 +152,6 @@ impl E2ETestHarness {
 async fn test_closure_result_cached_after_execution() {
     let harness = E2ETestHarness::new().await;
 
-    println!("📝 Test: Closure result is cached after execution");
-
     // Simulate closure execution (what SDK does)
     let user = User {
         id: 123,
@@ -184,8 +182,6 @@ async fn test_closure_result_cached_after_execution() {
 
     assert_eq!(cached, user_json, "Cached result should match original");
 
-    println!("✅ Closure result successfully cached");
-
     harness.cleanup().await;
 }
 
@@ -198,8 +194,6 @@ async fn test_closure_result_cached_after_execution() {
 async fn test_closure_not_reexecuted_on_replay() {
     let harness = E2ETestHarness::new().await;
 
-    println!("📝 Test: Closure doesn't re-execute on replay");
-
     // Track execution count
     let execution_count = Arc::new(AtomicUsize::new(0));
     let counter = execution_count.clone();
@@ -207,7 +201,6 @@ async fn test_closure_not_reexecuted_on_replay() {
     // =========================================================================
     // FIRST EXECUTION: Closure runs and records result
     // =========================================================================
-    println!("▶️  First execution: Closure runs");
 
     let closure_result = {
         counter.fetch_add(1, Ordering::SeqCst);
@@ -233,12 +226,10 @@ async fn test_closure_not_reexecuted_on_replay() {
     // =========================================================================
     // CRASH SIMULATION
     // =========================================================================
-    println!("💥 CRASH - Workflow state lost, execution_log persisted");
 
     // =========================================================================
     // REPLAY: Closure result loaded from cache, NOT re-executed
     // =========================================================================
-    println!("🔄 Replay: Loading cached result");
 
     let cached_result = harness
         .load_closure_result("fetch_user")
@@ -248,7 +239,6 @@ async fn test_closure_not_reexecuted_on_replay() {
 
     // If result exists in cache, closure should NOT re-execute
     if harness.has_cached_result("fetch_user").await {
-        println!("✓ Found cached result - skipping closure execution");
     } else {
         // Would re-execute here
         counter.fetch_add(1, Ordering::SeqCst);
@@ -265,8 +255,6 @@ async fn test_closure_not_reexecuted_on_replay() {
     let cached_user: User = serde_json::from_value(cached_result).unwrap();
     assert_eq!(cached_user, closure_result, "Cached result should match");
 
-    println!("✅ Closure correctly skipped on replay");
-
     harness.cleanup().await;
 }
 
@@ -279,8 +267,6 @@ async fn test_closure_not_reexecuted_on_replay() {
 async fn test_multiple_closures_sequential_execution() {
     let harness = E2ETestHarness::new().await;
 
-    println!("📝 Test: Multiple closures execute sequentially and cache independently");
-
     // Track execution for each closure
     let closure1_count = Arc::new(AtomicUsize::new(0));
     let closure2_count = Arc::new(AtomicUsize::new(0));
@@ -289,7 +275,6 @@ async fn test_multiple_closures_sequential_execution() {
     // =========================================================================
     // FIRST EXECUTION: All three closures run
     // =========================================================================
-    println!("▶️  First execution: All closures run");
 
     // Closure 1: Fetch user
     let c1 = closure1_count.clone();
@@ -359,30 +344,25 @@ async fn test_multiple_closures_sequential_execution() {
     // =========================================================================
     // CRASH after step 2
     // =========================================================================
-    println!("💥 CRASH after step 2");
 
     // =========================================================================
     // REPLAY: Steps 1-2 from cache, step 3 re-runs
     // =========================================================================
-    println!("🔄 Replay: Steps 1-2 from cache");
 
     // Step 1: Load from cache (don't re-execute)
     if harness.has_cached_result("step1_fetch_user").await {
-        println!("✓ Step 1: Loaded from cache");
     } else {
         closure1_count.fetch_add(1, Ordering::SeqCst);
     }
 
     // Step 2: Load from cache (don't re-execute)
     if harness.has_cached_result("step2_fetch_orders").await {
-        println!("✓ Step 2: Loaded from cache");
     } else {
         closure2_count.fetch_add(1, Ordering::SeqCst);
     }
 
     // Step 3: Already cached (don't re-execute)
     if harness.has_cached_result("step3_generate_receipt").await {
-        println!("✓ Step 3: Loaded from cache");
     } else {
         closure3_count.fetch_add(1, Ordering::SeqCst);
     }
@@ -404,8 +384,6 @@ async fn test_multiple_closures_sequential_execution() {
         "Closure 3 should not re-execute"
     );
 
-    println!("✅ All closures correctly loaded from cache on replay");
-
     harness.cleanup().await;
 }
 
@@ -418,8 +396,6 @@ async fn test_multiple_closures_sequential_execution() {
 async fn test_partial_execution_crash_recovery() {
     let harness = E2ETestHarness::new().await;
 
-    println!("📝 Test: Partial execution crash recovery");
-
     let step1_count = Arc::new(AtomicUsize::new(0));
     let step2_count = Arc::new(AtomicUsize::new(0));
     let step3_count = Arc::new(AtomicUsize::new(0));
@@ -427,7 +403,6 @@ async fn test_partial_execution_crash_recovery() {
     // =========================================================================
     // STEP 1: Execute steps 1 and 2, then crash
     // =========================================================================
-    println!("▶️  Step 1: Execute steps 1-2");
 
     // Step 1
     step1_count.fetch_add(1, Ordering::SeqCst);
@@ -450,30 +425,25 @@ async fn test_partial_execution_crash_recovery() {
     // =========================================================================
     // CRASH before step 3
     // =========================================================================
-    println!("💥 CRASH before step 3");
 
     // =========================================================================
     // STEP 2: Replay and continue
     // =========================================================================
-    println!("🔄 Step 2: Replay steps 1-2, execute step 3");
 
     // Replay step 1 (load from cache)
     if harness.has_cached_result("validate_input").await {
-        println!("✓ Step 1: Loaded from cache");
     } else {
         step1_count.fetch_add(1, Ordering::SeqCst);
     }
 
     // Replay step 2 (load from cache)
     if harness.has_cached_result("fetch_data").await {
-        println!("✓ Step 2: Loaded from cache");
     } else {
         step2_count.fetch_add(1, Ordering::SeqCst);
     }
 
     // Execute step 3 (first time)
     if harness.has_cached_result("process_result").await {
-        println!("✓ Step 3: Loaded from cache");
     } else {
         step3_count.fetch_add(1, Ordering::SeqCst);
         harness
@@ -499,8 +469,6 @@ async fn test_partial_execution_crash_recovery() {
         "Step 3 should execute once"
     );
 
-    println!("✅ Partial execution correctly recovered");
-
     harness.cleanup().await;
 }
 
@@ -512,8 +480,6 @@ async fn test_partial_execution_crash_recovery() {
 #[ignore] // Requires test database
 async fn test_closure_complex_return_types() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test: Closures with complex return types");
 
     // Complex nested structure
     let complex_result = serde_json::json!({
@@ -556,8 +522,6 @@ async fn test_closure_complex_return_types() {
         "Complex structure should roundtrip correctly"
     );
 
-    println!("✅ Complex return types handled correctly");
-
     harness.cleanup().await;
 }
 
@@ -569,8 +533,6 @@ async fn test_closure_complex_return_types() {
 #[ignore] // Requires test database
 async fn test_closure_execution_order() {
     let harness = E2ETestHarness::new().await;
-
-    println!("📝 Test: Closure execution order is preserved");
 
     let execution_order = Arc::new(std::sync::Mutex::new(Vec::new()));
 
@@ -607,56 +569,5 @@ async fn test_closure_execution_order() {
     assert_eq!(order[2], "step_c");
     assert_eq!(order[3], "step_d");
 
-    println!("✅ Execution order preserved correctly");
-
     harness.cleanup().await;
-}
-
-// ============================================================================
-// Test Summary
-// ============================================================================
-
-#[cfg(test)]
-mod test_summary {
-    //! Durable Closure End-to-End Test Coverage:
-    //!
-    //! ✅ Test 1: Closure result is cached after execution
-    //! ✅ Test 2: Closure doesn't re-execute on replay
-    //! ✅ Test 3: Multiple closures execute and cache independently
-    //! ✅ Test 4: Partial execution crash recovery
-    //! ✅ Test 5: Complex return types serialize correctly
-    //! ✅ Test 6: Execution order is preserved
-    //!
-    //! **What These Tests Validate:**
-    //!
-    //! 1. **Caching Mechanism** - Results stored in execution_log
-    //! 2. **Replay Logic** - Closures skip re-execution when cached
-    //! 3. **Crash Recovery** - Workflow resumes from last checkpoint
-    //! 4. **Data Integrity** - Complex types roundtrip correctly
-    //! 5. **Determinism** - Execution order preserved across restarts
-    //!
-    //! **Test Approach:**
-    //!
-    //! These tests simulate the SDK → Server → Storage flow by:
-    //! - Using execution counters to track if closures execute
-    //! - Directly writing to execution_log (simulating RecordStepResult)
-    //! - Loading from execution_log (simulating replay injection)
-    //! - Verifying closures don't re-execute when cached
-    //!
-    //! **Limitations:**
-    //!
-    //! These tests don't use a real gRPC server or actual workflow executor.
-    //! They focus on the storage and replay logic. For full integration with
-    //! running workflows, see the SDK closure_execution_test.rs tests.
-    //!
-    //! Prerequisites:
-    //! - Set TEST_DATABASE_URL environment variable
-    //! - Run database migrations: cargo sqlx migrate run
-    //! - PostgreSQL must be running
-    //!
-    //! Run tests:
-    //! ```bash
-    //! export TEST_DATABASE_URL="postgres://localhost/orcher_test"
-    //! cargo test --test durable_closure_e2e_tests -- --ignored --test-threads=1
-    //! ```
 }
