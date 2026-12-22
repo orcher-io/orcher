@@ -1513,6 +1513,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             signals.set_claim_scope(scope.clone());
         }
         signals.start();
+        // And each database's outbox processor claims when its database is
+        // marked, as a committed dispatch or start marks it.
+        orchestration_system.set_work_signals(signals.clone());
         workflow_execution_repo.set_work_signals(signals);
     }
 

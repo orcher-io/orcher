@@ -1834,6 +1834,15 @@ impl WorkflowExecutionRepository {
         self.work_signals.get()
     }
 
+    /// An outbox row for the run whose routing id is `routing_id` is
+    /// committed: mark its database for the outbox processor that claims
+    /// from it, here or on another engine (#251).
+    fn outbox_written(&self, routing_id: Uuid) {
+        if let Some(signals) = self.work_signals.get() {
+            signals.signal(signals.database_of_run(routing_id), WorkKey::Outbox);
+        }
+    }
+
     /// Of `pools`, the databases a poll of `class` for `task_queue` reads
     /// now: those marked for it, or every one without work signals.
     fn read_for<'p>(
@@ -2173,6 +2182,8 @@ impl WorkflowExecutionRepository {
             OrcherError::internal(format!("Failed to commit transaction: {}", e))
         })?;
 
+        self.outbox_written(routed_id);
+
         info!(
             execution_id = %created_execution.execution_id,
             task_id = %task_id_result,
@@ -2287,6 +2298,7 @@ impl WorkflowExecutionRepository {
         tx.commit()
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to commit the reset: {}", e)))?;
+        self.outbox_written(successor.id.as_uuid());
         Ok(ResetOutcome::Reset { copied })
     }
 
@@ -2436,6 +2448,9 @@ impl WorkflowExecutionRepository {
             tx.commit().await.map_err(|e| {
                 OrcherError::internal(format!("Failed to commit batch transaction: {}", e))
             })?;
+            if let Some(&first) = idxs.first() {
+                self.outbox_written(executions[first].id.as_uuid());
+            }
         }
 
         let results: Vec<(WorkflowExecution, Uuid)> = ordered

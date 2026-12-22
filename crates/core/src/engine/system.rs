@@ -346,6 +346,27 @@ impl OrchestrationSystem {
         }
     }
 
+    /// Have each database's outbox processor claim only when `signals`
+    /// marks its database as having new rows, or on a full look, and have
+    /// the coordinator mark a dispatch's database rather than wake the first
+    /// database's processor alone (#251). Ignored when the marks are kept for
+    /// other databases than the processors': each then claims as before.
+    pub fn set_work_signals(
+        &self,
+        signals: Arc<orcher_storage::sharding::work_signals::WorkSignals>,
+    ) {
+        let processors: Vec<&Arc<OutboxProcessor>> = std::iter::once(&self.outbox_processor)
+            .chain(self.shard_outbox_processors.iter())
+            .collect();
+        if signals.database_count() != processors.len() {
+            return;
+        }
+        for (database, processor) in processors.into_iter().enumerate() {
+            processor.set_work_signals(signals.clone(), database);
+        }
+        self.coordinator.set_work_signals(signals);
+    }
+
     /// Get a reference to the outbox processor
     ///
     /// Use this to start the processor with a custom task executor
