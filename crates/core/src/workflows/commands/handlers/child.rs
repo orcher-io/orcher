@@ -158,15 +158,26 @@ pub async fn handle_start_child_workflow(
         "StartChildWorkflow command processed"
     );
 
+    let started = run.as_ref().map(|run| run.execution_id.clone());
     if let Some(run) = run.filter(was_refused_id_in_use) {
         return Ok(Some(run.execution_id));
     }
 
-    // Notify waiting services that new work is available on the child's task queue
+    // Notify waiting services that new work is available on the child's task
+    // queue: on the child's own database when the run is known.
     if let Some(ref polling_manager) = polling_manager {
-        polling_manager
-            .notify_work_available(&attrs.task_queue, namespace)
-            .await;
+        match started {
+            Some(child) => {
+                polling_manager
+                    .notify_run_ready(&attrs.task_queue, namespace, &child)
+                    .await
+            }
+            None => {
+                polling_manager
+                    .notify_work_available(&attrs.task_queue, namespace)
+                    .await
+            }
+        }
 
         debug!(
             child_workflow_id = %attrs.workflow_id,

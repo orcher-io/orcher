@@ -17,7 +17,6 @@ use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
-use crate::engine::dispatch::PollingManager;
 use crate::engine::WorkflowCoordinator;
 use crate::workflows::commands::eager::EagerReturn;
 use crate::workflows::JournalService;
@@ -44,7 +43,6 @@ pub async fn handle_schedule_task(
     journal_service: &Arc<JournalService>,
     task_execution_repository: &Arc<TaskExecutionRepository>,
     coordinator: &Option<Arc<WorkflowCoordinator>>,
-    polling_manager: &Option<Arc<PollingManager>>,
     logs_repository: &Arc<WorkflowExecutionLogsRepository>,
     workflow_id: &str,
     execution_id: &str,
@@ -187,17 +185,10 @@ pub async fn handle_schedule_task(
         );
     }
 
-    // Notify waiting services that new task work is available
-    if let Some(ref pm) = polling_manager {
-        pm.notify_work_available(&attrs.task_queue, namespace).await;
-
-        debug!(
-            task_id = %attrs.task_id,
-            task_queue = %attrs.task_queue,
-            namespace = %namespace,
-            "Notified waiting services of scheduled task"
-        );
-    }
+    // Workflow polls are not woken: a scheduled task makes no run ready.
+    // Task pollers are woken when the dispatch commits (`announce_dispatch`).
+    // Woken here, every workflow poll on a queue of the task's name looked
+    // again, on every database, for each task scheduled (#251).
 
     Ok(())
 }

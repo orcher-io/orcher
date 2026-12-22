@@ -1132,7 +1132,8 @@ impl PollingManager {
                     identity = %identity,
                     "Activation not delivered to its poll; handed back for the next one"
                 );
-                self.notify_work_available(&task_queue, &namespace).await;
+                self.notify_run_ready(&task_queue, &namespace, execution_id)
+                    .await;
             }
             Ok(None) => {}
             Err(e) => warn!(
