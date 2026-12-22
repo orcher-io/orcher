@@ -1,6 +1,6 @@
 # orcher-monitoring
 
-Logging, metrics, tracing and health checks for the engine. Metrics are exported for Prometheus, and traces over OTLP or to Jaeger, each behind a feature flag.
+The engine's logging setup, its Prometheus exporter, and the metrics it records.
 
 Part of the Orcher engine workspace; it is built into the `orchestrator` binary and is not published on its own.
 
@@ -8,9 +8,7 @@ Part of the Orcher engine workspace; it is built into the `orchestrator` binary 
 
 - `logging`: log initialization: level, format (compact, json, pretty)
 - `metrics`: the engine's metric definitions and labels
-- `tracing`: span helpers and trace export setup
-- `exporters`: Prometheus, OTLP and Jaeger exporters
-- `health`: health checks
+- `exporters`: the Prometheus exporter
 
 ## Tests
 

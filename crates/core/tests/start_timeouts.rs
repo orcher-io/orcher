@@ -662,6 +662,7 @@ async fn every_claim_takes_the_runs_task_timeout() {
             None,
             &[],
             None,
+            false,
         )
         .await
         .expect("claim a batch");

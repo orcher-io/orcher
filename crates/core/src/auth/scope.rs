@@ -162,9 +162,17 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
             "NamespaceService",
             "CreateNamespace" | "UpdateNamespace" | "DeprecateNamespace" | "DeleteNamespace",
         ) => NamespacesManage,
-        ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck") => WorkflowsRead,
-        ("ReleaseService", "SetCurrentRelease" | "StartReleaseCheck") => WorkflowsWrite,
+        ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck" | "GetMovePolicy") => {
+            WorkflowsRead
+        }
+        (
+            "ReleaseService",
+            "SetCurrentRelease" | "StartReleaseCheck" | "SetMovePolicy" | "MoveRuns",
+        ) => WorkflowsWrite,
         ("WorkerService", "RegisterWorker" | "WorkerHeartbeat" | "DeregisterWorker") => WorkersRun,
+        // A session makes every call it carries with the stream's own
+        // credential, and each of those needs workers:run too.
+        ("WorkerSession", "Open") => WorkersRun,
         // Clients store and read payloads too large to send inline, and so do
         // workers: each also grants it (`also_granted_by`).
         ("PayloadService", "DescribePayloadStorage" | "FetchPayload") => WorkflowsRead,

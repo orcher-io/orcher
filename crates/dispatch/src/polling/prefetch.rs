@@ -59,7 +59,10 @@ impl PrefetchConfig {
 ///   it, and handing it to a poll of another release would run it against
 ///   code its journal was not written by;
 /// - the same step-id schemes: a run is bound to a scheme the claiming poll
-///   supports, and a poll supporting others would not find its history.
+///   supports, and a poll supporting others would not find its history;
+/// - the same answer to candidate activations: a batch claimed for a poll
+///   that answers them may hold runs bound to an older release, moving to
+///   this one, which a poll that does not answer them must not be handed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PrefetchKey {
     task_queue: String,
@@ -67,6 +70,7 @@ pub struct PrefetchKey {
     organization_id: Option<uuid::Uuid>,
     version_id: Option<String>,
     step_ids: Vec<i16>,
+    candidates: bool,
 }
 
 impl PrefetchKey {
@@ -79,6 +83,7 @@ impl PrefetchKey {
             organization_id,
             version_id: None,
             step_ids: Vec::new(),
+            candidates: false,
         }
     }
 
@@ -98,6 +103,18 @@ impl PrefetchKey {
         step_ids.dedup();
         self.step_ids = step_ids;
         self
+    }
+
+    /// For polls that answer candidate activations, or not.
+    pub fn with_candidates(mut self, candidates: bool) -> Self {
+        self.candidates = candidates;
+        self
+    }
+
+    /// Whether the batch is claimed for polls that answer candidate
+    /// activations.
+    pub fn candidates(&self) -> bool {
+        self.candidates
     }
 
     /// The queue the batch is claimed from.
@@ -426,6 +443,7 @@ mod tests {
     fn create_test_execution(id: &str) -> WorkflowExecution {
         WorkflowExecution {
             bound_version_id: None,
+            moving_to: None,
             id: Uuid::new_v4().into(),
             execution_id: id.to_string(),
             workflow_id: Some(format!("wf_{}", id)),

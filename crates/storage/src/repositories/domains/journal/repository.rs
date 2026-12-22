@@ -469,8 +469,7 @@ impl JournalRepository {
     ///
     /// # Performance
     ///
-    /// - 5-10x faster than individual inserts for batches of 10+ entries
-    /// - Uses single round-trip to database
+    /// - Uses a single round-trip to the database, instead of one per entry
     /// - Maintains atomicity (all-or-nothing)
     pub async fn append_batch(&self, entries: &[JournalEntry]) -> OrcherResult<usize> {
         if entries.is_empty() {

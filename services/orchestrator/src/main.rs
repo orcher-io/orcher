@@ -242,6 +242,11 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(missed) = env_number("ORCHER_WORKER_LIVENESS_MISSED_REFRESHES").filter(|n| *n > 0) {
         config.worker_liveness.missed_refreshes = missed as u32;
     }
+    // Serve the worker stream transport beside polling.
+    if let Ok(on) = std::env::var("ORCHER_WORKER_SESSIONS_ENABLED") {
+        config.worker_sessions.enabled =
+            matches!(on.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on");
+    }
     // How soon a worker process that drops its connections has its claims
     // released; 0 turns it off.
     if let Some(ms) = env_number("ORCHER_WORKER_DISCONNECT_GRACE_MS").filter(|n| *n >= 0) {
@@ -399,7 +404,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Statement cache capacity optimization:
     // Each connection caches prepared statements to avoid repeated query planning.
     // Default is 100, but we increase to 256 for high-throughput claim queries.
-    // This reduces query planning overhead from ~20ms to <1ms for repeated queries.
+    // A repeated query then skips planning.
     let connect_options = config
         .storage
         .database_url
@@ -1093,7 +1098,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             info!("╠══════════════════════════════════════════════════════════════════╣");
             info!("║  Mode: Direct dispatch to waiting workers                        ║");
             info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!("║  Expected latency: P99 < 1ms for sync-matched tasks              ║");
             info!(
                 "║  Max waiters/queue: {:>6}                                        ║",
                 routing_config.max_waiters_per_queue
@@ -1872,7 +1876,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             info!("╠══════════════════════════════════════════════════════════════════╣");
             info!("║  Mode: Direct dispatch to waiting workers                        ║");
             info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!("║  Expected: 80%+ sync-match rate, P99 < 1ms dispatch latency      ║");
             info!("╚══════════════════════════════════════════════════════════════════╝");
 
             Arc::new(
@@ -2617,7 +2620,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         orcher_core::grpc::services::release::ReleaseServiceImpl::new(
             workflow_execution_repo.clone(),
         ),
-    );
+    )
+    .with_worker_sessions(config.worker_sessions.enabled.then(|| {
+        orcher_core::grpc::services::worker_session::SessionSettings {
+            resume_window: std::time::Duration::from_millis(
+                config.worker_liveness.disconnect_grace_ms,
+            ),
+            ..Default::default()
+        }
+    }));
     // External payload storage. Its references can be in any database a run
     // or an actor state is in.
     let payload_storage = {

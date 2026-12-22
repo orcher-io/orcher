@@ -360,8 +360,8 @@ impl PollingManager {
     /// Enable prefetch buffer for batch claiming
     ///
     /// When enabled, the polling manager batch-claims multiple executions
-    /// and distributes them to subsequent poll requests, dramatically
-    /// reducing database contention.
+    /// and distributes them to subsequent poll requests, so fewer polls
+    /// query the database.
     ///
     /// # Arguments
     ///
@@ -628,6 +628,7 @@ impl PollingManager {
                             // buffer, they are released with what it held
                             // rather than when their claims time out.
                             claimant_instance(request),
+                            request.candidates,
                         ),
                     )
                     .await;
@@ -877,6 +878,7 @@ impl PollingManager {
                         request.organization_id,
                         claimant_instance(request),
                         &request.step_ids,
+                        request.candidates,
                     ),
             )
             .await;
@@ -1589,17 +1591,13 @@ impl PollingManager {
     /// Poll for multiple workflow executions in a single batch (batch claiming optimization)
     ///
     /// Claims up to `batch_size` workflow executions in a single database query,
-    /// dramatically reducing contention when multiple workers are polling for work.
+    /// so workers polling together contend less for rows.
     ///
     /// ## Performance Benefits
     ///
     /// With single-claim polling, N workers require N database round-trips to claim
     /// N workflows. With batch polling, one coordinator can claim N workflows in a
     /// single round-trip and distribute them to waiting workers.
-    ///
-    /// Benchmark results (8 workers, 200 workflows):
-    /// - Single-claim: ~4.5 wf/s, poor scaling (0.41x efficiency)
-    /// - Batch-claim: ~20+ wf/s expected, near-linear scaling
     ///
     /// ## Use Cases
     ///
@@ -1664,6 +1662,7 @@ impl PollingManager {
                 request.organization_id,
                 &request.step_ids,
                 claimant_instance(&request),
+                request.candidates,
             )
             .await?;
 
@@ -1755,6 +1754,7 @@ fn prefetch_key(request: &PollExecutionRequest) -> PrefetchKey {
     )
     .with_version(request.version_id.as_deref())
     .with_step_ids(&request.step_ids)
+    .with_candidates(request.candidates)
 }
 
 /// A prefetched execution taken from its buffer and not yet handed out. Put
@@ -2088,6 +2088,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                false,
             )
             .await
             .unwrap()

@@ -34,6 +34,8 @@ pub struct OrchestratorConfig {
     #[serde(default)]
     pub worker_liveness: WorkerLivenessConfig,
     #[serde(default)]
+    pub worker_sessions: WorkerSessionsConfig,
+    #[serde(default)]
     pub background_jobs: BackgroundJobsConfig,
     #[serde(default)]
     pub security: SecurityConfig,
@@ -420,7 +422,7 @@ pub struct PollingConfig {
 
     /// Enable notification-based wake-ups for efficient polling
     /// When enabled, Services are notified immediately when work becomes
-    /// available, reducing latency from poll_timeout_secs to <100ms.
+    /// available, instead of when their poll times out (poll_timeout_secs).
     #[serde(default = "default_enable_notifications")]
     pub enable_notifications: bool,
 
@@ -493,13 +495,11 @@ pub struct PollingConfig {
 
     /// Batch claim size for workflow execution polling
     /// When enabled (> 1), claims multiple workflow executions in a single
-    /// database query, dramatically reducing contention when multiple workers
-    /// are polling for work.
+    /// database query, so workers polling together contend less for rows.
     ///
     /// Benefits:
     /// - Reduces database round-trips: 1 query claims N workflows vs N queries
     /// - Reduces lock contention: fewer concurrent SELECT FOR UPDATE operations
-    /// - Better scaling: 4-8x improvement in multi-worker scenarios
     ///
     /// Recommended values:
     /// - 1: Disabled (legacy single-claim behavior)
@@ -905,6 +905,18 @@ pub struct WorkerLivenessConfig {
     /// it. 0 turns this off. 2000 by default.
     #[serde(default = "default_worker_disconnect_grace_ms")]
     pub disconnect_grace_ms: u64,
+}
+
+/// Worker sessions: the stream transport (`WorkerSession.Open`), over which
+/// a worker holds one connection and the engine pushes work against the
+/// credits it grants. Polling is served either way and stays supported.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerSessionsConfig {
+    /// Serve `WorkerSession`. Off by default: `Open` is then answered
+    /// UNIMPLEMENTED, and a worker that asks for the stream polls instead.
+    /// `ORCHER_WORKER_SESSIONS_ENABLED` sets it.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 fn default_worker_disconnect_grace_ms() -> u64 {
