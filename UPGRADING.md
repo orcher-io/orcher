@@ -4,7 +4,7 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
-## Unreleased
+## 0.7.11
 
 - A worker process that dies has what it held released 2s after its
   connections to the engine close, instead of after the 15s lapse (#136): its
@@ -27,15 +27,25 @@ for every release between the one you run and the one you are moving to.
   `ORCHER_TIMEOUT_WATCHER_POLL_INTERVAL_SECS`), so a timeout fires at most 5s
   (plus the grace period) after it expires. Both mean more small writes and
   queries against the database; set the old values to keep the old load.
-- A timer whose fire fails is retried after a backoff, 1s doubling to at
-  most 5 minutes, until it fires, rather than at once and three times at
-  most (#45). `timer_queue.max_retries` no longer limits a timer, and the
-  timer processor no longer moves timers to the dead letter queue. Migration
-  V091 drops the check that held `attempt_count` to `max_retries + 1`. It
-  holds an exclusive lock on `timer_queue` only for a moment, without reading
-  the table, and validates its new check without blocking reads or writes.
-  A timer that ended `failed` before the upgrade stays failed: to wake its
-  workflow, set it back to `pending` with `fire_at = NOW()`.
+- `[polling] affinity_enabled`, `affinity_lease_secs` and
+  `affinity_max_lease_secs` no longer do anything: a resumed run is held for
+  the worker process that keeps its journal (`journal_holder_hold_ms`)
+  instead (#27). A file that sets them still loads, and the engine names them
+  in a warning at startup; a later release will refuse them. Remove them.
+
+## 0.7.10
+
+- With clustering and owner forwarding on, `InvokeOperation`, `SetState` and
+  `DeleteState` are relayed to the engine owning the actor instance, placed
+  by its organization, actor name and key as a workflow is by its id (#51).
+  So one instance's exclusive operations run one after another, and its state
+  refuses writes while shared operations run, whichever engines the calls
+  reach. A relayed invoke waits up to the completion timeout plus the relay
+  timeout (`ORCHER_FORWARD_TIMEOUT_MS`, default 30s); when the owner is gone,
+  the call is handled where it arrived.
+
+## 0.7.9
+
 - With more than one database, a child can be started on another database
   than its parent, and log lines and schedule fires for runs off the primary
   database are kept (#47). Migration V092 drops the foreign keys from
@@ -74,19 +84,18 @@ for every release between the one you run and the one you are moving to.
   the admitting engine, `<node>.<uuid>`; workers treat them as opaque. An
   operation no worker took before its completion timeout is taken back on
   every engine, rather than staying on offer to a worker that comes later.
-- With clustering and owner forwarding on, `InvokeOperation`, `SetState` and
-  `DeleteState` are relayed to the engine owning the actor instance, placed
-  by its organization, actor name and key as a workflow is by its id (#51).
-  So one instance's exclusive operations run one after another, and its state
-  refuses writes while shared operations run, whichever engines the calls
-  reach. A relayed invoke waits up to the completion timeout plus the relay
-  timeout (`ORCHER_FORWARD_TIMEOUT_MS`, default 30s); when the owner is gone,
-  the call is handled where it arrived.
-- `[polling] affinity_enabled`, `affinity_lease_secs` and
-  `affinity_max_lease_secs` no longer do anything: a resumed run is held for
-  the worker process that keeps its journal (`journal_holder_hold_ms`)
-  instead (#27). A file that sets them still loads, and the engine names them
-  in a warning at startup; a later release will refuse them. Remove them.
+
+## 0.7.8
+
+- A timer whose fire fails is retried after a backoff, 1s doubling to at
+  most 5 minutes, until it fires, rather than at once and three times at
+  most (#45). `timer_queue.max_retries` no longer limits a timer, and the
+  timer processor no longer moves timers to the dead letter queue. Migration
+  V091 drops the check that held `attempt_count` to `max_retries + 1`. It
+  holds an exclusive lock on `timer_queue` only for a moment, without reading
+  the table, and validates its new check without blocking reads or writes.
+  A timer that ended `failed` before the upgrade stays failed: to wake its
+  workflow, set it back to `pending` with `fire_at = NOW()`.
 
 ## 0.7.4
 
@@ -152,7 +161,10 @@ for every release between the one you run and the one you are moving to.
   yourself. The migration takes each table's lock briefly and fails rather
   than waits beyond five seconds; it is retried at the next start.
 
-## Unreleased (after 0.5.5)
+## 0.7.0, coming from 0.5.5
+
+These changes also arrive with 0.7.0, the first published release, for a
+deployment still on 0.5.5.
 
 ### Before you start
 
