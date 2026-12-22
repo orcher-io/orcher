@@ -13,13 +13,15 @@ use std::sync::Arc;
 use orcher_common::error::OrcherError;
 use orcher_proto::orcher::v1::{
     release_service_server::{ReleaseService as ReleaseServiceTrait, ReleaseServiceServer},
-    GetCurrentReleaseRequest, GetCurrentReleaseResponse, GetReleaseCheckRequest,
-    GetReleaseCheckResponse, ReleaseRunVerdict, ReplayDiverged, SetCurrentReleaseRequest,
-    SetCurrentReleaseResponse, StartReleaseCheckRequest, StartReleaseCheckResponse,
+    GetCurrentReleaseRequest, GetCurrentReleaseResponse, GetMovePolicyRequest,
+    GetMovePolicyResponse, GetReleaseCheckRequest, GetReleaseCheckResponse,
+    MovePolicy as ProtoMovePolicy, MoveRunsRequest, MoveRunsResponse, ReleaseRunVerdict,
+    ReplayDiverged, SetCurrentReleaseRequest, SetCurrentReleaseResponse, SetMovePolicyRequest,
+    SetMovePolicyResponse, StartReleaseCheckRequest, StartReleaseCheckResponse,
 };
 use orcher_proto::tonic::{Request, Response, Status};
 use orcher_storage::repositories::domains::workflow_execution::{
-    ReleaseCheck, ReleaseCheckRun, WorkflowExecutionRepository,
+    MovePolicies, MovePolicy, ReleaseCheck, ReleaseCheckRun, WorkflowExecutionRepository,
 };
 use serde::Serialize;
 use tracing::{error, info};
@@ -306,6 +308,36 @@ impl ReleaseCheckReport {
     }
 }
 
+/// A move policy as the protocol names it.
+pub fn policy_to_proto(policy: MovePolicy) -> ProtoMovePolicy {
+    match policy {
+        MovePolicy::Checked => ProtoMovePolicy::Checked,
+        MovePolicy::Pinned => ProtoMovePolicy::Pinned,
+        MovePolicy::Manual => ProtoMovePolicy::Manual,
+    }
+}
+
+/// A move policy the protocol names; `None` for UNSPECIFIED.
+pub fn policy_from_proto(policy: ProtoMovePolicy) -> Option<MovePolicy> {
+    match policy {
+        ProtoMovePolicy::Unspecified => None,
+        ProtoMovePolicy::Checked => Some(MovePolicy::Checked),
+        ProtoMovePolicy::Pinned => Some(MovePolicy::Pinned),
+        ProtoMovePolicy::Manual => Some(MovePolicy::Manual),
+    }
+}
+
+fn policies_to_proto(policies: MovePolicies) -> GetMovePolicyResponse {
+    GetMovePolicyResponse {
+        policy: policy_to_proto(policies.queue) as i32,
+        workflow_types: policies
+            .workflow_types
+            .into_iter()
+            .map(|(workflow_type, policy)| (workflow_type, policy_to_proto(policy) as i32))
+            .collect(),
+    }
+}
+
 /// The release service over gRPC.
 pub struct ReleaseServiceImpl {
     repository: Arc<WorkflowExecutionRepository>,
@@ -452,6 +484,89 @@ impl ReleaseServiceTrait for ReleaseServiceImpl {
             })?;
         Ok(Response::new(GetReleaseCheckResponse {
             check: Some(ReleaseCheckReport::of(req.task_queue, namespace, check).into_proto()),
+        }))
+    }
+
+    async fn get_move_policy(
+        &self,
+        request: Request<GetMovePolicyRequest>,
+    ) -> Result<Response<GetMovePolicyResponse>, Status> {
+        let organization = organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+        required(&req.task_queue, "task_queue")?;
+        let policies = self
+            .repository
+            .move_policy(&req.task_queue, &namespace_of(req.namespace), organization)
+            .await
+            .map_err(internal("read the move policy"))?;
+        Ok(Response::new(policies_to_proto(policies)))
+    }
+
+    async fn set_move_policy(
+        &self,
+        request: Request<SetMovePolicyRequest>,
+    ) -> Result<Response<SetMovePolicyResponse>, Status> {
+        let organization = organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+        required(&req.task_queue, "task_queue")?;
+        let namespace = namespace_of(req.namespace.clone());
+        let policy = policy_from_proto(req.policy());
+        let workflow_type = Some(req.workflow_type.trim()).filter(|t| !t.is_empty());
+        let policies = self
+            .repository
+            .set_move_policy(
+                &req.task_queue,
+                &namespace,
+                workflow_type,
+                policy,
+                organization,
+            )
+            .await
+            .map_err(internal("set the move policy"))?;
+        info!(
+            task_queue = %req.task_queue,
+            namespace = %namespace,
+            workflow_type = ?workflow_type,
+            policy = ?policy,
+            "Move policy set"
+        );
+        Ok(Response::new(SetMovePolicyResponse {
+            policy: Some(policies_to_proto(policies)),
+        }))
+    }
+
+    async fn move_runs(
+        &self,
+        request: Request<MoveRunsRequest>,
+    ) -> Result<Response<MoveRunsResponse>, Status> {
+        let organization = organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+        required(&req.task_queue, "task_queue")?;
+        required(&req.version_id, "version_id")?;
+        let namespace = namespace_of(req.namespace);
+        let moved = self
+            .repository
+            .move_checked_runs(&req.task_queue, &namespace, &req.version_id, organization)
+            .await
+            .map_err(internal("move runs"))?
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "release '{}' has no finished check on task queue '{}': run \
+                     `orcher release check` first",
+                    req.version_id, req.task_queue
+                ))
+            })?;
+        info!(
+            task_queue = %req.task_queue,
+            namespace = %namespace,
+            version_id = %req.version_id,
+            moved = moved.moved,
+            changed_since_check = moved.changed_since_check,
+            "Runs moved to a release"
+        );
+        Ok(Response::new(MoveRunsResponse {
+            moved: u32::try_from(moved.moved).unwrap_or(u32::MAX),
+            changed_since_check: u32::try_from(moved.changed_since_check).unwrap_or(u32::MAX),
         }))
     }
 }

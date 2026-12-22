@@ -158,6 +158,7 @@ impl Claimer {
         organization_id: Option<uuid::Uuid>,
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
+        candidates: bool,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         debug!(
             task_queue = %task_queue,
@@ -197,6 +198,7 @@ impl Claimer {
                         organization_id,
                         worker_instance_id.as_deref(),
                         &step_ids,
+                        candidates,
                     )
                     .await
                 }
@@ -517,6 +519,7 @@ impl Claimer {
         organization_id: Option<uuid::Uuid>,
         step_ids: &[i16],
         worker_instance_id: Option<&str>,
+        candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         let batch_size = limit.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -561,6 +564,7 @@ impl Claimer {
                         organization_id,
                         &step_ids,
                         worker_instance_id.as_deref(),
+                        candidates,
                     )
                     .await
                 }
@@ -635,6 +639,7 @@ impl Claimer {
         organization_id: Option<uuid::Uuid>,
         step_ids: &[i16],
         worker_instance_id: Option<&str>,
+        candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         let batch_size = limit.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -681,6 +686,7 @@ impl Claimer {
                         organization_id,
                         &step_ids,
                         worker_instance_id.as_deref(),
+                        candidates,
                     )
                     .await
                 }
@@ -787,7 +793,16 @@ mod tests {
 
         // Claim it
         let claimed = claimer
-            .claim_execution("test-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(
+                "test-queue",
+                "test",
+                "service-1",
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap();
 
@@ -807,7 +822,16 @@ mod tests {
 
         // Try to claim from empty queue
         let claimed = claimer
-            .claim_execution("empty-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(
+                "empty-queue",
+                "test",
+                "service-1",
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap();
 
@@ -839,8 +863,26 @@ mod tests {
 
         // Both services try to claim simultaneously
         let (result1, result2) = tokio::join!(
-            claimer1.claim_execution("test-queue", "test", "service-1", None, None, None, &[]),
-            claimer2.claim_execution("test-queue", "test", "service-2", None, None, None, &[])
+            claimer1.claim_execution(
+                "test-queue",
+                "test",
+                "service-1",
+                None,
+                None,
+                None,
+                &[],
+                false
+            ),
+            claimer2.claim_execution(
+                "test-queue",
+                "test",
+                "service-2",
+                None,
+                None,
+                None,
+                &[],
+                false
+            )
         );
 
         let claimed1 = result1.unwrap();
@@ -884,7 +926,16 @@ mod tests {
         let _created = repo.create(&execution).await.unwrap();
 
         let claimed = claimer
-            .claim_execution("test-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(
+                "test-queue",
+                "test",
+                "service-1",
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -927,7 +978,16 @@ mod tests {
 
         // Service 1 claims
         let claimed1 = claimer
-            .claim_execution("test-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(
+                "test-queue",
+                "test",
+                "service-1",
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -937,7 +997,16 @@ mod tests {
 
         // Service 2 should be able to claim
         let claimed2 = claimer
-            .claim_execution("test-queue", "test", "service-2", None, None, None, &[])
+            .claim_execution(
+                "test-queue",
+                "test",
+                "service-2",
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap();
 

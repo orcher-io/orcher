@@ -53,8 +53,6 @@ toml = "0.8"
 # Database
 sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres"] }
 
-# Redis (for actor state cache)
-
 # Metrics
 prometheus = { workspace = true }
 

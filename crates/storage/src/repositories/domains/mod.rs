@@ -69,14 +69,6 @@ pub use task_execution::TaskExecutionRepository;
 pub use worker::WorkerRepository;
 pub use workflow_execution::WorkflowExecutionRepository;
 
-// Re-export S3 types from backends (if feature enabled)
-#[cfg(feature = "s3")]
-pub use crate::backends::s3::{S3Client, S3Config, S3Storage};
-
-// Backward compatibility aliases
-#[cfg(feature = "s3")]
-pub use S3Client as S3StorageClient;
-
 #[cfg(test)]
 mod tests {
     use super::*;

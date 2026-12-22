@@ -161,7 +161,7 @@ impl Engine {
 
     async fn poll(&self) -> Option<WorkflowExecution> {
         self.runs
-            .claim_next_from(NAME, NAMESPACE, "worker", 60, None, None, None, &[])
+            .claim_next_from(NAME, NAMESPACE, "worker", 60, None, None, None, &[], false)
             .await
             .expect("poll the queue")
     }
