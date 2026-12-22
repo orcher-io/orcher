@@ -182,9 +182,6 @@ pub struct PollExecutionResponse {
     pub claimed_at: Timestamptz,
     pub claim_timeout_at: Timestamptz,
     pub claimed_by: String,
-    /// Redis Stream entry ID for acknowledgment.
-    /// Used with Redis Streams consumer groups to ACK after processing.
-    pub stream_entry_id: Option<String>,
     /// The execution_id of the prior run when this execution was created by RestartFresh.
     /// Empty for first-time executions.
     pub parent_execution_id: Option<String>,

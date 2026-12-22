@@ -241,7 +241,6 @@ impl Converter {
                 .claimed_by
                 .clone()
                 .expect("Claimed execution must have claimed_by"),
-            stream_entry_id: None,
             parent_execution_id: execution.parent_execution_id.clone(),
             activation_seq: execution.activation_seq,
             step_id_scheme: execution.step_id_scheme,

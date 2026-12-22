@@ -8,7 +8,7 @@
 //! 3. The claim release must capture the pending_requeue flag atomically
 //!
 //! Without the CTE-based atomic read-and-clear, workflows can become orphaned with
-//! `pending_requeue=true` but no process to push them to Redis.
+//! `pending_requeue=true` but no process to re-queue them.
 //!
 //! ## Test Scenarios
 //!
@@ -464,7 +464,7 @@ async fn test_clear_pending_requeue_after_recovery() {
     let pending = repo.find_pending_requeues(1, 10).await.unwrap();
     assert_eq!(pending.len(), 1);
 
-    // Clear the flag (simulating successful Redis push)
+    // Clear the flag (simulating a successful re-queue)
     let cleared = repo
         .clear_pending_requeue(&created.execution_id)
         .await

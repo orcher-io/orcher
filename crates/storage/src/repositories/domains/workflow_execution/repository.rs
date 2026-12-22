@@ -220,7 +220,7 @@ pub struct CancelRequestTarget {
 /// Information about pending requeue status after claim release
 #[derive(Debug, Clone)]
 pub struct PendingRequeueInfo {
-    /// Whether the workflow needs to be re-queued to Redis
+    /// Whether the workflow needs to be re-queued once its claim is released
     pub pending_requeue: bool,
     /// Task queue for routing the workflow
     pub task_queue: String,
@@ -5510,7 +5510,7 @@ impl WorkflowExecutionRepository {
     /// Set pending_requeue flag for a workflow execution
     ///
     /// Called when a task completes but the workflow is still claimed.
-    /// This defers the Redis re-queue until after the claim is released,
+    /// This defers the re-queue until after the claim is released,
     /// preventing the poll → fail-to-claim → re-push latency loop.
     ///
     /// # Arguments
@@ -5572,8 +5572,7 @@ impl WorkflowExecutionRepository {
 
     /// Clear pending_requeue flag for a workflow execution
     ///
-    /// Called after the workflow has been successfully re-queued to Redis
-    /// following a claim release.
+    /// Called after the workflow has been re-queued following a claim release.
     ///
     /// # Arguments
     /// * `execution_id` - The execution ID to clear the flag for
@@ -5802,7 +5801,7 @@ impl WorkflowExecutionRepository {
     ///
     /// This combines claim release with pending_requeue check in a single
     /// database round-trip for efficiency. Returns the pending_requeue state
-    /// so the caller knows whether to push to Redis.
+    /// so the caller knows whether to re-queue the workflow.
     ///
     /// # Arguments
     /// * `execution_id` - The execution ID to release claim for
@@ -6507,10 +6506,10 @@ impl WorkflowExecutionRepository {
         Ok(None)
     }
 
-    /// Claim a specific execution by execution_id (fast path for Redis-based matching)
+    /// Claim a specific execution by execution_id
     ///
-    /// This is a fast claim operation that directly claims a specific execution
-    /// by its execution_id. Used when the execution_id is already known (e.g., from Redis BRPOP).
+    /// Claims a specific execution directly by its execution_id. Used when the
+    /// execution_id is already known (e.g. from the continuation queue).
     ///
     /// It is a single UPDATE by execution_id, which is indexed.
     ///

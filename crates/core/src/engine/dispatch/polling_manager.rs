@@ -24,9 +24,6 @@ use orcher_dispatch::polling::notifier::Notifier;
 use orcher_dispatch::polling::reclaimer::Reclaimer;
 use orcher_storage::repositories::domains::matching::MatchingStore;
 
-// Redis queue integration for fast workflow matching
-
-// Redis Streams and sync-match support
 use crate::engine::state::high_perf_cache::HighPerfCache;
 
 /// Polling manager for orchestrating workflow execution polling
@@ -34,7 +31,8 @@ use crate::engine::state::high_perf_cache::HighPerfCache;
 /// Coordinates long-polling, claim operations, notifications, and crash recovery
 /// to provide efficient work distribution to services.
 ///
-/// Supports both Redis-based matching (fast path) and PostgreSQL-based polling (fallback).
+/// Serves polls from the sync-match waiters and the continuation queue first,
+/// and claims from PostgreSQL otherwise.
 pub struct PollingManager {
     /// Claimer for atomic claim operations
     claimer: Claimer,
@@ -66,11 +64,6 @@ pub struct PollingManager {
     /// Shutdown signal for reclaimer
     shutdown: Arc<Notify>,
 
-    /// Redis Streams client for consumer groups
-    #[allow(dead_code)]
-
-    /// Consumer group manager for pending message recovery (Redis Streams)
-
     /// Waiters registry for sync-match
     waiters_registry: Option<Arc<WaitersRegistry>>,
 
@@ -87,8 +80,8 @@ pub struct PollingManager {
 
     /// Direct dispatch queue for workflow continuations (sync-match).
     /// When a task completes and the workflow is re-queued, the execution_id
-    /// is pushed here instead of going through Redis. The poller picks it up
-    /// directly, skipping Redis round-trip and the expensive claim scan query.
+    /// is pushed here, and the poller picks it up without running the claim
+    /// scan query.
     ///
     /// Shared with the reclaimer, whose wake-up sweep queues continuations too.
     continuation_queue: Arc<ContinuationQueue>,
@@ -213,21 +206,11 @@ impl PollingManager {
     ///
     /// * `execution_repo` - Repository for execution persistence
     /// * `journal_repo` - Repository for journal entries
-    /// * `redis_queue` - Optional Redis queue for fast workflow matching
     /// * `claim_timeout_secs` - How long claims are valid (e.g., 300 = 5 minutes)
     ///
     /// # Example
     ///
     /// ```rust,ignore
-    /// // With Redis matching
-    /// let manager = PollingManager::new(
-    ///     execution_repo,
-    ///     journal_repo,
-    ///     Some(redis_queue),
-    ///     300
-    /// );
-    ///
-    /// // Without Redis (fallback to PostgreSQL)
     /// let manager = PollingManager::new(execution_repo, journal_repo, 300);
     /// ```
     pub fn new(
@@ -308,12 +291,9 @@ impl PollingManager {
         self
     }
 
-    /// Create with Redis Streams support
-    ///
-    /// Enables consumer group-based polling with automatic load balancing.
     /// Create with sync-match support
     ///
-    /// Enables direct worker dispatch with sub-millisecond latency.
+    /// Enables direct dispatch to workers already waiting on a queue.
     pub fn with_sync_match(
         execution_repo: Arc<WorkflowExecutionRepository>,
         journal_repo: Arc<JournalRepository>,
@@ -539,9 +519,9 @@ impl PollingManager {
         result
     }
 
-    /// Poll for work using PostgreSQL-based polling (fallback/slow path)
+    /// Poll for work by claiming from PostgreSQL
     ///
-    /// This is the fallback mechanism when Redis is unavailable.
+    /// Used when no waiter or continuation already has the work.
     /// Uses PostgreSQL SELECT FOR UPDATE SKIP LOCKED with in-memory notifications.
     ///
     /// ## Prefetch Buffer Optimization
@@ -1374,7 +1354,7 @@ impl PollingManager {
     ///
     /// Called by `requeue_workflow_for_continuation_inner` after releasing the claim.
     /// The execution_id is pushed to an in-memory queue that pollers check first,
-    /// skipping Redis round-trip and the expensive claim scan query.
+    /// so they skip the claim scan query.
     ///
     /// When `preferred_worker` is `Some`, the entry carries an affinity hint so
     /// `try_pop_continuation` can prefer the worker that last processed this workflow.
