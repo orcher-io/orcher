@@ -195,9 +195,7 @@ async fn a_processor_claims_only_when_its_database_has_new_rows() {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = OrcherResult<()>> + Send>,
-                    >
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = OrcherResult<()>> + Send>>
             })
             .await
             .expect("start a processor");
