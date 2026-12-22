@@ -92,7 +92,6 @@ dashmap = "5.5"
 utoipa = { version = "4.2", features = ["axum_extras", "uuid"] }
 
 # Additional server dependencies
-parking_lot = "0.12"
 bytes = "1.7"
 
 # Compression and streaming
