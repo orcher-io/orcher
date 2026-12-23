@@ -570,6 +570,9 @@ pub mod sql {
         /// V117 — run migration: runs on older releases move to the current
         /// release when its code replays them, per a move policy.
         pub const V117_RUN_MIGRATION: &str = include_str!("sql/postgres/V117__run_migration.sql");
+        /// V118 — actors are kept apart by namespace, as workflows and tasks are.
+        pub const V118_ACTOR_NAMESPACES: &str =
+            include_str!("sql/postgres/V118__actor_namespaces.sql");
     }
 }
 

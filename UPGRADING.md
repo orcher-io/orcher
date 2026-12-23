@@ -4,6 +4,23 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
+## Unreleased
+
+- Actors are kept apart by namespace, as workflows and tasks are. Every actor
+  request names a namespace (orcher-proto 0.37); one naming none is in
+  `default`. A worker is handed only operations invoked in its namespace, an
+  invoke counts only workers registered in it, and an instance's state and
+  streams belong to its namespace. Actor state, streams and registrations
+  kept before the upgrade are the `default` namespace's, unchanged. Clients
+  and workers that set a namespace other than `default` start from empty
+  actor state there: to keep state written before under such a namespace,
+  rewrite its keys from `org:<org>:actor:...` to
+  `org:<org>:ns:<namespace>:actor:...`.
+- Migration V118 changes the key of actor handler registrations to include
+  the namespace. An engine of an older release refuses `RegisterHandlers`
+  once it has run, so upgrade every engine of a deployment together, or
+  expect workers to register again when they reach an upgraded engine.
+
 ## 0.7.11
 
 - A worker process that dies has what it held released 2s after its

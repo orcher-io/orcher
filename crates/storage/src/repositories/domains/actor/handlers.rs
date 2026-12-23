@@ -5,8 +5,8 @@
 //! and an invoke for its operations yet another, so with clustering on each of
 //! them reads and writes these rows rather than one engine's memory.
 //!
-//! A worker is named by its service id within its organization; the nil UUID
-//! stands for a worker that names none.
+//! A worker is named by its service id within its organization and namespace
+//! (V118); the nil UUID stands for a worker that names no organization.
 
 use orcher_common::{error::OrcherError, OrcherResult};
 use sqlx::PgPool;
@@ -47,7 +47,7 @@ impl ActorHandlerRepository {
         Self { pool }
     }
 
-    /// Record that the worker `service_id` of `organization_id` handles
+    /// Record that the worker `service_id` of `organization_id` in `namespace` handles
     /// `handlers`, replacing whatever it registered before, and count it as
     /// heard from now.
     ///
@@ -55,6 +55,7 @@ impl ActorHandlerRepository {
     pub async fn register(
         &self,
         organization_id: Uuid,
+        namespace: &str,
         service_id: &str,
         registration_id: &str,
         status: i32,
@@ -76,9 +77,10 @@ impl ActorHandlerRepository {
         sqlx::query(
             r#"
             INSERT INTO actor_services
-                (organization_id, service_id, registration_id, status, registered_at, last_heartbeat)
-            VALUES ($1, $2, $3, $4, NOW(), NOW())
-            ON CONFLICT (organization_id, service_id) DO UPDATE
+                (organization_id, service_id, registration_id, status, registered_at, last_heartbeat,
+                 namespace)
+            VALUES ($1, $2, $3, $4, NOW(), NOW(), $5)
+            ON CONFLICT (organization_id, namespace, service_id) DO UPDATE
             SET registration_id = EXCLUDED.registration_id,
                 status = EXCLUDED.status,
                 registered_at = NOW(),
@@ -89,22 +91,25 @@ impl ActorHandlerRepository {
         .bind(service_id)
         .bind(registration_id)
         .bind(status)
+        .bind(namespace)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
         sqlx::query(
-            "DELETE FROM actor_service_handlers WHERE organization_id = $1 AND service_id = $2",
+            "DELETE FROM actor_service_handlers \
+             WHERE organization_id = $1 AND service_id = $2 AND namespace = $3",
         )
         .bind(organization_id)
         .bind(service_id)
+        .bind(namespace)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
         sqlx::query(
             r#"
             INSERT INTO actor_service_handlers
-                (organization_id, service_id, actor_name, operation, mode)
-            SELECT $1, $2, a, o, m
+                (organization_id, service_id, actor_name, operation, mode, namespace)
+            SELECT $1, $2, a, o, m, $6
             FROM unnest($3::text[], $4::text[], $5::int[]) AS h(a, o, m)
             "#,
         )
@@ -113,6 +118,7 @@ impl ActorHandlerRepository {
         .bind(&actors)
         .bind(&operations)
         .bind(&modes)
+        .bind(namespace)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -125,6 +131,7 @@ impl ActorHandlerRepository {
     pub async fn heartbeat(
         &self,
         organization_id: Uuid,
+        namespace: &str,
         service_id: &str,
         status: i32,
     ) -> OrcherResult<bool> {
@@ -132,12 +139,13 @@ impl ActorHandlerRepository {
             r#"
             UPDATE actor_services
             SET last_heartbeat = NOW(), status = $3
-            WHERE organization_id = $1 AND service_id = $2
+            WHERE organization_id = $1 AND service_id = $2 AND namespace = $4
             "#,
         )
         .bind(organization_id)
         .bind(service_id)
         .bind(status)
+        .bind(namespace)
         .execute(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record an actor heartbeat: {e}")))?;
@@ -149,6 +157,7 @@ impl ActorHandlerRepository {
     pub async fn registration_of(
         &self,
         organization_id: Uuid,
+        namespace: &str,
         service_id: &str,
         gone_after_secs: f64,
     ) -> OrcherResult<Option<String>> {
@@ -158,12 +167,14 @@ impl ActorHandlerRepository {
             FROM actor_services
             WHERE organization_id = $1
               AND service_id = $2
+              AND namespace = $4
               AND last_heartbeat >= NOW() - make_interval(secs => $3)
             "#,
         )
         .bind(organization_id)
         .bind(service_id)
         .bind(gone_after_secs)
+        .bind(namespace)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| {
@@ -177,6 +188,7 @@ impl ActorHandlerRepository {
     pub async fn deregister(
         &self,
         organization_id: Uuid,
+        namespace: &str,
         service_id: &str,
         registration_id: &str,
     ) -> OrcherResult<bool> {
@@ -184,11 +196,13 @@ impl ActorHandlerRepository {
             r#"
             DELETE FROM actor_services
             WHERE organization_id = $1 AND service_id = $2 AND registration_id = $3
+              AND namespace = $4
             "#,
         )
         .bind(organization_id)
         .bind(service_id)
         .bind(registration_id)
+        .bind(namespace)
         .execute(&self.pool)
         .await
         .map_err(|e| {
@@ -202,6 +216,7 @@ impl ActorHandlerRepository {
     pub async fn handlers_of(
         &self,
         organization_id: Uuid,
+        namespace: &str,
         service_id: &str,
         gone_after_secs: f64,
     ) -> OrcherResult<Vec<HandlerRow>> {
@@ -209,15 +224,17 @@ impl ActorHandlerRepository {
             r#"
             SELECT h.actor_name, h.operation, h.mode
             FROM actor_service_handlers h
-            JOIN actor_services s USING (organization_id, service_id)
+            JOIN actor_services s USING (organization_id, namespace, service_id)
             WHERE s.organization_id = $1
               AND s.service_id = $2
+              AND s.namespace = $4
               AND s.last_heartbeat >= NOW() - make_interval(secs => $3)
             "#,
         )
         .bind(organization_id)
         .bind(service_id)
         .bind(gone_after_secs)
+        .bind(namespace)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
@@ -233,13 +250,15 @@ impl ActorHandlerRepository {
             .collect())
     }
 
-    /// Every declaration of `actor_name`.`operation` by a worker of one of
-    /// `organizations` heard from within `gone_after_secs`, with whether that
+    /// Every declaration of `actor_name`.`operation` by a worker in
+    /// `namespace` of one of `organizations` heard from within `gone_after_secs`, with whether that
     /// worker heartbeated within `healthy_within_secs` reporting
     /// `healthy_status`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn declarations(
         &self,
         organizations: &[Uuid],
+        namespace: &str,
         actor_name: &str,
         operation: &str,
         healthy_within_secs: f64,
@@ -251,10 +270,11 @@ impl ActorHandlerRepository {
             SELECT h.mode,
                    s.last_heartbeat >= NOW() - make_interval(secs => $4) AND s.status = $6
             FROM actor_service_handlers h
-            JOIN actor_services s USING (organization_id, service_id)
+            JOIN actor_services s USING (organization_id, namespace, service_id)
             WHERE h.actor_name = $2
               AND h.operation = $3
               AND h.organization_id = ANY($1)
+              AND h.namespace = $7
               AND s.last_heartbeat >= NOW() - make_interval(secs => $5)
             "#,
         )
@@ -264,6 +284,7 @@ impl ActorHandlerRepository {
         .bind(healthy_within_secs)
         .bind(gone_after_secs)
         .bind(healthy_status)
+        .bind(namespace)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {

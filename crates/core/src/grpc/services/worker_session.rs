@@ -393,6 +393,7 @@ impl Delivery for Engine {
                     service_id: hello.worker_instance_id.clone(),
                     handlers: hello.actor_handlers.clone(),
                     metadata: hello.metadata.clone(),
+                    namespace: hello.namespace.clone(),
                 }))
                 .await?;
         }
@@ -676,6 +677,10 @@ fn fill_from_session(
             Ok(())
         }
         M::CompleteActorOperation(m) => same(&mut m.service_id, instance, "service_id"),
+        M::GetState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::SetState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::DeleteState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::ListStateKeys(m) => same(&mut m.namespace, ns, "namespace"),
         _ => Ok(()),
     }
 }
@@ -805,6 +810,7 @@ impl Shared {
                         max_operations: max,
                         timeout_ms: self.settings.poll_wait.as_millis() as u64,
                         registration_id: String::new(),
+                        namespace: hello.namespace.clone(),
                     };
                     match self.delivery.actor_operations(&self.caller, poll).await {
                         Ok(items) => {

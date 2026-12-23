@@ -33,6 +33,8 @@ pub const ACTOR_STREAM_CHANNEL: &str = "orcher_actor_stream";
 pub struct ActorStreamName<'a> {
     /// The organization the instance belongs to, if any.
     pub organization_id: Option<Uuid>,
+    /// The namespace the instance is in.
+    pub namespace: &'a str,
     /// The actor type.
     pub actor_name: &'a str,
     /// The instance's key.
@@ -43,19 +45,26 @@ pub struct ActorStreamName<'a> {
 
 impl ActorStreamName<'_> {
     /// The stream's key: a hash of what names it. Every field is length
-    /// prefixed, so no two names share a key.
+    /// prefixed, so no two names share a key. The namespace is hashed only
+    /// when it is not the default one, so streams kept before actors were
+    /// kept apart by namespace (V118) keep their keys, in "default".
     pub fn stream_key(&self) -> String {
         let mut hash = Sha256::new();
         let organization = self
             .organization_id
             .map(|id| id.to_string())
             .unwrap_or_default();
-        for part in [
+        let mut parts = vec![
             organization.as_str(),
             self.actor_name,
             self.key,
             self.stream,
-        ] {
+        ];
+        if self.namespace != super::DEFAULT_NAMESPACE {
+            // A fifth part: no name of four parts hashes the same.
+            parts.push(self.namespace);
+        }
+        for part in parts {
             hash.update((part.len() as u64).to_be_bytes());
             hash.update(part.as_bytes());
         }
@@ -79,6 +88,8 @@ pub struct ActorStreamAppend {
 pub struct ActorStreamWriter<'a> {
     /// The organization the instance belongs to, if any.
     pub organization_id: Option<Uuid>,
+    /// The namespace the instance is in.
+    pub namespace: &'a str,
     /// The actor type.
     pub actor_name: &'a str,
     /// The instance's key.
@@ -165,6 +176,7 @@ impl ActorStreamRepository {
         for append in appends {
             let name = ActorStreamName {
                 organization_id: writer.organization_id,
+                namespace: writer.namespace,
                 actor_name: writer.actor_name,
                 key: writer.key,
                 stream: &append.stream,
@@ -176,8 +188,8 @@ impl ActorStreamRepository {
         for (stream_key, (stream, id, next)) in streams.iter_mut() {
             let (stream_id, next_offset): (i64, i64) = sqlx::query_as(
                 "INSERT INTO actor_streams \
-                     (stream_key, organization_id, actor_name, actor_key, stream) \
-                 VALUES ($1, $2, $3, $4, $5) \
+                     (stream_key, organization_id, actor_name, actor_key, stream, namespace) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
                  ON CONFLICT (stream_key) \
                  DO UPDATE SET next_offset = actor_streams.next_offset \
                  RETURNING id, next_offset",
@@ -187,6 +199,7 @@ impl ActorStreamRepository {
             .bind(writer.actor_name)
             .bind(writer.key)
             .bind(*stream)
+            .bind(writer.namespace)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| failed("stream", e))?;
@@ -472,6 +485,7 @@ mod tests {
     fn name<'a>(organization: Option<Uuid>, actor: &'a str, key: &'a str) -> ActorStreamName<'a> {
         ActorStreamName {
             organization_id: organization,
+            namespace: super::super::DEFAULT_NAMESPACE,
             actor_name: actor,
             key,
             stream: "default",
@@ -495,5 +509,25 @@ mod tests {
             name(None, "Chatc", "1").stream_key()
         );
         assert_eq!(name(None, "Chat", "c1").stream_key().len(), 64);
+    }
+
+    /// A stream of the default namespace keeps the key it had before actors
+    /// were kept apart by namespace; another namespace's is a different one.
+    #[test]
+    fn a_stream_key_names_its_namespace_unless_default() {
+        let before = {
+            let mut hash = Sha256::new();
+            for part in ["", "Chat", "c1", "default"] {
+                hash.update((part.len() as u64).to_be_bytes());
+                hash.update(part.as_bytes());
+            }
+            hex::encode(hash.finalize())
+        };
+        assert_eq!(name(None, "Chat", "c1").stream_key(), before);
+        let staging = ActorStreamName {
+            namespace: "staging",
+            ..name(None, "Chat", "c1")
+        };
+        assert_ne!(staging.stream_key(), before);
     }
 }

@@ -186,6 +186,7 @@ impl ActorStreams {
             .append(
                 ActorStreamWriter {
                     organization_id: grant.organization_id,
+                    namespace: &grant.namespace,
                     actor_name: &grant.actor_name,
                     key: &grant.key,
                     operation_id: &writer.operation_id,
@@ -264,6 +265,7 @@ impl ActorStreams {
 
         let name = ActorStreamName {
             organization_id: caller,
+            namespace: super::namespace_of(&request.namespace),
             actor_name: &request.actor_name,
             key: &request.key,
             stream: stream_name(&request.stream),

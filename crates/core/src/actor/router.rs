@@ -28,6 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+use orcher_storage::repositories::domains::actor::DEFAULT_NAMESPACE;
+
 use super::ready_operations::{Handlers, InMemoryReadyOperations, Poll, ReadyOperations, Taken};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -82,6 +84,9 @@ struct PendingOperation {
     /// The organization that invoked the operation, if the caller declared one
     organization_id: Option<Uuid>,
 
+    /// The namespace the actor instance is in
+    namespace: String,
+
     /// Its dispatch priority; higher first
     priority: u32,
 
@@ -124,6 +129,9 @@ struct PendingEntry {
     /// The organization that invoked the operation. Only a caller from it may
     /// answer the operation.
     organization_id: Option<Uuid>,
+
+    /// The namespace the instance is in.
+    namespace: String,
 
     /// The actor type the operation runs on.
     actor_name: String,
@@ -189,6 +197,8 @@ impl OperationGate {
 pub struct StreamWriterGrant {
     /// The instance's organization.
     pub organization_id: Option<Uuid>,
+    /// The instance's namespace.
+    pub namespace: String,
     /// The actor type.
     pub actor_name: String,
     /// The instance's key.
@@ -278,10 +288,15 @@ impl ActorRouter {
         self.completion_timeout
     }
 
-    /// The name of an actor instance of one organization: what its queue is
-    /// kept under, and what places it on a node of a cluster.
-    pub fn instance_key(organization_id: Option<Uuid>, actor_name: &str, key: &str) -> String {
-        Self::build_tenant_actor_key(organization_id, actor_name, key)
+    /// The name of an actor instance of one organization and namespace: what
+    /// its queue is kept under, and what places it on a node of a cluster.
+    pub fn instance_key(
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        actor_name: &str,
+        key: &str,
+    ) -> String {
+        Self::build_tenant_actor_key(organization_id, namespace, actor_name, key)
     }
 
     /// The queue key for an actor instance of one organization.
@@ -290,15 +305,25 @@ impl ActorRouter {
     /// different instances. Sharing a queue made one wait on the other: an
     /// exclusive operation for an organization with no worker online, which
     /// only its own workers may now take, held the key until it timed out.
+    ///
+    /// Two namespaces are kept apart the same way. The default namespace's
+    /// keys are those every instance had before namespaces kept actors apart,
+    /// so its instances stay where they were placed.
     fn build_tenant_actor_key(
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         key: &str,
     ) -> String {
-        match organization_id {
-            Some(organization_id) => format!("{}/{}:{}", organization_id, actor_name, key),
-            None => format!("{}:{}", actor_name, key),
-        }
+        let organization = organization_id
+            .map(|organization_id| format!("{organization_id}/"))
+            .unwrap_or_default();
+        let namespace = if namespace == DEFAULT_NAMESPACE {
+            String::new()
+        } else {
+            format!("ns:{namespace}/")
+        };
+        format!("{organization}{namespace}{actor_name}:{key}")
     }
 
     /// Invoke an operation (called by client via InvokeOperation RPC)
@@ -317,6 +342,7 @@ impl ActorRouter {
     ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
         self.invoke_operation_for(
             None,
+            DEFAULT_NAMESPACE,
             actor_name,
             key,
             operation,
@@ -330,12 +356,14 @@ impl ActorRouter {
     }
 
     /// [`invoke_operation`](Self::invoke_operation) on behalf of an
-    /// organization. The operation is then dispatched only to that
-    /// organization's workers, and only they may complete it.
+    /// organization, on an instance in `namespace`. The operation is then
+    /// dispatched only to that organization's workers in that namespace, and
+    /// only the organization's may complete it.
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_operation_for(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: String,
         key: String,
         operation: String,
@@ -363,6 +391,7 @@ impl ActorRouter {
             execution_id,
             metadata,
             organization_id,
+            namespace: namespace.to_string(),
             priority,
             response_tx,
         };
@@ -375,7 +404,12 @@ impl ActorRouter {
     /// Enqueue an operation onto its key's queue, retrying if the send races
     /// a dispatcher shutting the queue down.
     async fn enqueue(&self, mut op: PendingOperation) -> OrcherResult<()> {
-        let actor_key = Self::build_tenant_actor_key(op.organization_id, &op.actor_name, &op.key);
+        let actor_key = Self::build_tenant_actor_key(
+            op.organization_id,
+            &op.namespace,
+            &op.actor_name,
+            &op.key,
+        );
 
         for attempt in 0..ENQUEUE_ATTEMPTS {
             let queue = self.get_or_create_queue(&actor_key);
@@ -442,18 +476,27 @@ impl ActorRouter {
         timeout: Duration,
         handlers: &Handlers,
     ) -> OrcherResult<Vec<ActorOperation>> {
-        self.poll_operations_for(None, service_id, max_operations, timeout, handlers)
-            .await
+        self.poll_operations_for(
+            None,
+            DEFAULT_NAMESPACE,
+            service_id,
+            max_operations,
+            timeout,
+            handlers,
+        )
+        .await
     }
 
     /// [`poll_operations`](Self::poll_operations) for a worker of one
-    /// organization, which is handed only that organization's operations.
+    /// organization in `namespace`, which is handed only that organization's
+    /// operations invoked in that namespace.
     /// The queue is shared by every tenant, so without this a worker would be
     /// given another organization's payload and the invoker's answer would
     /// then be refused to it at completion.
     pub async fn poll_operations_for(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
         max_operations: usize,
         timeout: Duration,
@@ -461,6 +504,7 @@ impl ActorRouter {
     ) -> OrcherResult<Vec<ActorOperation>> {
         self.poll_operations_under(
             organization_id,
+            namespace,
             service_id,
             max_operations,
             timeout,
@@ -477,9 +521,11 @@ impl ActorRouter {
     /// The operations are taken apart from the caller, so a poll given up
     /// while they are taken (its client gone, the stream reset) loses none:
     /// what it is not handed goes back for another poll to take.
+    #[allow(clippy::too_many_arguments)]
     pub async fn poll_operations_under(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
         max_operations: usize,
         timeout: Duration,
@@ -498,10 +544,12 @@ impl ActorRouter {
         let ready = self.ready.clone();
         let taker = handoff.clone();
         let handlers = handlers.clone();
+        let namespace = namespace.to_string();
         tokio::spawn(async move {
             let taken = ready
                 .take(
                     organization_id,
+                    &namespace,
                     &handlers,
                     max_operations,
                     timeout,
@@ -636,6 +684,7 @@ impl ActorRouter {
         }
         Ok(StreamWriterGrant {
             organization_id: entry.organization_id,
+            namespace: entry.namespace.clone(),
             actor_name: entry.actor_name.clone(),
             key: entry.key.clone(),
             gate: entry.gate.clone(),
@@ -666,18 +715,20 @@ impl ActorRouter {
     /// carry no operation identity today; adding `operation_id` to the state
     /// protos would allow airtight attribution (tracked follow-up).
     pub fn state_writes_blocked(&self, actor_name: &str, key: &str) -> bool {
-        self.state_writes_blocked_for(None, actor_name, key)
+        self.state_writes_blocked_for(None, DEFAULT_NAMESPACE, actor_name, key)
     }
 
     /// [`state_writes_blocked`](Self::state_writes_blocked) for an actor
-    /// instance of one organization, whose shared window is its own.
+    /// instance of one organization and namespace, whose shared window is
+    /// its own.
     pub fn state_writes_blocked_for(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         key: &str,
     ) -> bool {
-        let actor_key = Self::build_tenant_actor_key(organization_id, actor_name, key);
+        let actor_key = Self::build_tenant_actor_key(organization_id, namespace, actor_name, key);
         self.shared_in_flight
             .get(&actor_key)
             .map(|count| *count > 0)
@@ -881,6 +932,7 @@ impl ActorRouter {
             execution_id,
             metadata,
             organization_id,
+            namespace,
             priority,
             response_tx,
         } = op;
@@ -894,6 +946,7 @@ impl ActorRouter {
                 response_tx,
                 done_tx,
                 organization_id,
+                namespace: namespace.clone(),
                 actor_name: actor_name.clone(),
                 key: key.clone(),
                 exclusive: !is_shared,
@@ -912,6 +965,7 @@ impl ActorRouter {
             .ready
             .offer(
                 organization_id,
+                &namespace,
                 ActorOperation {
                     operation_id: operation_id.clone(),
                     actor_name,
@@ -1197,7 +1251,7 @@ mod tests {
                 operation: "op".to_string(),
                 ..Default::default()
             };
-            async move { ready.offer(None, operation).await.unwrap() }
+            async move { ready.offer(None, "default", operation).await.unwrap() }
         };
         let take = || {
             let ready = ready.clone();
@@ -1206,6 +1260,7 @@ mod tests {
                 ready
                     .take(
                         None,
+                        "default",
                         &handlers,
                         10,
                         Duration::from_millis(200),
@@ -1224,6 +1279,7 @@ mod tests {
         let taken = ready
             .take(
                 None,
+                "default",
                 &handlers,
                 10,
                 Duration::from_millis(200),
@@ -1248,6 +1304,7 @@ mod tests {
         let taken = ready
             .take(
                 None,
+                "default",
                 &handlers,
                 10,
                 Duration::from_millis(200),
@@ -1283,6 +1340,7 @@ mod tests {
             .ready
             .offer(
                 None,
+                "default",
                 ActorOperation {
                     operation_id: "op-1".to_string(),
                     actor_name: ACTOR.to_string(),
@@ -1657,7 +1715,7 @@ mod tests {
 
     #[test]
     fn test_actor_key_building() {
-        let key = ActorRouter::build_tenant_actor_key(None, "ShoppingCart", "user-123");
+        let key = ActorRouter::build_tenant_actor_key(None, "default", "ShoppingCart", "user-123");
         assert_eq!(key, "ShoppingCart:user-123");
     }
 

@@ -340,20 +340,23 @@ impl ActorStateRepository {
     /// # Arguments
     ///
     /// * `organization_id` - Optional organization ID for multi-tenant filtering
+    /// * `namespace` - The namespace the instance is in
     /// * `actor_name` - Actor type name
     /// * `instance_key` - Actor instance key
     /// * `prefix` - Optional prefix filter for state keys
     pub async fn list_keys(
         &self,
         organization_id: Option<uuid::Uuid>,
+        namespace: &str,
         actor_name: &str,
         instance_key: &str,
         prefix: Option<&str>,
     ) -> OrcherResult<Vec<String>> {
         let pattern = format!(
             "{}{}%",
-            escape_like(&ActorState::key_prefix(
+            escape_like(&ActorState::key_prefix_in(
                 organization_id,
+                namespace,
                 actor_name,
                 instance_key
             )),

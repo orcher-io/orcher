@@ -267,6 +267,7 @@ async fn actor_operations_are_claimed_by_priority_with_a_guard() {
                 operation_id: operation_id.clone(),
                 owner_node: "node".to_string(),
                 organization_id: None,
+                namespace: "default".to_string(),
                 actor_name: actor,
                 operation: "op".to_string(),
                 key: "k".to_string(),
@@ -292,7 +293,7 @@ async fn actor_operations_are_claimed_by_priority_with_a_guard() {
     let mut claimed = Vec::new();
     for _ in 0..OLDEST_FIRST_EVERY {
         let [row] = repo
-            .claim(None, &handlers, &[], 1)
+            .claim(None, "default", &handlers, &[], 1)
             .await
             .expect("claim")
             .try_into()

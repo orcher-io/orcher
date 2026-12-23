@@ -98,11 +98,12 @@ impl ActorServiceImpl {
         &self,
         metadata: &tonic::metadata::MetadataMap,
         caller: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         key: &str,
     ) -> Option<(&Arc<OwnerForwarder>, NodeId, String)> {
         let forwarder = self.owner_forwarder.as_ref()?;
-        let instance = ActorRouter::instance_key(caller, actor_name, key);
+        let instance = ActorRouter::instance_key(caller, namespace, actor_name, key);
         match forwarder.route_key(&instance, metadata) {
             Route::Owner { node, address } => Some((forwarder, node, address)),
             Route::Local => None,
@@ -135,10 +136,23 @@ impl ActorServiceImpl {
     }
 }
 
-/// Check an authenticated caller's permission for an operation, as the task
-/// RPCs do. Actor requests carry no namespace, so there is none to check; the
-/// organization is checked against the operation itself. A request with no
+/// The namespace a request is in: the one it names, or "default". A
+/// credential limited to one namespace reaches only that namespace's actors,
+/// as it reaches only its workflows and tasks. A request with no
 /// authenticated identity is a deployment without authentication.
+#[allow(clippy::result_large_err)]
+fn namespace_of<T>(request: &Request<T>, requested: &str) -> Result<String, Status> {
+    let namespace = crate::actor::namespace_of(requested);
+    if let Some(identity) = request.extensions().get::<ServiceIdentity>() {
+        crate::grpc::auth::check_namespace(identity, namespace)?;
+    }
+    Ok(namespace.to_string())
+}
+
+/// Check an authenticated caller's permission for an operation, as the task
+/// RPCs do. The organization is checked against the operation itself. A
+/// request with no authenticated identity is a deployment without
+/// authentication.
 #[allow(clippy::result_large_err)]
 fn authorize<T>(request: &Request<T>, operation: ServiceOperation) -> Result<(), Status> {
     if let Some(identity) = request.extensions().get::<ServiceIdentity>() {
@@ -160,6 +174,7 @@ impl ActorService for ActorServiceImpl {
         authorize(&request, ServiceOperation::PollActivityTasks)?;
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let req = request.into_inner();
 
         debug!(
@@ -178,7 +193,7 @@ impl ActorService for ActorServiceImpl {
         // nothing and simply long-polls until its registration lands.
         let handlers: crate::actor::ready_operations::Handlers = self
             .registry
-            .operations_of(caller, &req.service_id)
+            .operations_of(caller, &namespace, &req.service_id)
             .await
             .map_err(|e| {
                 Status::unavailable(format!("Failed to read the worker's actor handlers: {e}"))
@@ -196,6 +211,7 @@ impl ActorService for ActorServiceImpl {
             let registration = Arc::new(CurrentRegistration {
                 registry: self.registry.clone(),
                 organization_id: caller,
+                namespace: namespace.clone(),
                 service_id: req.service_id.clone(),
                 registration_id: req.registration_id.clone(),
             });
@@ -214,6 +230,7 @@ impl ActorService for ActorServiceImpl {
             .router
             .poll_operations_under(
                 caller,
+                &namespace,
                 &req.service_id,
                 max_operations,
                 timeout,
@@ -340,6 +357,7 @@ impl ActorService for ActorServiceImpl {
     ) -> Result<Response<GetStateResponse>, Status> {
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let req = request.into_inner();
 
         debug!(
@@ -354,7 +372,7 @@ impl ActorService for ActorServiceImpl {
         match crate::grpc::tenant::with_organization(
             caller,
             self.storage
-                .get_state(&req.actor_name, &req.key, &req.state_key),
+                .get_state(&namespace, &req.actor_name, &req.key, &req.state_key),
         )
         .await
         {
@@ -406,12 +424,13 @@ impl ActorService for ActorServiceImpl {
         // The shared window being checked is the caller's own actor instance.
         let received_at = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, mut req) = request.into_parts();
 
         // Whether shared operations are running is known where they were
         // admitted: on the instance's owner.
         if let Some((forwarder, node, address)) =
-            self.owner_elsewhere(&metadata, caller, &req.actor_name, &req.key)
+            self.owner_elsewhere(&metadata, caller, &namespace, &req.actor_name, &req.key)
         {
             match forwarder
                 .set_state(&node, &address, &metadata, req, received_at)
@@ -437,7 +456,7 @@ impl ActorService for ActorServiceImpl {
         // their isolation. Writes belong in exclusive operations.
         if self
             .router
-            .state_writes_blocked_for(caller, &req.actor_name, &req.key)
+            .state_writes_blocked_for(caller, &namespace, &req.actor_name, &req.key)
         {
             warn!(
                 "SetState rejected during shared window: actor={}, key={}, state_key={}",
@@ -461,6 +480,7 @@ impl ActorService for ActorServiceImpl {
                 Some(expected) => {
                     self.storage
                         .set_state_with_version(
+                            &namespace,
                             &req.actor_name,
                             &req.key,
                             &req.state_key,
@@ -471,7 +491,13 @@ impl ActorService for ActorServiceImpl {
                 }
                 None => {
                     self.storage
-                        .set_state(&req.actor_name, &req.key, &req.state_key, &req.value)
+                        .set_state(
+                            &namespace,
+                            &req.actor_name,
+                            &req.key,
+                            &req.state_key,
+                            &req.value,
+                        )
                         .await
                 }
             }
@@ -525,11 +551,12 @@ impl ActorService for ActorServiceImpl {
         // The shared window being checked is the caller's own actor instance.
         let received_at = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, mut req) = request.into_parts();
 
         // A deletion is a write, decided on the owner as `set_state` is.
         if let Some((forwarder, node, address)) =
-            self.owner_elsewhere(&metadata, caller, &req.actor_name, &req.key)
+            self.owner_elsewhere(&metadata, caller, &namespace, &req.actor_name, &req.key)
         {
             match forwarder
                 .delete_state(&node, &address, &metadata, req, received_at)
@@ -548,7 +575,7 @@ impl ActorService for ActorServiceImpl {
         // Deletions are writes: reject during a shared (read-only) window.
         if self
             .router
-            .state_writes_blocked_for(caller, &req.actor_name, &req.key)
+            .state_writes_blocked_for(caller, &namespace, &req.actor_name, &req.key)
         {
             warn!(
                 "DeleteState rejected during shared window: actor={}, key={}, state_key={}",
@@ -563,7 +590,7 @@ impl ActorService for ActorServiceImpl {
         match crate::grpc::tenant::with_organization(
             caller,
             self.storage
-                .delete_state(&req.actor_name, &req.key, &req.state_key),
+                .delete_state(&namespace, &req.actor_name, &req.key, &req.state_key),
         )
         .await
         {
@@ -597,6 +624,7 @@ impl ActorService for ActorServiceImpl {
         // From the metadata, as the other state RPCs read it; the auth layer
         // writes the authenticated organization there.
         let org_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let req = request.into_inner();
 
         debug!(
@@ -612,7 +640,7 @@ impl ActorService for ActorServiceImpl {
 
         match self
             .storage
-            .list_keys(org_id, &req.actor_name, &req.key, prefix)
+            .list_keys(org_id, &namespace, &req.actor_name, &req.key, prefix)
             .await
         {
             Ok(keys) => {
@@ -621,8 +649,9 @@ impl ActorService for ActorServiceImpl {
                 // GetState and DeleteState, which build the storage key from
                 // it again, so a full key addressed a row that does not exist
                 // and clearing an actor's state silently deleted nothing.
-                let row_prefix = orcher_storage::schema::types::actor::ActorState::key_prefix(
+                let row_prefix = orcher_storage::schema::types::actor::ActorState::key_prefix_in(
                     org_id,
+                    &namespace,
                     &req.actor_name,
                     &req.key,
                 );
@@ -665,6 +694,7 @@ impl ActorService for ActorServiceImpl {
         // handed it, and only they may answer it.
         let start_time = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, mut req) = request.into_parts();
 
         // The instance's operations are queued one after another on the node
@@ -673,7 +703,7 @@ impl ActorService for ActorServiceImpl {
         // owner would: its completion timeout, and the default relay timeout
         // again for the time queued behind earlier operations.
         if let Some((forwarder, node, address)) =
-            self.owner_elsewhere(&metadata, caller, &req.actor_name, &req.key)
+            self.owner_elsewhere(&metadata, caller, &namespace, &req.actor_name, &req.key)
         {
             debug!(
                 actor = %req.actor_name,
@@ -717,7 +747,7 @@ impl ActorService for ActorServiceImpl {
         // the safe mode.
         let mode = self
             .registry
-            .operation_mode(caller, &req.actor_name, &req.operation)
+            .operation_mode(caller, &namespace, &req.actor_name, &req.operation)
             .await
             .map_err(|e| {
                 Status::unavailable(format!(
@@ -727,16 +757,16 @@ impl ActorService for ActorServiceImpl {
             })?;
         let Some(mode) = mode else {
             warn!(
-                "InvokeOperation rejected: no registered handler for {}.{}",
-                req.actor_name, req.operation
+                "InvokeOperation rejected: no registered handler for {}.{} in namespace {}",
+                req.actor_name, req.operation, namespace
             );
             let duration_ms = start_time.elapsed().as_millis() as u64;
             return Ok(Response::new(InvokeOperationResponse {
                 result: Vec::new(),
                 status: ExecutionStatus::Error as i32,
                 error_message: format!(
-                    "no worker is registered for operation {}.{}",
-                    req.actor_name, req.operation
+                    "no worker is registered for operation {}.{} in namespace {}",
+                    req.actor_name, req.operation, namespace
                 ),
                 error_code: "NO_HANDLER".to_string(),
                 execution_id,
@@ -749,6 +779,7 @@ impl ActorService for ActorServiceImpl {
             .router
             .invoke_operation_for(
                 caller,
+                &namespace,
                 req.actor_name.clone(),
                 req.key.clone(),
                 req.operation.clone(),
@@ -847,11 +878,13 @@ impl ActorService for ActorServiceImpl {
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         // The registration is the organization's: only its invokes count it.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let req = request.into_inner();
 
         info!(
-            "RegisterHandlers: service_id={}, handlers={}",
+            "RegisterHandlers: service_id={}, namespace={}, handlers={}",
             req.service_id,
+            namespace,
             req.handlers.len()
         );
 
@@ -871,6 +904,7 @@ impl ActorService for ActorServiceImpl {
         let service_info = ServiceInfo {
             service_id: req.service_id.clone(),
             organization_id: caller,
+            namespace,
             endpoint: String::new(), // Not needed in polling model
             handlers,
             status: WorkerStatus::Healthy as i32,
@@ -918,8 +952,9 @@ impl ActorService for ActorServiceImpl {
         request: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
         // Before `into_inner()`: the registration is looked up within the
-        // caller's organization, where it was made.
+        // caller's organization and namespace, where it was made.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let req = request.into_inner();
 
         debug!(
@@ -931,7 +966,7 @@ impl ActorService for ActorServiceImpl {
 
         match self
             .registry
-            .heartbeat(caller, &req.service_id, status, req.metrics)
+            .heartbeat(caller, &namespace, &req.service_id, status, req.metrics)
             .await
         {
             Ok(true) => {
@@ -982,6 +1017,7 @@ impl ActorService for ActorServiceImpl {
         authorize(&request, ServiceOperation::PollActivityTasks)?;
         // Before `into_inner()`: the registration is the organization's.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let req = request.into_inner();
         if req.service_id.is_empty() || req.registration_id.is_empty() {
             return Err(Status::invalid_argument(
@@ -991,7 +1027,7 @@ impl ActorService for ActorServiceImpl {
 
         let ended = self
             .registry
-            .deregister(caller, &req.service_id, &req.registration_id)
+            .deregister(caller, &namespace, &req.service_id, &req.registration_id)
             .await
             .map_err(|e| {
                 Status::unavailable(format!("Failed to end the actor registration: {e}"))
@@ -1025,6 +1061,7 @@ impl ActorService for ActorServiceImpl {
         let received_at = std::time::Instant::now();
         // Before `into_parts()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, req) = request.into_parts();
         streams
             .read(caller, &metadata, req, received_at)
@@ -1038,6 +1075,7 @@ impl ActorService for ActorServiceImpl {
 struct CurrentRegistration {
     registry: Arc<dyn HandlerDirectory>,
     organization_id: Option<Uuid>,
+    namespace: String,
     service_id: String,
     registration_id: String,
 }
@@ -1047,7 +1085,7 @@ impl PollRegistration for CurrentRegistration {
     async fn is_current(&self) -> bool {
         match self
             .registry
-            .registration_of(self.organization_id, &self.service_id)
+            .registration_of(self.organization_id, &self.namespace, &self.service_id)
             .await
         {
             Ok(current) => current.as_deref() == Some(self.registration_id.as_str()),

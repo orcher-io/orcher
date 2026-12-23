@@ -33,9 +33,9 @@ use orcher_core::grpc::services::ActorServiceImpl;
 use orcher_proto::orcher::v1::actor_service_server::ActorService;
 use orcher_proto::orcher::v1::{
     ActorHandler, ActorOperation, CompleteActorOperationRequest, CompleteActorOperationResponse,
-    DeleteStateRequest, DeregisterHandlersRequest, ExecutionStatus, InvokeOperationRequest,
-    InvokeOperationResponse, OperationMode, PollActorOperationRequest, RegisterHandlersRequest,
-    SetStateRequest,
+    DeleteStateRequest, DeregisterHandlersRequest, ExecutionStatus, GetStateRequest,
+    InvokeOperationRequest, InvokeOperationResponse, ListStateKeysRequest, OperationMode,
+    PollActorOperationRequest, RegisterHandlersRequest, SetStateRequest,
 };
 use orcher_storage::repositories::domains::actor::{
     ActorReadyOperationRepository, ActorStreamRepository, ReadyOperationRow,
@@ -260,6 +260,7 @@ impl Pair {
             .deregister_handlers(self.request(DeregisterHandlersRequest {
                 service_id: service_id.to_string(),
                 registration_id: registration_id.to_string(),
+                ..Default::default()
             }))
             .await
             .expect("deregister handlers")
@@ -282,6 +283,7 @@ impl Pair {
                 max_operations: 10,
                 timeout_ms: wait.as_millis() as u64,
                 registration_id: registration_id.to_string(),
+                ..Default::default()
             }))
             .await
             .expect("poll")
@@ -294,7 +296,8 @@ impl Pair {
         (0..10_000)
             .map(|i| format!("account-{i}"))
             .find(|key| {
-                let instance = ActorRouter::instance_key(Some(self.organization), &self.actor, key);
+                let instance =
+                    ActorRouter::instance_key(Some(self.organization), "default", &self.actor, key);
                 let view = &engine.view;
                 view.owner_of(view.shard_of(&instance)).as_ref() == Some(&engine.node)
             })
@@ -643,6 +646,7 @@ async fn operations_of_an_engine_that_left_are_not_handed_out() {
             operation_id: format!("{gone}.{}", Uuid::new_v4()),
             owner_node: gone,
             organization_id: Some(pair.organization),
+            namespace: "default".to_string(),
             actor_name: pair.actor.clone(),
             operation: OPERATION.to_string(),
             key: "account-1".to_string(),
@@ -678,6 +682,7 @@ async fn an_engine_forgets_its_own_operations_when_it_starts() {
         .ready
         .offer(
             Some(pair.organization),
+            "default",
             ActorOperation {
                 operation_id: pair.a.ready.new_operation_id(),
                 actor_name: pair.actor.clone(),
@@ -999,6 +1004,7 @@ async fn a_worker_that_deregisters_is_handed_nothing_and_the_other_runs_the_oper
             max_operations: 10,
             timeout_ms: 30_000,
             registration_id: stopping.clone(),
+            ..Default::default()
         });
         tokio::spawn(async move {
             engine
@@ -1108,19 +1114,26 @@ async fn an_operation_claimed_for_an_unwanted_poll_goes_back_in_its_place() {
             ..Default::default()
         };
         let organization = Some(pair.organization);
-        async move { ready.offer(organization, operation).await.expect("offer") }
+        async move {
+            ready
+                .offer(organization, "default", operation)
+                .await
+                .expect("offer")
+        }
     };
     let first = pair.a.ready.new_operation_id();
     let second = pair.a.ready.new_operation_id();
     offer(first.clone()).await;
     offer(second.clone()).await;
-    let handlers = [(pair.actor.clone(), OPERATION.to_string())].into();
+    let handlers: orcher_core::actor::ready_operations::Handlers =
+        [(pair.actor.clone(), OPERATION.to_string())].into();
 
     let taken = pair
         .b
         .ready
         .take(
             Some(pair.organization),
+            "default",
             &handlers,
             1,
             Duration::from_millis(500),
@@ -1140,6 +1153,7 @@ async fn an_operation_claimed_for_an_unwanted_poll_goes_back_in_its_place() {
         .ready
         .take(
             Some(pair.organization),
+            "default",
             &handlers,
             1,
             Duration::from_millis(500),
@@ -1153,5 +1167,201 @@ async fn an_operation_claimed_for_an_unwanted_poll_goes_back_in_its_place() {
         "it went back ahead of the operation offered after it"
     );
 
+    pair.cleanup().await;
+}
+
+/// Register `service_id` on `engine` in `namespace`; returns the
+/// registration.
+async fn register_in(pair: &Pair, engine: &Engine, namespace: &str, service_id: &str) -> String {
+    let registered = engine
+        .service
+        .register_handlers(pair.request(RegisterHandlersRequest {
+            service_id: service_id.to_string(),
+            namespace: namespace.to_string(),
+            handlers: vec![ActorHandler {
+                actor_name: pair.actor.clone(),
+                operation: OPERATION.to_string(),
+                mode: OperationMode::Exclusive as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .expect("register handlers")
+        .into_inner();
+    assert!(registered.success, "{}", registered.error_message);
+    registered.registration_id
+}
+
+/// Poll `engine` as `service_id` in `namespace`.
+async fn poll_in(
+    pair: &Pair,
+    engine: &Engine,
+    namespace: &str,
+    service_id: &str,
+    wait: Duration,
+) -> Vec<ActorOperation> {
+    engine
+        .service
+        .poll_actor_operation(pair.request(PollActorOperationRequest {
+            service_id: service_id.to_string(),
+            namespace: namespace.to_string(),
+            max_operations: 10,
+            timeout_ms: wait.as_millis() as u64,
+            ..Default::default()
+        }))
+        .await
+        .expect("poll")
+        .into_inner()
+        .operations
+}
+
+/// Invoke on `engine` in `namespace`, in the background.
+fn invoke_in(
+    pair: &Pair,
+    engine: &Engine,
+    namespace: &str,
+    key: &str,
+) -> tokio::task::JoinHandle<InvokeOperationResponse> {
+    let service = engine.service.clone();
+    let request = pair.request(InvokeOperationRequest {
+        actor_name: pair.actor.clone(),
+        key: key.to_string(),
+        operation: OPERATION.to_string(),
+        namespace: namespace.to_string(),
+        payload: b"credit 10".to_vec(),
+        ..Default::default()
+    });
+    tokio::spawn(async move {
+        service
+            .invoke_operation(request)
+            .await
+            .expect("invoke")
+            .into_inner()
+    })
+}
+
+/// An operation invoked in one namespace goes to a worker of that namespace
+/// only, though a worker of another namespace of the same organization runs
+/// the same actor under the same service id. Before, either was handed it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_operation_goes_to_a_worker_of_its_own_namespace() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
+    register_in(&pair, &pair.b, "production", "worker").await;
+    register_in(&pair, &pair.b, "staging", "worker").await;
+
+    let invoked = invoke_in(&pair, &pair.a, "staging", &key);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        poll_in(
+            &pair,
+            &pair.b,
+            "production",
+            "worker",
+            Duration::from_millis(500)
+        )
+        .await
+        .is_empty(),
+        "a production worker was handed a staging operation"
+    );
+    let handed = poll_in(&pair, &pair.b, "staging", "worker", Duration::from_secs(5)).await;
+    assert_eq!(handed.len(), 1, "the staging worker must be handed it");
+    assert!(
+        pair.complete(&pair.b, &handed[0].operation_id, b"ok")
+            .await
+            .success
+    );
+    let answer = invoked.await.expect("invoke task");
+    assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
+
+    // A namespace with no worker of its own has no handler, whatever other
+    // namespaces run.
+    let refused = invoke_in(&pair, &pair.a, "qa", &key)
+        .await
+        .expect("invoke task");
+    assert_eq!(refused.error_code, "NO_HANDLER", "{refused:?}");
+
+    pair.cleanup().await;
+}
+
+/// One actor instance's state in two namespaces is two states. A request
+/// naming no namespace is in "default".
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn actor_state_is_kept_apart_by_namespace() {
+    let pair = Pair::new().await;
+    let write = |namespace: &str, value: &[u8]| {
+        let service = pair.a.service.clone();
+        let request = pair.request(SetStateRequest {
+            actor_name: pair.actor.clone(),
+            key: "account-1".to_string(),
+            state_key: "balance".to_string(),
+            value: value.to_vec(),
+            namespace: namespace.to_string(),
+            ..Default::default()
+        });
+        async move {
+            assert!(
+                service
+                    .set_state(request)
+                    .await
+                    .expect("set state")
+                    .into_inner()
+                    .success
+            )
+        }
+    };
+    let read = |namespace: &str| {
+        let service = pair.b.service.clone();
+        let request = pair.request(GetStateRequest {
+            actor_name: pair.actor.clone(),
+            key: "account-1".to_string(),
+            state_key: "balance".to_string(),
+            namespace: namespace.to_string(),
+            ..Default::default()
+        });
+        async move {
+            let state = service
+                .get_state(request)
+                .await
+                .expect("get state")
+                .into_inner();
+            state.exists.then_some(state.value)
+        }
+    };
+    let list = |namespace: &str| {
+        let service = pair.b.service.clone();
+        let request = pair.request(ListStateKeysRequest {
+            actor_name: pair.actor.clone(),
+            key: "account-1".to_string(),
+            namespace: namespace.to_string(),
+            ..Default::default()
+        });
+        async move {
+            service
+                .list_state_keys(request)
+                .await
+                .expect("list state keys")
+                .into_inner()
+                .keys
+        }
+    };
+
+    write("", b"10").await;
+    write("staging", b"99").await;
+    assert_eq!(read("").await.as_deref(), Some(&b"10"[..]));
+    assert_eq!(read("default").await.as_deref(), Some(&b"10"[..]));
+    assert_eq!(read("staging").await.as_deref(), Some(&b"99"[..]));
+    assert_eq!(read("production").await, None);
+    assert_eq!(list("staging").await, ["balance"]);
+    assert_eq!(list("default").await, ["balance"]);
+    assert!(list("production").await.is_empty());
+
+    let _ = sqlx::query("DELETE FROM actor_state WHERE key LIKE $1")
+        .bind(format!("org:{}:%", pair.organization))
+        .execute(&pair.pool)
+        .await;
     pair.cleanup().await;
 }
