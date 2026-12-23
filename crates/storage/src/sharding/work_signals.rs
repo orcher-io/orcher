@@ -102,7 +102,17 @@ impl WorkKey {
 struct Announcement {
     from: Uuid,
     key: WorkKey,
+    /// The shard of the runs made ready, when the announcement is for one
+    /// run: an engine that does not own it relays a waiting poll to the one
+    /// that does (#283). Left out of announcements of no one run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shard: Option<i32>,
 }
+
+/// What an engine does when it hears that runs are ready for a queue on a
+/// shard it does not own: see [`WorkSignals::on_runs_elsewhere`]. Called
+/// with the queue's namespace, the queue and the shard.
+pub type RunsElsewhereHook = Arc<dyn Fn(&str, &str, i32) + Send + Sync>;
 
 /// One queue's marks, and the polls waiting on it.
 ///
@@ -209,7 +219,7 @@ fn bit(database: usize) -> u64 {
 /// Announcements waiting to be sent to one database.
 #[derive(Default)]
 struct Outgoing {
-    keys: Mutex<HashSet<WorkKey>>,
+    keys: Mutex<HashSet<(WorkKey, Option<i32>)>>,
     ready: Notify,
 }
 
@@ -225,6 +235,7 @@ pub struct WorkSignals {
     queues: DashMap<WorkKey, Arc<Waiting>>,
     outgoing: Vec<Outgoing>,
     full_look_every: Duration,
+    runs_elsewhere: OnceLock<RunsElsewhereHook>,
     run_ended: OnceLock<RunEndedHook>,
 }
 
@@ -268,6 +279,7 @@ impl WorkSignals {
             queues: DashMap::new(),
             outgoing: (0..count).map(|_| Outgoing::default()).collect(),
             full_look_every,
+            runs_elsewhere: OnceLock::new(),
             run_ended: OnceLock::new(),
         }
     }
@@ -356,9 +368,56 @@ impl WorkSignals {
             return;
         }
         if let Some(outgoing) = self.outgoing.get(database) {
-            outgoing.keys.lock().expect("work signals lock").insert(key);
+            outgoing
+                .keys
+                .lock()
+                .expect("work signals lock")
+                .insert((key, None));
             outgoing.ready.notify_one();
         }
+    }
+
+    /// The run routed by `routing_id` is ready for `key`'s queue: mark its
+    /// database here, and announce it, with its shard, unless this engine
+    /// claims from its database, owns its shard and has a poll of the queue
+    /// waiting (`polled_here`). An engine that hears of it on a shard it does
+    /// not own relays a waiting poll to the owner
+    /// ([`Self::on_runs_elsewhere`], #283).
+    pub fn run_ready(&self, routing_id: Uuid, key: WorkKey, polled_here: bool) {
+        let database = self.database_of_run(routing_id);
+        let shard = self.resolver.as_ref().map(|r| r.shard_of(routing_id));
+        if let Some(waiting) = self.queues.get(&key) {
+            waiting.mark(bit(database));
+        }
+        let owned_here = self.claimed_here() & bit(database) != 0
+            && shard.is_none_or(|shard| self.owns_shard(shard) != Some(false));
+        if owned_here && polled_here {
+            return;
+        }
+        if let Some(outgoing) = self.outgoing.get(database) {
+            outgoing
+                .keys
+                .lock()
+                .expect("work signals lock")
+                .insert((key, shard));
+            outgoing.ready.notify_one();
+        }
+    }
+
+    /// Whether this engine owns `shard`; `None` when that is not known.
+    fn owns_shard(&self, shard: i32) -> Option<bool> {
+        let ranges = self.scope.get()?.owned_ranges();
+        if ranges.is_empty() {
+            return None;
+        }
+        Some(ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&shard)))
+    }
+
+    /// Call `hook` with the queue and the shard each time another engine
+    /// says runs are ready on a shard this one does not own. Set once; a
+    /// second hook is ignored.
+    pub fn on_runs_elsewhere(&self, hook: RunsElsewhereHook) {
+        let _ = self.runs_elsewhere.set(hook);
     }
 
     /// The run `execution_id`, routed by `routing_id` when it has one, has
@@ -369,13 +428,12 @@ impl WorkSignals {
     pub fn run_ended(&self, routing_id: Option<Uuid>, execution_id: &str) {
         let database = routing_id.map_or(0, |id| self.database_of_run(id));
         if let Some(outgoing) = self.outgoing.get(database) {
-            outgoing
-                .keys
-                .lock()
-                .expect("work signals lock")
-                .insert(WorkKey::RunEnded {
+            outgoing.keys.lock().expect("work signals lock").insert((
+                WorkKey::RunEnded {
                     execution_id: execution_id.to_string(),
-                });
+                },
+                None,
+            ));
             outgoing.ready.notify_one();
         }
     }
@@ -398,7 +456,7 @@ impl WorkSignals {
                     .keys
                     .lock()
                     .expect("work signals lock")
-                    .insert(key.clone());
+                    .insert((key.clone(), None));
                 outgoing.ready.notify_one();
             }
         }
@@ -505,7 +563,7 @@ impl WorkSignals {
         loop {
             outgoing.ready.notified().await;
             tokio::time::sleep(COALESCE).await;
-            let keys: Vec<WorkKey> = outgoing
+            let keys: Vec<(WorkKey, Option<i32>)> = outgoing
                 .keys
                 .lock()
                 .expect("work signals lock")
@@ -516,10 +574,11 @@ impl WorkSignals {
             }
             let payloads: Vec<String> = keys
                 .into_iter()
-                .filter_map(|key| {
+                .filter_map(|(key, shard)| {
                     serde_json::to_string(&Announcement {
                         from: self.instance,
                         key,
+                        shard,
                     })
                     .ok()
                 })
@@ -577,6 +636,22 @@ impl WorkSignals {
             Ok(announcement) => {
                 if let Some(waiting) = self.queues.get(&announcement.key) {
                     waiting.mark(bit(database));
+                }
+                if let (
+                    WorkKey::Runs {
+                        namespace,
+                        task_queue,
+                    },
+                    Some(shard),
+                    Some(hook),
+                ) = (
+                    &announcement.key,
+                    announcement.shard,
+                    self.runs_elsewhere.get(),
+                ) {
+                    if self.owns_shard(shard) == Some(false) {
+                        hook(namespace, task_queue, shard);
+                    }
                 }
             }
             Err(e) => debug!(database, error = %e, "ignored an announcement it could not read"),
@@ -679,8 +754,9 @@ mod tests {
         fn all_pools(&self) -> Vec<&PgPool> {
             self.0.iter().collect()
         }
-        fn shard_of(&self, _: Uuid) -> i32 {
-            0
+        fn shard_of(&self, id: Uuid) -> i32 {
+            // The first shard of the run's database.
+            (id.as_u128() % 4) as i32 * 4
         }
         fn pools_for_shard(&self, shard: i32) -> Vec<&PgPool> {
             vec![&self.0[(shard / 4) as usize]]
@@ -817,6 +893,7 @@ mod tests {
         let own = serde_json::to_string(&Announcement {
             from: signals.instance,
             key: key(),
+            shard: None,
         })
         .unwrap();
         signals.heard(1, &own);
@@ -824,10 +901,103 @@ mod tests {
         let other = serde_json::to_string(&Announcement {
             from: Uuid::new_v4(),
             key: key(),
+            shard: None,
         })
         .unwrap();
         signals.heard(1, &other);
         assert_eq!(read_empty(&four, &signals, class(1)), vec![1]);
+    }
+
+    /// A run id on `database`, of the four.
+    fn run_on(database: u128) -> Uuid {
+        loop {
+            let id = Uuid::new_v4();
+            if id.as_u128() % 4 == database {
+                return id;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_on_a_shard_another_engine_owns_is_announced_with_its_shard() {
+        let (four, signals) = signals(NEVER);
+        // Shards 4-5: half of database 1, whose other half another engine owns.
+        signals.set_claim_scope(Arc::new(Owns(vec![(4, 5)])));
+        read_empty(&four, &signals, class(1));
+        // On a shard owned here: marked, not announced.
+        let mut mine = run_on(1);
+        while four.shard_of(mine) != 4 {
+            mine = run_on(1);
+        }
+        // The databases this engine does not claim from are always read.
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 2, 3]);
+        signals.run_ready(mine, key(), true);
+        assert_eq!(outgoing(&signals, 1), 0);
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 1, 2, 3]);
+        // With no poll of the queue waiting here, announced for another's.
+        signals.run_ready(mine, key(), false);
+        let announced: Vec<_> = signals.outgoing[1]
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(announced, vec![(key(), Some(4))]);
+        // On another engine's database: announced with its shard.
+        signals.run_ready(run_on(3), key(), true);
+        let announced: Vec<_> = signals.outgoing[3]
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(announced, vec![(key(), Some(12))]);
+    }
+
+    #[tokio::test]
+    async fn runs_ready_on_a_shard_owned_elsewhere_are_handed_to_the_hook() {
+        let (_four, signals) = signals(NEVER);
+        signals.set_claim_scope(Arc::new(Owns(vec![(4, 7)])));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        signals.on_runs_elsewhere({
+            let heard = heard.clone();
+            Arc::new(move |namespace: &str, task_queue: &str, shard: i32| {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push((namespace.to_string(), task_queue.to_string(), shard))
+            })
+        });
+        let ready = |shard: Option<i32>| {
+            serde_json::to_string(&Announcement {
+                from: Uuid::new_v4(),
+                key: key(),
+                shard,
+            })
+            .unwrap()
+        };
+        signals.heard(1, &ready(Some(5)));
+        signals.heard(1, &ready(None));
+        signals.heard(3, &ready(Some(12)));
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![("ns".to_string(), "queue".to_string(), 12)]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_announcement_from_an_older_engine_without_a_shard_is_still_read() {
+        let (four, signals) = signals(NEVER);
+        read_empty(&four, &signals, class(1));
+        let older = format!(
+            r#"{{"from":"{}","key":{}}}"#,
+            Uuid::new_v4(),
+            serde_json::to_string(&key()).unwrap()
+        );
+        signals.heard(2, &older);
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![2]);
     }
 
     #[tokio::test]
@@ -867,6 +1037,7 @@ mod tests {
                 key: WorkKey::RunEnded {
                     execution_id: execution_id.to_string(),
                 },
+                shard: None,
             })
             .unwrap()
         };

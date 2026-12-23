@@ -53,7 +53,7 @@ use orcher_storage::repositories::domains::workflow_execution::{
 };
 
 // Import PollingManager for efficient long-polling
-use crate::engine::dispatch::{PollingManager, TaskPollingManager};
+use crate::engine::dispatch::{Polled, PollingManager, TaskPollingManager};
 use orcher_common::types::dispatch::polling::PollExecutionRequest;
 
 // Import ExecutionLogRepository for step result loading
@@ -976,6 +976,51 @@ impl ExecutionService {
     ) -> Self {
         self.namespace_repository = Some(namespace_repository);
         self
+    }
+
+    /// Relay the rest of the poll `req`, `wait` long, to the engine `node`,
+    /// which owns shards with ready runs this one cannot claim (#283). The
+    /// owner's answer, or `None` when it could not be relayed: the poll then
+    /// ends here with no work, and the worker polls again.
+    async fn relay_poll(
+        &self,
+        relay: Option<(
+            Arc<crate::grpc::forward::OwnerForwarder>,
+            tonic::metadata::MetadataMap,
+        )>,
+        node: String,
+        req: &PollWorkflowExecutionRequest,
+        wait: std::time::Duration,
+        received_at: std::time::Instant,
+    ) -> Option<Result<Response<PollWorkflowExecutionResponse>, Status>> {
+        use crate::grpc::forward::{Relayed, Route};
+        let (forwarder, metadata) = relay?;
+        if wait.is_zero() {
+            return None;
+        }
+        let Route::Owner { node, address } =
+            forwarder.route_to_node(orcher_cluster::NodeId::new(node), &metadata)
+        else {
+            return None;
+        };
+        let mut body = req.clone();
+        body.poll_timeout = Some(prost_types::Duration {
+            seconds: wait.as_secs() as i64,
+            nanos: wait.subsec_nanos() as i32,
+        });
+        debug!(
+            task_queue = %req.task_queue,
+            owner = %node.as_str(),
+            wait_ms = wait.as_millis(),
+            "Relaying a waiting poll to the engine whose shards have ready runs"
+        );
+        match forwarder
+            .poll_workflow_execution(&node, &address, &metadata, body, received_at)
+            .await
+        {
+            Relayed::Answered(answer) => Some(answer),
+            Relayed::NotSent(_) | Relayed::Unsupported(_) => None,
+        }
     }
 
     /// Relay each workflow completion to the node owning its workflow, when
@@ -1996,6 +2041,64 @@ impl ExecutionService {
     /// Create a gRPC server for this service
     pub fn into_server(self) -> ExecutionServiceServer<Self> {
         ExecutionServiceServer::from_arc(self.into_shared())
+    }
+
+    /// The task executions this service reads and writes.
+    pub(crate) fn task_executions(&self) -> Arc<TaskExecutionRepository> {
+        Arc::clone(&self.task_execution_repository)
+    }
+
+    /// Hand back the task attempt `request`'s token names, uncounted, for
+    /// another worker to be handed at once: its worker was handed it and
+    /// will not run it, as a worker session shutting down tells. An attempt
+    /// that has completed, failed or been handed elsewhere is left as it is,
+    /// and that is not an error.
+    pub async fn release_task_attempt(
+        &self,
+        request: Request<orcher_proto::orcher::v1::ReleaseTask>,
+    ) -> Result<(), Status> {
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let token = crate::grpc::task_token::decode(&request.get_ref().task_token)?;
+        let task = match self
+            .task_execution_repository
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
+            .await
+        {
+            Ok(Some(found)) if may_act_on_task(&found, caller, &token) => found,
+            // Another organization's, or no longer under this token: there
+            // is nothing of the caller's to hand back.
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                return Err(Status::unavailable(format!(
+                    "Could not read the task to hand back: {e}"
+                )))
+            }
+        };
+        authorize_op(
+            &request,
+            ServiceOperation::CompleteActivityTask,
+            &task.namespace,
+        )?;
+        let released = self
+            .task_execution_repository
+            .release_started_attempt(&token.raw, &token.workflow_id)
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not hand back the task: {e}")))?;
+        if let Some(released) = released {
+            info!(
+                task_id = %task.task_id,
+                attempt = task.attempt_number,
+                reason = %request.get_ref().reason,
+                "Task handed back by its worker, uncounted, for another worker"
+            );
+            if let Some(ref task_manager) = self.task_polling_manager {
+                task_manager
+                    .notify_work_available(&released.task_queue, &released.namespace)
+                    .await;
+            }
+        }
+        Ok(())
     }
 
     /// This service, shared: to serve it and also hand it to another
@@ -3205,6 +3308,20 @@ impl ExecutionServiceTrait for ExecutionService {
         // The calling tenant, read before the request is consumed.
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let connection = request.remote_addr();
+        let received_at = std::time::Instant::now();
+        // A poll that has not been relayed already may be relayed to the
+        // engine whose shards have ready runs this one cannot claim (#283),
+        // with the caller's own credentials. One relayed here already is not
+        // relayed again: told to go elsewhere, it ends with no work.
+        let relay = self
+            .owner_forwarder
+            .clone()
+            .filter(|_| {
+                !request
+                    .metadata()
+                    .contains_key(crate::grpc::forward::FORWARDED_BY_HEADER)
+            })
+            .map(|forwarder| (forwarder, request.metadata().clone()));
         let req = request.into_inner();
         let mut poll_guard = PollDurationGuard::new(&req.task_queue, &req.namespace);
 
@@ -3398,11 +3515,16 @@ impl ExecutionServiceTrait for ExecutionService {
             let polling_manager = self.polling_manager.clone();
             let identity = req.identity.clone();
             let mut polled_tx = polled_tx;
+            // Any poll may be told that the runs are on another engine's
+            // shards (#283). One this engine may relay goes there; one it
+            // may not, such as a poll relayed here already, ends with no
+            // work, and the worker polls again through its balancer rather
+            // than wait here for runs this engine cannot claim.
             tokio::spawn(async move {
                 let result = polling_manager
-                    .poll_execution_until(poll_request, polled_tx.closed())
+                    .poll_execution_or_relay(poll_request, polled_tx.closed())
                     .await;
-                if let Err(Ok(Some(undelivered))) = polled_tx.send(result) {
+                if let Err(Ok(Polled::Activation(undelivered))) = polled_tx.send(result) {
                     polling_manager
                         .hand_back(
                             &undelivered.execution_id,
@@ -3418,6 +3540,22 @@ impl ExecutionServiceTrait for ExecutionService {
             .map_err(|_| Status::internal("The poll ended without an answer"))?
             // The permit goes back when `permit` drops on the way out.
             .map_err(|e| poll_failure("Failed to poll for execution", e))?;
+
+        let poll_response = match poll_response {
+            Polled::Activation(response) => Some(*response),
+            Polled::Nothing => None,
+            Polled::RelayTo(node) => {
+                // The permit taken here goes back as this request ends; the
+                // owner takes its own for any activation it hands out.
+                let wait = std::time::Duration::from_secs(poll_timeout_secs)
+                    .saturating_sub(received_at.elapsed());
+                if let Some(relayed) = self.relay_poll(relay, node, &req, wait, received_at).await {
+                    poll_guard.success();
+                    return relayed;
+                }
+                None
+            }
+        };
 
         // No work: the permit goes back with the guard, and the worker is told
         // to poll again.

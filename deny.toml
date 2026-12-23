@@ -23,24 +23,14 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 
 # Ignore specific advisories (add RUSTSEC IDs as needed)
 ignore = [
-    # Ignore unmaintained paste crate - indirect dependency from rmp-serde
-    "RUSTSEC-2024-0436",
-    # Ignore unmaintained proc-macro-error - indirect dependency from utoipa
-    "RUSTSEC-2024-0370",
     # Ignore idna 0.4.0 vulnerability - pinned by validator 0.16.x transitive dep
     "RUSTSEC-2024-0421",
-    # Ignore unmaintained bincode - no drop-in replacement, v1.3.3 is stable
-    "RUSTSEC-2025-0141",
-    # Ignore unmaintained opentelemetry-jaeger - migrate to OTLP exporter later
-    "RUSTSEC-2025-0123",
-    # Ignore rsa timing sidechannel - no safe upgrade available yet
-    "RUSTSEC-2023-0071",
-    # Ignore unmaintained rustls-pemfile - pinned by tonic 0.12.x
-    "RUSTSEC-2025-0134",
     # Ignore protobuf recursion crash - pinned to v2 by prometheus 0.13.x
     "RUSTSEC-2024-0437",
-    # Ignore astral-tokio-tar PAX extension validation - dev-only dep via testcontainers
-    "RUSTSEC-2026-0066",
+    # Ignore unmaintained chrono and chrono-tz - no vulnerability; every
+    # timestamp uses them, so moving to another crate is a change of its own
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
 ]
 
 [licenses]
