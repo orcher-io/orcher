@@ -2268,7 +2268,7 @@ impl ExecutionService {
             task_queue: req.task_queue.clone(),
             namespace: req.namespace.clone(),
             input: input_bytes,
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(payload.get("headers")),
             scheduled_time: Some(orcher_proto::prost_types::Timestamp {
                 seconds: task.created_at.timestamp(),
                 nanos: task.created_at.timestamp_subsec_nanos() as i32,
@@ -2415,7 +2415,7 @@ impl ExecutionService {
             task_queue: req.task_queue.clone(),
             namespace: req.namespace.clone(),
             input: input_bytes,
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(payload.get("headers")),
             scheduled_time: Some(orcher_proto::prost_types::Timestamp {
                 seconds: sync_task.created_at.timestamp(),
                 nanos: sync_task.created_at.timestamp_subsec_nanos() as i32,
@@ -2477,7 +2477,7 @@ impl ExecutionService {
             task_queue: task.task_queue.clone(),
             namespace: task.namespace.clone(),
             input: task.input.clone().unwrap_or_default(),
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(Some(&task.headers)),
             scheduled_time: Some(prost_types::Timestamp {
                 seconds: task.scheduled_at.timestamp(),
                 nanos: task.scheduled_at.timestamp_subsec_nanos() as i32,
