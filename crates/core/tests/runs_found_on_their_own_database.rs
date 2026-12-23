@@ -343,6 +343,63 @@ async fn a_poll_for_held_runs_reads_only_their_databases() {
     }
 }
 
+/// A claim of one run that is not claimable, as when another poll took it
+/// first, reads only the run's own database: the claim and a look for the
+/// run there, not a claim on every other database (#266).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_claim_of_a_run_already_taken_reads_only_its_database() {
+    prepare().await;
+
+    let engine = Engine::new().await;
+    let mut runs = Vec::new();
+    let mut held = [0i64; DATABASES];
+    for _ in 0..RUNS {
+        let run = new_run();
+        let on = engine.database_of(run.id.as_uuid());
+        held[on] += 1;
+        engine.create(&run).await;
+        let claimed = engine
+            .runs
+            .claim_execution_by_id_from(&run.execution_id, "first", 60, None, None, None, &[])
+            .await
+            .expect("claim the run");
+        assert!(claimed.is_some(), "a new run is claimed");
+        runs.push((run.execution_id, on));
+    }
+    assert!(
+        held.iter().all(|&n| n > 0),
+        "every database should hold a run, but {RUNS} runs landed {held:?}: rerun"
+    );
+    engine.close().await;
+
+    // Each database's runs claimed again, one database at a time: no other
+    // database is read for them. Counted as whether a database scanned at
+    // all, which does not hang on how many scans a plan takes.
+    for db in 0..DATABASES {
+        let before = settled_scans().await;
+        let engine = Engine::new().await;
+        for (execution_id, _) in runs.iter().filter(|(_, on)| *on == db) {
+            let claimed = engine
+                .runs
+                .claim_execution_by_id_from(execution_id, "second", 60, None, None, None, &[])
+                .await
+                .expect("claim the run again");
+            assert!(claimed.is_none(), "a run claimed is not claimed again");
+        }
+        engine.close().await;
+        let after = settled_scans().await;
+        let made: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
+        let scanned: Vec<usize> = (0..DATABASES).filter(|d| made[*d] > 0).collect();
+        assert_eq!(
+            scanned,
+            vec![db],
+            "claims of database {db}'s runs should read it alone; by database the \
+             scans were {made:?}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn a_run_whose_execution_id_is_not_its_routing_id_is_still_found() {
@@ -367,5 +424,13 @@ async fn a_run_whose_execution_id_is_not_its_routing_id_is_still_found() {
         .expect("look the run up")
         .expect("the run is found");
     assert_eq!(found.progress, Some(serde_json::json!({ "step": 1 })));
+    // And claimed by its execution id: not on the database that id names,
+    // so the claim goes on to the others.
+    let claimed = engine
+        .runs
+        .claim_execution_by_id_from(&run.execution_id, "worker", 60, None, None, None, &[])
+        .await
+        .expect("claim the run");
+    assert!(claimed.is_some(), "the run is claimed where it is");
     engine.close().await;
 }
