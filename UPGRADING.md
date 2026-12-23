@@ -4,6 +4,24 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
+## Unreleased
+
+- Without sign-in (`security.auth_mode = "none"`), the REST API answers only
+  requests whose `Host` is `localhost`, an IP address, the name the HTTP
+  address is bound to, or a name in `ORCHER_ALLOWED_HOSTS` (comma-separated).
+  If you reach an engine without sign-in by another name, such as a container
+  name in a private network, add it there.
+- REST writes (`POST`, `PUT`, `PATCH`, `DELETE`) that carry an `Origin` are
+  refused unless it is the engine's own or one of `CORS_ALLOWED_ORIGINS`.
+  Clients that send no `Origin` (the CLI, the SDKs, scripts) are not affected.
+  If your own web app writes to the API, list its origin in
+  `CORS_ALLOWED_ORIGINS`, as its reads already needed.
+- `RespondQueryTask` and `RespondUpdateTask` need the activation token of the
+  workflow activation their answers are for, in `task_token`. The SDKs answer
+  on the workflow completion instead and are not affected.
+- A worker's `service_id` stays with the organization that registered it:
+  another organization registering the same id is refused.
+
 ## 0.7.11
 
 - A worker process that dies has what it held released 2s after its

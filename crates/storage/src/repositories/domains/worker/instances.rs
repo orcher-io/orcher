@@ -157,14 +157,26 @@ impl WorkerInstanceRepository {
         lapse_secs: i64,
         lookback_secs: i64,
     ) -> OrcherResult<Vec<LapsedInstance>> {
+        // Judged lapsed and marked released in one statement, each row
+        // judged again under its lock, so a process recorded in between is
+        // neither released nor marked; see `released_since`.
         let rows: Vec<(Uuid, String, String, Timestamptz)> = sqlx::query_as(
             r#"
-            SELECT organization_id, namespace, worker_instance_id, last_seen
-            FROM worker_instances
-            WHERE last_seen < NOW() - make_interval(secs => $1)
-              AND last_seen >= NOW() - make_interval(secs => $2)
-            ORDER BY last_seen DESC
-            LIMIT $3
+            UPDATE worker_instances w
+            SET released_at = NOW()
+            FROM (
+                SELECT organization_id, namespace, worker_instance_id
+                FROM worker_instances
+                WHERE last_seen < NOW() - make_interval(secs => $1)
+                  AND last_seen >= NOW() - make_interval(secs => $2)
+                ORDER BY last_seen DESC
+                LIMIT $3
+            ) l
+            WHERE w.organization_id = l.organization_id
+              AND w.namespace = l.namespace
+              AND w.worker_instance_id = l.worker_instance_id
+              AND w.last_seen < NOW() - make_interval(secs => $1)
+            RETURNING w.organization_id, w.namespace, w.worker_instance_id, w.last_seen
             "#,
         )
         .bind(lapse_secs as f64)
@@ -203,17 +215,34 @@ impl WorkerInstanceRepository {
         let namespaces: Vec<&str> = candidates.iter().map(|c| c.1.as_str()).collect();
         let instances: Vec<&str> = candidates.iter().map(|c| c.2.as_str()).collect();
         let secs: Vec<f64> = candidates.iter().map(|c| c.3).collect();
+        // Judged gone and marked released in one statement, as in `lapsed`:
+        // a recorded process is judged again under its row's lock, and one
+        // never recorded has nothing to mark.
         let rows: Vec<(Uuid, String, String, Timestamptz)> = sqlx::query_as(
             r#"
+            WITH c AS (
+                SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::double precision[])
+                     AS c(organization_id, namespace, instance, secs)
+            ),
+            marked AS (
+                UPDATE worker_instances w
+                SET released_at = NOW()
+                FROM c
+                WHERE w.organization_id = c.organization_id
+                  AND w.namespace = c.namespace
+                  AND w.worker_instance_id = c.instance
+                  AND w.last_seen < NOW() - make_interval(secs => c.secs)
+                RETURNING w.organization_id, w.namespace, w.worker_instance_id
+            )
+            SELECT organization_id, namespace, worker_instance_id, NOW() FROM marked
+            UNION ALL
             SELECT c.organization_id, c.namespace, c.instance, NOW()
-            FROM unnest($1::uuid[], $2::text[], $3::text[], $4::double precision[])
-                 AS c(organization_id, namespace, instance, secs)
+            FROM c
             WHERE NOT EXISTS (
                 SELECT 1 FROM worker_instances w
                 WHERE w.organization_id = c.organization_id
                   AND w.namespace = c.namespace
                   AND w.worker_instance_id = c.instance
-                  AND w.last_seen >= NOW() - make_interval(secs => c.secs)
             )
             "#,
         )
@@ -239,6 +268,62 @@ impl WorkerInstanceRepository {
                 },
             )
             .collect())
+    }
+
+    /// Record that the process `worker_instance_id` of `organization_id`
+    /// (the nil UUID for none) in `namespace` opened a worker session now.
+    /// Returns when, by the database's clock, in microseconds since the Unix
+    /// epoch, and, when the session resumes one that opened at
+    /// `resumes_opened_at` (as this returned it then), whether what the
+    /// process held is still held for it: true unless its claims were
+    /// released after then, or it is not known here at all (forgotten, long
+    /// after its claims timed out, or never recorded).
+    ///
+    /// Recording first makes the answer hold: a release judges a process by
+    /// when it was last seen, under the row's lock (see [`Self::lapsed`] and
+    /// [`Self::not_seen_since`]), so none is judged after this record on
+    /// what came before it, and one committed before it is seen here.
+    pub async fn open_session(
+        &self,
+        organization_id: Uuid,
+        namespace: &str,
+        worker_instance_id: &str,
+        identity: &str,
+        resumes_opened_at: Option<i64>,
+    ) -> OrcherResult<(i64, bool)> {
+        sqlx::query_as(
+            r#"
+            WITH before AS (
+                SELECT 1 FROM worker_instances
+                WHERE organization_id = $1 AND namespace = $2 AND worker_instance_id = $3
+            ),
+            seen AS (
+                INSERT INTO worker_instances
+                    (organization_id, namespace, worker_instance_id, identity, last_seen)
+                VALUES ($1, $2, $3, $4, NOW())
+                ON CONFLICT (organization_id, namespace, worker_instance_id) DO UPDATE
+                SET last_seen = NOW(),
+                    identity = EXCLUDED.identity
+                RETURNING released_at, last_seen
+            )
+            SELECT (EXTRACT(EPOCH FROM seen.last_seen) * 1000000)::BIGINT,
+                   $5::BIGINT IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM before)
+                   AND (seen.released_at IS NULL
+                        OR seen.released_at < to_timestamp($5::BIGINT / 1000000.0))
+            FROM seen
+            "#,
+        )
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(worker_instance_id)
+        .bind(identity)
+        .bind(resumes_opened_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to record a worker session opening: {e}"))
+        })
     }
 
     /// Record that `seen` were polling their queues now.

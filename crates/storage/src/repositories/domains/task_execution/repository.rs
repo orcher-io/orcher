@@ -1365,6 +1365,116 @@ impl TaskExecutionRepository {
         Ok(row.map(Into::into))
     }
 
+    /// Hand back, uncounted, the attempt the task token `task_token` was
+    /// issued for, on the run whose routing id is `workflow_id`: a worker was
+    /// handed it and will not run it. The attempt is waiting again, as if it
+    /// had never been handed out: no worker, token, start or heartbeat, and
+    /// its attempt number unchanged, so its retry policy and timeouts are
+    /// untouched. Its dispatch row is opened again in the same statement, as
+    /// [`Self::reclaim_expired_eager_tasks`] does, for another worker to be
+    /// handed it.
+    ///
+    /// Returns the task's queue when it was handed back; `None` for an
+    /// attempt no longer running under that token (it completed, failed, or
+    /// was handed elsewhere), which is left as it is.
+    pub async fn release_started_attempt(
+        &self,
+        task_token: &str,
+        workflow_id: &str,
+    ) -> OrcherResult<Option<ReclaimedEagerTask>> {
+        let sql = format!(
+            r#"
+            WITH started AS (
+            UPDATE task_executions
+            SET status = 'scheduled',
+                service_identity = NULL,
+                task_token = NULL,
+                started_at = NULL,
+                eager_claim_expires_at = NULL,
+                auto_heartbeat_timeout_secs = NULL,
+                worker_instance_id = NULL,
+                last_heartbeat_at = NULL,
+                updated_at = NOW()
+            WHERE task_token = $1
+              AND (status = 'started') IS TRUE
+            RETURNING workflow_id, execution_id, task_id, attempt_number, task_queue, namespace
+            ),
+            reopened AS (
+            UPDATE outbox_queue o
+            SET status = 'pending',
+                completed_at = NULL,
+                processing_started_at = NULL,
+                next_retry_at = NULL,
+                lease_expires_at = NULL,
+                lease_owner = NULL,
+                attempt_count = 0
+            FROM started s
+            WHERE {ATTEMPT_DISPATCH}
+              AND o.status <> 'pending'
+            )
+            SELECT workflow_id, task_queue, namespace FROM started
+            "#
+        );
+        for pool in self.pools_for_workflow_id(workflow_id) {
+            let released: Option<ReclaimedEagerTask> = sqlx::query_as(&sql)
+                .bind(task_token)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to hand back a task attempt: {e}"))
+                })?;
+            if released.is_some() {
+                return Ok(released);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Of the task attempts given, each as its task token and the routing id
+    /// of its run (as a heartbeat names them), the indexes of those whose
+    /// work their workflow's cancellation stops (see
+    /// [`STOPPED_BY_CANCELLATION`]), in no particular order. One statement
+    /// per database the attempts are on, each attempt read on its run's own
+    /// database. An attempt that is not found is not stopped.
+    pub async fn stopped_by_cancellation_among(
+        &self,
+        attempts: &[(String, String)],
+    ) -> OrcherResult<Vec<usize>> {
+        let pools = self.scan_pools();
+        // Each database's attempts, in the order the databases are listed.
+        let mut routed: Vec<Vec<usize>> = vec![Vec::new(); pools.len()];
+        for (index, (_, workflow_id)) in attempts.iter().enumerate() {
+            let own = self.pools_for_workflow_id(workflow_id)[0];
+            if let Some(i) = pools.iter().position(|p| std::ptr::eq(*p, own)) {
+                routed[i].push(index);
+            }
+        }
+        let mut stopped = Vec::new();
+        for (pool, indexes) in pools.iter().zip(&routed) {
+            if indexes.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = indexes.iter().map(|&i| attempts[i].0.as_str()).collect();
+            let positions: Vec<i32> = indexes.iter().map(|&i| i as i32).collect();
+            let found: Vec<i32> = sqlx::query_scalar(&format!(
+                "SELECT a.i FROM unnest($1::text[], $2::int[]) AS a(task_token, i) \
+                 JOIN task_executions t ON t.task_token = a.task_token \
+                 WHERE {STOPPED_BY_CANCELLATION}"
+            ))
+            .bind(&tokens)
+            .bind(&positions)
+            .fetch_all(*pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to read which tasks a cancellation stopped: {e}"
+                ))
+            })?;
+            stopped.extend(found.into_iter().map(|i| i as usize));
+        }
+        Ok(stopped)
+    }
+
     /// Whether the task execution `id`, of the workflow with row id
     /// `workflow_id`, is work its workflow's cancellation stops (see
     /// [`STOPPED_BY_CANCELLATION`]). `false` for a task that does not exist.

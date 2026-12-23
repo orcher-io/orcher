@@ -54,6 +54,40 @@ pub struct ActorServiceImpl {
 }
 
 impl ActorServiceImpl {
+    /// Hand back the actor operation `request` names, that its worker was
+    /// handed and will not run, for another worker to be handed at once.
+    /// Refused with FAILED_PRECONDITION once the worker has begun on it (it
+    /// read or wrote its instance's state, or appended to its streams), and
+    /// for one this engine does not hold: the worker completes it instead.
+    pub(crate) async fn release_actor_operation(
+        &self,
+        request: Request<orcher_proto::orcher::v1::ReleaseActorOperation>,
+    ) -> Result<(), Status> {
+        authorize(&request, ServiceOperation::CompleteActivityTask)?;
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+        match self.router.hand_back(caller, &req.operation_id).await {
+            Ok(()) => {
+                info!(
+                    operation_id = %req.operation_id,
+                    reason = %req.reason,
+                    "Actor operation handed back by its worker"
+                );
+                Ok(())
+            }
+            Err(crate::actor::router::HandBackRefusal::Begun) => Err(Status::failed_precondition(
+                "the operation has begun: it read or wrote its actor's state, or appended to \
+                 its streams. Complete it instead",
+            )),
+            Err(crate::actor::router::HandBackRefusal::NotRunning) => {
+                Err(Status::failed_precondition(
+                    "this engine holds no running operation by that id to hand back: \
+                     complete it instead",
+                ))
+            }
+        }
+    }
+
     /// Create a new actor service implementation
     pub fn new(
         router: Arc<ActorRouter>,
@@ -342,6 +376,11 @@ impl ActorService for ActorServiceImpl {
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
 
+        // Its operation has begun on the instance, and can no longer be
+        // handed back to run elsewhere.
+        self.router
+            .begun(caller, &req.actor_name, &req.key, &req.execution_id);
+
         debug!(
             "GetState: actor={}, key={}, state_key={}, execution_id={}",
             req.actor_name, req.key, req.state_key, req.execution_id
@@ -422,6 +461,11 @@ impl ActorService for ActorServiceImpl {
                 Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
             }
         }
+
+        // Its operation has begun on the instance, and can no longer be
+        // handed back to run elsewhere.
+        self.router
+            .begun(caller, &req.actor_name, &req.key, &req.execution_id);
 
         debug!(
             "SetState: actor={}, key={}, state_key={}, size={} bytes, execution_id={}",
@@ -540,6 +584,11 @@ impl ActorService for ActorServiceImpl {
             }
         }
 
+        // Its operation has begun on the instance, and can no longer be
+        // handed back to run elsewhere.
+        self.router
+            .begun(caller, &req.actor_name, &req.key, &req.execution_id);
+
         debug!(
             "DeleteState: actor={}, key={}, state_key={}, execution_id={}",
             req.actor_name, req.key, req.state_key, req.execution_id
@@ -598,6 +647,11 @@ impl ActorService for ActorServiceImpl {
         // writes the authenticated organization there.
         let org_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
+
+        // Its operation has begun on the instance, and can no longer be
+        // handed back to run elsewhere.
+        self.router
+            .begun(org_id, &req.actor_name, &req.key, &req.execution_id);
 
         debug!(
             "ListStateKeys: actor={}, key={}, prefix={:?}, execution_id={}",
