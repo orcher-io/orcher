@@ -1,8 +1,9 @@
 //! A run woken by its task's completion goes straight to a poll waiting for
 //! it (orcher-io/orcher#276): its claim is released and the run claimed for
 //! that poll in one transaction, so no other claim takes it meanwhile, and
-//! nothing is queued for the other polls. With no poll waiting, it is woken
-//! as before: released, queued and announced.
+//! nothing is queued for the other polls. With no poll waiting, it is
+//! released and its database marked, and the next poll's scan takes it: it is
+//! not queued for a claim by id as well, which a scan most often beat.
 //!
 //! Requires PostgreSQL. Run with:
 //!
@@ -328,7 +329,7 @@ async fn a_poll_waiting_when_the_task_completes_is_handed_the_run() {
 
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
-async fn with_no_poll_waiting_the_run_is_woken_as_before() {
+async fn with_no_poll_waiting_the_run_is_left_to_the_scan() {
     let pool = pool().await;
     let (mut client, polling) = engine(&pool).await;
     let (id, execution_id, queue) = workflow(&pool).await;
@@ -338,8 +339,8 @@ async fn with_no_poll_waiting_the_run_is_woken_as_before() {
     complete_task(&mut client, token).await;
     assert_eq!(
         polling.try_pop_continuation(&queue, NAMESPACE, WORKER),
-        Some(execution_id.clone()),
-        "the released run is queued for the next poll"
+        None,
+        "nothing is queued for a claim by id beside the scan"
     );
     let claimed_by: Option<String> =
         sqlx::query_scalar("SELECT claimed_by FROM workflow_executions WHERE id = $1")
@@ -347,9 +348,12 @@ async fn with_no_poll_waiting_the_run_is_woken_as_before() {
             .fetch_one(&pool)
             .await
             .expect("read the run");
-    assert_eq!(claimed_by, None, "and released for any claim");
+    assert_eq!(claimed_by, None, "the run is released for any claim");
     let next = poll_workflow(&mut client, &queue, 5).await;
-    assert_eq!(next.execution_id, execution_id, "which takes it");
+    assert_eq!(
+        next.execution_id, execution_id,
+        "and the next poll's scan takes it"
+    );
 
     cleanup(&pool, id).await;
 }

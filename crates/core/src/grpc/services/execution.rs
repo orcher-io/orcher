@@ -7212,23 +7212,17 @@ impl ExecutionService {
         task_queue: &str,
         preferred_worker: Option<String>,
     ) -> OrcherResult<()> {
-        // Fast path: push to in-memory continuation queue for direct dispatch
-        // The poller takes it without running the claim scan query.
-        // Hold it for the worker process that keeps this run's journal (the
-        // journal holder), whose polls take it first.
-        self.polling_manager.push_continuation(
-            task_queue,
-            namespace,
-            execution_id,
-            preferred_worker.clone(),
-        );
-
+        // Not queued for a claim by id as well: a released run is claimable
+        // by any scan of its database, which most often took it before the
+        // poll that popped it, whose claim then found nothing (#276). Held a
+        // moment in the database for the worker process that keeps its
+        // journal, `preferred_worker`, as the release left it.
         debug!(
             workflow_id = %workflow_id,
             execution_id = %execution_id,
             task_queue = %task_queue,
             preferred_worker = ?preferred_worker,
-            "Requeue: pushed to continuation queue"
+            "Requeue: released for the scan of its database"
         );
 
         // Notify polling manager to wake a waiting poller
