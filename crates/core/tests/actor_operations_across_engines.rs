@@ -26,15 +26,16 @@ use std::time::Duration;
 use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardId, ShardMap, StaticCluster};
 use orcher_core::actor::{
     ActorRouter, ActorStateStorage, ActorStreamSettings, ActorStreams, DbHandlerDirectory,
-    DbReadyOperations, ReadyOperations,
+    DbReadyOperations, Poll, ReadyOperations,
 };
 use orcher_core::grpc::forward::{ForwardConfig, OwnerForwarder};
 use orcher_core::grpc::services::ActorServiceImpl;
 use orcher_proto::orcher::v1::actor_service_server::ActorService;
 use orcher_proto::orcher::v1::{
     ActorHandler, ActorOperation, CompleteActorOperationRequest, CompleteActorOperationResponse,
-    DeleteStateRequest, ExecutionStatus, InvokeOperationRequest, InvokeOperationResponse,
-    OperationMode, PollActorOperationRequest, RegisterHandlersRequest, SetStateRequest,
+    DeleteStateRequest, DeregisterHandlersRequest, ExecutionStatus, InvokeOperationRequest,
+    InvokeOperationResponse, OperationMode, PollActorOperationRequest, RegisterHandlersRequest,
+    SetStateRequest,
 };
 use orcher_storage::repositories::domains::actor::{
     ActorReadyOperationRepository, ActorStreamRepository, ReadyOperationRow,
@@ -215,12 +216,13 @@ impl Pair {
         request
     }
 
-    async fn register(&self, engine: &Engine, service_id: &str) {
+    /// Register `service_id` on `engine`; returns the registration.
+    async fn register(&self, engine: &Engine, service_id: &str) -> String {
         self.register_as(self.organization, engine, service_id)
-            .await;
+            .await
     }
 
-    async fn register_as(&self, organization: Uuid, engine: &Engine, service_id: &str) {
+    async fn register_as(&self, organization: Uuid, engine: &Engine, service_id: &str) -> String {
         let registered = engine
             .service
             .register_handlers(self.request_as(
@@ -248,6 +250,43 @@ impl Pair {
             .expect("register handlers")
             .into_inner();
         assert!(registered.success, "{}", registered.error_message);
+        registered.registration_id
+    }
+
+    /// End `service_id`'s registration `registration_id` on `engine`.
+    async fn deregister(&self, engine: &Engine, service_id: &str, registration_id: &str) -> bool {
+        engine
+            .service
+            .deregister_handlers(self.request(DeregisterHandlersRequest {
+                service_id: service_id.to_string(),
+                registration_id: registration_id.to_string(),
+            }))
+            .await
+            .expect("deregister handlers")
+            .into_inner()
+            .ended
+    }
+
+    /// Poll `engine` as `service_id`, under `registration_id`.
+    async fn poll_under(
+        &self,
+        engine: &Engine,
+        service_id: &str,
+        registration_id: &str,
+        wait: Duration,
+    ) -> Vec<ActorOperation> {
+        engine
+            .service
+            .poll_actor_operation(self.request(PollActorOperationRequest {
+                service_id: service_id.to_string(),
+                max_operations: 10,
+                timeout_ms: wait.as_millis() as u64,
+                registration_id: registration_id.to_string(),
+            }))
+            .await
+            .expect("poll")
+            .into_inner()
+            .operations
     }
 
     /// A key of this test's actor whose instance `engine` owns.
@@ -315,6 +354,7 @@ impl Pair {
                     service_id: service_id.to_string(),
                     max_operations: 10,
                     timeout_ms: wait.as_millis() as u64,
+                    ..Default::default()
                 },
             ))
             .await
@@ -611,6 +651,7 @@ async fn operations_of_an_engine_that_left_are_not_handed_out() {
             execution_id: Uuid::new_v4().to_string(),
             metadata: Default::default(),
             priority: 0,
+            seq: None,
         })
         .await
         .expect("offer");
@@ -935,5 +976,182 @@ async fn a_narrowed_stream_read_is_answered_where_the_operation_was_admitted() {
         .bind(&pair.actor)
         .execute(&pair.pool)
         .await;
+    pair.cleanup().await;
+}
+
+/// A worker that is shutting down ends its registration, and its open poll
+/// on another engine ends at once, handed nothing. The operation invoked
+/// after goes to the worker still running. Before, the open poll went on
+/// waiting with the handlers it had read when it started, was handed the
+/// operation, and the operation was lost until the completion timeout.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_that_deregisters_is_handed_nothing_and_the_other_runs_the_operation() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
+    let stopping = pair.register(&pair.a, "worker-stopping").await;
+    pair.register(&pair.b, "worker-running").await;
+
+    let open_poll = {
+        let engine = pair.b.service.clone();
+        let request = pair.request(PollActorOperationRequest {
+            service_id: "worker-stopping".to_string(),
+            max_operations: 10,
+            timeout_ms: 30_000,
+            registration_id: stopping.clone(),
+        });
+        tokio::spawn(async move {
+            engine
+                .poll_actor_operation(request)
+                .await
+                .expect("poll")
+                .into_inner()
+                .operations
+        })
+    };
+    // Let the poll start waiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(pair.deregister(&pair.a, "worker-stopping", &stopping).await);
+    let handed = tokio::time::timeout(Duration::from_secs(3), open_poll)
+        .await
+        .expect("the open poll must end when its registration does")
+        .expect("poll task");
+    assert!(
+        handed.is_empty(),
+        "the stopping worker was handed {handed:?}"
+    );
+
+    let invoked = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.b, "worker-running").await;
+    assert_eq!(handed.len(), 1, "the running worker must be handed it");
+    assert!(
+        pair.complete(&pair.b, &handed[0].operation_id, b"ok")
+            .await
+            .success
+    );
+    let answer = invoked.await.expect("invoke task");
+    assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
+
+    pair.cleanup().await;
+}
+
+/// A poll under a registration the worker has since replaced, by
+/// registering again, is answered at once with nothing; a notice ending the
+/// replaced registration leaves the current one alone.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_replaced_registration_is_handed_nothing_and_cannot_end_the_current_one() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
+    let first = pair.register(&pair.a, "worker").await;
+    let second = pair.register(&pair.b, "worker").await;
+    assert_ne!(first, second);
+
+    let started = tokio::time::Instant::now();
+    assert!(pair
+        .poll_under(&pair.b, "worker", &first, Duration::from_secs(10))
+        .await
+        .is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a poll under a replaced registration must not wait"
+    );
+    assert!(
+        !pair.deregister(&pair.a, "worker", &first).await,
+        "the replaced registration had already ended"
+    );
+
+    let invoked = pair.invoke(&pair.a, &key);
+    let handed = pair
+        .poll_under(&pair.b, "worker", &second, Duration::from_secs(5))
+        .await;
+    assert_eq!(handed.len(), 1, "the current registration is still served");
+    assert!(
+        pair.complete(&pair.b, &handed[0].operation_id, b"ok")
+            .await
+            .success
+    );
+    invoked.await.expect("invoke task");
+
+    pair.cleanup().await;
+}
+
+/// A poll that stops being wanted once it has claimed an operation, as when
+/// its registration ends during the claim.
+struct WantedOnce(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl Poll for WantedOnce {
+    async fn abandoned(&self) {
+        std::future::pending::<()>().await
+    }
+
+    async fn wanted(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// An operation claimed for a poll that is no longer wanted goes back, ahead
+/// of those offered after it, and the next poll takes it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_operation_claimed_for_an_unwanted_poll_goes_back_in_its_place() {
+    let pair = Pair::new().await;
+    let offer = |id: String| {
+        let ready = pair.a.ready.clone();
+        let operation = ActorOperation {
+            operation_id: id,
+            actor_name: pair.actor.clone(),
+            operation: OPERATION.to_string(),
+            key: "account-1".to_string(),
+            ..Default::default()
+        };
+        let organization = Some(pair.organization);
+        async move { ready.offer(organization, operation).await.expect("offer") }
+    };
+    let first = pair.a.ready.new_operation_id();
+    let second = pair.a.ready.new_operation_id();
+    offer(first.clone()).await;
+    offer(second.clone()).await;
+    let handlers = [(pair.actor.clone(), OPERATION.to_string())].into();
+
+    let taken = pair
+        .b
+        .ready
+        .take(
+            Some(pair.organization),
+            &handlers,
+            1,
+            Duration::from_millis(500),
+            &WantedOnce(Default::default()),
+        )
+        .await
+        .expect("take");
+    assert!(taken.is_empty(), "an unwanted poll is handed nothing");
+    assert_eq!(
+        pair.waiting_rows().await,
+        2,
+        "the claimed operation went back"
+    );
+
+    let taken = pair
+        .b
+        .ready
+        .take(
+            Some(pair.organization),
+            &handlers,
+            1,
+            Duration::from_millis(500),
+            &orcher_core::actor::ready_operations::UntilTimeout,
+        )
+        .await
+        .expect("take");
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].operation.operation_id, first,
+        "it went back ahead of the operation offered after it"
+    );
+
     pair.cleanup().await;
 }

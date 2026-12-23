@@ -144,6 +144,59 @@ impl ActorHandlerRepository {
         Ok(updated.rows_affected() > 0)
     }
 
+    /// The worker's current registration, if it was heard from within
+    /// `gone_after_secs`.
+    pub async fn registration_of(
+        &self,
+        organization_id: Uuid,
+        service_id: &str,
+        gone_after_secs: f64,
+    ) -> OrcherResult<Option<String>> {
+        sqlx::query_scalar(
+            r#"
+            SELECT registration_id
+            FROM actor_services
+            WHERE organization_id = $1
+              AND service_id = $2
+              AND last_heartbeat >= NOW() - make_interval(secs => $3)
+            "#,
+        )
+        .bind(organization_id)
+        .bind(service_id)
+        .bind(gone_after_secs)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to read a worker's actor registration: {e}"))
+        })
+    }
+
+    /// End the worker's registration `registration_id`, with the operations
+    /// it handles. False when that is not its current registration: it had
+    /// already ended, or the worker registered again since.
+    pub async fn deregister(
+        &self,
+        organization_id: Uuid,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool> {
+        let ended = sqlx::query(
+            r#"
+            DELETE FROM actor_services
+            WHERE organization_id = $1 AND service_id = $2 AND registration_id = $3
+            "#,
+        )
+        .bind(organization_id)
+        .bind(service_id)
+        .bind(registration_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to end a worker's actor registration: {e}"))
+        })?;
+        Ok(ended.rows_affected() > 0)
+    }
+
     /// The operations the worker handles, if it was heard from within
     /// `gone_after_secs`; none otherwise.
     pub async fn handlers_of(

@@ -40,6 +40,10 @@ pub struct ReadyOperationRow {
     pub metadata: HashMap<String, String>,
     /// Its dispatch priority; higher first.
     pub priority: i32,
+    /// Its place in the queue, which the database gives it when it is
+    /// offered: `None` on an offer, set on a claim. An operation put back
+    /// keeps it, so it is not sent behind those offered after it.
+    pub seq: Option<i64>,
 }
 
 type Row = (
@@ -181,7 +185,7 @@ impl ActorReadyOperationRepository {
             .into_iter()
             .map(
                 |(
-                    _,
+                    seq,
                     operation_id,
                     owner_node,
                     organization_id,
@@ -205,9 +209,78 @@ impl ActorReadyOperationRepository {
                     execution_id,
                     metadata: serde_json::from_value(metadata).unwrap_or_default(),
                     priority,
+                    seq: Some(seq),
                 },
             )
             .collect())
+    }
+
+    /// Put back operations claimed for a poll that could not be handed them,
+    /// in the places they were claimed from, and wake every engine's waiting
+    /// polls. An operation offered again under the same id since is kept as
+    /// it is.
+    pub async fn put_back(&self, operations: &[ReadyOperationRow]) -> OrcherResult<()> {
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let failed =
+            |e: String| OrcherError::internal(format!("Failed to put back actor operations: {e}"));
+        let mut metadata = Vec::with_capacity(operations.len());
+        for operation in operations {
+            metadata.push(
+                serde_json::to_value(&operation.metadata).map_err(|e| failed(e.to_string()))?,
+            );
+        }
+        let column = |f: fn(&ReadyOperationRow) -> String| -> Vec<String> {
+            operations.iter().map(f).collect()
+        };
+        sqlx::query(
+            r#"
+            WITH put_back AS (
+                INSERT INTO actor_ready_operations
+                    (seq, operation_id, owner_node, organization_id, actor_name, operation, key,
+                     payload, mode, execution_id, metadata, priority)
+                SELECT COALESCE(seq, nextval(pg_get_serial_sequence('actor_ready_operations', 'seq'))),
+                       operation_id, owner_node, organization_id, actor_name, operation, key,
+                       payload, mode, execution_id, metadata, priority
+                FROM unnest($1::bigint[], $2::text[], $3::text[], $4::uuid[], $5::text[],
+                            $6::text[], $7::text[], $8::bytea[], $9::int[], $10::text[],
+                            $11::jsonb[], $12::int[])
+                    AS o(seq, operation_id, owner_node, organization_id, actor_name, operation,
+                         key, payload, mode, execution_id, metadata, priority)
+                ON CONFLICT (operation_id) DO NOTHING
+                RETURNING 1
+            )
+            SELECT pg_notify($13, '') WHERE EXISTS (SELECT 1 FROM put_back)
+            "#,
+        )
+        .bind(operations.iter().map(|o| o.seq).collect::<Vec<_>>())
+        .bind(column(|o| o.operation_id.clone()))
+        .bind(column(|o| o.owner_node.clone()))
+        .bind(operations.iter().map(|o| o.organization_id).collect::<Vec<_>>())
+        .bind(column(|o| o.actor_name.clone()))
+        .bind(column(|o| o.operation.clone()))
+        .bind(column(|o| o.key.clone()))
+        .bind(operations.iter().map(|o| o.payload.clone()).collect::<Vec<_>>())
+        .bind(operations.iter().map(|o| o.mode).collect::<Vec<_>>())
+        .bind(column(|o| o.execution_id.clone()))
+        .bind(metadata)
+        .bind(operations.iter().map(|o| o.priority).collect::<Vec<_>>())
+        .bind(ACTOR_READY_CHANNEL)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Wake every engine's waiting polls, so they look again at once.
+    pub async fn wake_polls(&self) -> OrcherResult<()> {
+        sqlx::query("SELECT pg_notify($1, '')")
+            .bind(ACTOR_READY_CHANNEL)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to wake actor polls: {e}")))?;
+        Ok(())
     }
 
     /// Take back an operation no worker has claimed. False when it was

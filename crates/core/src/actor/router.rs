@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-use super::ready_operations::{Handlers, InMemoryReadyOperations, ReadyOperations};
+use super::ready_operations::{Handlers, InMemoryReadyOperations, Poll, ReadyOperations, Taken};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -459,14 +459,65 @@ impl ActorRouter {
         timeout: Duration,
         handlers: &Handlers,
     ) -> OrcherResult<Vec<ActorOperation>> {
+        self.poll_operations_under(
+            organization_id,
+            service_id,
+            max_operations,
+            timeout,
+            handlers,
+            None,
+        )
+        .await
+    }
+
+    /// [`poll_operations_for`](Self::poll_operations_for) for a poll made
+    /// under `registration`, which ends, handed nothing, once that is no
+    /// longer the worker's current registration.
+    ///
+    /// The operations are taken apart from the caller, so a poll given up
+    /// while they are taken (its client gone, the stream reset) loses none:
+    /// what it is not handed goes back for another poll to take.
+    pub async fn poll_operations_under(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        max_operations: usize,
+        timeout: Duration,
+        handlers: &Handlers,
+        registration: Option<Arc<dyn PollRegistration>>,
+    ) -> OrcherResult<Vec<ActorOperation>> {
         debug!(
             "Worker polling for operations: service_id={}, max_operations={}, timeout={:?}",
             service_id, max_operations, timeout
         );
-        let operations = self
-            .ready
-            .take(organization_id, handlers, max_operations, timeout)
-            .await?;
+        let handoff = Arc::new(Handoff::new(registration));
+        let _given_up = PutBackIfGivenUp {
+            handoff: handoff.clone(),
+            ready: self.ready.clone(),
+        };
+        let ready = self.ready.clone();
+        let taker = handoff.clone();
+        let handlers = handlers.clone();
+        tokio::spawn(async move {
+            let taken = ready
+                .take(
+                    organization_id,
+                    &handlers,
+                    max_operations,
+                    timeout,
+                    taker.as_ref(),
+                )
+                .await;
+            if let Some(unwanted) = taker.deliver(taken) {
+                ready.put_back(unwanted).await;
+            }
+        });
+        let operations: Vec<ActorOperation> = handoff
+            .receive()
+            .await?
+            .into_iter()
+            .map(|taken| taken.operation)
+            .collect();
         if operations.is_empty() {
             debug!("Poll timeout: service_id={}", service_id);
         } else {
@@ -477,6 +528,12 @@ impl ActorRouter {
             );
         }
         Ok(operations)
+    }
+
+    /// Wake every waiting poll, so each asks again whether its registration
+    /// is current: one has just ended.
+    pub async fn wake_polls(&self) {
+        self.ready.wake_polls().await;
     }
 
     /// Complete an operation (called by worker via CompleteActorOperation RPC)
@@ -985,12 +1042,262 @@ impl OperationResult {
     }
 }
 
+/// Whether the registration a poll was made under is still its worker's
+/// current one.
+#[async_trait::async_trait]
+pub trait PollRegistration: Send + Sync {
+    /// False once the registration has ended, or been replaced.
+    async fn is_current(&self) -> bool;
+}
+
+/// Where the operations taken for one poll are passed to it.
+struct Handoff {
+    state: std::sync::Mutex<HandoffState>,
+    /// Woken when the operations are delivered.
+    delivered: tokio::sync::Notify,
+    /// Woken when the poll is given up.
+    given_up: tokio::sync::Notify,
+    registration: Option<Arc<dyn PollRegistration>>,
+}
+
+enum HandoffState {
+    Taking,
+    Delivered(OrcherResult<Vec<Taken>>),
+    Received,
+    GivenUp,
+}
+
+impl Handoff {
+    fn new(registration: Option<Arc<dyn PollRegistration>>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(HandoffState::Taking),
+            delivered: tokio::sync::Notify::new(),
+            given_up: tokio::sync::Notify::new(),
+            registration,
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HandoffState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Pass the poll what was taken for it. Returns it when the poll was
+    /// given up, to be put back.
+    fn deliver(&self, taken: OrcherResult<Vec<Taken>>) -> Option<Vec<Taken>> {
+        let mut state = self.state();
+        if matches!(*state, HandoffState::GivenUp) {
+            return taken.ok();
+        }
+        *state = HandoffState::Delivered(taken);
+        drop(state);
+        // A permit, so a receive that has not started waiting yet sees it.
+        self.delivered.notify_one();
+        None
+    }
+
+    /// What was taken for the poll, once it is.
+    async fn receive(&self) -> OrcherResult<Vec<Taken>> {
+        loop {
+            {
+                let mut state = self.state();
+                if matches!(*state, HandoffState::Delivered(_)) {
+                    if let HandoffState::Delivered(taken) =
+                        std::mem::replace(&mut *state, HandoffState::Received)
+                    {
+                        return taken;
+                    }
+                }
+            }
+            self.delivered.notified().await;
+        }
+    }
+
+    /// Give up the poll. Returns what was delivered to it and not yet
+    /// received, to be put back.
+    fn give_up(&self) -> Option<Vec<Taken>> {
+        let previous = std::mem::replace(&mut *self.state(), HandoffState::GivenUp);
+        self.given_up.notify_waiters();
+        match previous {
+            HandoffState::Delivered(Ok(taken)) => Some(taken),
+            _ => None,
+        }
+    }
+
+    fn is_given_up(&self) -> bool {
+        matches!(*self.state(), HandoffState::GivenUp)
+    }
+}
+
+#[async_trait::async_trait]
+impl Poll for Handoff {
+    async fn abandoned(&self) {
+        loop {
+            let given_up = self.given_up.notified();
+            tokio::pin!(given_up);
+            given_up.as_mut().enable();
+            if self.is_given_up() {
+                return;
+            }
+            given_up.await;
+        }
+    }
+
+    async fn wanted(&self) -> bool {
+        if self.is_given_up() {
+            return false;
+        }
+        match &self.registration {
+            Some(registration) => registration.is_current().await,
+            None => true,
+        }
+    }
+}
+
+/// Gives up its poll when dropped: once the poll has returned, which leaves
+/// nothing to give up, or when the poll itself is dropped because its client
+/// has gone. Whatever was taken for it and not received goes back.
+struct PutBackIfGivenUp {
+    handoff: Arc<Handoff>,
+    ready: Arc<dyn ReadyOperations>,
+}
+
+impl Drop for PutBackIfGivenUp {
+    fn drop(&mut self) {
+        if let Some(taken) = self.handoff.give_up() {
+            if !taken.is_empty() {
+                let ready = self.ready.clone();
+                tokio::spawn(async move { ready.put_back(taken).await });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const KEY: &str = "user-123";
     const ACTOR: &str = "TestActor";
+
+    /// What was taken for a poll goes back when the poll is given up, its
+    /// client gone, before it receives it, and when it is given up while
+    /// still taking.
+    #[tokio::test]
+    async fn operations_taken_for_a_poll_given_up_go_back() {
+        use crate::actor::ready_operations::UntilTimeout;
+        let ready: Arc<dyn ReadyOperations> = Arc::new(InMemoryReadyOperations::new());
+        let handlers = handlers(&[(ACTOR, "op")]);
+        let offer = |id: &str| {
+            let ready = ready.clone();
+            let operation = ActorOperation {
+                operation_id: id.to_string(),
+                actor_name: ACTOR.to_string(),
+                operation: "op".to_string(),
+                ..Default::default()
+            };
+            async move { ready.offer(None, operation).await.unwrap() }
+        };
+        let take = || {
+            let ready = ready.clone();
+            let handlers = handlers.clone();
+            async move {
+                ready
+                    .take(
+                        None,
+                        &handlers,
+                        10,
+                        Duration::from_millis(200),
+                        &UntilTimeout,
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|taken| taken.operation.operation_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // Delivered, then the poll is dropped before it receives it.
+        offer("delivered").await;
+        let taken = ready
+            .take(
+                None,
+                &handlers,
+                10,
+                Duration::from_millis(200),
+                &UntilTimeout,
+            )
+            .await
+            .unwrap();
+        let handoff = Arc::new(Handoff::new(None));
+        assert!(handoff.deliver(Ok(taken)).is_none());
+        drop(PutBackIfGivenUp {
+            handoff,
+            ready: ready.clone(),
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(take().await, ["delivered"]);
+
+        // Given up while still taking: what it takes is put back.
+        offer("late").await;
+        let handoff = Handoff::new(None);
+        assert!(handoff.give_up().is_none());
+        assert!(!handoff.wanted().await);
+        let taken = ready
+            .take(
+                None,
+                &handlers,
+                10,
+                Duration::from_millis(200),
+                &UntilTimeout,
+            )
+            .await
+            .unwrap();
+        let unwanted = handoff.deliver(Ok(taken)).expect("handed back");
+        ready.put_back(unwanted).await;
+        assert_eq!(take().await, ["late"]);
+    }
+
+    /// A poll dropped while it waits, as when its client goes, takes nothing
+    /// offered after.
+    #[tokio::test]
+    async fn a_poll_dropped_while_waiting_takes_nothing() {
+        let router = ActorRouter::new();
+        let handlers = handlers(&[(ACTOR, "op")]);
+        let waiting = {
+            let router = router.clone();
+            let handlers = handlers.clone();
+            tokio::spawn(async move {
+                router
+                    .poll_operations("gone", 10, Duration::from_secs(30), &handlers)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiting.abort();
+        let _ = waiting.await;
+
+        router
+            .ready
+            .offer(
+                None,
+                ActorOperation {
+                    operation_id: "op-1".to_string(),
+                    actor_name: ACTOR.to_string(),
+                    operation: "op".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let handed = router
+            .poll_operations("running", 10, Duration::from_secs(2), &handlers)
+            .await
+            .unwrap();
+        assert_eq!(handed.len(), 1, "the operation went to the live poll");
+    }
 
     /// A worker handling the given operations.
     fn handlers(pairs: &[(&str, &str)]) -> Handlers {

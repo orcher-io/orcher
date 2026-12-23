@@ -804,6 +804,7 @@ impl Shared {
                         service_id: hello.worker_instance_id.clone(),
                         max_operations: max,
                         timeout_ms: self.settings.poll_wait.as_millis() as u64,
+                        registration_id: String::new(),
                     };
                     match self.delivery.actor_operations(&self.caller, poll).await {
                         Ok(items) => {

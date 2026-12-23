@@ -62,6 +62,24 @@ pub trait HandlerDirectory: Send + Sync {
     /// Forget the services gone twice the heartbeat timeout without a
     /// heartbeat. Returns how many were forgotten.
     async fn forget_gone(&self) -> OrcherResult<usize>;
+
+    /// The service's current registration; none when it is not registered.
+    async fn registration_of(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+    ) -> OrcherResult<Option<String>>;
+
+    /// End the service's registration `registration_id`, for a worker that
+    /// is shutting down. False when that is not its current registration:
+    /// it had already ended, or the service registered again since, and
+    /// that later registration is left as it is.
+    async fn deregister(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool>;
 }
 
 #[async_trait]
@@ -119,6 +137,24 @@ impl HandlerDirectory for ServiceRegistry {
 
     async fn forget_gone(&self) -> OrcherResult<usize> {
         Ok(self.cleanup_stale_services().await)
+    }
+
+    async fn registration_of(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+    ) -> OrcherResult<Option<String>> {
+        Ok(self.registration_for(organization_id, service_id).await)
+    }
+
+    async fn deregister(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool> {
+        self.unregister_registration(organization_id, service_id, registration_id)
+            .await
     }
 }
 
@@ -254,5 +290,34 @@ impl HandlerDirectory for DbHandlerDirectory {
             .repository
             .forget_older_than(self.gone_after_secs())
             .await? as usize)
+    }
+
+    async fn registration_of(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+    ) -> OrcherResult<Option<String>> {
+        self.repository
+            .registration_of(
+                organization_key(organization_id),
+                service_id,
+                self.gone_after_secs(),
+            )
+            .await
+    }
+
+    async fn deregister(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool> {
+        self.repository
+            .deregister(
+                organization_key(organization_id),
+                service_id,
+                registration_id,
+            )
+            .await
     }
 }

@@ -9,7 +9,7 @@ pub mod streams;
 
 // Re-export main types
 pub use handler_directory::{DbHandlerDirectory, HandlerDirectory};
-pub use ready_operations::{DbReadyOperations, InMemoryReadyOperations, ReadyOperations};
+pub use ready_operations::{DbReadyOperations, InMemoryReadyOperations, Poll, ReadyOperations};
 pub use router::ActorRouter;
 pub use service_registry::{ServiceInfo, ServiceRegistry};
 pub use state_storage::{ActorStateStorage, StateStorage};
