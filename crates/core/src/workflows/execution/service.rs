@@ -866,6 +866,44 @@ impl WorkflowExecutionService {
         )
     }
 
+    /// [`check_start_request`](Self::check_start_request) and, for a start
+    /// under a workflow id, [`check_workflow_id`](Self::check_workflow_id),
+    /// from one lookup of each database (#266). `None` for the workflow id
+    /// when the start gives none.
+    async fn check_start(
+        &self,
+        run: &RunStart,
+        policy: WorkflowIdReusePolicy,
+        organization_id: Option<Uuid>,
+    ) -> OrcherResult<(RequestCheck, Option<IdCheck>)> {
+        let found = self
+            .execution_repository
+            .start_lookups(
+                organization_id,
+                &run.namespace,
+                run.workflow_id.as_deref(),
+                run.request_id.as_deref(),
+            )
+            .await?;
+        let request = match found.by_request {
+            None => RequestCheck::New,
+            Some(earlier) => {
+                if earlier.workflow_type == run.workflow_name
+                    && earlier.workflow_id == run.workflow_id
+                {
+                    RequestCheck::Repeat(earlier)
+                } else {
+                    RequestCheck::InUse(earlier)
+                }
+            }
+        };
+        let id = run
+            .workflow_id
+            .as_ref()
+            .map(|_| Self::id_check(policy, found.holder, found.latest));
+        Ok((request, id))
+    }
+
     /// Whether `execution` is the run `run` itself made: the same request id,
     /// for the same workflow. The request id is looked up before the
     /// workflow id, so a racing repeat can find nothing by its request id and
@@ -892,33 +930,46 @@ impl WorkflowExecutionService {
         namespace: &str,
         workflow_id: &str,
     ) -> OrcherResult<IdCheck> {
-        if let Some(open) = self
+        let open = self
             .execution_repository
             .open_run_holding(organization_id, namespace, workflow_id)
-            .await?
-        {
-            return Ok(if policy == WorkflowIdReusePolicy::TerminateIfRunning {
+            .await?;
+        if open.is_some() {
+            return Ok(Self::id_check(policy, open, None));
+        }
+        let previous = self
+            .execution_repository
+            .latest_run_named(organization_id, namespace, workflow_id)
+            .await?;
+        Ok(Self::id_check(policy, None, previous))
+    }
+
+    /// What a workflow id allows a start under `policy`, given `open`, the
+    /// open run holding it, and `previous`, its latest run.
+    fn id_check(
+        policy: WorkflowIdReusePolicy,
+        open: Option<WorkflowExecution>,
+        previous: Option<WorkflowExecution>,
+    ) -> IdCheck {
+        if let Some(open) = open {
+            return if policy == WorkflowIdReusePolicy::TerminateIfRunning {
                 IdCheck::TerminateFirst(open)
             } else {
                 IdCheck::Refused {
                     execution: open,
                     open: true,
                 }
-            });
+            };
         }
-        if let Some(previous) = self
-            .execution_repository
-            .latest_run_named(organization_id, namespace, workflow_id)
-            .await?
-        {
+        if let Some(previous) = previous {
             if !policy.allows_reuse_after(&previous) {
-                return Ok(IdCheck::Refused {
+                return IdCheck::Refused {
                     execution: previous,
                     open: false,
-                });
+                };
             }
         }
-        Ok(IdCheck::Free)
+        IdCheck::Free
     }
 
     /// Terminate `open`, a run a TerminateIfRunning start replaces, through
@@ -966,7 +1017,10 @@ impl WorkflowExecutionService {
         // means the id is being fought over; say so rather than spin.
         const PASSES: usize = 5;
         for _ in 0..PASSES {
-            match self.check_start_request(&run, organization_id).await? {
+            let (request, id) = self
+                .check_start(&run, reuse_policy, organization_id)
+                .await?;
+            match request {
                 RequestCheck::New => {}
                 RequestCheck::Repeat(execution) => return Ok(StartOutcome::Repeated(execution)),
                 RequestCheck::InUse(execution) => {
@@ -983,10 +1037,7 @@ impl WorkflowExecutionService {
                     Err(e) => return Err(e),
                 }
             };
-            match self
-                .check_workflow_id(reuse_policy, organization_id, &run.namespace, &workflow_id)
-                .await?
-            {
+            match id.unwrap_or(IdCheck::Free) {
                 IdCheck::Refused { execution, .. } | IdCheck::TerminateFirst(execution)
                     if Self::made_by(&run, &execution) =>
                 {
