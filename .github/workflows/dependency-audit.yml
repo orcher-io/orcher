@@ -1,0 +1,36 @@
+name: Dependency audit
+
+# Checks the Rust dependencies against published security
+# advisories: when a pull request changes them, and every week, since an
+# advisory can appear for a version that has not changed.
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/dependency-audit.yml"
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      # The advisories this workspace accepts, and why, are in deny.toml.
+      - run: cargo install --locked cargo-deny --version 0.22.3
+      - run: cargo deny --locked check advisories
