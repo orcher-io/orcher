@@ -446,17 +446,17 @@ impl HttpServerManager {
             true,
             &metrics_addr.ip().to_string(),
         );
-        let metrics_router = self
-            .health
-            .clone()
-            .metrics_router()
-            .route_layer(axum::middleware::from_fn(move |request, next| {
-                orcher_server::middleware::request_origin::guard(
-                    metrics_hosts.clone(),
-                    request,
-                    next,
-                )
-            }));
+        let metrics_router =
+            self.health
+                .clone()
+                .metrics_router()
+                .route_layer(axum::middleware::from_fn(move |request, next| {
+                    orcher_server::middleware::request_origin::guard(
+                        metrics_hosts.clone(),
+                        request,
+                        next,
+                    )
+                }));
 
         info!("Starting HTTP server on {}", addr);
 
