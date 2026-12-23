@@ -21,6 +21,11 @@
 //! shards. When this engine hears that runs are ready on another engine's
 //! shards, one poll waiting here that may be relayed is told which engine,
 //! and relays itself there for the rest of its wait.
+//!
+//! Polls are kept per organization as well as per queue. Namespace names are
+//! unique only within an organization, so two organizations can poll queues
+//! of the same names; a run is handed, and a relay offered, only to a poll of
+//! the run's own organization, whose claim can take it.
 
 use orcher_common::types::dispatch::polling::PollExecutionRequest;
 use orcher_storage::repositories::domains::workflow_execution::ClaimFor;
@@ -58,6 +63,11 @@ impl PollClaim {
     /// The claim's term the poll asked for, if any.
     pub fn claim_term_secs(&self) -> Option<i64> {
         self.claim_term_secs
+    }
+
+    /// The organization the poll was made for, if any.
+    pub fn organization_id(&self) -> Option<uuid::Uuid> {
+        self.organization_id
     }
 
     /// The worker process polling, if it is tracked.
@@ -134,10 +144,23 @@ impl Picked {
     }
 }
 
-/// The polls of each queue waiting for a run, oldest first.
+/// A queue as one organization polls it: (organization, task queue,
+/// namespace).
+type QueueKey = (Option<uuid::Uuid>, String, String);
+
+fn queue_key(organization_id: Option<uuid::Uuid>, task_queue: &str, namespace: &str) -> QueueKey {
+    (
+        organization_id,
+        task_queue.to_string(),
+        namespace.to_string(),
+    )
+}
+
+/// The polls of each queue waiting for a run, oldest first, per
+/// organization.
 #[derive(Default)]
 pub struct Handoffs {
-    queues: Mutex<HashMap<(String, String), Vec<Entry>>>,
+    queues: Mutex<HashMap<QueueKey, Vec<Entry>>>,
     next_id: AtomicU64,
 }
 
@@ -147,12 +170,12 @@ impl Handoffs {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Vec<Entry>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<QueueKey, Vec<Entry>>> {
         self.queues.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Register a poll of `task_queue` in `namespace` that may claim as
-    /// `claim` as waiting. It waits until the returned [`Waiting`] is
+    /// `claim`, for `claim`'s organization, as waiting. It waits until the returned [`Waiting`] is
     /// dropped or [`left`](Waiting::left).
     /// A `relayable` poll may be told to relay itself to another engine
     /// ([`relay_one`](Self::relay_one)).
@@ -165,7 +188,7 @@ impl Handoffs {
     ) -> Waiting {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (answer, outcome) = oneshot::channel();
-        let key = (task_queue.to_string(), namespace.to_string());
+        let key = queue_key(claim.organization_id, task_queue, namespace);
         self.lock().entry(key.clone()).or_default().push(Entry {
             id,
             claim,
@@ -180,18 +203,20 @@ impl Handoffs {
         }
     }
 
-    /// Take a waiting poll of `task_queue` in `namespace` to hand a run to:
+    /// Take a waiting poll of `organization_id`'s `task_queue` in `namespace`
+    /// to hand a run of that organization to:
     /// the longest waiting of the worker process `held_for`, which keeps the
     /// run's journal, when one of its polls waits, and otherwise the longest
     /// waiting. `None` when no poll waits.
     pub fn pick(
         &self,
+        organization_id: Option<uuid::Uuid>,
         task_queue: &str,
         namespace: &str,
         held_for: Option<&str>,
     ) -> Option<Picked> {
         let mut queues = self.lock();
-        let key = (task_queue.to_string(), namespace.to_string());
+        let key = queue_key(organization_id, task_queue, namespace);
         let entries = queues.get_mut(&key)?;
         entries.retain(|entry| !entry.answer.is_closed());
         let at = held_for
@@ -212,38 +237,63 @@ impl Handoffs {
     }
 
     /// Tell the longest waiting poll of `task_queue` in `namespace` that may
-    /// be relayed to relay itself to the engine `node`. `false` when no such
-    /// poll waits.
-    pub fn relay_one(&self, task_queue: &str, namespace: &str, node: &str) -> bool {
+    /// be relayed, of `organization` (`Some`) or of any organization
+    /// (`None`, when the runs' organization is not known), to relay itself
+    /// to the engine `node`. `false` when no such poll waits.
+    pub fn relay_one(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        node: &str,
+    ) -> bool {
         let mut queues = self.lock();
-        let key = (task_queue.to_string(), namespace.to_string());
-        let Some(entries) = queues.get_mut(&key) else {
-            return false;
+        let keys: Vec<QueueKey> = match organization {
+            Some(organization_id) => vec![queue_key(organization_id, task_queue, namespace)],
+            None => queues
+                .keys()
+                .filter(|(_, queue, ns)| queue == task_queue && ns == namespace)
+                .cloned()
+                .collect(),
         };
-        entries.retain(|entry| !entry.answer.is_closed());
-        let mut relayed = false;
-        while let Some(at) = entries.iter().position(|entry| entry.relayable) {
-            let entry = entries.remove(at);
-            if entry.answer.send(Handed::RelayTo(node.to_string())).is_ok() {
-                relayed = true;
-                break;
+        for key in keys {
+            let Some(entries) = queues.get_mut(&key) else {
+                continue;
+            };
+            entries.retain(|entry| !entry.answer.is_closed());
+            let mut relayed = false;
+            while let Some(at) = entries.iter().position(|entry| entry.relayable) {
+                let entry = entries.remove(at);
+                if entry.answer.send(Handed::RelayTo(node.to_string())).is_ok() {
+                    relayed = true;
+                    break;
+                }
+            }
+            if entries.is_empty() {
+                queues.remove(&key);
+            }
+            if relayed {
+                return true;
             }
         }
-        if entries.is_empty() {
-            queues.remove(&key);
-        }
-        relayed
+        false
     }
 
-    /// Whether a poll of `task_queue` in `namespace` waits here.
-    pub fn has_waiting(&self, task_queue: &str, namespace: &str) -> bool {
+    /// Whether a poll of `organization_id`'s `task_queue` in `namespace`
+    /// waits here.
+    pub fn has_waiting(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> bool {
         self.lock()
-            .get(&(task_queue.to_string(), namespace.to_string()))
+            .get(&queue_key(organization_id, task_queue, namespace))
             .is_some_and(|entries| entries.iter().any(|entry| !entry.answer.is_closed()))
     }
 
     /// Take the poll `id` out; `false` when it was picked already.
-    fn leave(&self, key: &(String, String), id: u64) -> bool {
+    fn leave(&self, key: &QueueKey, id: u64) -> bool {
         let mut queues = self.lock();
         let Some(entries) = queues.get_mut(key) else {
             return false;
@@ -262,7 +312,7 @@ impl Handoffs {
 /// A poll registered as waiting; see [`Handoffs::wait`].
 pub struct Waiting {
     handoffs: Arc<Handoffs>,
-    key: (String, String),
+    key: QueueKey,
     id: u64,
     outcome: Option<oneshot::Receiver<Handed>>,
 }
@@ -310,10 +360,14 @@ mod tests {
     use super::*;
 
     fn claim(instance: &str) -> PollClaim {
+        claim_of(None, instance)
+    }
+
+    fn claim_of(organization_id: Option<uuid::Uuid>, instance: &str) -> PollClaim {
         PollClaim {
             identity: format!("worker-{instance}"),
             version_id: None,
-            organization_id: None,
+            organization_id,
             worker_instance_id: Some(instance.to_string()),
             step_ids: vec![],
             claim_term_secs: None,
@@ -326,32 +380,34 @@ mod tests {
         let _a = handoffs.wait("q", "ns", claim("a"), false);
         let _b = handoffs.wait("q", "ns", claim("b"), false);
         let _c = handoffs.wait("q", "ns", claim("c"), false);
-        let picked = handoffs.pick("q", "ns", Some("b")).expect("a poll");
+        let picked = handoffs.pick(None, "q", "ns", Some("b")).expect("a poll");
         assert_eq!(picked.claim().worker_instance_id(), Some("b"));
-        let picked = handoffs.pick("q", "ns", Some("nobody")).expect("a poll");
+        let picked = handoffs
+            .pick(None, "q", "ns", Some("nobody"))
+            .expect("a poll");
         assert_eq!(picked.claim().worker_instance_id(), Some("a"));
-        assert!(handoffs.pick("other", "ns", None).is_none());
+        assert!(handoffs.pick(None, "other", "ns", None).is_none());
     }
 
     #[tokio::test]
     async fn a_poll_that_leaves_is_not_picked() {
         let handoffs = Arc::new(Handoffs::new());
         let waiting = handoffs.wait("q", "ns", claim("a"), false);
-        assert!(handoffs.has_waiting("q", "ns"));
+        assert!(handoffs.has_waiting(None, "q", "ns"));
         assert!(waiting.left().await.run().is_none());
-        assert!(!handoffs.has_waiting("q", "ns"));
-        assert!(handoffs.pick("q", "ns", None).is_none());
+        assert!(!handoffs.has_waiting(None, "q", "ns"));
+        assert!(handoffs.pick(None, "q", "ns", None).is_none());
         {
             let _dropped = handoffs.wait("q", "ns", claim("b"), false);
         }
-        assert!(handoffs.pick("q", "ns", None).is_none());
+        assert!(handoffs.pick(None, "q", "ns", None).is_none());
     }
 
     #[tokio::test]
     async fn a_poll_picked_as_it_leaves_still_gets_its_answer() {
         let handoffs = Arc::new(Handoffs::new());
         let waiting = handoffs.wait("q", "ns", claim("a"), false);
-        let picked = handoffs.pick("q", "ns", None).expect("a poll");
+        let picked = handoffs.pick(None, "q", "ns", None).expect("a poll");
         let leaving = tokio::spawn(waiting.left());
         tokio::task::yield_now().await;
         picked.answer(None).expect("the poll is there");
@@ -362,7 +418,7 @@ mod tests {
     async fn a_poll_gone_before_its_answer_hands_the_answer_back() {
         let handoffs = Arc::new(Handoffs::new());
         let waiting = handoffs.wait("q", "ns", claim("a"), false);
-        let picked = handoffs.pick("q", "ns", None).expect("a poll");
+        let picked = handoffs.pick(None, "q", "ns", None).expect("a poll");
         drop(waiting);
         // No run to give back: a missed claim is answered with nothing.
         assert!(picked.answer(None).is_ok());
@@ -373,13 +429,39 @@ mod tests {
         let handoffs = Arc::new(Handoffs::new());
         let _fixed = handoffs.wait("q", "ns", claim("a"), false);
         let mut relayable = handoffs.wait("q", "ns", claim("b"), true);
-        assert!(handoffs.relay_one("q", "ns", "node-2"));
+        assert!(handoffs.relay_one(Some(None), "q", "ns", "node-2"));
         match relayable.handed().await {
             Handed::RelayTo(node) => assert_eq!(node, "node-2"),
             other => panic!("told {other:?}"),
         }
         // None left that may be relayed; the other still waits for a run.
-        assert!(!handoffs.relay_one("q", "ns", "node-2"));
-        assert!(handoffs.has_waiting("q", "ns"));
+        assert!(!handoffs.relay_one(Some(None), "q", "ns", "node-2"));
+        assert!(handoffs.has_waiting(None, "q", "ns"));
+    }
+
+    /// Two organizations poll queues of the same names. A run is handed only
+    /// to a poll of its own organization, and a relay for one organization's
+    /// runs moves only that organization's poll; one for runs of an
+    /// organization not known may move either.
+    #[tokio::test]
+    async fn polls_are_kept_apart_by_organization() {
+        let handoffs = Arc::new(Handoffs::new());
+        let (a, b) = (Some(uuid::Uuid::new_v4()), Some(uuid::Uuid::new_v4()));
+        let mut of_a = handoffs.wait("q", "ns", claim_of(a, "a"), true);
+        let _of_b = handoffs.wait("q", "ns", claim_of(b, "b"), true);
+
+        assert!(handoffs.has_waiting(a, "q", "ns"));
+        assert!(!handoffs.has_waiting(None, "q", "ns"));
+        assert!(handoffs.pick(None, "q", "ns", None).is_none());
+        let picked = handoffs.pick(b, "q", "ns", Some("a")).expect("b's poll");
+        assert_eq!(picked.claim().organization_id(), b);
+        drop(picked);
+
+        assert!(!handoffs.relay_one(Some(b), "q", "ns", "node-2"));
+        assert!(handoffs.relay_one(Some(a), "q", "ns", "node-2"));
+        assert!(matches!(of_a.handed().await, Handed::RelayTo(_)));
+
+        let _again = handoffs.wait("q", "ns", claim_of(b, "b2"), true);
+        assert!(handoffs.relay_one(None, "q", "ns", "node-3"));
     }
 }

@@ -110,6 +110,7 @@ pub async fn handle_send_event(
                     );
                 }
                 pm.notify_run_ready(
+                    target_wf.organization_id,
                     &target_wf.task_queue,
                     &target_wf.namespace,
                     &target_wf.execution_id,

@@ -235,12 +235,19 @@ fn engine(pool: &PgPool, names: &Names, view: Arc<TwoEngines>) -> Engine {
     // sends one poll waiting here to that engine.
     {
         let polling = polling.clone();
-        signals.on_runs_elsewhere(Arc::new(move |namespace, task_queue, shard| {
-            let shard = ShardId(shard as u32);
-            if let (Some(owner), false) = (view.owner_of(shard), view.owns(shard)) {
-                polling.relay_a_waiting_poll(task_queue, namespace, owner.as_str());
-            }
-        }));
+        signals.on_runs_elsewhere(Arc::new(
+            move |namespace, task_queue, shard, organization| {
+                let shard = ShardId(shard as u32);
+                if let (Some(owner), false) = (view.owner_of(shard), view.owns(shard)) {
+                    polling.relay_a_waiting_poll(
+                        organization,
+                        task_queue,
+                        namespace,
+                        owner.as_str(),
+                    );
+                }
+            },
+        ));
     }
     signals.start();
     Engine { polling, service }
@@ -327,7 +334,7 @@ fn poll_request(task_queue: &str) -> PollWorkflowExecutionRequest {
 /// Until a poll of `task_queue` waits on `polling`'s engine.
 async fn until_waiting(polling: &PollingManager, task_queue: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !polling.poll_waits_for_a_run(task_queue, NAMESPACE) {
+    while !polling.poll_waits_for_a_run(None, task_queue, NAMESPACE) {
         assert!(Instant::now() < deadline, "the poll never came to wait");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -366,7 +373,7 @@ async fn a_poll_waiting_on_an_engine_that_cannot_claim_the_run_is_relayed_to_its
 
     let ready = Instant::now();
     b_polling
-        .notify_run_ready(&task_queue, NAMESPACE, &execution_id)
+        .notify_run_ready(None, &task_queue, NAMESPACE, &execution_id)
         .await;
     let activation = tokio::time::timeout(POLL_WAIT, poll)
         .await
@@ -401,7 +408,7 @@ async fn a_poll_on_an_engine_that_cannot_claim_the_run_is_not_handed_it_by_itsel
 
     let execution_id = ready_run_owned_by(&pool, &a_view, &names.b, &task_queue).await;
     a.polling
-        .notify_run_ready(&task_queue, NAMESPACE, &execution_id)
+        .notify_run_ready(None, &task_queue, NAMESPACE, &execution_id)
         .await;
     let mut request = poll_request(&task_queue);
     request.poll_timeout = Some(prost_types::Duration {

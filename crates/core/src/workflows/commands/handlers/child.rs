@@ -158,7 +158,9 @@ pub async fn handle_start_child_workflow(
         "StartChildWorkflow command processed"
     );
 
-    let started = run.as_ref().map(|run| run.execution_id.clone());
+    let started = run
+        .as_ref()
+        .map(|run| (run.execution_id.clone(), run.organization_id));
     if let Some(run) = run.filter(was_refused_id_in_use) {
         return Ok(Some(run.execution_id));
     }
@@ -167,9 +169,9 @@ pub async fn handle_start_child_workflow(
     // queue: on the child's own database when the run is known.
     if let Some(ref polling_manager) = polling_manager {
         match started {
-            Some(child) => {
+            Some((child, organization_id)) => {
                 polling_manager
-                    .notify_run_ready(&attrs.task_queue, namespace, &child)
+                    .notify_run_ready(organization_id, &attrs.task_queue, namespace, &child)
                     .await
             }
             None => {

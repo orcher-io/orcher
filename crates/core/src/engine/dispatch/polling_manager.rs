@@ -15,7 +15,6 @@ use tokio::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 
 use super::converter::Converter;
-use super::waiters::WaitersRegistry;
 use orcher_common::types::dispatch::polling::{
     HeldRuns, PollExecutionRequest, PollExecutionResponse, QueueStats,
 };
@@ -32,7 +31,7 @@ use crate::engine::state::high_perf_cache::HighPerfCache;
 /// Coordinates long-polling, claim operations, notifications, and crash recovery
 /// to provide efficient work distribution to services.
 ///
-/// Serves polls from the sync-match waiters and the continuation queue first,
+/// Serves polls from runs handed to them and the continuation queue first,
 /// and claims from PostgreSQL otherwise.
 pub struct PollingManager {
     /// Claimer for atomic claim operations
@@ -64,9 +63,6 @@ pub struct PollingManager {
 
     /// Shutdown signal for reclaimer
     shutdown: Arc<Notify>,
-
-    /// Waiters registry for sync-match
-    waiters_registry: Option<Arc<WaitersRegistry>>,
 
     /// Workflow state cache for fast-path optimization
     state_cache: Option<Arc<HighPerfCache>>,
@@ -284,7 +280,6 @@ impl PollingManager {
             execution_repo,
             claim_timeout_secs,
             shutdown: Arc::new(Notify::new()),
-            waiters_registry: None,
             state_cache: None,
             prefetch_buffer: None,
             task_execution_repo: None,
@@ -339,9 +334,8 @@ impl PollingManager {
         self
     }
 
-    /// Create with sync-match support
-    ///
-    /// Enables direct dispatch to workers already waiting on a queue.
+    /// Create with the workflow state cache, so journals are loaded
+    /// incrementally.
     pub fn with_sync_match(
         execution_repo: Arc<WorkflowExecutionRepository>,
         journal_repo: Arc<JournalRepository>,
@@ -350,8 +344,7 @@ impl PollingManager {
     ) -> Self {
         info!(
             claim_timeout_secs = routing_config.claim_timeout_secs,
-            max_waiters_per_queue = routing_config.max_waiters_per_queue,
-            "Creating polling manager with sync-match"
+            "Creating polling manager with the state cache"
         );
 
         let notifier = Notifier::new();
@@ -361,7 +354,6 @@ impl PollingManager {
         );
         // Use cache-enabled converter for incremental journal loading
         let converter = Converter::with_cache(journal_repo, state_cache.clone());
-        let waiters_registry = Arc::new(WaitersRegistry::new(routing_config.max_waiters_per_queue));
 
         Self {
             claimer,
@@ -373,7 +365,6 @@ impl PollingManager {
             execution_repo,
             claim_timeout_secs: routing_config.claim_timeout_secs,
             shutdown: Arc::new(Notify::new()),
-            waiters_registry: Some(waiters_registry),
             state_cache: Some(state_cache),
             prefetch_buffer: None,
             task_execution_repo: None,
@@ -591,9 +582,18 @@ impl PollingManager {
 
     /// Tell one poll of `task_queue` in `namespace` waiting here, that may be
     /// relayed, to relay itself to the engine `node`, whose shards have
-    /// ready runs (#283). `false` when no such poll waits.
-    pub fn relay_a_waiting_poll(&self, task_queue: &str, namespace: &str, node: &str) -> bool {
-        self.handoffs.relay_one(task_queue, namespace, node)
+    /// ready runs (#283): a poll of the runs' `organization` (`Some`), or of
+    /// any organization when that is not known. `false` when no such poll
+    /// waits.
+    pub fn relay_a_waiting_poll(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        node: &str,
+    ) -> bool {
+        self.handoffs
+            .relay_one(organization, task_queue, namespace, node)
     }
 
     /// Poll for work by claiming from PostgreSQL
@@ -1223,15 +1223,20 @@ impl PollingManager {
             .release_undelivered(execution_id, activation, identity)
             .await
         {
-            Ok(Some((task_queue, namespace))) => {
+            Ok(Some(released)) => {
                 info!(
                     execution_id = %execution_id,
                     activation,
                     identity = %identity,
                     "Activation not delivered to its poll; handed back for the next one"
                 );
-                self.notify_run_ready(&task_queue, &namespace, execution_id)
-                    .await;
+                self.notify_run_ready(
+                    released.organization_id,
+                    &released.task_queue,
+                    &released.namespace,
+                    execution_id,
+                )
+                .await;
             }
             Ok(None) => {}
             Err(e) => warn!(
@@ -1435,20 +1440,28 @@ impl PollingManager {
             .await;
     }
 
-    /// Tell polls that the run `execution_id` on `task_queue` is ready to
-    /// be claimed. With work signals (#251), this marks the run's database
+    /// Tell polls that the run `execution_id` of `organization_id` on
+    /// `task_queue` is ready to be claimed. With work signals (#251), this marks the run's database
     /// for the queue, here or, when another engine claims from it or owns
     /// the run's shard, there; polls then read that database alone, and an
     /// engine that may not claim the run relays a waiting poll to the one
     /// that may (#283). Without them, as
     /// [`Self::notify_work_available`].
-    pub async fn notify_run_ready(&self, task_queue: &str, namespace: &str, execution_id: &str) {
+    pub async fn notify_run_ready(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+    ) {
         let signals = self.execution_repo.work_signals();
         match (signals, uuid::Uuid::parse_str(execution_id)) {
             (Some(signals), Ok(routing_id)) => signals.run_ready(
                 routing_id,
                 WorkKey::runs(namespace, task_queue),
-                self.handoffs.has_waiting(task_queue, namespace),
+                organization_id,
+                self.handoffs
+                    .has_waiting(organization_id, task_queue, namespace),
             ),
             _ => self.notify_work_available(task_queue, namespace).await,
         }
@@ -1469,25 +1482,35 @@ impl PollingManager {
         }
     }
 
-    /// Whether a poll of `task_queue` in `namespace` waits here, as one a
-    /// woken run is handed to.
-    pub fn poll_waits_for_a_run(&self, task_queue: &str, namespace: &str) -> bool {
-        self.handoffs.has_waiting(task_queue, namespace)
+    /// Whether a poll of `organization_id`'s `task_queue` in `namespace`
+    /// waits here, as one a woken run of that organization is handed to.
+    pub fn poll_waits_for_a_run(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> bool {
+        self.handoffs
+            .has_waiting(organization_id, task_queue, namespace)
     }
 
-    /// Hand the woken run `execution_id` of `task_queue` to a poll waiting
-    /// here for it, the worker process `held_for` (which keeps its journal)
+    /// Hand the woken run `execution_id` of `organization_id`'s `task_queue`
+    /// to a poll of that organization waiting here for it, the worker process `held_for` (which keeps its journal)
     /// first: its claim released and the run claimed for the poll in one
     /// transaction, so no other claim takes it meanwhile (#276). With no
     /// poll waiting, nothing is done and the caller wakes the run as before.
     pub async fn hand_to_waiting_poll(
         &self,
+        organization_id: Option<uuid::Uuid>,
         task_queue: &str,
         namespace: &str,
         execution_id: &str,
         held_for: Option<&str>,
     ) -> Handed {
-        let Some(picked) = self.handoffs.pick(task_queue, namespace, held_for) else {
+        let Some(picked) = self
+            .handoffs
+            .pick(organization_id, task_queue, namespace, held_for)
+        else {
             return Handed::NoPollWaiting;
         };
         let claimer = self.claimer.for_term(picked.claim().claim_term_secs());
@@ -1721,23 +1744,6 @@ impl PollingManager {
     /// Get the claim timeout in seconds
     pub fn claim_timeout_secs(&self) -> i64 {
         self.claim_timeout_secs
-    }
-
-    /// Check if sync-match is enabled
-    pub fn is_sync_match_enabled(&self) -> bool {
-        self.waiters_registry.is_some()
-    }
-
-    /// Peek at waiting worker without removing from queue (sync-match)
-    pub fn peek_waiting_worker(&self, namespace: &str, task_queue: &str) -> Option<String> {
-        self.waiters_registry
-            .as_ref()
-            .and_then(|registry| registry.peek_waiter(namespace, task_queue))
-    }
-
-    /// Get waiters registry for sync-match (used by polling logic)
-    pub fn waiters_registry(&self) -> Option<Arc<WaitersRegistry>> {
-        self.waiters_registry.clone()
     }
 
     /// Get state cache for fast-path optimization

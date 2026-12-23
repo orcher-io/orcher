@@ -5,7 +5,6 @@
 //!
 //! This repository maps to the V003 workflow_executions table schema.
 
-use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_common::{error::OrcherError, types::identifiers::ExecutionId, OrcherResult};
 use sqlx::PgPool;
@@ -1181,6 +1180,8 @@ pub struct DeferredResume {
     pub task_queue: String,
     /// The execution's namespace, for the continuation.
     pub namespace: String,
+    /// The organization the execution belongs to, whose polls may take it.
+    pub organization_id: Option<Uuid>,
 }
 
 /// An engine whose heartbeat has gone stale, as
@@ -1355,6 +1356,7 @@ impl ActivationFence {
     /// acknowledged without being applied; the newer activation replays what
     /// the journal holds, which includes whatever part of the batch went in.
     pub async fn abandon(mut self, activation: i64) -> OrcherResult<Option<DeferredResume>> {
+        let organization_id = self.organization_id;
         let released: Option<(String, String, String)> = sqlx::query_as(
             r#"
             UPDATE workflow_executions
@@ -1389,6 +1391,7 @@ impl ActivationFence {
             .then_some(DeferredResume {
                 task_queue,
                 namespace,
+                organization_id,
             })
         }))
     }
@@ -1508,6 +1511,7 @@ impl ActivationFence {
     /// starts after the completion, it is seen. A task's outcome counts only
     /// once the task has no attempt still open, as for the ordinary wake-up.
     pub async fn applied(mut self, activation: i64) -> OrcherResult<Option<DeferredResume>> {
+        let organization_id = self.organization_id;
         let deferred: Option<(bool, String, String)> = sqlx::query_as(
             r#"
             WITH before AS (
@@ -1579,6 +1583,7 @@ impl ActivationFence {
             pending.then_some(DeferredResume {
                 task_queue,
                 namespace,
+                organization_id,
             })
         }))
     }
@@ -5353,7 +5358,9 @@ impl WorkflowExecutionRepository {
             "CLAIM_AND_GET_NEXT: Called"
         );
 
-        let claim_timeout = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is: an end
+        // read from this engine's clock could fall a second short of the term.
+        let claim_timeout = claim_timeout_secs as f64;
         // The keys whose in-flight cap or handout rate is spent: their runs
         // wait their turn. Empty when nothing is capped.
         let blocked = self.handout_gate.blocked(organization_id, namespace);
@@ -5450,7 +5457,8 @@ impl WorkflowExecutionRepository {
                 -- The run's own task timeout, if it was started with one
                 -- (V065); otherwise the engine's claim timeout.
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                    NOW() + make_interval(secs => we.task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 -- The engine handing the activation out, so that if it dies
@@ -5971,8 +5979,8 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<HandOver> {
         let bound = self.in_flight_bound_secs();
         let sql = Self::claim_by_ids_sql(&ClaimedBy::Id(execution_id));
-        let claim_timeout_at = orcher_common::types::time::Timestamptz::now()
-            + SignedDuration::from_secs(poll.claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is.
+        let claim_timeout_at = poll.claim_timeout_secs as f64;
         let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
             .handout_gate
             .blocked_anywhere(poll.organization_id)
@@ -6596,9 +6604,9 @@ impl WorkflowExecutionRepository {
         worker_instance_id: Option<&str>,
         candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
-        use orcher_common::types::time::Timestamptz;
-
-        let claim_timeout = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is: an end
+        // read from this engine's clock could fall a second short of the term.
+        let claim_timeout = claim_timeout_secs as f64;
 
         debug!(
             task_queue = %task_queue,
@@ -6677,7 +6685,8 @@ impl WorkflowExecutionRepository {
                 -- claimed it; the rest restart the clock as they are handed
                 -- out (hand_to).
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                    NOW() + make_interval(secs => we.task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 -- A batch sits in this engine's prefetch buffer until a poll
@@ -7042,7 +7051,8 @@ impl WorkflowExecutionRepository {
                 claimed_at = NOW(),
                 -- The run's own task timeout, as every claim takes it.
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => task_timeout_secs), $2),
+                    NOW() + make_interval(secs => task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 claimed_on_node = $5,
@@ -7139,7 +7149,6 @@ impl WorkflowExecutionRepository {
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
     ) -> OrcherResult<Option<WorkflowExecution>> {
-        use orcher_common::types::time::Timestamptz;
         let execution_id = match &claimed {
             ClaimedBy::Id(id) => (*id).to_string(),
             ClaimedBy::OneOf {
@@ -7153,7 +7162,8 @@ impl WorkflowExecutionRepository {
         };
         let execution_id = execution_id.as_str();
 
-        let claim_timeout_at = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is.
+        let claim_timeout_at = claim_timeout_secs as f64;
         // The keys blocked anywhere in the organization: a claim by id does
         // not know the run's namespace until it has it.
         let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
@@ -7851,23 +7861,23 @@ impl WorkflowExecutionRepository {
     /// claimed, its workflow waited until the claim timed out. Only while the
     /// claim is still exactly that one, the activation not completed; one
     /// taken back or handed on since is left alone. Returns the execution's
-    /// queue and namespace if it was released and its run has not ended, for
-    /// the caller to wake.
+    /// queue, namespace and organization if it was released and its run has
+    /// not ended, for the caller to wake.
     pub async fn release_undelivered(
         &self,
         execution_id: &str,
         activation: i64,
         claimed_by: &str,
-    ) -> OrcherResult<Option<(String, String)>> {
+    ) -> OrcherResult<Option<DeferredResume>> {
         for pool in self.scan_pools() {
-            let released: Option<(String, String, String)> = sqlx::query_as(
+            let released: Option<(String, String, String, Option<Uuid>)> = sqlx::query_as(
                 "UPDATE workflow_executions \
                  SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
                      claimed_on_node = NULL, claimed_by_instance = NULL, \
                      pending_requeue = FALSE, pending_requeue_at = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
                    AND COALESCE(completed_activation, 0) < activation_seq \
-                 RETURNING task_queue, namespace, status",
+                 RETURNING task_queue, namespace, status, organization_id",
             )
             .bind(execution_id)
             .bind(activation)
@@ -7877,12 +7887,16 @@ impl WorkflowExecutionRepository {
             .map_err(|e| {
                 OrcherError::internal(format!("Failed to release an undelivered claim: {e}"))
             })?;
-            if let Some((task_queue, namespace, status)) = released {
+            if let Some((task_queue, namespace, status, organization_id)) = released {
                 let ended = matches!(
                     status.as_str(),
                     "completed" | "failed" | "cancelled" | "terminated" | "timed_out"
                 );
-                return Ok((!ended).then_some((task_queue, namespace)));
+                return Ok((!ended).then_some(DeferredResume {
+                    task_queue,
+                    namespace,
+                    organization_id,
+                }));
             }
         }
         Ok(None)
@@ -8397,6 +8411,7 @@ impl WorkflowExecutionRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use sqlx::PgPool;
 
     #[test]

@@ -24,9 +24,7 @@ use std::time::Duration;
 
 use orcher_common::types::identifiers::{ExecutionId, WorkflowId};
 use orcher_common::types::time::Timestamptz;
-use orcher_core::engine::dispatch::task_manager::{
-    PollTaskRequest, PollTaskResult, TaskPollingManager,
-};
+use orcher_core::engine::dispatch::task_manager::{PollTaskRequest, TaskPollingManager};
 use orcher_core::engine::dispatch::PollingManager;
 use orcher_core::engine::queues::outbox::OutboxQueue;
 use orcher_core::engine::{OutboxTaskType, WorkflowCoordinator};
@@ -302,8 +300,7 @@ async fn poll(engine: &Engine, task_queue: &str) -> Option<String> {
         Duration::from_millis(300),
     );
     match engine.tasks.poll_task(request).await.expect("poll") {
-        Some(PollTaskResult::Claimed(task)) => task.payload["task_id"].as_str().map(str::to_string),
-        Some(PollTaskResult::SyncMatched(_)) => panic!("nothing here sync-matches"),
+        Some(task) => task.payload["task_id"].as_str().map(str::to_string),
         None => None,
     }
 }

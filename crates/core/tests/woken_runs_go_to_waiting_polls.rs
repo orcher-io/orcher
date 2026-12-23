@@ -294,7 +294,7 @@ async fn a_poll_waiting_when_the_task_completes_is_handed_the_run() {
         tokio::spawn(async move { poll_workflow(&mut client, &queue, 20).await })
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !polling.poll_waits_for_a_run(&queue, NAMESPACE) {
+    while !polling.poll_waits_for_a_run(None, &queue, NAMESPACE) {
         assert!(
             std::time::Instant::now() < deadline,
             "the poll never waited"
@@ -334,7 +334,7 @@ async fn with_no_poll_waiting_the_run_is_left_to_the_scan() {
     let (mut client, polling) = engine(&pool).await;
     let (id, execution_id, queue) = workflow(&pool).await;
     let token = started_task(&mut client, &queue, "charge_0").await;
-    assert!(!polling.poll_waits_for_a_run(&queue, NAMESPACE));
+    assert!(!polling.poll_waits_for_a_run(None, &queue, NAMESPACE));
 
     complete_task(&mut client, token).await;
     assert_eq!(

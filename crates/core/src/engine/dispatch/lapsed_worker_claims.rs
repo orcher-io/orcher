@@ -322,7 +322,7 @@ impl LapsedWorkerClaims {
             .await?;
         for task in &returned {
             side.polling
-                .notify_work_available(&task.task_queue, &task.namespace)
+                .notify_work_available(task.organization_id, &task.task_queue, &task.namespace)
                 .await;
         }
         if !returned.is_empty() {

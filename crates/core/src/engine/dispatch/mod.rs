@@ -34,4 +34,4 @@ pub use delayed_starts::DelayedStarts;
 pub use lapsed_worker_claims::{LapsedSwept, LapsedWorkerClaims, LivenessSettings};
 pub use polling_manager::{Polled, PollingManager};
 pub use task_manager::TaskPollingManager;
-pub use waiters::{RoutedTask, WaitersRegistry};
+pub use waiters::WaitersRegistry;
