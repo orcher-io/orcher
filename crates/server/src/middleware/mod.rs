@@ -6,6 +6,7 @@
 //! directly via `tower-http` layers in `server.rs`.
 
 pub mod auth;
+pub mod request_origin;
 pub mod versioning;
 
 pub use auth::{AuthError, AuthMethod, AuthenticatedUser};
