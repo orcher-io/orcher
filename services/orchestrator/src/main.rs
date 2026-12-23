@@ -542,6 +542,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let mut owner_forwarder: Option<Arc<orcher_core::grpc::forward::OwnerForwarder>> = None;
     // This node's view of who is in the cluster. Set only with clustering on.
     let mut cluster_view: Option<Arc<dyn orcher_cluster::Membership>> = None;
+    // Who owns each shard, as this node sees it. Set only with clustering on.
+    let mut shard_map: Option<Arc<dyn orcher_cluster::ShardMap>> = None;
     if std::env::var("ORCHER_CLUSTER_ENABLED")
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false)
@@ -877,6 +879,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         owner_forwarder =
             forwarder.map(|forwarder| Arc::new(forwarder.with_ownership(ownership.clone())));
         cluster_view = Some(cluster.clone());
+        shard_map = Some(cluster.clone());
         shard_ownership = Some(ownership);
     }
 
@@ -1521,6 +1524,21 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         ));
         if let Some(scope) = &claim_scope {
             signals.set_claim_scope(scope.clone());
+        }
+        // A worker's poll reaches whichever engine its balancer picked, and
+        // claims only this engine's shards. When another engine says runs
+        // are ready on a shard this one does not own, one poll waiting here
+        // relays itself to that shard's owner (orcher-io/orcher#283).
+        if let (Some(shard_map), true) = (shard_map.clone(), owner_forwarder.is_some()) {
+            let polling_manager = polling_manager.clone();
+            signals.on_runs_elsewhere(Arc::new(move |namespace, task_queue, shard| {
+                let Some(owner) = shard_map.owner_of(orcher_cluster::ShardId(shard as u32)) else {
+                    return;
+                };
+                if !shard_map.owns(orcher_cluster::ShardId(shard as u32)) {
+                    polling_manager.relay_a_waiting_poll(task_queue, namespace, owner.as_str());
+                }
+            }));
         }
         signals.start();
         // And each database's outbox processor claims when its database is

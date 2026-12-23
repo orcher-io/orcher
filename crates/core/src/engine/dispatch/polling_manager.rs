@@ -130,6 +130,31 @@ fn shutdown_poll(request: &PollExecutionRequest) -> crate::worker::shutdowns::Po
     }
 }
 
+/// How a poll that may be relayed ended
+/// ([`PollingManager::poll_execution_or_relay`]).
+#[derive(Debug)]
+pub enum Polled {
+    /// An activation for the worker.
+    Activation(Box<PollExecutionResponse>),
+    /// Nothing to hand out before the poll's end.
+    Nothing,
+    /// Ready runs are on the shards of the engine named, which this one
+    /// cannot claim for: relay the rest of the poll there (#283).
+    RelayTo(String),
+}
+
+/// A poll told to relay itself to `node`: noted in `relay`, and answered
+/// here with nothing.
+fn relayed_to(
+    relay: Option<&std::sync::OnceLock<String>>,
+    node: String,
+) -> Option<PollExecutionResponse> {
+    if let Some(relay) = relay {
+        let _ = relay.set(node);
+    }
+    None
+}
+
 /// What [`PollingManager::hand_to_waiting_poll`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handed {
@@ -531,7 +556,7 @@ impl PollingManager {
         let poll_start = std::time::Instant::now();
 
         // Fallback: PostgreSQL-based polling (slow path)
-        let result = self.poll_with_postgres(&request, gone).await;
+        let result = self.poll_with_postgres(&request, gone, None).await;
 
         debug!(
             task_queue = %request.task_queue,
@@ -541,6 +566,34 @@ impl PollingManager {
         );
 
         result
+    }
+
+    /// [`poll_execution_until`](Self::poll_execution_until) for a poll that
+    /// may be relayed to another engine (#283): one that has found nothing
+    /// may be told, while it waits, that runs are ready on the shards of an
+    /// engine it cannot claim for, and then ends with
+    /// [`Polled::RelayTo`] for its caller to relay it there.
+    pub async fn poll_execution_or_relay(
+        &self,
+        request: PollExecutionRequest,
+        gone: impl std::future::Future<Output = ()>,
+    ) -> OrcherResult<Polled> {
+        let relay = std::sync::OnceLock::new();
+        let polled = self
+            .poll_with_postgres(&request, gone, Some(&relay))
+            .await?;
+        Ok(match (polled, relay.into_inner()) {
+            (Some(response), _) => Polled::Activation(Box::new(response)),
+            (None, Some(node)) => Polled::RelayTo(node),
+            (None, None) => Polled::Nothing,
+        })
+    }
+
+    /// Tell one poll of `task_queue` in `namespace` waiting here, that may be
+    /// relayed, to relay itself to the engine `node`, whose shards have
+    /// ready runs (#283). `false` when no such poll waits.
+    pub fn relay_a_waiting_poll(&self, task_queue: &str, namespace: &str, node: &str) -> bool {
+        self.handoffs.relay_one(task_queue, namespace, node)
     }
 
     /// Poll for work by claiming from PostgreSQL
@@ -555,10 +608,15 @@ impl PollingManager {
     /// 2. If buffer empty, batch-claims multiple executions
     /// 3. Stores extras in buffer for subsequent polls
     /// 4. Falls back to single-claim if batch claim fails
+    ///
+    /// With `relay`, the poll may be told to relay itself to another engine
+    /// while it waits: it then ends with no activation and that engine in
+    /// `relay`.
     async fn poll_with_postgres(
         &self,
         request: &PollExecutionRequest,
         gone: impl std::future::Future<Output = ()>,
+        relay: Option<&std::sync::OnceLock<String>>,
     ) -> OrcherResult<Option<PollExecutionResponse>> {
         tokio::pin!(gone);
         if self.is_shut_down(request) {
@@ -930,10 +988,11 @@ impl PollingManager {
                 &request.task_queue,
                 &request.namespace,
                 super::handoffs::PollClaim::of(request, claimant_instance(request)),
+                relay.is_some(),
             );
             tokio::select! {
-                handed = waiting.handed() => {
-                    if let Some(execution) = handed {
+                handed = waiting.handed() => match handed {
+                    super::handoffs::Handed::Claimed(Some(execution)) => {
                         debug!(
                             execution_id = %execution.execution_id,
                             "poll_with_postgres: handed a woken run"
@@ -941,7 +1000,11 @@ impl PollingManager {
                         let response = self.deliver(&execution, request).await?;
                         return Ok(Some(response));
                     }
-                }
+                    super::handoffs::Handed::Claimed(None) => {}
+                    super::handoffs::Handed::RelayTo(node) => {
+                        return Ok(relayed_to(relay, node));
+                    }
+                },
                 _ = &mut notified => {
                     trace!(
                         task_queue = %request.task_queue,
@@ -963,10 +1026,16 @@ impl PollingManager {
                 _ = &mut gone => return Ok(None),
             }
             // Picked as it stopped waiting: the run claimed for it is its
-            // answer.
-            if let Some(execution) = waiting.left().await {
-                let response = self.deliver(&execution, request).await?;
-                return Ok(Some(response));
+            // answer, or it relays itself where it was told.
+            match waiting.left().await {
+                super::handoffs::Handed::Claimed(Some(execution)) => {
+                    let response = self.deliver(&execution, request).await?;
+                    return Ok(Some(response));
+                }
+                super::handoffs::Handed::Claimed(None) => {}
+                super::handoffs::Handed::RelayTo(node) => {
+                    return Ok(relayed_to(relay, node));
+                }
             }
         }
     }
@@ -1368,15 +1437,18 @@ impl PollingManager {
 
     /// Tell polls that the run `execution_id` on `task_queue` is ready to
     /// be claimed. With work signals (#251), this marks the run's database
-    /// for the queue, here or, when another engine claims from it, there;
-    /// polls then read that database alone. Without them, as
+    /// for the queue, here or, when another engine claims from it or owns
+    /// the run's shard, there; polls then read that database alone, and an
+    /// engine that may not claim the run relays a waiting poll to the one
+    /// that may (#283). Without them, as
     /// [`Self::notify_work_available`].
     pub async fn notify_run_ready(&self, task_queue: &str, namespace: &str, execution_id: &str) {
         let signals = self.execution_repo.work_signals();
         match (signals, uuid::Uuid::parse_str(execution_id)) {
-            (Some(signals), Ok(routing_id)) => signals.signal(
-                signals.database_of_run(routing_id),
+            (Some(signals), Ok(routing_id)) => signals.run_ready(
+                routing_id,
                 WorkKey::runs(namespace, task_queue),
+                self.handoffs.has_waiting(task_queue, namespace),
             ),
             _ => self.notify_work_available(task_queue, namespace).await,
         }
