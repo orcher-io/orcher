@@ -1243,14 +1243,14 @@ fn invoke_in(
 
 /// An operation invoked in one namespace goes to a worker of that namespace
 /// only, though a worker of another namespace of the same organization runs
-/// the same actor under the same service id. Before, either was handed it.
+/// the same actor. Before, either was handed it.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn an_operation_goes_to_a_worker_of_its_own_namespace() {
     let pair = Pair::new().await;
     let key = pair.key_owned_by(&pair.a);
-    register_in(&pair, &pair.b, "production", "worker").await;
-    register_in(&pair, &pair.b, "staging", "worker").await;
+    register_in(&pair, &pair.b, "production", "prod-worker").await;
+    register_in(&pair, &pair.b, "staging", "staging-worker").await;
 
     let invoked = invoke_in(&pair, &pair.a, "staging", &key);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1259,14 +1259,21 @@ async fn an_operation_goes_to_a_worker_of_its_own_namespace() {
             &pair,
             &pair.b,
             "production",
-            "worker",
+            "prod-worker",
             Duration::from_millis(500)
         )
         .await
         .is_empty(),
         "a production worker was handed a staging operation"
     );
-    let handed = poll_in(&pair, &pair.b, "staging", "worker", Duration::from_secs(5)).await;
+    let handed = poll_in(
+        &pair,
+        &pair.b,
+        "staging",
+        "staging-worker",
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(handed.len(), 1, "the staging worker must be handed it");
     assert!(
         pair.complete(&pair.b, &handed[0].operation_id, b"ok")
@@ -1282,6 +1289,14 @@ async fn an_operation_goes_to_a_worker_of_its_own_namespace() {
         .await
         .expect("invoke task");
     assert_eq!(refused.error_code, "NO_HANDLER", "{refused:?}");
+
+    // A service id serves one namespace at a time: registered in another,
+    // it moves there.
+    register_in(&pair, &pair.a, "qa", "prod-worker").await;
+    let answer = invoke_in(&pair, &pair.a, "production", &key)
+        .await
+        .expect("invoke task");
+    assert_eq!(answer.error_code, "NO_HANDLER", "{answer:?}");
 
     pair.cleanup().await;
 }

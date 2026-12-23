@@ -16,10 +16,14 @@ for every release between the one you run and the one you are moving to.
   actor state there: to keep state written before under such a namespace,
   rewrite its keys from `org:<org>:actor:...` to
   `org:<org>:ns:<namespace>:actor:...`.
-- Migration V118 changes the key of actor handler registrations to include
-  the namespace. An engine of an older release refuses `RegisterHandlers`
-  once it has run, so upgrade every engine of a deployment together, or
-  expect workers to register again when they reach an upgraded engine.
+- Migration V118 only adds columns and indexes, so engines of this release
+  and the one before can run side by side while a deployment upgrades.
+  Until every engine is upgraded, an older engine still hands any of the
+  organization's operations to a worker polling it, as before, and puts
+  what it is invoked with in `default`. A worker's service id (its identity)
+  serves one namespace of its organization at a time: registering it in
+  another namespace moves it there. Give workers of different namespaces
+  different identities.
 
 ## 0.7.11
 

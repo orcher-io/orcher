@@ -10,6 +10,14 @@
 -- Actor state keeps its rows as they are: a state key names its namespace
 -- only when it is not "default", so the keys of existing state are already
 -- those of the default namespace.
+--
+-- Only columns and indexes are added, so an engine of the release before
+-- keeps working beside one of this release while a deployment upgrades:
+-- its statements name their columns, and a registration it makes is in
+-- "default". A registration is still keyed by organization and service id
+-- alone, so a service id serves one namespace of its organization at a
+-- time; registering it in another moves it there. A later release keys it
+-- by namespace too, once no engine of the release before can be running.
 
 ALTER TABLE actor_ready_operations
     ADD COLUMN IF NOT EXISTS namespace TEXT NOT NULL DEFAULT 'default';
@@ -17,28 +25,12 @@ ALTER TABLE actor_ready_operations
 CREATE INDEX IF NOT EXISTS idx_actor_ready_operations_namespace_handler
     ON actor_ready_operations (namespace, actor_name, operation, seq);
 
-DROP INDEX IF EXISTS idx_actor_ready_operations_handler;
-
--- A service id names one registration per namespace.
-ALTER TABLE actor_service_handlers
-    DROP CONSTRAINT IF EXISTS actor_service_handlers_organization_id_service_id_fkey;
-
 ALTER TABLE actor_services
     ADD COLUMN IF NOT EXISTS namespace TEXT NOT NULL DEFAULT 'default';
-ALTER TABLE actor_services DROP CONSTRAINT IF EXISTS actor_services_pkey;
-ALTER TABLE actor_services ADD PRIMARY KEY (organization_id, namespace, service_id);
 
 ALTER TABLE actor_service_handlers
     ADD COLUMN IF NOT EXISTS namespace TEXT NOT NULL DEFAULT 'default';
-ALTER TABLE actor_service_handlers DROP CONSTRAINT IF EXISTS actor_service_handlers_pkey;
-ALTER TABLE actor_service_handlers
-    ADD PRIMARY KEY (organization_id, namespace, service_id, actor_name, operation);
-ALTER TABLE actor_service_handlers
-    ADD CONSTRAINT actor_service_handlers_service_fkey
-        FOREIGN KEY (organization_id, namespace, service_id)
-        REFERENCES actor_services (organization_id, namespace, service_id) ON DELETE CASCADE;
 
-DROP INDEX IF EXISTS idx_actor_service_handlers_operation;
 CREATE INDEX IF NOT EXISTS idx_actor_service_handlers_namespace_operation
     ON actor_service_handlers (actor_name, operation, organization_id, namespace);
 

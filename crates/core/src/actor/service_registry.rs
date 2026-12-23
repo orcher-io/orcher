@@ -197,7 +197,18 @@ impl ServiceRegistry {
 
         // Registering again replaces the operations registered before: an
         // operation the service no longer lists must stop counting as handled.
-        self.unregister_for(key.0, &key.1, &key.2).await?;
+        // A service id serves one namespace of its organization at a time,
+        // as the database keeps registrations: registering it in another
+        // namespace moves it there.
+        let registered_in: Vec<String> = self
+            .services
+            .iter()
+            .filter(|entry| entry.key().0 == key.0 && entry.key().2 == key.2)
+            .map(|entry| entry.key().1.clone())
+            .collect();
+        for namespace in registered_in {
+            self.unregister_for(key.0, &namespace, &key.2).await?;
+        }
 
         // Register each handler
         for handler in &service_info.handlers {

@@ -5,8 +5,10 @@
 //! and an invoke for its operations yet another, so with clustering on each of
 //! them reads and writes these rows rather than one engine's memory.
 //!
-//! A worker is named by its service id within its organization and namespace
-//! (V118); the nil UUID stands for a worker that names no organization.
+//! A worker is named by its service id within its organization; the nil UUID
+//! stands for a worker that names no organization. It registers in one
+//! namespace (V118), and serves only that namespace: registering the same
+//! service id in another namespace moves it there.
 
 use orcher_common::{error::OrcherError, OrcherResult};
 use sqlx::PgPool;
@@ -47,9 +49,9 @@ impl ActorHandlerRepository {
         Self { pool }
     }
 
-    /// Record that the worker `service_id` of `organization_id` in `namespace` handles
-    /// `handlers`, replacing whatever it registered before, and count it as
-    /// heard from now.
+    /// Record that the worker `service_id` of `organization_id` handles
+    /// `handlers` in `namespace`, replacing whatever it registered before, in
+    /// any namespace, and count it as heard from now.
     ///
     /// An operation listed twice keeps the first mode it was listed with.
     pub async fn register(
@@ -80,8 +82,9 @@ impl ActorHandlerRepository {
                 (organization_id, service_id, registration_id, status, registered_at, last_heartbeat,
                  namespace)
             VALUES ($1, $2, $3, $4, NOW(), NOW(), $5)
-            ON CONFLICT (organization_id, namespace, service_id) DO UPDATE
+            ON CONFLICT (organization_id, service_id) DO UPDATE
             SET registration_id = EXCLUDED.registration_id,
+                namespace = EXCLUDED.namespace,
                 status = EXCLUDED.status,
                 registered_at = NOW(),
                 last_heartbeat = NOW()
@@ -96,12 +99,10 @@ impl ActorHandlerRepository {
         .await
         .map_err(failed)?;
         sqlx::query(
-            "DELETE FROM actor_service_handlers \
-             WHERE organization_id = $1 AND service_id = $2 AND namespace = $3",
+            "DELETE FROM actor_service_handlers WHERE organization_id = $1 AND service_id = $2",
         )
         .bind(organization_id)
         .bind(service_id)
-        .bind(namespace)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
