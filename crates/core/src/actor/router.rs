@@ -23,7 +23,7 @@ use orcher_common::OrcherResult;
 use orcher_proto::orcher::v1::{ActorOperation, ExecutionStatus, OperationMode};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -137,6 +137,36 @@ struct PendingEntry {
 
     /// What its stream appends and its end take turns on.
     gate: Arc<OperationGate>,
+
+    /// The operation as it was offered, to offer it again when its worker
+    /// hands it back.
+    operation: ActorOperation,
+
+    /// Whether its worker has begun on it, which a hand-back must not undo;
+    /// see [`Handout`].
+    handout: Arc<AtomicU8>,
+}
+
+/// Where an operation handed to a worker is, as [`PendingEntry::handout`]
+/// holds it: handed out and not begun on, begun on (it has read or written
+/// its instance's state, or appended to its streams), or being handed back.
+struct Handout;
+
+impl Handout {
+    const HANDED: u8 = 0;
+    const BEGUN: u8 = 1;
+    const HANDING_BACK: u8 = 2;
+}
+
+/// Why an operation could not be handed back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandBackRefusal {
+    /// This engine has no running operation by that id for the caller: it
+    /// has ended, or another engine admitted it, or it never existed.
+    NotRunning,
+    /// Its worker has begun on it: it read or wrote its instance's state, or
+    /// appended to its streams. It is to be completed instead.
+    Begun,
 }
 
 /// What an operation's stream appends and its end take turns on, so that once
@@ -245,6 +275,10 @@ pub struct ActorRouter {
 
     /// How long to wait for a dispatched operation's completion.
     completion_timeout: Duration,
+
+    /// The operation each running operation's execution id names, as the
+    /// state calls name it.
+    by_execution: Arc<DashMap<String, String>>,
 }
 
 impl ActorRouter {
@@ -257,6 +291,7 @@ impl ActorRouter {
             shared_in_flight: Arc::new(DashMap::new()),
             queue_seq: Arc::new(AtomicU64::new(0)),
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
+            by_execution: Arc::new(DashMap::new()),
         }
     }
 
@@ -618,6 +653,89 @@ impl ActorRouter {
         Ok(())
     }
 
+    /// Record that the worker running the operation `execution_id` names,
+    /// on the instance `actor_name`/`key` of `caller`'s organization, has
+    /// begun on it: it reads or writes the instance's state. It can then no
+    /// longer be handed back. An empty `execution_id` names no one operation,
+    /// so every operation running on the instance counts as begun.
+    pub fn begun(&self, caller: Option<Uuid>, actor_name: &str, key: &str, execution_id: &str) {
+        let of_instance = |entry: &PendingEntry| {
+            entry.actor_name == actor_name
+                && entry.key == key
+                && crate::grpc::tenant::may_act_on(entry.organization_id, caller)
+        };
+        if execution_id.is_empty() {
+            for entry in self.pending_results.iter() {
+                if of_instance(entry.value()) {
+                    Self::begin(&entry.handout);
+                }
+            }
+            return;
+        }
+        let Some(operation_id) = self.by_execution.get(execution_id).map(|id| id.clone()) else {
+            return;
+        };
+        if let Some(entry) = self.pending_results.get(&operation_id) {
+            if of_instance(entry.value()) {
+                Self::begin(&entry.handout);
+            }
+        }
+    }
+
+    fn begin(handout: &AtomicU8) {
+        let _ = handout.compare_exchange(
+            Handout::HANDED,
+            Handout::BEGUN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Hand back the operation `operation_id`, admitted here for `caller`'s
+    /// organization, that its worker was handed and has not begun on, for
+    /// another worker to be handed at once. It keeps its place on its
+    /// instance, and its invoker goes on waiting for it.
+    pub async fn hand_back(
+        &self,
+        caller: Option<Uuid>,
+        operation_id: &str,
+    ) -> Result<(), HandBackRefusal> {
+        let (organization_id, operation, handout) = self
+            .pending_results
+            .get(operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .map(|entry| {
+                (
+                    entry.organization_id,
+                    entry.operation.clone(),
+                    entry.handout.clone(),
+                )
+            })
+            .ok_or(HandBackRefusal::NotRunning)?;
+        handout
+            .compare_exchange(
+                Handout::HANDED,
+                Handout::HANDING_BACK,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| HandBackRefusal::Begun)?;
+        let offered = self.ready.offer(organization_id, operation).await;
+        handout.store(Handout::HANDED, Ordering::Release);
+        match offered {
+            Ok(()) => {
+                info!(operation_id, "Actor operation handed back, offered again");
+                Ok(())
+            }
+            Err(e) => {
+                // Not offered again, it stays its worker's: one that cannot
+                // run it fails it, and otherwise its completion timeout does.
+                error!(operation_id, error = %e, "Could not offer a handed-back operation again");
+                Err(HandBackRefusal::NotRunning)
+            }
+        }
+    }
+
     /// The instance `operation_id` runs on, when it may append to that
     /// instance's streams: it was admitted here for `caller`'s organization,
     /// has not ended, and holds its instance alone.
@@ -634,6 +752,7 @@ impl ActorRouter {
         if !entry.exclusive {
             return Err(StreamWriterRefusal::Shared);
         }
+        Self::begin(&entry.handout);
         Ok(StreamWriterGrant {
             organization_id: entry.organization_id,
             actor_name: entry.actor_name.clone(),
@@ -887,17 +1006,35 @@ impl ActorRouter {
 
         let (done_tx, done_rx) = oneshot::channel();
         let is_shared = mode == OperationMode::Shared;
+        let operation = ActorOperation {
+            operation_id: operation_id.clone(),
+            actor_name: actor_name.clone(),
+            key: key.clone(),
+            operation,
+            payload,
+            mode: mode as i32,
+            execution_id: execution_id.clone(),
+            metadata,
+            priority,
+            attempt: crate::actor::ready_operations::OPERATION_ATTEMPT,
+        };
 
+        if !execution_id.is_empty() {
+            self.by_execution
+                .insert(execution_id.clone(), operation_id.clone());
+        }
         self.pending_results.insert(
             operation_id.clone(),
             PendingEntry {
                 response_tx,
                 done_tx,
                 organization_id,
-                actor_name: actor_name.clone(),
-                key: key.clone(),
+                actor_name,
+                key,
                 exclusive: !is_shared,
                 gate: Arc::new(OperationGate::new()),
+                operation: operation.clone(),
+                handout: Arc::new(AtomicU8::new(Handout::HANDED)),
             },
         );
 
@@ -908,24 +1045,7 @@ impl ActorRouter {
                 .or_insert(0) += 1;
         }
 
-        let offered = self
-            .ready
-            .offer(
-                organization_id,
-                ActorOperation {
-                    operation_id: operation_id.clone(),
-                    actor_name,
-                    key,
-                    operation,
-                    payload,
-                    mode: mode as i32,
-                    execution_id,
-                    metadata,
-                    priority,
-                    attempt: crate::actor::ready_operations::OPERATION_ATTEMPT,
-                },
-            )
-            .await;
+        let offered = self.ready.offer(organization_id, operation).await;
         if let Err(e) = offered {
             // No worker can be handed it. Failing the invoker drops the
             // entry's completion signal, so the key moves on at once.
@@ -947,10 +1067,16 @@ impl ActorRouter {
         let pending_results = self.pending_results.clone();
         let ready = self.ready.clone();
         let shared_in_flight = self.shared_in_flight.clone();
+        let by_execution = self.by_execution.clone();
         let completion_timeout = self.completion_timeout;
         let actor_key = actor_key.to_string();
+        let forget = ForgetExecution {
+            by_execution,
+            execution_id,
+        };
 
         async move {
+            let _forget = forget;
             // done_tx is fired or dropped exactly when the pending entry
             // leaves the map, so any resolution here means "finished".
             if tokio::time::timeout(completion_timeout, done_rx)
@@ -1151,6 +1277,21 @@ impl Poll for Handoff {
         match &self.registration {
             Some(registration) => registration.is_current().await,
             None => true,
+        }
+    }
+}
+
+/// Forgets which operation its execution id names once the operation has
+/// ended, however its completion future ends.
+struct ForgetExecution {
+    by_execution: Arc<DashMap<String, String>>,
+    execution_id: String,
+}
+
+impl Drop for ForgetExecution {
+    fn drop(&mut self) {
+        if !self.execution_id.is_empty() {
+            self.by_execution.remove(&self.execution_id);
         }
     }
 }
@@ -1449,6 +1590,88 @@ mod tests {
         complete_ok(&router, &excl[0].operation_id).await;
         let trailing = poll_n(&router, 1).await;
         assert_eq!(trailing[0].operation, "read3");
+    }
+
+    /// An operation handed back before its worker began on it goes to the
+    /// next poll, keeps its instance (the next operation still waits behind
+    /// it), and its invoker is answered by the worker that runs it.
+    #[tokio::test]
+    async fn an_operation_handed_back_goes_to_the_next_worker() {
+        let router = ActorRouter::new();
+        let (_id, rx) = invoke(&router, "op", OperationMode::Exclusive).await;
+        let (_next, _next_rx) = invoke(&router, "op2", OperationMode::Exclusive).await;
+        let first = poll_n(&router, 1).await.remove(0);
+
+        router
+            .hand_back(None, &first.operation_id)
+            .await
+            .expect("hand the operation back");
+        let again = poll_n(&router, 1).await.remove(0);
+        assert_eq!(again.operation_id, first.operation_id);
+        assert_eq!(again.payload, b"payload");
+        assert_no_work(&router).await;
+
+        router
+            .complete_operation(
+                again.operation_id.clone(),
+                OperationResult::success(b"ran".to_vec(), 1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rx.await.unwrap().unwrap(), b"ran");
+        assert_eq!(poll_n(&router, 1).await[0].operation, "op2");
+    }
+
+    /// Once its worker has read or written its instance's state, an
+    /// operation is not handed back; nor is one that has ended or that
+    /// another organization's caller names.
+    #[tokio::test]
+    async fn an_operation_begun_on_is_not_handed_back() {
+        let router = ActorRouter::new();
+        invoke(&router, "op", OperationMode::Exclusive).await;
+        let op = poll_n(&router, 1).await.remove(0);
+
+        assert_eq!(
+            router
+                .hand_back(Some(Uuid::new_v4()), &op.operation_id)
+                .await,
+            Err(HandBackRefusal::NotRunning),
+            "another organization handed it back"
+        );
+        router.begun(None, ACTOR, KEY, "another-execution");
+        router.begun(None, "OtherActor", KEY, &op.execution_id);
+        router.begun(None, ACTOR, KEY, &op.execution_id);
+        assert_eq!(
+            router.hand_back(None, &op.operation_id).await,
+            Err(HandBackRefusal::Begun)
+        );
+        complete_ok(&router, &op.operation_id).await;
+        assert_eq!(
+            router.hand_back(None, &op.operation_id).await,
+            Err(HandBackRefusal::NotRunning),
+            "an ended operation was handed back"
+        );
+    }
+
+    /// Another operation's state calls do not count as this one's.
+    #[tokio::test]
+    async fn only_its_own_state_calls_begin_an_operation() {
+        let router = ActorRouter::new();
+        invoke(&router, "op", OperationMode::Exclusive).await;
+        let op = poll_n(&router, 1).await.remove(0);
+        router.begun(None, ACTOR, KEY, "another-execution");
+        router.begun(None, "OtherActor", KEY, &op.execution_id);
+        router
+            .hand_back(None, &op.operation_id)
+            .await
+            .expect("not begun on, so handed back");
+        let again = poll_n(&router, 1).await.remove(0);
+        router.begun(None, ACTOR, KEY, "");
+        assert_eq!(
+            router.hand_back(None, &again.operation_id).await,
+            Err(HandBackRefusal::Begun),
+            "a state call naming no execution did not count"
+        );
     }
 
     #[tokio::test]

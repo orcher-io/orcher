@@ -2673,6 +2673,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             resume_window: std::time::Duration::from_millis(
                 config.worker_liveness.disconnect_grace_ms,
             ),
+            worker_instances: Some(
+                orcher_storage::repositories::domains::worker::WorkerInstanceRepository::new(
+                    pool.clone(),
+                ),
+            ),
             ..Default::default()
         }
     }));

@@ -30,9 +30,12 @@
 //! busy is not taken for gone. When the stream ends the counts end with it,
 //! and the existing disconnect handling releases what the process held, after
 //! the same grace as for a polling worker (reported to the worker as
-//! `resume_window`). Resuming a session's claims from a new stream is not
-//! served yet: a hello that asks for it is accepted as a new session, with
-//! `resumed` false.
+//! `resume_window`). Claims are the process's, not the stream's: a worker
+//! that reconnects within the window, to this engine or another, keeps them,
+//! and its hello names the session it resumes. It is told `resumed` true
+//! unless they were released after that session opened, which every engine
+//! can tell from the process's record (see
+//! `WorkerInstanceRepository::open_session`).
 //!
 //! Served only when the engine is configured to (off by default): an engine
 //! that does not serve it answers `Open` with UNIMPLEMENTED, and the worker
@@ -63,7 +66,7 @@ use orcher_proto::orcher::v1::{
 use orcher_proto::tonic::{
     self, metadata::MetadataMap, Extensions, Request, Response, Status, Streaming,
 };
-use orcher_storage::repositories::domains::worker::PollKind;
+use orcher_storage::repositories::domains::worker::{PollKind, WorkerInstanceRepository};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -101,6 +104,10 @@ pub struct SessionSettings {
     /// How long each request on the poll path waits for work before it is
     /// sent again.
     pub poll_wait: Duration,
+    /// Where worker processes are recorded, which tells a worker that
+    /// reconnects whether its claims are still held, so it resumes its
+    /// session. `None`: every session is new, and `resumed` is false.
+    pub worker_instances: Option<WorkerInstanceRepository>,
     /// How long to wait before asking again after the poll path failed with
     /// an error worth retrying.
     pub retry_after: Duration,
@@ -113,6 +120,7 @@ impl Default for SessionSettings {
             resume_window: Duration::from_secs(2),
             poll_wait: Duration::from_secs(30),
             retry_after: Duration::from_secs(1),
+            worker_instances: None,
         }
     }
 }
@@ -196,6 +204,11 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         to: mpsc::UnboundedSender<Vec<u8>>,
     ) -> Option<cancels::Watching>;
 
+    /// Open the session `hello` asks for: its id, and whether it resumes
+    /// the earlier session `hello.resume_session_id` names, whose claims are
+    /// then still held for the worker. See [`session_id`].
+    async fn open_session(&self, caller: &Caller, hello: &SessionHello) -> (String, bool);
+
     /// Register the worker as serving `task_queue` (empty for a worker that
     /// serves only actors). Returns the registration's id, if it was
     /// registered.
@@ -239,6 +252,28 @@ pub(crate) struct Engine {
     actors: Option<ActorServiceImpl>,
     workers: Option<WorkerServiceImpl>,
     cancels: Arc<cancels::CancelWatch>,
+    instances: Option<WorkerInstanceRepository>,
+}
+
+/// A session's id: a random part, then `@` and when it opened, by the
+/// database's clock, in microseconds since the Unix epoch. When the worker
+/// resumes it, the engine it reaches, whichever that is, compares that time
+/// with when the process's claims were last released. Opaque to the worker.
+mod session_id {
+    use uuid::Uuid;
+
+    /// A new session's id, for a session opened at `opened_at`.
+    pub(super) fn new(opened_at: i64) -> String {
+        format!("{}@{opened_at}", Uuid::new_v4().simple())
+    }
+
+    /// When the session `id` opened; `None` for an id this engine did not
+    /// issue, which then resumes nothing.
+    pub(super) fn opened_at(id: &str) -> Option<i64> {
+        let (random, opened_at) = id.split_once('@')?;
+        Uuid::try_parse(random).ok()?;
+        opened_at.parse().ok().filter(|at: &i64| *at > 0)
+    }
 }
 
 impl Engine {
@@ -399,11 +434,15 @@ impl Delivery for Engine {
                     .await?
                     .into_inner(),
             ),
-            M::ReleaseTask(_) | M::ReleaseActorOperation(_) => {
-                return Err(Status::unimplemented(
-                    "this engine does not take releases of tasks or actor operations yet: \
-                     complete, fail or cancel them instead",
-                ))
+            M::ReleaseTask(m) => {
+                exec.release_task_attempt(caller.request(m)).await?;
+                return Ok(None);
+            }
+            M::ReleaseActorOperation(m) => {
+                self.actors()?
+                    .release_actor_operation(caller.request(m))
+                    .await?;
+                return Ok(None);
             }
             M::Hello(_) | M::Credits(_) | M::Held(_) | M::Ping(_) | M::Drain(_) | M::Load(_) => {
                 return Ok(None)
@@ -458,6 +497,36 @@ impl Delivery for Engine {
         to: mpsc::UnboundedSender<Vec<u8>>,
     ) -> Option<cancels::Watching> {
         self.cancels.watch(token, to)
+    }
+
+    async fn open_session(&self, caller: &Caller, hello: &SessionHello) -> (String, bool) {
+        let Some(instances) = &self.instances else {
+            return (Uuid::new_v4().to_string(), false);
+        };
+        let organization = crate::grpc::tenant::organization_from_metadata(&caller.metadata)
+            .unwrap_or_else(Uuid::nil);
+        let resumes = (!hello.resume_session_id.is_empty())
+            .then(|| session_id::opened_at(&hello.resume_session_id))
+            .flatten();
+        match instances
+            .open_session(
+                organization,
+                &hello.namespace,
+                &hello.worker_instance_id,
+                &hello.identity,
+                resumes,
+            )
+            .await
+        {
+            Ok((opened_at, resumed)) => (session_id::new(opened_at), resumed),
+            Err(e) => {
+                // Not known to be held, so not resumed: the worker drops
+                // what it held, and anything still held for it is released
+                // or times out as for any worker that went away.
+                warn!(error = %e, "worker session: could not record its opening");
+                (Uuid::new_v4().to_string(), false)
+            }
+        }
     }
 
     async fn register(
@@ -583,6 +652,7 @@ impl WorkerSessionService {
         Self {
             delivery: Arc::new(Engine {
                 cancels: cancels::CancelWatch::new(execution.task_executions()),
+                instances: settings.worker_instances.clone(),
                 execution,
                 actors,
                 workers,
@@ -999,15 +1069,17 @@ where
         let hello = accept_hello(&caller, hello)?;
         let actor_registration = delivery.register_handlers(&caller, &hello).await?;
         let (stopped_tasks, stopped) = mpsc::unbounded_channel();
+        let (session_id, resumed) = delivery.open_session(&caller, &hello).await;
         let accepted = SessionAccepted {
-            session_id: Uuid::new_v4().to_string(),
-            resumed: false,
+            session_id,
+            resumed,
             resume_window: prost_types::Duration::try_from(settings.resume_window).ok(),
             keepalive_interval: prost_types::Duration::try_from(settings.keepalive).ok(),
             session_version: hello.session_version,
         };
         info!(
             session_id = %accepted.session_id,
+            resumed = accepted.resumed,
             namespace = %hello.namespace,
             identity = %hello.identity,
             worker_instance_id = %hello.worker_instance_id,

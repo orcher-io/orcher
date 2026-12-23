@@ -185,6 +185,13 @@ impl Delivery for Fake {
         self.cancels.watch(token, to)
     }
 
+    async fn open_session(&self, _caller: &Caller, hello: &SessionHello) -> (String, bool) {
+        (
+            "session-1".to_string(),
+            hello.resume_session_id == "still-held",
+        )
+    }
+
     async fn register(
         &self,
         _caller: &Caller,
@@ -332,6 +339,41 @@ async fn open(fake: &Arc<Fake>, hello: SessionHello) -> (Worker, SessionAccepted
         panic!("the first message is not the acceptance");
     };
     (worker, accepted)
+}
+
+/// A hello naming an earlier session is told whether it resumed it, as the
+/// engine judges from the process's record.
+#[tokio::test]
+async fn a_hello_resumes_a_session_whose_claims_are_still_held() {
+    let fake = Arc::new(Fake::default());
+    let resuming = |id: &str| SessionHello {
+        resume_session_id: id.into(),
+        ..hello()
+    };
+    let (_worker, accepted) = open(&fake, resuming("still-held")).await;
+    assert!(accepted.resumed);
+    let (_worker, accepted) = open(&fake, resuming("released")).await;
+    assert!(!accepted.resumed);
+}
+
+/// A session id carries when it opened; one the engine did not issue
+/// carries nothing.
+#[test]
+fn a_session_id_carries_when_it_opened() {
+    let id = super::session_id::new(1_766_000_000_000_000);
+    assert_eq!(
+        super::session_id::opened_at(&id),
+        Some(1_766_000_000_000_000)
+    );
+    for foreign in [
+        "",
+        "abc",
+        "abc@1",
+        &format!("{}@x", Uuid::new_v4()),
+        &format!("{}@-1", Uuid::new_v4()),
+    ] {
+        assert_eq!(super::session_id::opened_at(foreign), None, "{foreign}");
+    }
 }
 
 /// A hello opens the session, and the acceptance names it.
