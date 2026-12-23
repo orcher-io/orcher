@@ -3,8 +3,9 @@
 use async_trait::async_trait;
 use orcher_proto::orcher::v1::{
     actor_service_server::ActorService, CompleteActorOperationRequest,
-    CompleteActorOperationResponse, DeleteStateRequest, DeleteStateResponse, ExecutionStatus,
-    GetStateRequest, GetStateResponse, HeartbeatRequest, HeartbeatResponse, InvokeOperationRequest,
+    CompleteActorOperationResponse, DeleteStateRequest, DeleteStateResponse,
+    DeregisterHandlersRequest, DeregisterHandlersResponse, ExecutionStatus, GetStateRequest,
+    GetStateResponse, HeartbeatRequest, HeartbeatResponse, InvokeOperationRequest,
     InvokeOperationResponse, ListStateKeysRequest, ListStateKeysResponse, OperationMode,
     PollActorOperationRequest, PollActorOperationResponse, RegisterHandlersRequest,
     RegisterHandlersResponse, SetStateRequest, SetStateResponse, WorkerStatus,
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use crate::actor::handler_directory::HandlerDirectory;
 use crate::actor::ready_operations::owner_of_operation;
-use crate::actor::router::ActorRouter;
+use crate::actor::router::{ActorRouter, PollRegistration};
 use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
 use crate::actor::state_storage::ActorStateStorage;
 use crate::grpc::forward::{OwnerForwarder, Relayed, Route};
@@ -185,9 +186,40 @@ impl ActorService for ActorServiceImpl {
             .into_iter()
             .collect();
 
+        // A poll made under a registration that has ended, or been replaced
+        // by a later one, is handed nothing: its worker is shutting down, or
+        // registered again and polls under the new registration next. That
+        // is an answer, not an error, so the worker does not back off.
+        let registration = if req.registration_id.is_empty() {
+            None
+        } else {
+            let registration = Arc::new(CurrentRegistration {
+                registry: self.registry.clone(),
+                organization_id: caller,
+                service_id: req.service_id.clone(),
+                registration_id: req.registration_id.clone(),
+            });
+            if !registration.is_current().await {
+                debug!(
+                    service_id = %req.service_id,
+                    registration_id = %req.registration_id,
+                    "Poll under a registration that is no longer current; handed nothing"
+                );
+                return Ok(Response::new(PollActorOperationResponse::default()));
+            }
+            Some(registration as Arc<dyn PollRegistration>)
+        };
+
         match self
             .router
-            .poll_operations_for(caller, &req.service_id, max_operations, timeout, &handlers)
+            .poll_operations_under(
+                caller,
+                &req.service_id,
+                max_operations,
+                timeout,
+                &handlers,
+                registration,
+            )
             .await
         {
             Ok(operations) => {
@@ -937,6 +969,46 @@ impl ActorService for ActorServiceImpl {
         }
     }
 
+    /// End a handler registration (service → server)
+    ///
+    /// A service that is shutting down ends its registration: its open polls
+    /// end at once, handed nothing, and invokes stop counting it. Only the
+    /// current registration is ended, so a late notice from an older process
+    /// leaves a newer one's registration alone.
+    async fn deregister_handlers(
+        &self,
+        request: Request<DeregisterHandlersRequest>,
+    ) -> Result<Response<DeregisterHandlersResponse>, Status> {
+        authorize(&request, ServiceOperation::PollActivityTasks)?;
+        // Before `into_inner()`: the registration is the organization's.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+        if req.service_id.is_empty() || req.registration_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "service_id and registration_id are required",
+            ));
+        }
+
+        let ended = self
+            .registry
+            .deregister(caller, &req.service_id, &req.registration_id)
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!("Failed to end the actor registration: {e}"))
+            })?;
+        info!(
+            service_id = %req.service_id,
+            registration_id = %req.registration_id,
+            ended,
+            "DeregisterHandlers"
+        );
+        if ended {
+            // Its open polls, on every engine, find it ended and return.
+            self.router.wake_polls().await;
+        }
+        Ok(Response::new(DeregisterHandlersResponse { ended }))
+    }
+
     /// Read an actor instance's stream (client → server)
     ///
     /// Returns chunks from an offset, waiting for one as long as the request
@@ -958,6 +1030,37 @@ impl ActorService for ActorServiceImpl {
             .read(caller, &metadata, req, received_at)
             .await
             .map(Response::new)
+    }
+}
+
+/// The registration a poll was made under, checked against the worker's
+/// current one.
+struct CurrentRegistration {
+    registry: Arc<dyn HandlerDirectory>,
+    organization_id: Option<Uuid>,
+    service_id: String,
+    registration_id: String,
+}
+
+#[async_trait]
+impl PollRegistration for CurrentRegistration {
+    async fn is_current(&self) -> bool {
+        match self
+            .registry
+            .registration_of(self.organization_id, &self.service_id)
+            .await
+        {
+            Ok(current) => current.as_deref() == Some(self.registration_id.as_str()),
+            // Unknown, so the poll goes on; a claim would fail the same way.
+            Err(e) => {
+                warn!(
+                    service_id = %self.service_id,
+                    error = %e,
+                    "Could not read a worker's actor registration"
+                );
+                true
+            }
+        }
     }
 }
 
@@ -1027,6 +1130,7 @@ mod tenancy {
                     service_id: service_id.to_string(),
                     max_operations: 10,
                     timeout_ms,
+                    ..Default::default()
                 },
                 organization,
             ))

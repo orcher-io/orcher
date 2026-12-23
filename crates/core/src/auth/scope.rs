@@ -188,6 +188,7 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
             | "DeleteState"
             | "ListStateKeys"
             | "RegisterHandlers"
+            | "DeregisterHandlers"
             | "Heartbeat",
         ) => WorkersRun,
         _ => return None,

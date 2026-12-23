@@ -275,6 +275,7 @@ async fn actor_operations_are_claimed_by_priority_with_a_guard() {
                 execution_id: Uuid::new_v4().to_string(),
                 metadata: Default::default(),
                 priority,
+                seq: None,
             })
             .await
             .expect("offer");

@@ -261,6 +261,40 @@ impl ServiceRegistry {
         Ok(true)
     }
 
+    /// The current registration of the service `service_id` of
+    /// `organization_id`, if it is registered.
+    pub async fn registration_for(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+    ) -> Option<String> {
+        let key: ServiceKey = (organization_id, service_id.to_string());
+        self.registrations
+            .iter()
+            .find(|entry| entry.value() == &key)
+            .map(|entry| entry.key().clone())
+    }
+
+    /// Unregister the service `service_id` of `organization_id` if
+    /// `registration_id` is its current registration. False when it is not:
+    /// the service registered again since, or was already unregistered.
+    pub async fn unregister_registration(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool> {
+        let key: ServiceKey = (organization_id, service_id.to_string());
+        let current = self
+            .registrations
+            .get(registration_id)
+            .is_some_and(|entry| entry.value() == &key);
+        if !current {
+            return Ok(false);
+        }
+        self.unregister_for(organization_id, service_id).await
+    }
+
     /// Get a service that named no organization
     pub async fn get_service(&self, service_id: &str) -> Option<ServiceInfo> {
         self.get_service_for(None, service_id).await

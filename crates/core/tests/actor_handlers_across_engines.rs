@@ -146,6 +146,7 @@ impl Tenant {
                 service_id: service_id.to_string(),
                 max_operations: 10,
                 timeout_ms: 2_000,
+                ..Default::default()
             }))
             .await
             .expect("poll")
