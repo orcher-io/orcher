@@ -5,7 +5,6 @@
 //!
 //! This repository maps to the V003 workflow_executions table schema.
 
-use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_common::{error::OrcherError, types::identifiers::ExecutionId, OrcherResult};
 use sqlx::PgPool;
@@ -5359,7 +5358,9 @@ impl WorkflowExecutionRepository {
             "CLAIM_AND_GET_NEXT: Called"
         );
 
-        let claim_timeout = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is: an end
+        // read from this engine's clock could fall a second short of the term.
+        let claim_timeout = claim_timeout_secs as f64;
         // The keys whose in-flight cap or handout rate is spent: their runs
         // wait their turn. Empty when nothing is capped.
         let blocked = self.handout_gate.blocked(organization_id, namespace);
@@ -5456,7 +5457,8 @@ impl WorkflowExecutionRepository {
                 -- The run's own task timeout, if it was started with one
                 -- (V065); otherwise the engine's claim timeout.
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                    NOW() + make_interval(secs => we.task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 -- The engine handing the activation out, so that if it dies
@@ -5977,8 +5979,8 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<HandOver> {
         let bound = self.in_flight_bound_secs();
         let sql = Self::claim_by_ids_sql(&ClaimedBy::Id(execution_id));
-        let claim_timeout_at = orcher_common::types::time::Timestamptz::now()
-            + SignedDuration::from_secs(poll.claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is.
+        let claim_timeout_at = poll.claim_timeout_secs as f64;
         let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
             .handout_gate
             .blocked_anywhere(poll.organization_id)
@@ -6602,9 +6604,9 @@ impl WorkflowExecutionRepository {
         worker_instance_id: Option<&str>,
         candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
-        use orcher_common::types::time::Timestamptz;
-
-        let claim_timeout = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is: an end
+        // read from this engine's clock could fall a second short of the term.
+        let claim_timeout = claim_timeout_secs as f64;
 
         debug!(
             task_queue = %task_queue,
@@ -6683,7 +6685,8 @@ impl WorkflowExecutionRepository {
                 -- claimed it; the rest restart the clock as they are handed
                 -- out (hand_to).
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                    NOW() + make_interval(secs => we.task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 -- A batch sits in this engine's prefetch buffer until a poll
@@ -7048,7 +7051,8 @@ impl WorkflowExecutionRepository {
                 claimed_at = NOW(),
                 -- The run's own task timeout, as every claim takes it.
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => task_timeout_secs), $2),
+                    NOW() + make_interval(secs => task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 claimed_on_node = $5,
@@ -7145,7 +7149,6 @@ impl WorkflowExecutionRepository {
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
     ) -> OrcherResult<Option<WorkflowExecution>> {
-        use orcher_common::types::time::Timestamptz;
         let execution_id = match &claimed {
             ClaimedBy::Id(id) => (*id).to_string(),
             ClaimedBy::OneOf {
@@ -7159,7 +7162,8 @@ impl WorkflowExecutionRepository {
         };
         let execution_id = execution_id.as_str();
 
-        let claim_timeout_at = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is.
+        let claim_timeout_at = claim_timeout_secs as f64;
         // The keys blocked anywhere in the organization: a claim by id does
         // not know the run's namespace until it has it.
         let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
@@ -8407,6 +8411,7 @@ impl WorkflowExecutionRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use sqlx::PgPool;
 
     #[test]
