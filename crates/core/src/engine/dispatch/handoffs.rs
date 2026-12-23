@@ -1,0 +1,307 @@
+//! Polls waiting for a run of their queue, so a woken run goes to one of
+//! them (orcher-io/orcher#276).
+//!
+//! Waking a parked run released its claim and then told the queue's polls:
+//! one claimed it by id from the continuation queue, and every poll scanning
+//! a database marked for the queue could claim it first. Most often one did,
+//! and the claim by id found nothing. Here a poll that found nothing
+//! registers before it waits, with what it may claim. A run woken on this
+//! engine while one waits is released and claimed for that poll in one
+//! transaction, so no other claim sees it released, and the poll answers
+//! with it. With no poll waiting, the wake goes on as before.
+//!
+//! A poll that leaves (its deadline, a wake, its caller gone) takes its entry
+//! out. One already picked waits for the outcome of the claim made for it
+//! and answers with the run, so a run claimed for a poll is never dropped. A
+//! poll whose caller has gone cannot answer: the claim made for it is then
+//! given back by the waker, which wakes the run as before.
+
+use orcher_common::types::dispatch::polling::PollExecutionRequest;
+use orcher_storage::repositories::domains::workflow_execution::ClaimFor;
+use orcher_storage::schema::types::execution::WorkflowExecution;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+/// What a poll may claim, owned, as its claim of one run takes it.
+#[derive(Debug, Clone)]
+pub struct PollClaim {
+    identity: String,
+    version_id: Option<String>,
+    organization_id: Option<uuid::Uuid>,
+    worker_instance_id: Option<String>,
+    step_ids: Vec<i16>,
+    claim_term_secs: Option<i64>,
+}
+
+impl PollClaim {
+    /// What `request` may claim, for the worker process `worker_instance_id`
+    /// as the poll's claims name it.
+    pub fn of(request: &PollExecutionRequest, worker_instance_id: Option<&str>) -> Self {
+        Self {
+            identity: request.identity.clone(),
+            version_id: request.version_id.clone(),
+            organization_id: request.organization_id,
+            worker_instance_id: worker_instance_id.map(str::to_string),
+            step_ids: request.step_ids.clone(),
+            claim_term_secs: request.claim_term_secs,
+        }
+    }
+
+    /// The claim's term the poll asked for, if any.
+    pub fn claim_term_secs(&self) -> Option<i64> {
+        self.claim_term_secs
+    }
+
+    /// The worker process polling, if it is tracked.
+    pub fn worker_instance_id(&self) -> Option<&str> {
+        self.worker_instance_id.as_deref()
+    }
+
+    /// As the repository takes it, for a claim lasting `claim_timeout_secs`.
+    pub fn as_claim(&self, claim_timeout_secs: i64) -> ClaimFor<'_> {
+        ClaimFor {
+            identity: &self.identity,
+            claim_timeout_secs,
+            version_id: self.version_id.as_deref(),
+            organization_id: self.organization_id,
+            worker_instance_id: self.worker_instance_id.as_deref(),
+            step_ids: &self.step_ids,
+        }
+    }
+}
+
+/// The outcome of a claim made for a picked poll: the run, or nothing when
+/// it could not be claimed for the poll.
+pub type Outcome = Option<WorkflowExecution>;
+
+struct Entry {
+    id: u64,
+    claim: PollClaim,
+    answer: oneshot::Sender<Outcome>,
+}
+
+/// A poll picked to be handed a run: claim it with [`claim`](Self::claim),
+/// then [`answer`](Self::answer).
+pub struct Picked {
+    claim: PollClaim,
+    answer: oneshot::Sender<Outcome>,
+}
+
+impl Picked {
+    /// What the poll may claim.
+    pub fn claim(&self) -> &PollClaim {
+        &self.claim
+    }
+
+    /// Hand the poll the outcome of the claim made for it. `Err` with the
+    /// run when the poll has gone and cannot answer with it: the caller
+    /// gives the claim back.
+    pub fn answer(self, outcome: Outcome) -> Result<(), WorkflowExecution> {
+        match self.answer.send(outcome) {
+            Ok(()) => Ok(()),
+            Err(Some(run)) => Err(run),
+            Err(None) => Ok(()),
+        }
+    }
+}
+
+/// The polls of each queue waiting for a run, oldest first.
+#[derive(Default)]
+pub struct Handoffs {
+    queues: Mutex<HashMap<(String, String), Vec<Entry>>>,
+    next_id: AtomicU64,
+}
+
+impl Handoffs {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Vec<Entry>>> {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register a poll of `task_queue` in `namespace` that may claim as
+    /// `claim` as waiting. It waits until the returned [`Waiting`] is
+    /// dropped or [`left`](Waiting::left).
+    pub fn wait(self: &Arc<Self>, task_queue: &str, namespace: &str, claim: PollClaim) -> Waiting {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (answer, outcome) = oneshot::channel();
+        let key = (task_queue.to_string(), namespace.to_string());
+        self.lock()
+            .entry(key.clone())
+            .or_default()
+            .push(Entry { id, claim, answer });
+        Waiting {
+            handoffs: self.clone(),
+            key,
+            id,
+            outcome: Some(outcome),
+        }
+    }
+
+    /// Take a waiting poll of `task_queue` in `namespace` to hand a run to:
+    /// the longest waiting of the worker process `held_for`, which keeps the
+    /// run's journal, when one of its polls waits, and otherwise the longest
+    /// waiting. `None` when no poll waits.
+    pub fn pick(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        held_for: Option<&str>,
+    ) -> Option<Picked> {
+        let mut queues = self.lock();
+        let key = (task_queue.to_string(), namespace.to_string());
+        let entries = queues.get_mut(&key)?;
+        entries.retain(|entry| !entry.answer.is_closed());
+        let at = held_for
+            .and_then(|holder| {
+                entries
+                    .iter()
+                    .position(|entry| entry.claim.worker_instance_id() == Some(holder))
+            })
+            .or(if entries.is_empty() { None } else { Some(0) })?;
+        let entry = entries.remove(at);
+        if entries.is_empty() {
+            queues.remove(&key);
+        }
+        Some(Picked {
+            claim: entry.claim,
+            answer: entry.answer,
+        })
+    }
+
+    /// Whether a poll of `task_queue` in `namespace` waits here.
+    pub fn has_waiting(&self, task_queue: &str, namespace: &str) -> bool {
+        self.lock()
+            .get(&(task_queue.to_string(), namespace.to_string()))
+            .is_some_and(|entries| entries.iter().any(|entry| !entry.answer.is_closed()))
+    }
+
+    /// Take the poll `id` out; `false` when it was picked already.
+    fn leave(&self, key: &(String, String), id: u64) -> bool {
+        let mut queues = self.lock();
+        let Some(entries) = queues.get_mut(key) else {
+            return false;
+        };
+        let Some(at) = entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        entries.remove(at);
+        if entries.is_empty() {
+            queues.remove(key);
+        }
+        true
+    }
+}
+
+/// A poll registered as waiting; see [`Handoffs::wait`].
+pub struct Waiting {
+    handoffs: Arc<Handoffs>,
+    key: (String, String),
+    id: u64,
+    outcome: Option<oneshot::Receiver<Outcome>>,
+}
+
+impl Waiting {
+    /// Resolves with the outcome of a claim made for this poll once it has
+    /// been picked. Pending until then.
+    pub async fn handed(&mut self) -> Outcome {
+        match self.outcome.as_mut() {
+            Some(outcome) => {
+                let handed = outcome.await.ok().flatten();
+                self.outcome = None;
+                handed
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Stop waiting. When the poll was picked already, wait for the claim
+    /// made for it and return its run, which the poll answers with.
+    pub async fn left(mut self) -> Outcome {
+        if self.handoffs.leave(&self.key, self.id) {
+            return None;
+        }
+        match self.outcome.take() {
+            Some(outcome) => outcome.await.ok().flatten(),
+            None => None,
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        // Left without asking (the poll's caller gone): out of the registry.
+        // Picked already, the dropped receiver tells the waker, which gives
+        // the claim back.
+        self.handoffs.leave(&self.key, self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(instance: &str) -> PollClaim {
+        PollClaim {
+            identity: format!("worker-{instance}"),
+            version_id: None,
+            organization_id: None,
+            worker_instance_id: Some(instance.to_string()),
+            step_ids: vec![],
+            claim_term_secs: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_process_holding_the_run_is_picked_first_then_the_longest_waiting() {
+        let handoffs = Arc::new(Handoffs::new());
+        let _a = handoffs.wait("q", "ns", claim("a"));
+        let _b = handoffs.wait("q", "ns", claim("b"));
+        let _c = handoffs.wait("q", "ns", claim("c"));
+        let picked = handoffs.pick("q", "ns", Some("b")).expect("a poll");
+        assert_eq!(picked.claim().worker_instance_id(), Some("b"));
+        let picked = handoffs.pick("q", "ns", Some("nobody")).expect("a poll");
+        assert_eq!(picked.claim().worker_instance_id(), Some("a"));
+        assert!(handoffs.pick("other", "ns", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_leaves_is_not_picked() {
+        let handoffs = Arc::new(Handoffs::new());
+        let waiting = handoffs.wait("q", "ns", claim("a"));
+        assert!(handoffs.has_waiting("q", "ns"));
+        assert!(waiting.left().await.is_none());
+        assert!(!handoffs.has_waiting("q", "ns"));
+        assert!(handoffs.pick("q", "ns", None).is_none());
+        {
+            let _dropped = handoffs.wait("q", "ns", claim("b"));
+        }
+        assert!(handoffs.pick("q", "ns", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_poll_picked_as_it_leaves_still_gets_its_answer() {
+        let handoffs = Arc::new(Handoffs::new());
+        let waiting = handoffs.wait("q", "ns", claim("a"));
+        let picked = handoffs.pick("q", "ns", None).expect("a poll");
+        let leaving = tokio::spawn(waiting.left());
+        tokio::task::yield_now().await;
+        picked.answer(None).expect("the poll is there");
+        assert!(leaving.await.expect("left").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_poll_gone_before_its_answer_hands_the_answer_back() {
+        let handoffs = Arc::new(Handoffs::new());
+        let waiting = handoffs.wait("q", "ns", claim("a"));
+        let picked = handoffs.pick("q", "ns", None).expect("a poll");
+        drop(waiting);
+        // No run to give back: a missed claim is answered with nothing.
+        assert!(picked.answer(None).is_ok());
+    }
+}

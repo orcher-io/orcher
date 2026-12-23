@@ -363,6 +363,40 @@ impl WorkflowService {
         self.workflow_completion_notifier.clone()
     }
 
+    /// What this engine does when another says a run has ended
+    /// (`WorkSignals::on_run_ended`): read the run and answer this engine's
+    /// clients waiting on its result, as the engine that ended it answers
+    /// its own (#280). Nothing is read when nobody here waits on the run.
+    pub fn answer_runs_ended_elsewhere(
+        &self,
+    ) -> orcher_storage::sharding::work_signals::RunEndedHook {
+        let notifier = self.workflow_completion_notifier.clone();
+        let runs = self.workflow_execution_repository.clone();
+        Arc::new(move |execution_id: &str| {
+            if !notifier.has_waiters(execution_id) {
+                return;
+            }
+            let (notifier, runs, execution_id) =
+                (notifier.clone(), runs.clone(), execution_id.to_string());
+            tokio::spawn(async move {
+                match runs.find_by_execution_id(&execution_id).await {
+                    Ok(Some(run)) => {
+                        if let Some(outcome) = CompletionOutcome::of_run(&run) {
+                            notifier.notify(&execution_id, outcome);
+                        }
+                    }
+                    Ok(None) => {}
+                    // The waiter reads the run itself at its next look.
+                    Err(e) => debug!(
+                        execution_id = %execution_id,
+                        error = %e,
+                        "Could not read a run another engine ended for its waiters here"
+                    ),
+                }
+            });
+        })
+    }
+
     /// Get the shared pending query registry for wiring to ExecutionService
     pub fn pending_queries(&self) -> PendingQueryRegistry {
         self.pending_queries.clone()
