@@ -471,6 +471,19 @@ impl Claimer {
         self.execution_repo.unclaimed_owner(execution_id).await
     }
 
+    /// Wake a parked execution and claim it for the poll `poll` in one
+    /// transaction; see
+    /// `WorkflowExecutionRepository::resume_for`.
+    pub async fn resume_for(
+        &self,
+        execution_id: &str,
+        poll: orcher_storage::repositories::domains::workflow_execution::ClaimFor<'_>,
+    ) -> OrcherResult<orcher_storage::repositories::domains::workflow_execution::HandOver> {
+        // Not cut off by the claim query timeout: one cut off after its
+        // commit would leave the run claimed for a poll never told of it.
+        self.execution_repo.resume_for(execution_id, poll).await
+    }
+
     /// Wake a parked execution; see
     /// `WorkflowExecutionRepository::release_claim_to_resume`.
     pub async fn release_claim_to_resume(

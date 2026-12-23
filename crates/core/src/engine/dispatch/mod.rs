@@ -17,6 +17,9 @@ pub mod converter;
 /// Waiters registry - sync-match dispatch with sub-ms latency
 pub mod waiters;
 
+/// Polls waiting for a run, which a woken run is handed to (#276).
+pub mod handoffs;
+
 /// Task polling manager - long-polling for task execution from outbox
 pub mod task_manager;
 

@@ -7125,6 +7125,45 @@ impl ExecutionService {
             "Releasing claim before re-queue"
         );
 
+        // A poll waiting here for a run of the queue is handed this one: its
+        // claim released and the run claimed for the poll in one
+        // transaction, so no scan takes it meanwhile (#276). Held for the
+        // worker process that keeps its journal, that process's poll first.
+        let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
+        let handed = self
+            .polling_manager
+            .hand_to_waiting_poll(
+                task_queue,
+                namespace,
+                execution_id,
+                preferred_worker.as_deref(),
+            )
+            .await;
+        match handed {
+            crate::engine::dispatch::polling_manager::Handed::ToPoll => {
+                debug!(
+                    workflow_id = %workflow_id,
+                    execution_id = %execution_id,
+                    "Woken run handed to a waiting poll"
+                );
+                return Ok(());
+            }
+            crate::engine::dispatch::polling_manager::Handed::Deferred => return Ok(()),
+            crate::engine::dispatch::polling_manager::Handed::Released
+            | crate::engine::dispatch::polling_manager::Handed::NotFound => {
+                return self
+                    .queue_released_run(
+                        workflow_id,
+                        execution_id,
+                        namespace,
+                        task_queue,
+                        preferred_worker,
+                    )
+                    .await;
+            }
+            crate::engine::dispatch::polling_manager::Handed::NoPollWaiting => {}
+        }
+
         // Not released while an activation is still out: that activation's
         // completion takes the wake-up instead, rather than a second worker
         // being handed the workflow alongside the first.
@@ -7154,24 +7193,36 @@ impl ExecutionService {
             }
         }
 
-        // Fast path: push to in-memory continuation queue for direct dispatch
-        // The poller takes it without running the claim scan query.
-        // Hold it for the worker process that keeps this run's journal (the
-        // journal holder), whose polls take it first.
-        let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
-        self.polling_manager.push_continuation(
-            task_queue,
-            namespace,
+        self.queue_released_run(
+            workflow_id,
             execution_id,
-            preferred_worker.clone(),
-        );
+            namespace,
+            task_queue,
+            preferred_worker,
+        )
+        .await
+    }
 
+    /// Tell polls of a run whose claim was released to resume it.
+    async fn queue_released_run(
+        &self,
+        workflow_id: Uuid,
+        execution_id: &str,
+        namespace: &str,
+        task_queue: &str,
+        preferred_worker: Option<String>,
+    ) -> OrcherResult<()> {
+        // Not queued for a claim by id as well: a released run is claimable
+        // by any scan of its database, which most often took it before the
+        // poll that popped it, whose claim then found nothing (#276). Held a
+        // moment in the database for the worker process that keeps its
+        // journal, `preferred_worker`, as the release left it.
         debug!(
             workflow_id = %workflow_id,
             execution_id = %execution_id,
             task_queue = %task_queue,
             preferred_worker = ?preferred_worker,
-            "Requeue: pushed to continuation queue"
+            "Requeue: released for the scan of its database"
         );
 
         // Notify polling manager to wake a waiting poller

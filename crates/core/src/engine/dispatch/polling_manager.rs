@@ -23,6 +23,7 @@ use orcher_dispatch::polling::claimer::Claimer;
 use orcher_dispatch::polling::notifier::Notifier;
 use orcher_dispatch::polling::reclaimer::Reclaimer;
 use orcher_storage::repositories::domains::matching::MatchingStore;
+use orcher_storage::repositories::domains::workflow_execution::HandOver;
 
 use crate::engine::state::high_perf_cache::HighPerfCache;
 
@@ -86,6 +87,10 @@ pub struct PollingManager {
     /// Shared with the reclaimer, whose wake-up sweep queues continuations too.
     continuation_queue: Arc<ContinuationQueue>,
 
+    /// The polls waiting for a run of their queue, which a woken run is
+    /// handed to (#276).
+    handoffs: Arc<super::handoffs::Handoffs>,
+
     /// The matching partitions, whose expired leases the reclaimer returns.
     /// Set once the matching layer is wired, which is after the reclaimer
     /// starts. Unset ⇒ there are none.
@@ -123,6 +128,23 @@ fn shutdown_poll(request: &PollExecutionRequest) -> crate::worker::shutdowns::Po
         worker_instance_id: request.worker_instance_id.as_deref().unwrap_or_default(),
         task_queue: &request.task_queue,
     }
+}
+
+/// What [`PollingManager::hand_to_waiting_poll`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handed {
+    /// Claimed for a waiting poll, which answers with it.
+    ToPoll,
+    /// Released, but taken by no poll here: it waits for a claim, and is to
+    /// be pushed and signalled as any released run.
+    Released,
+    /// An activation of it is in flight, whose completion takes the wake-up;
+    /// or a claim made for a poll that went could not be given back.
+    Deferred,
+    /// No poll waits here: nothing was done.
+    NoPollWaiting,
+    /// No such run.
+    NotFound,
 }
 
 /// Queued workflow continuations, keyed by `"task_queue:namespace"`.
@@ -242,6 +264,7 @@ impl PollingManager {
             prefetch_buffer: None,
             task_execution_repo: None,
             continuation_queue: Arc::new(dashmap::DashMap::new()),
+            handoffs: Arc::new(super::handoffs::Handoffs::new()),
             matching_store: Arc::new(std::sync::OnceLock::new()),
             worker_shutdowns: std::sync::OnceLock::new(),
             claim_scans: std::sync::atomic::AtomicU64::new(0),
@@ -330,6 +353,7 @@ impl PollingManager {
             prefetch_buffer: None,
             task_execution_repo: None,
             continuation_queue: Arc::new(dashmap::DashMap::new()),
+            handoffs: Arc::new(super::handoffs::Handoffs::new()),
             matching_store: Arc::new(std::sync::OnceLock::new()),
             worker_shutdowns: std::sync::OnceLock::new(),
             claim_scans: std::sync::atomic::AtomicU64::new(0),
@@ -899,9 +923,25 @@ impl PollingManager {
                 return Ok(None);
             }
 
-            // Wait for a wake, or look again after the retry interval.
+            // Wait for a wake, or look again after the retry interval, or
+            // for a woken run handed to this poll (#276).
             let wait = std::cmp::min(remaining, self.retry_interval);
+            let mut waiting = self.handoffs.wait(
+                &request.task_queue,
+                &request.namespace,
+                super::handoffs::PollClaim::of(request, claimant_instance(request)),
+            );
             tokio::select! {
+                handed = waiting.handed() => {
+                    if let Some(execution) = handed {
+                        debug!(
+                            execution_id = %execution.execution_id,
+                            "poll_with_postgres: handed a woken run"
+                        );
+                        let response = self.deliver(&execution, request).await?;
+                        return Ok(Some(response));
+                    }
+                }
                 _ = &mut notified => {
                     trace!(
                         task_queue = %request.task_queue,
@@ -918,8 +958,15 @@ impl PollingManager {
                 }
                 _ = shutdown.wait() => {}
                 // Nobody is waiting for this poll any more. Between claims, so
-                // it holds none.
+                // it holds none; one claimed for it as it went is given back
+                // by its waker.
                 _ = &mut gone => return Ok(None),
+            }
+            // Picked as it stopped waiting: the run claimed for it is its
+            // answer.
+            if let Some(execution) = waiting.left().await {
+                let response = self.deliver(&execution, request).await?;
+                return Ok(Some(response));
             }
         }
     }
@@ -1347,6 +1394,74 @@ impl PollingManager {
     fn woken_anywhere(&self, request: &PollExecutionRequest) {
         if let Some(signals) = self.execution_repo.work_signals() {
             signals.mark_all(&WorkKey::runs(&request.namespace, &request.task_queue));
+        }
+    }
+
+    /// Whether a poll of `task_queue` in `namespace` waits here, as one a
+    /// woken run is handed to.
+    pub fn poll_waits_for_a_run(&self, task_queue: &str, namespace: &str) -> bool {
+        self.handoffs.has_waiting(task_queue, namespace)
+    }
+
+    /// Hand the woken run `execution_id` of `task_queue` to a poll waiting
+    /// here for it, the worker process `held_for` (which keeps its journal)
+    /// first: its claim released and the run claimed for the poll in one
+    /// transaction, so no other claim takes it meanwhile (#276). With no
+    /// poll waiting, nothing is done and the caller wakes the run as before.
+    pub async fn hand_to_waiting_poll(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+        held_for: Option<&str>,
+    ) -> Handed {
+        let Some(picked) = self.handoffs.pick(task_queue, namespace, held_for) else {
+            return Handed::NoPollWaiting;
+        };
+        let claimer = self.claimer.for_term(picked.claim().claim_term_secs());
+        let outcome = claimer
+            .resume_for(
+                execution_id,
+                picked.claim().as_claim(claimer.claim_timeout_secs()),
+            )
+            .await;
+        match outcome {
+            Ok(HandOver::Claimed(execution)) => match picked.answer(Some(*execution)) {
+                Ok(()) => Handed::ToPoll,
+                // The poll went before it could answer: the claim is given
+                // back, and the run woken for the others.
+                Err(execution) => match self.claimer.release_claim(&execution.execution_id).await {
+                    Ok(()) => Handed::Released,
+                    Err(e) => {
+                        warn!(
+                            execution_id = %execution_id,
+                            error = %e,
+                            "Run claimed for a poll that went could not be given back; \
+                             its claim times out"
+                        );
+                        Handed::Deferred
+                    }
+                },
+            },
+            Ok(other) => {
+                let _ = picked.answer(None);
+                match other {
+                    HandOver::Released => Handed::Released,
+                    HandOver::Deferred => Handed::Deferred,
+                    HandOver::NotFound | HandOver::Claimed(_) => Handed::NotFound,
+                }
+            }
+            // Rolled back: nothing was released, and the run is woken as
+            // before.
+            Err(e) => {
+                let _ = picked.answer(None);
+                warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "Could not hand a woken run to a waiting poll; waking it as before"
+                );
+                Handed::NoPollWaiting
+            }
         }
     }
 

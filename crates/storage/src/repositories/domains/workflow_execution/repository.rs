@@ -1084,8 +1084,8 @@ const WAKING_OUTCOMES: &[&str] = &[
 /// running the activation, so the activation is not lost, however long ago it
 /// was handed out. It keeps the claim, and the wake-up is deferred to it, for
 /// as long as the renewals keep coming.
-pub async fn release_claim_to_resume_on(
-    pool: &PgPool,
+pub async fn release_claim_to_resume_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     key_predicate: &str,
     key: &str,
     in_flight_secs: i64,
@@ -1124,7 +1124,7 @@ pub async fn release_claim_to_resume_on(
         .bind(key)
         .bind(in_flight_secs as f64)
         .bind(hold_for.as_secs_f64())
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .map_err(|e| {
             OrcherError::internal(format!("Failed to release the claim to resume: {e}"))
@@ -1232,6 +1232,43 @@ pub enum Resume {
     Deferred,
     /// No such execution.
     NotFound,
+}
+
+/// What waking a parked execution for one waiting poll did; see
+/// [`WorkflowExecutionRepository::resume_for`].
+#[derive(Debug)]
+pub enum HandOver {
+    /// Claimed for the poll in the transaction that released it: no other
+    /// claim saw it released.
+    Claimed(Box<WorkflowExecution>),
+    /// Released, but not claimable by the poll (its organization, release,
+    /// step ids, or the process the run is held for): it waits for another
+    /// claim, as one woken with
+    /// [`release_claim_to_resume`](WorkflowExecutionRepository::release_claim_to_resume).
+    Released,
+    /// An activation is in flight: the wake-up was recorded for its
+    /// completion, as [`Resume::Deferred`].
+    Deferred,
+    /// No such execution.
+    NotFound,
+}
+
+/// What a poll may claim, as a claim of one run takes it; see
+/// [`WorkflowExecutionRepository::resume_for`].
+#[derive(Debug, Clone, Copy)]
+pub struct ClaimFor<'a> {
+    /// The worker the run is claimed for.
+    pub identity: &'a str,
+    /// How long the claim lasts, for a run without a task timeout of its own.
+    pub claim_timeout_secs: i64,
+    /// The release the poll's worker runs.
+    pub version_id: Option<&'a str>,
+    /// The organization the poll was made for.
+    pub organization_id: Option<Uuid>,
+    /// The worker process polling.
+    pub worker_instance_id: Option<&'a str>,
+    /// The step-id scheme the worker numbers steps with.
+    pub step_ids: &'a [i16],
 }
 
 impl ActivationFence {
@@ -5920,6 +5957,81 @@ impl WorkflowExecutionRepository {
         Ok(Resume::NotFound)
     }
 
+    /// Wake the parked execution `execution_id` for one poll waiting for it,
+    /// `poll`: release its claim, as
+    /// [`release_claim_to_resume`](Self::release_claim_to_resume) does, and
+    /// claim it for the poll, as [`claim_execution_by_id_from`]
+    /// (Self::claim_execution_by_id_from) does, in one transaction. No other
+    /// claim sees the run released, so it is not claimed twice over, by the
+    /// poll it was meant for and by a scan (#276).
+    pub async fn resume_for(
+        &self,
+        execution_id: &str,
+        poll: ClaimFor<'_>,
+    ) -> OrcherResult<HandOver> {
+        let bound = self.in_flight_bound_secs();
+        let sql = Self::claim_by_ids_sql(&ClaimedBy::Id(execution_id));
+        let claim_timeout_at = orcher_common::types::time::Timestamptz::now()
+            + SignedDuration::from_secs(poll.claim_timeout_secs);
+        let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
+            .handout_gate
+            .blocked_anywhere(poll.organization_id)
+            .into_iter()
+            .unzip();
+        let failed =
+            |e: sqlx::Error| OrcherError::internal(format!("Failed to hand the run over: {e}"));
+        for pool in self.pools_for_execution(execution_id) {
+            let mut tx = pool.begin().await.map_err(failed)?;
+            match release_claim_to_resume_on(
+                &mut *tx,
+                "execution_id = $1",
+                execution_id,
+                bound,
+                self.journal_hold(),
+            )
+            .await?
+            {
+                Resume::NotFound => continue,
+                Resume::Deferred => {
+                    tx.commit().await.map_err(failed)?;
+                    return Ok(HandOver::Deferred);
+                }
+                Resume::Released => {}
+            }
+            let row: Option<WorkflowExecutionRow> = sqlx::query_as(&sql)
+                .bind(poll.identity)
+                .bind(claim_timeout_at)
+                .bind(execution_id)
+                .bind(poll.version_id)
+                .bind(self.claim_node())
+                .bind(poll.organization_id)
+                .bind(poll.worker_instance_id)
+                .bind(poll.step_ids)
+                .bind(&blocked_namespaces)
+                .bind(&blocked_keys)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+            return Ok(match row {
+                Some(row) => {
+                    self.handout_gate.handed_out(
+                        row.organization_id,
+                        &row.namespace,
+                        &crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        ),
+                        row.fairness_weight,
+                    );
+                    HandOver::Claimed(Box::new(row.into()))
+                }
+                None => HandOver::Released,
+            });
+        }
+        Ok(HandOver::NotFound)
+    }
+
     /// Record that the claimed activation `activation` of `execution_id` is
     /// being handed to the poller `identity`: [`HandOut::Handed`] if it was,
     /// [`HandOut::Gone`] if that activation is no longer the claimed one — its
@@ -6885,50 +6997,8 @@ impl WorkflowExecutionRepository {
         .map_err(|e| OrcherError::internal(format!("Failed to look for a run: {e}")))
     }
 
-    /// The claim of [`claim_execution_by_id_from`](Self::claim_execution_by_id_from)
-    /// and [`claim_one_of_from`](Self::claim_one_of_from): the same row
-    /// changes under the same rules, and only how the run is picked differs.
-    #[allow(clippy::too_many_arguments)]
-    async fn claim_by_ids(
-        &self,
-        claimed: ClaimedBy<'_>,
-        identity: &str,
-        claim_timeout_secs: i64,
-        version_id: Option<&str>,
-        organization_id: Option<Uuid>,
-        worker_instance_id: Option<&str>,
-        step_ids: &[i16],
-    ) -> OrcherResult<Option<WorkflowExecution>> {
-        use orcher_common::types::time::Timestamptz;
-        let execution_id = match &claimed {
-            ClaimedBy::Id(id) => (*id).to_string(),
-            ClaimedBy::OneOf {
-                execution_ids,
-                or_journal_up_to,
-                ..
-            } => format!(
-                "one of {} held runs, or one with at most {or_journal_up_to} entries",
-                execution_ids.len()
-            ),
-        };
-        let execution_id = execution_id.as_str();
-
-        let claim_timeout_at = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
-        // The keys blocked anywhere in the organization: a claim by id does
-        // not know the run's namespace until it has it.
-        let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
-            .handout_gate
-            .blocked_anywhere(organization_id)
-            .into_iter()
-            .unzip();
-
-        debug!(
-            execution_id = %execution_id,
-            identity = %identity,
-            claim_timeout_secs = claim_timeout_secs,
-            "Fast claim by execution_id"
-        );
-
+    /// The statement [`claim_by_ids`](Self::claim_by_ids) claims with.
+    fn claim_by_ids_sql(claimed: &ClaimedBy<'_>) -> String {
         // What makes a run claimable here: the rules every claim keeps.
         let claimable = format!(
             "claimed_at IS NULL \
@@ -6964,7 +7034,7 @@ impl WorkflowExecutionRepository {
         // Fast UPDATE by execution_id (indexed) with atomic claim check. Keyed by the
         // globally-unique execution_id, not the routing id, so scatter across shard
         // pools — the row lives on exactly one; others return no row.
-        let sql = format!(
+        format!(
             concat!(
                 r#"
             UPDATE workflow_executions
@@ -7052,7 +7122,54 @@ impl WorkflowExecutionRepository {
             moving_to = moving_to("$4", ""),
             bind_step_ids = step_id_binding("$8", ""),
             fence_free = fence_free("workflow_executions"),
+        )
+    }
+
+    /// The claim of [`claim_execution_by_id_from`](Self::claim_execution_by_id_from)
+    /// and [`claim_one_of_from`](Self::claim_one_of_from): the same row
+    /// changes under the same rules, and only how the run is picked differs.
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_by_ids(
+        &self,
+        claimed: ClaimedBy<'_>,
+        identity: &str,
+        claim_timeout_secs: i64,
+        version_id: Option<&str>,
+        organization_id: Option<Uuid>,
+        worker_instance_id: Option<&str>,
+        step_ids: &[i16],
+    ) -> OrcherResult<Option<WorkflowExecution>> {
+        use orcher_common::types::time::Timestamptz;
+        let execution_id = match &claimed {
+            ClaimedBy::Id(id) => (*id).to_string(),
+            ClaimedBy::OneOf {
+                execution_ids,
+                or_journal_up_to,
+                ..
+            } => format!(
+                "one of {} held runs, or one with at most {or_journal_up_to} entries",
+                execution_ids.len()
+            ),
+        };
+        let execution_id = execution_id.as_str();
+
+        let claim_timeout_at = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // The keys blocked anywhere in the organization: a claim by id does
+        // not know the run's namespace until it has it.
+        let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
+            .handout_gate
+            .blocked_anywhere(organization_id)
+            .into_iter()
+            .unzip();
+
+        debug!(
+            execution_id = %execution_id,
+            identity = %identity,
+            claim_timeout_secs = claim_timeout_secs,
+            "Fast claim by execution_id"
         );
+
+        let sql = Self::claim_by_ids_sql(&claimed);
         let mut execution: Option<WorkflowExecution> = None;
         // A poll for held runs reads, of their databases and its own, those
         // that may have new runs for its queue (#251); a claim of one run
