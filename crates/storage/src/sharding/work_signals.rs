@@ -77,6 +77,13 @@ pub enum WorkKey {
     },
     /// Rows ready to be claimed from a database's outbox.
     Outbox,
+    /// The run `execution_id` has ended for good: a client waiting on its
+    /// result on another engine is answered now, not at its next look
+    /// (#280). Heard through [`WorkSignals::on_run_ended`], not as a mark.
+    RunEnded {
+        /// The run that ended.
+        execution_id: String,
+    },
 }
 
 impl WorkKey {
@@ -218,7 +225,12 @@ pub struct WorkSignals {
     queues: DashMap<WorkKey, Arc<Waiting>>,
     outgoing: Vec<Outgoing>,
     full_look_every: Duration,
+    run_ended: OnceLock<RunEndedHook>,
 }
+
+/// What an engine does when it hears that a run another engine ended has
+/// ended: see [`WorkSignals::on_run_ended`].
+pub type RunEndedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl std::fmt::Debug for WorkSignals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -256,6 +268,7 @@ impl WorkSignals {
             queues: DashMap::new(),
             outgoing: (0..count).map(|_| Outgoing::default()).collect(),
             full_look_every,
+            run_ended: OnceLock::new(),
         }
     }
 
@@ -346,6 +359,31 @@ impl WorkSignals {
             outgoing.keys.lock().expect("work signals lock").insert(key);
             outgoing.ready.notify_one();
         }
+    }
+
+    /// The run `execution_id`, routed by `routing_id` when it has one, has
+    /// ended for good: tell the other engines, whose clients may be waiting
+    /// on its result (#280). Announced on the run's database, which every
+    /// engine listens on, whichever databases this one claims from; a client
+    /// here is answered by the caller.
+    pub fn run_ended(&self, routing_id: Option<Uuid>, execution_id: &str) {
+        let database = routing_id.map_or(0, |id| self.database_of_run(id));
+        if let Some(outgoing) = self.outgoing.get(database) {
+            outgoing
+                .keys
+                .lock()
+                .expect("work signals lock")
+                .insert(WorkKey::RunEnded {
+                    execution_id: execution_id.to_string(),
+                });
+            outgoing.ready.notify_one();
+        }
+    }
+
+    /// Call `hook` with the execution id of each run another engine says has
+    /// ended ([`Self::run_ended`]). Set once; a second hook is ignored.
+    pub fn on_run_ended(&self, hook: RunEndedHook) {
+        let _ = self.run_ended.set(hook);
     }
 
     /// Work for `key` may be ready on any database: mark them all here, and
@@ -528,6 +566,14 @@ impl WorkSignals {
     fn heard(&self, database: usize, payload: &str) {
         match serde_json::from_str::<Announcement>(payload) {
             Ok(announcement) if announcement.from == self.instance => {}
+            Ok(Announcement {
+                key: WorkKey::RunEnded { execution_id },
+                ..
+            }) => {
+                if let Some(hook) = self.run_ended.get() {
+                    hook(&execution_id);
+                }
+            }
             Ok(announcement) => {
                 if let Some(waiting) = self.queues.get(&announcement.key) {
                     waiting.mark(bit(database));
@@ -782,6 +828,54 @@ mod tests {
         .unwrap();
         signals.heard(1, &other);
         assert_eq!(read_empty(&four, &signals, class(1)), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn a_run_end_is_announced_on_its_database_whatever_this_engine_claims() {
+        let (four, signals) = signals(NEVER);
+        // Shards 4-11: databases 1 and 2, the one this run is on among them.
+        signals.set_claim_scope(Arc::new(Owns(vec![(4, 11)])));
+        let run = Uuid::new_v4();
+        let database = four
+            .0
+            .iter()
+            .position(|p| std::ptr::eq(p, four.pool_for_workflow(None, run)))
+            .unwrap();
+        signals.run_ended(Some(run), &run.to_string());
+        assert_eq!(
+            (0..4).map(|d| outgoing(&signals, d)).collect::<Vec<_>>(),
+            (0..4)
+                .map(|d| usize::from(d == database))
+                .collect::<Vec<_>>()
+        );
+        // One without a routing id, on the first.
+        signals.run_ended(None, "legacy-run");
+        assert_eq!(outgoing(&signals, 0), 1 + usize::from(database == 0));
+    }
+
+    #[tokio::test]
+    async fn a_run_end_another_engine_announced_is_handed_to_the_hook() {
+        let (four, signals) = signals(NEVER);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        signals.on_run_ended({
+            let heard = heard.clone();
+            Arc::new(move |execution_id: &str| heard.lock().unwrap().push(execution_id.to_string()))
+        });
+        let ended = |from: Uuid, execution_id: &str| {
+            serde_json::to_string(&Announcement {
+                from,
+                key: WorkKey::RunEnded {
+                    execution_id: execution_id.to_string(),
+                },
+            })
+            .unwrap()
+        };
+        signals.heard(2, &ended(signals.instance, "own-run"));
+        signals.heard(2, &ended(Uuid::new_v4(), "their-run"));
+        assert_eq!(*heard.lock().unwrap(), vec!["their-run".to_string()]);
+        // And it marks nothing: no poll reads for it.
+        read_empty(&four, &signals, class(1));
+        assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
     }
 
     #[tokio::test]
