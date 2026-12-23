@@ -480,6 +480,7 @@ impl Delivery for Engine {
                 service_id: hello.worker_instance_id.clone(),
                 handlers: hello.actor_handlers.clone(),
                 metadata: hello.metadata.clone(),
+                namespace: hello.namespace.clone(),
             }))
             .await?
             .into_inner();
@@ -501,6 +502,7 @@ impl Delivery for Engine {
                 registration_id: registration_id.to_string(),
                 status: WorkerStatus::Healthy as i32,
                 metrics: None,
+                namespace: hello.namespace.clone(),
             }))
             .await
         {
@@ -526,6 +528,7 @@ impl Delivery for Engine {
             .deregister_handlers(caller.request(DeregisterHandlersRequest {
                 service_id: hello.worker_instance_id.clone(),
                 registration_id: registration_id.to_string(),
+                namespace: hello.namespace.clone(),
             }))
             .await
         {
@@ -850,6 +853,10 @@ fn fill_from_session(
             Ok(())
         }
         M::CompleteActorOperation(m) => same(&mut m.service_id, instance, "service_id"),
+        M::GetState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::SetState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::DeleteState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::ListStateKeys(m) => same(&mut m.namespace, ns, "namespace"),
         _ => Ok(()),
     }
 }
@@ -1056,6 +1063,7 @@ impl Shared {
                         max_operations: max,
                         timeout_ms: self.settings.poll_wait.as_millis() as u64,
                         registration_id: self.actor_registration().unwrap_or_default(),
+                        namespace: hello.namespace.clone(),
                     };
                     let asked = tokio::time::Instant::now();
                     match self.delivery.actor_operations(&self.caller, poll).await {

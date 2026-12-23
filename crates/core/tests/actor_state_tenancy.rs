@@ -305,7 +305,7 @@ async fn instance_keys_are_matched_literally() {
 
     for instance in ["user_1", "userZ1", "%"] {
         storage
-            .set_state(&actor, instance, "balance", instance.as_bytes())
+            .set_state("default", &actor, instance, "balance", instance.as_bytes())
             .await
             .expect("set state");
     }

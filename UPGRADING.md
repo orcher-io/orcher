@@ -6,6 +6,35 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- Actors are kept apart by namespace, as workflows and tasks are. Every actor
+  request names a namespace (orcher-proto 0.37); one naming none is in
+  `default`. A worker is handed only operations invoked in its namespace, an
+  invoke counts only workers registered in it, and an instance's state and
+  streams belong to its namespace. Actor state, streams and registrations
+  kept before the upgrade are the `default` namespace's, unchanged. Clients
+  and workers that set a namespace other than `default` start from empty
+  actor state there: to keep state written before under such a namespace,
+  rewrite its keys from `org:<org>:actor:...` to
+  `org:<org>:ns:<namespace>:actor:...`.
+- Migration V118 only adds columns and indexes, so engines of this release
+  and the one before can run side by side while a deployment upgrades.
+  Until every engine is upgraded, an older engine still hands any of the
+  organization's operations to a worker polling it, as before, and puts
+  what it is invoked with in `default`. A worker's service id (its identity)
+  serves one namespace of its organization at a time: registering it in
+  another namespace moves it there. Give workers of different namespaces
+  different identities.
+- Actor workers and the clients or workflows that call them must agree on the
+  namespace. sdk-core 0.27.2 and later (and the SDKs built on it) name the
+  connection's namespace on every actor call and registration; older ones
+  name none, which now means `default`. Actors used only in `default` are not
+  affected. In any other namespace, a worker on 0.27.2 or later registers its
+  actors there, so callers on an older SDK, whose calls now land in `default`,
+  get `NO_HANDLER`; and a worker on an older SDK registers in `default`, so
+  callers on 0.27.2 or later miss it. Before you upgrade the engine, move both
+  the actor workers and everything that calls their actors in such a
+  namespace to sdk-core 0.27.2 or later: the engine before this release
+  ignores the namespace on actor calls, so they keep working there meanwhile.
 - Prometheus metrics (`/metrics`, `/metrics/orchestration`) moved off the HTTP
   port to their own address, `server.metrics_addr` (`METRICS_BIND_ADDR`,
   `--metrics-addr`), `127.0.0.1:9464` by default. Their labels name every

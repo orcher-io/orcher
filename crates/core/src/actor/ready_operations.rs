@@ -37,15 +37,18 @@ pub trait ReadyOperations: Send + Sync {
     /// An id for an operation admitted here.
     fn new_operation_id(&self) -> String;
 
-    /// Offer an admitted operation, invoked by `organization_id`, to workers.
+    /// Offer an admitted operation, invoked by `organization_id` in
+    /// `namespace`, to workers.
     async fn offer(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         operation: ActorOperation,
     ) -> OrcherResult<()>;
 
     /// Take, oldest first, up to `max` operations a worker of
-    /// `organization_id` handling `handlers` may be handed, waiting up to
+    /// `organization_id` in `namespace` handling `handlers` may be handed,
+    /// waiting up to
     /// `timeout` for one to be offered.
     ///
     /// Takes nothing, and stops waiting, once `poll` is abandoned or no
@@ -53,6 +56,7 @@ pub trait ReadyOperations: Send + Sync {
     async fn take(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &Handlers,
         max: usize,
         timeout: Duration,
@@ -104,6 +108,8 @@ pub struct Taken {
     pub operation: ActorOperation,
     /// The organization that invoked it.
     organization_id: Option<Uuid>,
+    /// The namespace it was invoked in.
+    namespace: String,
     /// Where it was in the database's queue, and the engine that admitted
     /// it; `None` for one kept in memory.
     queued: Option<(i64, String)>,
@@ -122,23 +128,28 @@ pub fn owner_of_operation(operation_id: &str) -> Option<NodeId> {
     (!node.is_empty() && Uuid::parse_str(id).is_ok()).then(|| NodeId::new(node))
 }
 
-/// Whether a worker of `organization_id` handling `handlers` may be handed
-/// `operation`, invoked by `invoker`.
+/// Whether a worker of `organization_id` in `namespace` handling `handlers`
+/// may be handed `operation`, invoked by `invoker` in `invoked_in`.
 fn may_take(
-    invoker: Option<Uuid>,
+    (invoker, invoked_in): (Option<Uuid>, &str),
     operation: &ActorOperation,
-    organization_id: Option<Uuid>,
+    (organization_id, namespace): (Option<Uuid>, &str),
     handlers: &Handlers,
 ) -> bool {
-    crate::grpc::tenant::may_act_on(invoker, organization_id)
+    invoked_in == namespace
+        && crate::grpc::tenant::may_act_on(invoker, organization_id)
         && handlers.contains(&(operation.actor_name.clone(), operation.operation.clone()))
 }
+
+/// An operation waiting in memory: the organization and namespace it was
+/// invoked in, and the operation.
+type Queued = (Option<Uuid>, String, ActorOperation);
 
 /// Admitted operations kept in this engine's memory.
 #[derive(Default)]
 pub struct InMemoryReadyOperations {
     /// In the order offered.
-    queue: Mutex<Vec<(Option<Uuid>, ActorOperation)>>,
+    queue: Mutex<Vec<Queued>>,
     offered: Notify,
     /// Which takes hand out the oldest operations whatever their priority.
     guard: orcher_storage::repositories::starvation::StarvationGuard,
@@ -160,9 +171,13 @@ impl ReadyOperations for InMemoryReadyOperations {
     async fn offer(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         operation: ActorOperation,
     ) -> OrcherResult<()> {
-        self.queue.lock().await.push((organization_id, operation));
+        self.queue
+            .lock()
+            .await
+            .push((organization_id, namespace.to_string(), operation));
         // Every waiting poll looks: the first to wake may not handle it.
         self.offered.notify_waiters();
         Ok(())
@@ -171,6 +186,7 @@ impl ReadyOperations for InMemoryReadyOperations {
     async fn take(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &Handlers,
         max: usize,
         timeout: Duration,
@@ -198,20 +214,26 @@ impl ReadyOperations for InMemoryReadyOperations {
                     let next = queue
                         .iter()
                         .enumerate()
-                        .filter(|(_, (invoker, operation))| {
-                            may_take(*invoker, operation, organization_id, handlers)
+                        .filter(|(_, (invoker, invoked_in, operation))| {
+                            may_take(
+                                (*invoker, invoked_in),
+                                operation,
+                                (organization_id, namespace),
+                                handlers,
+                            )
                         })
-                        .min_by_key(|(i, (_, operation))| {
+                        .min_by_key(|(i, (_, _, operation))| {
                             let rank = if oldest_first { 0 } else { operation.priority };
                             (std::cmp::Reverse(rank), *i)
                         })
                         .map(|(i, _)| i);
                     match next {
                         Some(i) => {
-                            let (organization_id, operation) = queue.remove(i);
+                            let (organization_id, namespace, operation) = queue.remove(i);
                             taken.push(Taken {
                                 operation,
                                 organization_id,
+                                namespace,
                                 queued: None,
                             });
                         }
@@ -241,7 +263,7 @@ impl ReadyOperations for InMemoryReadyOperations {
             0..0,
             taken
                 .into_iter()
-                .map(|taken| (taken.organization_id, taken.operation)),
+                .map(|taken| (taken.organization_id, taken.namespace, taken.operation)),
         );
         self.offered.notify_waiters();
     }
@@ -254,7 +276,7 @@ impl ReadyOperations for InMemoryReadyOperations {
         self.queue
             .lock()
             .await
-            .retain(|(_, operation)| operation.operation_id != operation_id);
+            .retain(|(_, _, operation)| operation.operation_id != operation_id);
     }
 }
 
@@ -280,6 +302,7 @@ fn taken_from_row(row: ReadyOperationRow) -> Taken {
     Taken {
         queued: row.seq.map(|seq| (seq, row.owner_node.clone())),
         organization_id: row.organization_id,
+        namespace: row.namespace,
         operation: ActorOperation {
             operation_id: row.operation_id,
             actor_name: row.actor_name,
@@ -370,6 +393,7 @@ impl ReadyOperations for DbReadyOperations {
     async fn offer(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         operation: ActorOperation,
     ) -> OrcherResult<()> {
         self.repository
@@ -377,6 +401,7 @@ impl ReadyOperations for DbReadyOperations {
                 operation_id: operation.operation_id,
                 owner_node: self.membership.this_node().as_str().to_string(),
                 organization_id,
+                namespace: namespace.to_string(),
                 actor_name: operation.actor_name,
                 operation: operation.operation,
                 key: operation.key,
@@ -393,6 +418,7 @@ impl ReadyOperations for DbReadyOperations {
     async fn take(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &Handlers,
         max: usize,
         timeout: Duration,
@@ -413,7 +439,13 @@ impl ReadyOperations for DbReadyOperations {
                 Vec::new()
             } else {
                 self.repository
-                    .claim(organization_id, &handlers, &self.live_owners(), max as i64)
+                    .claim(
+                        organization_id,
+                        namespace,
+                        &handlers,
+                        &self.live_owners(),
+                        max as i64,
+                    )
                     .await?
             };
             let taken = claimed.into_iter().map(taken_from_row).collect();
@@ -449,6 +481,7 @@ impl ReadyOperations for DbReadyOperations {
                     operation_id: operation.operation_id,
                     owner_node,
                     organization_id: taken.organization_id,
+                    namespace: taken.namespace,
                     actor_name: operation.actor_name,
                     operation: operation.operation,
                     key: operation.key,
@@ -549,17 +582,27 @@ mod tests {
             priority,
             ..Default::default()
         };
-        ready.offer(None, operation("low", 0)).await.unwrap();
+        ready
+            .offer(None, "default", operation("low", 0))
+            .await
+            .unwrap();
         for i in 0..2 * OLDEST_FIRST_EVERY {
             ready
-                .offer(None, operation(&format!("high-{i}"), 5))
+                .offer(None, "default", operation(&format!("high-{i}"), 5))
                 .await
                 .unwrap();
         }
         let mut taken = Vec::new();
         for _ in 0..OLDEST_FIRST_EVERY {
             let [operation] = ready
-                .take(None, &handlers, 1, Duration::from_millis(10), &UntilTimeout)
+                .take(
+                    None,
+                    "default",
+                    &handlers,
+                    1,
+                    Duration::from_millis(10),
+                    &UntilTimeout,
+                )
                 .await
                 .unwrap()
                 .try_into()

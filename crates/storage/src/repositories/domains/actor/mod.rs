@@ -40,7 +40,9 @@ pub mod repository;
 pub mod streams;
 
 pub use handlers::{ActorHandlerRepository, Declaration, HandlerRow};
-pub use ready::{ActorReadyOperationRepository, ReadyOperationRow, ACTOR_READY_CHANNEL};
+pub use ready::{
+    ActorReadyOperationRepository, ReadyOperationRow, ACTOR_READY_CHANNEL, DEFAULT_NAMESPACE,
+};
 pub use repository::ActorStateRepository;
 pub use streams::{
     ActorStreamAppend, ActorStreamChunk, ActorStreamName, ActorStreamRead, ActorStreamRepository,

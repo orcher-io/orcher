@@ -11,6 +11,10 @@ use orcher_common::{error::OrcherError, OrcherResult};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// The namespace of an actor request that names none, and of everything
+/// kept before actors were kept apart by namespace.
+pub const DEFAULT_NAMESPACE: &str = "default";
+
 /// The channel an offer is announced on, so that pollers waiting on any
 /// engine look again at once.
 pub const ACTOR_READY_CHANNEL: &str = "actor_ready";
@@ -24,6 +28,8 @@ pub struct ReadyOperationRow {
     pub owner_node: String,
     /// The organization that invoked it; `None` when the caller named none.
     pub organization_id: Option<Uuid>,
+    /// The namespace the actor instance is in.
+    pub namespace: String,
     /// Actor type name.
     pub actor_name: String,
     /// Operation name.
@@ -51,6 +57,7 @@ type Row = (
     String,
     String,
     Option<Uuid>,
+    String,
     String,
     String,
     String,
@@ -92,8 +99,8 @@ impl ActorReadyOperationRepository {
             WITH offered AS (
                 INSERT INTO actor_ready_operations
                     (operation_id, owner_node, organization_id, actor_name, operation, key,
-                     payload, mode, execution_id, metadata, priority)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12)
+                     payload, mode, execution_id, metadata, priority, namespace)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12, $13)
                 RETURNING 1
             )
             SELECT pg_notify($11, '') FROM offered
@@ -111,6 +118,7 @@ impl ActorReadyOperationRepository {
         .bind(metadata)
         .bind(ACTOR_READY_CHANNEL)
         .bind(operation.priority)
+        .bind(&operation.namespace)
         .execute(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to offer an actor operation: {e}")))?;
@@ -128,6 +136,7 @@ impl ActorReadyOperationRepository {
     pub async fn claim(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &[(String, String)],
         live_owners: &[String],
         limit: i64,
@@ -157,6 +166,7 @@ impl ActorReadyOperationRepository {
                 SELECT operation_id
                 FROM actor_ready_operations
                 WHERE ($1::uuid IS NULL OR organization_id = $1)
+                  AND namespace = $6
                   AND (actor_name, operation) IN (
                       SELECT a, o FROM unnest($2::text[], $3::text[]) AS h(a, o)
                   )
@@ -167,7 +177,7 @@ impl ActorReadyOperationRepository {
             )
             DELETE FROM actor_ready_operations
             WHERE operation_id IN (SELECT operation_id FROM picked)
-            RETURNING seq, operation_id, owner_node, organization_id, actor_name, operation,
+            RETURNING seq, operation_id, owner_node, organization_id, namespace, actor_name, operation,
                       key, payload, mode, execution_id, metadata, priority
             "#
         );
@@ -177,6 +187,7 @@ impl ActorReadyOperationRepository {
             .bind(&operations)
             .bind(live_owners)
             .bind(limit)
+            .bind(namespace)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
@@ -184,7 +195,7 @@ impl ActorReadyOperationRepository {
         if oldest_first {
             rows.sort_by_key(|row| row.0);
         } else {
-            rows.sort_by_key(|row| (std::cmp::Reverse(row.11), row.0));
+            rows.sort_by_key(|row| (std::cmp::Reverse(row.12), row.0));
         }
         Ok(rows
             .into_iter()
@@ -194,6 +205,7 @@ impl ActorReadyOperationRepository {
                     operation_id,
                     owner_node,
                     organization_id,
+                    namespace,
                     actor_name,
                     operation,
                     key,
@@ -206,6 +218,7 @@ impl ActorReadyOperationRepository {
                     operation_id,
                     owner_node,
                     organization_id,
+                    namespace,
                     actor_name,
                     operation,
                     key,
@@ -244,15 +257,15 @@ impl ActorReadyOperationRepository {
             WITH put_back AS (
                 INSERT INTO actor_ready_operations
                     (seq, operation_id, owner_node, organization_id, actor_name, operation, key,
-                     payload, mode, execution_id, metadata, priority)
+                     payload, mode, execution_id, metadata, priority, namespace)
                 SELECT COALESCE(seq, nextval(pg_get_serial_sequence('actor_ready_operations', 'seq'))),
                        operation_id, owner_node, organization_id, actor_name, operation, key,
-                       payload, mode, execution_id, metadata, priority
+                       payload, mode, execution_id, metadata, priority, namespace
                 FROM unnest($1::bigint[], $2::text[], $3::text[], $4::uuid[], $5::text[],
                             $6::text[], $7::text[], $8::bytea[], $9::int[], $10::text[],
-                            $11::jsonb[], $12::int[])
+                            $11::jsonb[], $12::int[], $14::text[])
                     AS o(seq, operation_id, owner_node, organization_id, actor_name, operation,
-                         key, payload, mode, execution_id, metadata, priority)
+                         key, payload, mode, execution_id, metadata, priority, namespace)
                 ON CONFLICT (operation_id) DO NOTHING
                 RETURNING 1
             )
@@ -272,6 +285,7 @@ impl ActorReadyOperationRepository {
         .bind(metadata)
         .bind(operations.iter().map(|o| o.priority).collect::<Vec<_>>())
         .bind(ACTOR_READY_CHANNEL)
+        .bind(column(|o| o.namespace.clone()))
         .execute(&self.pool)
         .await
         .map_err(|e| failed(e.to_string()))?;

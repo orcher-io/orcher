@@ -88,6 +88,7 @@ impl ActorStateStorage {
     /// * `state_key` - State key within the actor (e.g., "cart")
     pub async fn get_state(
         &self,
+        namespace: &str,
         actor_name: &str,
         key: &str,
         state_key: &str,
@@ -96,7 +97,8 @@ impl ActorStateStorage {
         // identity: two tenants running the same actor with the same instance
         // key addressed one row, and each overwrote and read the other's state.
         let organization_id = crate::grpc::tenant::current_organization();
-        let full_key = ActorState::build_key(organization_id, actor_name, key, state_key);
+        let full_key =
+            ActorState::build_key_in(organization_id, namespace, actor_name, key, state_key);
         debug!("Getting actor state: key={}", full_key);
 
         // Always read from PostgreSQL when persistence is enabled so that callers
@@ -134,6 +136,7 @@ impl ActorStateStorage {
     /// cycle.
     pub async fn set_state_with_version(
         &self,
+        namespace: &str,
         actor_name: &str,
         key: &str,
         state_key: &str,
@@ -144,7 +147,8 @@ impl ActorStateStorage {
         // identity: two tenants running the same actor with the same instance
         // key addressed one row, and each overwrote and read the other's state.
         let organization_id = crate::grpc::tenant::current_organization();
-        let full_key = ActorState::build_key(organization_id, actor_name, key, state_key);
+        let full_key =
+            ActorState::build_key_in(organization_id, namespace, actor_name, key, state_key);
         debug!(
             "Setting actor state with version check: key={}, expected_version={}",
             full_key, expected_version
@@ -168,6 +172,7 @@ impl ActorStateStorage {
     /// * `value` - Raw bytes to store
     pub async fn set_state(
         &self,
+        namespace: &str,
         actor_name: &str,
         key: &str,
         state_key: &str,
@@ -177,7 +182,8 @@ impl ActorStateStorage {
         // identity: two tenants running the same actor with the same instance
         // key addressed one row, and each overwrote and read the other's state.
         let organization_id = crate::grpc::tenant::current_organization();
-        let full_key = ActorState::build_key(organization_id, actor_name, key, state_key);
+        let full_key =
+            ActorState::build_key_in(organization_id, namespace, actor_name, key, state_key);
         debug!(
             "Setting actor state: key={}, size={} bytes",
             full_key,
@@ -216,11 +222,15 @@ impl ActorStateStorage {
     /// * `state_key` - State key within the actor
     pub async fn delete_state(
         &self,
+        namespace: &str,
         actor_name: &str,
         key: &str,
         state_key: &str,
     ) -> OrcherResult<bool> {
-        self.delete(actor_name, key, state_key).await
+        let organization_id = crate::grpc::tenant::current_organization();
+        let full_key =
+            ActorState::build_key_in(organization_id, namespace, actor_name, key, state_key);
+        self.delete_raw(&full_key).await
     }
 
     /// Get typed state from storage
@@ -423,6 +433,7 @@ impl ActorStateStorage {
     pub async fn list_keys(
         &self,
         organization_id: Option<uuid::Uuid>,
+        namespace: &str,
         actor_name: &str,
         key: &str,
         prefix: Option<&str>,
@@ -438,7 +449,7 @@ impl ActorStateStorage {
         // For listing, we use PostgreSQL as source of truth via repository
         if self.enable_postgres_persistence {
             self.repository
-                .list_keys(organization_id, actor_name, key, prefix)
+                .list_keys(organization_id, namespace, actor_name, key, prefix)
                 .await
         } else {
             // If PostgreSQL is disabled, return empty list
@@ -534,11 +545,19 @@ impl StateStorage for ActorStateStorage {
         // Parse pattern to extract actor_name and instance_key
         // Expected pattern: actor:{actor_name}:{instance_key}:*
         if let Some((actor_name, instance_key, prefix)) = parse_pattern(pattern) {
-            // Note: StateStorage trait doesn't have organization context,
-            // so we pass None. Callers needing org filtering should use
-            // ActorStateStorage::list_keys directly.
-            ActorStateStorage::list_keys(self, None, &actor_name, &instance_key, prefix.as_deref())
-                .await
+            // Note: StateStorage trait doesn't have organization or
+            // namespace context, so we pass none and the default namespace.
+            // Callers needing either should use ActorStateStorage::list_keys
+            // directly.
+            ActorStateStorage::list_keys(
+                self,
+                None,
+                orcher_storage::repositories::domains::actor::DEFAULT_NAMESPACE,
+                &actor_name,
+                &instance_key,
+                prefix.as_deref(),
+            )
+            .await
         } else {
             // Fallback: use repository filter
             let filter = ActorStateFilter::new().key_pattern(pattern);
