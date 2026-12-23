@@ -1,5 +1,62 @@
 # Changelog
 
+## [0.7.16](https://github.com/orcher-io/orcher/compare/v0.7.15...v0.7.16) (2026-12-23)
+
+
+### Features
+
+* **core:** serve worker sessions, work pushed against worker credits beside polling ([3507f7d](https://github.com/orcher-io/orcher/commit/3507f7d2288eaa07d1856f2432f37af1243da105))
+* **monitoring:** record the sync-match, waiter, claim, pool and cluster metrics ([31d62aa](https://github.com/orcher-io/orcher/commit/31d62aacc0ac682b873cd4807ebb42b1d01b3473))
+* move open runs to the current release when its code replays them ([#250](https://github.com/orcher-io/orcher/issues/250)) ([075a002](https://github.com/orcher-io/orcher/commit/075a002098b030a7df030e6eee4b2ce26677c725))
+* **sessions:** push task cancels, serve hand-backs and session resume ([#289](https://github.com/orcher-io/orcher/issues/289)) ([b21ed2d](https://github.com/orcher-io/orcher/commit/b21ed2d9e33ca7d9854ff08c827adfd2fdaa7f70))
+
+
+### Bug Fixes
+
+* **actor:** end a stopping worker's polls and put back undelivered operations ([#282](https://github.com/orcher-io/orcher/issues/282)) ([b0d3b2e](https://github.com/orcher-io/orcher/commit/b0d3b2e49789d08b4d09edf23f004d7bd8298faa))
+* **actor:** keep actors apart by namespace ([#285](https://github.com/orcher-io/orcher/issues/285)) ([73d445d](https://github.com/orcher-io/orcher/commit/73d445d38dc6a212d7e5747dff7ebf55937916d4))
+* **bench:** send the balancer's calls to the engines without delay ([#291](https://github.com/orcher-io/orcher/issues/291)) ([7d2296d](https://github.com/orcher-io/orcher/commit/7d2296d79d8fd6641a57f9c6fe654bbf094d12e3))
+* check requests against their run, worker owner and origin ([#290](https://github.com/orcher-io/orcher/issues/290)) ([74df6ff](https://github.com/orcher-io/orcher/commit/74df6ffae4cdbcb5e9b35057ef654744ebba5d70))
+* **core:** hand a task the headers its workflow set ([6618705](https://github.com/orcher-io/orcher/commit/66187057307d903a7205ad262c7444275bdbec10))
+* **core:** register a session's worker under the queue of its first credit ([4e82d76](https://github.com/orcher-io/orcher/commit/4e82d76cbce513019eba6cd59cb34d4bf4db86db))
+* **deps:** update crates with published advisories, and audit them in CI ([#286](https://github.com/orcher-io/orcher/issues/286)) ([484d3c2](https://github.com/orcher-io/orcher/commit/484d3c2a6b3781de4f9d774541f27b739927338c))
+* **dispatch:** count worker capacity per organization ([#293](https://github.com/orcher-io/orcher/issues/293)) ([52d4be3](https://github.com/orcher-io/orcher/commit/52d4be3ffd7cf71059bbabc9dc52d48de5147c5d))
+* **dispatch:** keep waiting polls and their wake-ups per organization ([#292](https://github.com/orcher-io/orcher/issues/292)) ([5c0f7e9](https://github.com/orcher-io/orcher/commit/5c0f7e99768fc38d7fe496ab2635d56a28683a07))
+* **metrics:** serve metrics on their own address ([#294](https://github.com/orcher-io/orcher/issues/294)) ([82c17ff](https://github.com/orcher-io/orcher/commit/82c17ffaecd27ec068906277bdf733d4a318f439))
+* **query:** list workflows by the requested order, time window and statuses, and describe a run's config ([#277](https://github.com/orcher-io/orcher/issues/277)) ([a94706e](https://github.com/orcher-io/orcher/commit/a94706e17cc0ba17beab2c7430da1889cb6c4b74))
+
+
+### Performance
+
+* **core:** claim from a database's outbox only when it has new rows ([c5c3b7c](https://github.com/orcher-io/orcher/commit/c5c3b7caf889f54f2547dbee3f32bb221a3756f8))
+* **core:** let a suspending completion take the run from its fence ([b935fc5](https://github.com/orcher-io/orcher/commit/b935fc57f1ca8e9a7ecd233cd8ff3cf6217273cb))
+* **dispatch:** hand a woken run straight to a waiting poll ([#279](https://github.com/orcher-io/orcher/issues/279)) ([6ff30e1](https://github.com/orcher-io/orcher/commit/6ff30e1e5d2a8f41898d46c8e307159f41c103bb))
+* **dispatch:** relay a waiting workflow poll to the engine that owns the ready run ([#284](https://github.com/orcher-io/orcher/issues/284)) ([c00eb9a](https://github.com/orcher-io/orcher/commit/c00eb9a1f0f773f4a589e5cdacc9e87376f0c8a5))
+* **results:** answer a result waiter on another engine when the run ends ([#281](https://github.com/orcher-io/orcher/issues/281)) ([1151852](https://github.com/orcher-io/orcher/commit/11518529cbfae4619f80c59e4f17191bd097ea3f))
+* **storage:** append a journal entry in one round trip ([85b91a4](https://github.com/orcher-io/orcher/commit/85b91a4a3215b1fc7393b35bd88e3fd65cf1c778))
+* **storage:** find a task on its run's database by the run id in its token ([ea00629](https://github.com/orcher-io/orcher/commit/ea00629bf1c8e233934aa2d6ead6a5ebfffec433))
+* **storage:** look up a start's request id and workflow id in one statement per database ([174a231](https://github.com/orcher-io/orcher/commit/174a231ebb59d9de68b7d0e575e440682b80b40c))
+* **storage:** stop a claim of a taken run at the run's own database ([2a96759](https://github.com/orcher-io/orcher/commit/2a967592b54d28c3b2d7eae51d19c57952d66962))
+
+
+### Changes
+
+* drop progress printing from tests, and emoji and box art from logs ([451589b](https://github.com/orcher-io/orcher/commit/451589b9365f41d024f0bccc1708c6398c4ca33f))
+* keep only the monitoring code the engine uses ([#256](https://github.com/orcher-io/orcher/issues/256)) ([7ae8a64](https://github.com/orcher-io/orcher/commit/7ae8a640ba6d9aadcdbc699019d8f2d3e84dde4c))
+* remove dispatch and core modules nothing uses ([#253](https://github.com/orcher-io/orcher/issues/253)) ([7ee1e07](https://github.com/orcher-io/orcher/commit/7ee1e076127052a54a33b3a0dae1ffe7b08d5d16))
+* remove queue providers and settings that were never built ([#255](https://github.com/orcher-io/orcher/issues/255)) ([b2c8784](https://github.com/orcher-io/orcher/commit/b2c8784a805c65c46eb85495076cef58ce4e1cd7))
+* remove storage backends nothing uses ([#254](https://github.com/orcher-io/orcher/issues/254)) ([c72a979](https://github.com/orcher-io/orcher/commit/c72a97954d76f18a1f1eb706c7d10daff6038a63))
+* remove the orcher-config crate and server stubs nothing uses ([9e0b0fd](https://github.com/orcher-io/orcher/commit/9e0b0fd281574a538959d8579a64cd0bf13f5904))
+* remove what #[allow(dead_code)] was hiding, and the todo! test pools ([db8d46f](https://github.com/orcher-io/orcher/commit/db8d46f01f692a1c99ce3fd6a4bf27547f19068b))
+* remove what is left of Redis in the engine ([88a3a0e](https://github.com/orcher-io/orcher/commit/88a3a0e0cda8f576a3cc65e0ffedcabb70c9ccb7))
+
+
+### Documentation
+
+* comments say what the code does, not how it got here ([984e653](https://github.com/orcher-io/orcher/commit/984e6531e53a62b00e0e3a53ddf2d19ae28bdc0a))
+* file UPGRADING notes under their releases, keep one example config ([0c0a706](https://github.com/orcher-io/orcher/commit/0c0a706678f439a1adca222a3060de46a9af9cd0))
+* replace unmeasured speedup claims with what the code does ([1a2edd4](https://github.com/orcher-io/orcher/commit/1a2edd401e6688691bfd9e25d42c80632d5d7d1d))
+
 ## [0.7.15](https://github.com/orcher-io/orcher/compare/v0.7.14...v0.7.15) (2026-12-22)
 
 
