@@ -35,6 +35,20 @@ for every release between the one you run and the one you are moving to.
   the actor workers and everything that calls their actors in such a
   namespace to sdk-core 0.27.2 or later: the engine before this release
   ignores the namespace on actor calls, so they keep working there meanwhile.
+- Prometheus metrics (`/metrics`, `/metrics/orchestration`) moved off the HTTP
+  port to their own address, `server.metrics_addr` (`METRICS_BIND_ADDR`,
+  `--metrics-addr`), `127.0.0.1:9464` by default. Their labels name every
+  organization's namespaces and workflow types, and they ask for no
+  credential. Point scrapers at the new address. A scraper on another machine
+  or container needs it set to an address it reaches (for example
+  `0.0.0.0:9464`, on a network only the scraper reaches). To serve them
+  beside the API as before, set it to the same address as
+  `server.http_addr`. Several engines on one machine each need their own
+  metrics address, as they need their own HTTP address. The metrics address
+  answers only `localhost`, IP addresses and the names in
+  `ORCHER_ALLOWED_HOSTS`, so a scraper that reaches it by another name needs
+  that name listed.
+
 - Without sign-in (`security.auth_mode = "none"`), the REST API answers only
   requests whose `Host` is `localhost`, an IP address, the name the HTTP
   address is bound to, or a name in `ORCHER_ALLOWED_HOSTS` (comma-separated).

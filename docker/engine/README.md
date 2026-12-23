@@ -38,7 +38,8 @@ orchestrator. Other commands run as given:
 |---|---|---|
 | `DATABASE_URL` | — (required) | PostgreSQL 14+ connection URL. |
 | `GRPC_BIND_ADDR` | `0.0.0.0:50051` | gRPC API the SDKs and CLI connect to. |
-| `HTTP_BIND_ADDR` | `0.0.0.0:8080` | The REST API (`/api/v1`), `/health`, `/health/ready`, `/health/live`, `/metrics`, and the dashboard at every other path. |
+| `HTTP_BIND_ADDR` | `0.0.0.0:8080` | The REST API (`/api/v1`), `/health`, `/health/ready`, `/health/live`, and the dashboard at every other path. |
+| `METRICS_BIND_ADDR` | `127.0.0.1:9464` | Prometheus metrics (`/metrics`). Inside the container only by default: set `0.0.0.0:9464` and publish the port to a network only your scraper reaches, since metrics name every organization's namespaces and workflow types. Set it to `HTTP_BIND_ADDR`'s value to serve them beside the API. |
 | `ORCHER_UI_ENABLED` | `true` | `false` serves the API without the dashboard (as does `orchestrator --no-ui`). |
 | `LOG_LEVEL` | `info` | `trace` … `error`. Logs go to stdout. |
 | `LOG_FORMAT` | `compact` | `compact`, `pretty` or `json`. |

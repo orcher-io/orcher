@@ -77,7 +77,7 @@ ENV GRPC_BIND_ADDR=0.0.0.0:50051 \
 USER 10001:10001
 WORKDIR /tmp
 
-EXPOSE 50051 8080
+EXPOSE 50051 8080 9464
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
     CMD ["orcher-entrypoint", "healthcheck"]
