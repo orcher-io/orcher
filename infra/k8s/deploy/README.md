@@ -168,7 +168,10 @@ kubectl port-forward -n orcher service/orchestrator 8080:8080
 curl http://localhost:8080/health
 curl http://localhost:8080/health/ready
 curl http://localhost:8080/health/live
-curl http://localhost:8080/metrics
+
+# Metrics listen on their own port
+kubectl port-forward -n orcher deployment/orchestrator 9464:9464
+curl http://localhost:9464/metrics
 ```
 
 Test gRPC endpoint:
@@ -208,7 +211,7 @@ The HPA will automatically scale between 3-10 replicas based on load.
 
 ### Prometheus Metrics
 
-The service exposes Prometheus metrics at `/metrics`:
+The service exposes Prometheus metrics at `/metrics` on their own port, 9464 (`METRICS_BIND_ADDR`), not on the HTTP port:
 
 - `orchestrator_tasks_submitted_total` - Total tasks submitted
 - `orchestrator_tasks_completed_total` - Total tasks completed
@@ -220,7 +223,7 @@ Scrape configuration is added via pod annotations:
 
 ```yaml
 prometheus.io/scrape: "true"
-prometheus.io/port: "8080"
+prometheus.io/port: "9464"
 prometheus.io/path: "/metrics"
 ```
 

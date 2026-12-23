@@ -6,8 +6,12 @@
 # This machine only. To serve other machines, listen on 0.0.0.0 and set
 # [security] auth_mode (or pass --insecure to run open on purpose).
 grpc_addr = "127.0.0.1:50051"
-# HTTP server bind address (for health checks and metrics)
+# HTTP server bind address (REST API, dashboard and health checks)
 http_addr = "127.0.0.1:8080"
+# Prometheus metrics, apart from the API: they name every organization's
+# namespaces and workflow types. The same address as http_addr serves them
+# beside the API.
+metrics_addr = "127.0.0.1:9464"
 # Maximum concurrent gRPC streams
 max_concurrent_streams = 1000
 
@@ -295,7 +299,7 @@ collect_every_secs = 900
 # ca_cert_path = "/etc/orcher/tls/ca.crt"
 # require_client_cert = true
 
-# The dashboard, served on http_addr after the REST API, health and metrics:
+# The dashboard, served on http_addr after the REST API and health:
 # any other path is the dashboard, which calls the REST API from the browser
 # with the same credentials the API asks for. The engine image installs it in
 # /usr/share/orcher/ui; with no index.html there, the engine serves the API

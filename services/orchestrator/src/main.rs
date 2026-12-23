@@ -30,9 +30,13 @@ struct Cli {
     #[arg(long, env = "GRPC_BIND_ADDR")]
     grpc_addr: Option<String>,
 
-    /// HTTP server bind address (for health/metrics)
+    /// HTTP server bind address (REST API, dashboard and health checks)
     #[arg(long, env = "HTTP_BIND_ADDR")]
     http_addr: Option<String>,
+
+    /// Address Prometheus metrics are served on (default 127.0.0.1:9464)
+    #[arg(long, env = "METRICS_BIND_ADDR")]
+    metrics_addr: Option<String>,
 
     /// Database URL
     #[arg(long, env = "DATABASE_URL")]
@@ -317,6 +321,9 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     }
     if let Some(http_addr) = &cli.http_addr {
         config.server.http_addr = http_addr.clone();
+    }
+    if let Some(metrics_addr) = &cli.metrics_addr {
+        config.server.metrics_addr = metrics_addr.clone();
     }
     if let Some(database_url) = &cli.database_url {
         config.storage.database_url = database_url.clone();
@@ -2747,10 +2754,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         protocol = "http",
         address = %config.server.http_addr,
         endpoints = match (serves_rest_api, serves_dashboard) {
-            (true, true) => "health,metrics,api/v1,dashboard",
-            (true, false) => "health,metrics,api/v1",
-            _ => "health,metrics",
+            (true, true) => "health,api/v1,dashboard",
+            (true, false) => "health,api/v1",
+            _ => "health",
         },
+        metrics_address = %config.server.metrics_addr,
         "HTTP server started"
     );
 

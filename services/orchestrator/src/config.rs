@@ -269,6 +269,13 @@ pub struct ServerConfig {
     pub grpc_addr: String,
     #[serde(default = "default_http_addr")]
     pub http_addr: String,
+    /// Where Prometheus metrics (`/metrics`) are served. Their labels name
+    /// every organization's namespaces and workflow types, and they ask for
+    /// no credential, so they listen apart from the API, on this machine
+    /// only unless set otherwise. The same address as `http_addr` serves
+    /// them beside the API, as before.
+    #[serde(default = "default_metrics_addr")]
+    pub metrics_addr: String,
     #[serde(default = "default_max_concurrent_streams")]
     pub max_concurrent_streams: u32,
 }
@@ -285,6 +292,12 @@ fn default_http_addr() -> String {
     "127.0.0.1:8080".to_string()
 }
 
+// This machine only: metrics name every tenant's namespaces and workflow
+// types, and a scraper elsewhere is configured to reach them on purpose.
+fn default_metrics_addr() -> String {
+    "127.0.0.1:9464".to_string()
+}
+
 fn default_max_concurrent_streams() -> u32 {
     1000
 }
@@ -294,6 +307,7 @@ impl Default for ServerConfig {
         Self {
             grpc_addr: default_grpc_addr(),
             http_addr: default_http_addr(),
+            metrics_addr: default_metrics_addr(),
             max_concurrent_streams: default_max_concurrent_streams(),
         }
     }
