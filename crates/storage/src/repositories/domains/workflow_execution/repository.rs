@@ -540,6 +540,9 @@ macro_rules! bind_count_filters {
         if let Some(ref status) = $filters.status {
             $q = $q.bind(status);
         }
+        if !$filters.statuses.is_empty() {
+            $q = $q.bind(&$filters.statuses);
+        }
         if let Some(user_id) = $filters.user_id {
             $q = $q.bind(user_id);
         }
@@ -557,6 +560,9 @@ macro_rules! bind_count_filters {
         }
         if let Some(submitted_after) = $filters.submitted_after {
             $q = $q.bind(submitted_after);
+        }
+        if let Some(submitted_before) = $filters.submitted_before {
+            $q = $q.bind(submitted_before);
         }
         $q
     }};
@@ -590,6 +596,10 @@ fn count_conditions(filters: &ListExecutionsFilters) -> String {
         query.push_str(&format!(" AND status = ${}", bind_index));
         bind_index += 1;
     }
+    if !filters.statuses.is_empty() {
+        query.push_str(&format!(" AND status = ANY(${})", bind_index));
+        bind_index += 1;
+    }
     if filters.user_id.is_some() {
         query.push_str(&format!(" AND user_id = ${}", bind_index));
         bind_index += 1;
@@ -612,6 +622,10 @@ fn count_conditions(filters: &ListExecutionsFilters) -> String {
     }
     if filters.submitted_after.is_some() {
         query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.submitted_before.is_some() {
+        query.push_str(&format!(" AND submitted_at < ${}", bind_index));
     }
 
     query
@@ -648,6 +662,9 @@ pub struct ListExecutionsFilters {
     pub task_queue: Option<String>,
     /// Filter by execution status
     pub status: Option<String>,
+    /// Keep runs in any of these statuses; empty keeps every status. Applied
+    /// with `status` when both are set.
+    pub statuses: Vec<String>,
     /// Filter by user ID
     pub user_id: Option<Uuid>,
     /// Filter by organization ID
@@ -665,10 +682,110 @@ pub struct ListExecutionsFilters {
     pub offset: i64,
     /// Only return executions submitted at or after this timestamp
     pub submitted_after: Option<orcher_common::types::time::Timestamptz>,
-    /// Keyset cursor: last seen submitted_at (exclusive upper bound for next page)
-    pub cursor_submitted_at: Option<orcher_common::types::time::Timestamptz>,
-    /// Keyset cursor: last seen execution_id (tiebreaker, lexicographic)
-    pub cursor_execution_id: Option<String>,
+    /// Only return executions submitted before this timestamp
+    pub submitted_before: Option<orcher_common::types::time::Timestamptz>,
+    /// The order runs are listed in
+    pub order: ListOrder,
+    /// Keyset cursor: list the runs after this one in `order`. Takes the
+    /// place of `offset`.
+    pub cursor: Option<ListCursor>,
+}
+
+/// The order [`WorkflowExecutionRepository::list`] returns runs in. Ties are
+/// broken by execution id, in the same direction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ListOrder {
+    /// Newest submission first
+    #[default]
+    SubmittedDesc,
+    /// Oldest submission first
+    SubmittedAsc,
+    /// Earliest close first; runs still open come last
+    ClosedAsc,
+    /// Latest close first; runs still open come last
+    ClosedDesc,
+}
+
+impl ListOrder {
+    fn column(self) -> &'static str {
+        match self {
+            Self::SubmittedDesc | Self::SubmittedAsc => "submitted_at",
+            Self::ClosedAsc | Self::ClosedDesc => "completed_at",
+        }
+    }
+
+    fn descending(self) -> bool {
+        matches!(self, Self::SubmittedDesc | Self::ClosedDesc)
+    }
+
+    /// The value `execution` is ordered by: its submission or its close
+    /// time, which an open run doesn't have.
+    pub fn key_of(
+        self,
+        execution: &WorkflowExecution,
+    ) -> Option<orcher_common::types::time::Timestamptz> {
+        match self {
+            Self::SubmittedDesc | Self::SubmittedAsc => Some(execution.submitted_at),
+            Self::ClosedAsc | Self::ClosedDesc => execution.completed_at,
+        }
+    }
+
+    /// The SQL ordering: the key in this direction with runs that have no
+    /// key last, then the execution id in the same direction.
+    fn order_by(self) -> String {
+        let direction = if self.descending() { "DESC" } else { "ASC" };
+        format!(
+            " ORDER BY {column} {direction} NULLS LAST, execution_id {direction}",
+            column = self.column()
+        )
+    }
+
+    /// The condition keeping the runs after the cursor: the key bound to
+    /// `$key` (when the cursor has one) and the execution id to `$id`.
+    fn after_cursor(self, cursor: &ListCursor, key: usize, id: usize) -> String {
+        let column = self.column();
+        let beyond = if self.descending() { "<" } else { ">" };
+        match cursor.key {
+            Some(_) => format!(
+                " AND ({column} {beyond} ${key} \
+                 OR ({column} = ${key} AND execution_id {beyond} ${id}) \
+                 OR {column} IS NULL)"
+            ),
+            None => format!(" AND ({column} IS NULL AND execution_id {beyond} ${id})"),
+        }
+    }
+
+    /// Whether `a` comes before `b` in this order, as the SQL orders them.
+    fn compare(self, a: &WorkflowExecutionRow, b: &WorkflowExecutionRow) -> std::cmp::Ordering {
+        let key = |row: &WorkflowExecutionRow| match self {
+            Self::SubmittedDesc | Self::SubmittedAsc => Some(row.submitted_at),
+            Self::ClosedAsc | Self::ClosedDesc => row.completed_at,
+        };
+        let by_key = match (key(a), key(b)) {
+            (Some(x), Some(y)) if self.descending() => y.cmp(&x),
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let by_id = if self.descending() {
+            b.execution_id.cmp(&a.execution_id)
+        } else {
+            a.execution_id.cmp(&b.execution_id)
+        };
+        by_key.then(by_id)
+    }
+}
+
+/// Where a page of [`WorkflowExecutionRepository::list`] ended: the last
+/// run's key in the listing's order (none for an open run listed by close
+/// time) and its execution id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListCursor {
+    /// The last run's key
+    pub key: Option<orcher_common::types::time::Timestamptz>,
+    /// The last run's execution id
+    pub execution_id: String,
 }
 
 /// What [`WorkflowExecutionRepository::reset_run`] did.
@@ -4251,6 +4368,10 @@ impl WorkflowExecutionRepository {
             query.push_str(&format!(" AND status = ${}", bind_index));
             bind_index += 1;
         }
+        if !filters.statuses.is_empty() {
+            query.push_str(&format!(" AND status = ANY(${})", bind_index));
+            bind_index += 1;
+        }
         if filters.user_id.is_some() {
             query.push_str(&format!(" AND user_id = ${}", bind_index));
             bind_index += 1;
@@ -4275,22 +4396,28 @@ impl WorkflowExecutionRepository {
             query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
             bind_index += 1;
         }
-
-        // Keyset cursor: when both cursor fields are set, use keyset pagination
-        // instead of offset to avoid skipping rows on concurrent inserts.
-        let use_keyset =
-            filters.cursor_submitted_at.is_some() && filters.cursor_execution_id.is_some();
-        if use_keyset {
-            query.push_str(&format!(
-                " AND (submitted_at < ${0} OR (submitted_at = ${0} AND execution_id < ${1}))",
-                bind_index,
-                bind_index + 1
-            ));
-            bind_index += 2;
+        if filters.submitted_before.is_some() {
+            query.push_str(&format!(" AND submitted_at < ${}", bind_index));
+            bind_index += 1;
         }
 
+        // Keyset cursor: with a cursor, the page starts after it rather than
+        // at an offset, so rows inserted meanwhile neither skip nor repeat.
+        let order = filters.order;
+        let use_keyset = filters.cursor.is_some();
+        if let Some(ref cursor) = filters.cursor {
+            if cursor.key.is_some() {
+                query.push_str(&order.after_cursor(cursor, bind_index, bind_index + 1));
+                bind_index += 2;
+            } else {
+                query.push_str(&order.after_cursor(cursor, 0, bind_index));
+                bind_index += 1;
+            }
+        }
+
+        query.push_str(&order.order_by());
         query.push_str(&format!(
-            " ORDER BY submitted_at DESC, execution_id DESC LIMIT ${} OFFSET ${}",
+            " LIMIT ${} OFFSET ${}",
             bind_index,
             bind_index + 1
         ));
@@ -4324,6 +4451,9 @@ impl WorkflowExecutionRepository {
             if let Some(ref status) = filters.status {
                 q = q.bind(status);
             }
+            if !filters.statuses.is_empty() {
+                q = q.bind(&filters.statuses);
+            }
             if let Some(user_id) = filters.user_id {
                 q = q.bind(user_id);
             }
@@ -4342,9 +4472,14 @@ impl WorkflowExecutionRepository {
             if let Some(submitted_after) = filters.submitted_after {
                 q = q.bind(submitted_after);
             }
-            if use_keyset {
-                q = q.bind(filters.cursor_submitted_at.unwrap());
-                q = q.bind(filters.cursor_execution_id.as_deref().unwrap_or(""));
+            if let Some(submitted_before) = filters.submitted_before {
+                q = q.bind(submitted_before);
+            }
+            if let Some(ref cursor) = filters.cursor {
+                if let Some(key) = cursor.key {
+                    q = q.bind(key);
+                }
+                q = q.bind(cursor.execution_id.as_str());
             }
 
             rows.extend(
@@ -4358,11 +4493,7 @@ impl WorkflowExecutionRepository {
             );
         }
         if pools.len() > 1 {
-            rows.sort_by(|a, b| {
-                b.submitted_at
-                    .cmp(&a.submitted_at)
-                    .then_with(|| b.execution_id.cmp(&a.execution_id))
-            });
+            rows.sort_by(|a, b| order.compare(a, b));
             rows = rows
                 .into_iter()
                 .skip(offset.max(0) as usize)

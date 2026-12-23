@@ -53,6 +53,25 @@ impl ScheduleRepository {
         let _ = self.shard_resolver.set(resolver);
     }
 
+    /// The cron expression of the schedule whose fire started the run
+    /// `run_id` (its `workflow_executions.id`), if a schedule started it.
+    pub async fn cron_of_run(&self, run_id: uuid::Uuid) -> OrcherResult<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT s.cron_expression FROM schedule_executions se \
+             JOIN schedules s ON s.id = se.schedule_id \
+             WHERE se.workflow_execution_id = $1 \
+             ORDER BY se.scheduled_at DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            orcher_common::error::OrcherError::internal(format!(
+                "Failed to read the run's schedule: {e}"
+            ))
+        })
+    }
+
     /// Every database a run can be on.
     fn run_pools(&self) -> Vec<&PgPool> {
         match self.shard_resolver.get() {
