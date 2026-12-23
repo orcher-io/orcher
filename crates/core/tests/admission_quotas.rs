@@ -164,21 +164,22 @@ impl Engine {
 }
 
 /// Starts past a second's burst of the rate are given later slots, one
-/// interval apart, as start delays.
+/// interval apart, as start delays. Slots count from the first start, so the
+/// due times are measured from it: a run's own delay is shorter by however
+/// long the starts before it took.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn starts_over_the_rate_are_spread_at_it() {
     let engine = Engine::new(NamespaceQuotas {
-        max_starts_per_second: Some(5.0),
+        max_starts_per_second: Some(2.0),
         ..Default::default()
     })
     .await;
-    let mut runs = Vec::new();
-    for _ in 0..8 {
-        runs.push(engine.start().await.expect("start"));
+    for _ in 0..5 {
+        engine.start().await.expect("start");
     }
-    let delays: Vec<f64> = sqlx::query_scalar(
-        "SELECT COALESCE(EXTRACT(EPOCH FROM (start_after - submitted_at)), 0)::float8 \
+    let due: Vec<Option<f64>> = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM (start_after - MIN(submitted_at) OVER ()))::float8 \
          FROM workflow_executions WHERE namespace = $1 ORDER BY submitted_at",
     )
     .bind(&engine.namespace)
@@ -187,10 +188,12 @@ async fn starts_over_the_rate_are_spread_at_it() {
     .unwrap();
     engine.cleanup().await;
 
-    assert!(delays[..5].iter().all(|d| *d < 0.05), "{delays:?}");
-    // A second's worth (five) at once, then one every 200 ms after them.
-    assert!((0.1..0.3).contains(&delays[5]), "{delays:?}");
-    assert!((0.5..0.7).contains(&delays[7]), "{delays:?}");
+    // A second's worth (two) at once, then one every 500 ms after them.
+    assert_eq!(due[..2], [None, None], "{due:?}");
+    for (due_at, expected) in due[2..].iter().zip([0.5, 1.0, 1.5]) {
+        let due_at = due_at.unwrap_or_else(|| panic!("not delayed: {due:?}"));
+        assert!((due_at - expected).abs() < 0.1, "{due:?}");
+    }
 }
 
 /// Starts over the open-run cap are written held and released oldest first
