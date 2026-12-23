@@ -1365,6 +1365,51 @@ impl TaskExecutionRepository {
         Ok(row.map(Into::into))
     }
 
+    /// Of the task attempts given, each as its task token and the routing id
+    /// of its run (as a heartbeat names them), the indexes of those whose
+    /// work their workflow's cancellation stops (see
+    /// [`STOPPED_BY_CANCELLATION`]), in no particular order. One statement
+    /// per database the attempts are on, each attempt read on its run's own
+    /// database. An attempt that is not found is not stopped.
+    pub async fn stopped_by_cancellation_among(
+        &self,
+        attempts: &[(String, String)],
+    ) -> OrcherResult<Vec<usize>> {
+        let pools = self.scan_pools();
+        // Each database's attempts, in the order the databases are listed.
+        let mut routed: Vec<Vec<usize>> = vec![Vec::new(); pools.len()];
+        for (index, (_, workflow_id)) in attempts.iter().enumerate() {
+            let own = self.pools_for_workflow_id(workflow_id)[0];
+            if let Some(i) = pools.iter().position(|p| std::ptr::eq(*p, own)) {
+                routed[i].push(index);
+            }
+        }
+        let mut stopped = Vec::new();
+        for (pool, indexes) in pools.iter().zip(&routed) {
+            if indexes.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = indexes.iter().map(|&i| attempts[i].0.as_str()).collect();
+            let positions: Vec<i32> = indexes.iter().map(|&i| i as i32).collect();
+            let found: Vec<i32> = sqlx::query_scalar(&format!(
+                "SELECT a.i FROM unnest($1::text[], $2::int[]) AS a(task_token, i) \
+                 JOIN task_executions t ON t.task_token = a.task_token \
+                 WHERE {STOPPED_BY_CANCELLATION}"
+            ))
+            .bind(&tokens)
+            .bind(&positions)
+            .fetch_all(*pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to read which tasks a cancellation stopped: {e}"
+                ))
+            })?;
+            stopped.extend(found.into_iter().map(|i| i as usize));
+        }
+        Ok(stopped)
+    }
+
     /// Whether the task execution `id`, of the workflow with row id
     /// `workflow_id`, is work its workflow's cancellation stops (see
     /// [`STOPPED_BY_CANCELLATION`]). `false` for a task that does not exist.

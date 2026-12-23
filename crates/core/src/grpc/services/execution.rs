@@ -2043,6 +2043,11 @@ impl ExecutionService {
         ExecutionServiceServer::from_arc(self.into_shared())
     }
 
+    /// The task executions this service reads and writes.
+    pub(crate) fn task_executions(&self) -> Arc<TaskExecutionRepository> {
+        Arc::clone(&self.task_execution_repository)
+    }
+
     /// This service, shared: to serve it and also hand it to another
     /// service that calls it, as worker sessions do.
     pub fn into_shared(self) -> Arc<Self> {

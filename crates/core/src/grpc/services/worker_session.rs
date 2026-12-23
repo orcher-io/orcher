@@ -52,12 +52,13 @@ use orcher_proto::orcher::v1::{
     session_reply, worker_message,
     worker_service_server::WorkerService as _,
     worker_session_server::{WorkerSession, WorkerSessionServer},
-    ActorOperation, DeregisterWorkerRequest, EngineMessage, HeldRuns, PollActorOperationRequest,
-    PollTaskExecutionRequest, PollTaskExecutionResponse, PollTaskExecutionsRequest,
-    PollWorkflowExecutionRequest, PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest,
-    Pong, RegisterHandlersRequest, RegisterWorkerRequest, SessionAccepted, SessionError,
-    SessionHello, SessionReply, ShutdownWorkerRequest, WorkKind, WorkerHeartbeatRequest,
-    WorkerLoadMetrics, WorkerMessage, WorkerRegistrationStatus,
+    ActorOperation, CancelRequested, DeregisterHandlersRequest, DeregisterWorkerRequest,
+    EngineMessage, HeldRuns, PollActorOperationRequest, PollTaskExecutionRequest,
+    PollTaskExecutionResponse, PollTaskExecutionsRequest, PollWorkflowExecutionRequest,
+    PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest, Pong, RegisterHandlersRequest,
+    RegisterWorkerRequest, SessionAccepted, SessionError, SessionHello, SessionReply,
+    ShutdownWorkerRequest, WorkKind, WorkerHeartbeatRequest, WorkerLoadMetrics, WorkerMessage,
+    WorkerRegistrationStatus,
 };
 use orcher_proto::tonic::{
     self, metadata::MetadataMap, Extensions, Request, Response, Status, Streaming,
@@ -71,6 +72,9 @@ use uuid::Uuid;
 use super::actor::ActorServiceImpl;
 use super::execution::ExecutionService;
 use super::worker::WorkerServiceImpl;
+use orcher_proto::orcher::v1::cancel_requested;
+
+mod cancels;
 use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
 use crate::worker::liveness::PollPresence;
 
@@ -169,7 +173,28 @@ pub(crate) trait Delivery: Send + Sync + 'static {
     ) -> Result<Option<session_reply::Answer>, Status>;
 
     /// Register the worker's actor handlers, if it declared any.
-    async fn register_handlers(&self, caller: &Caller, hello: &SessionHello) -> Result<(), Status>;
+    async fn register_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+    ) -> Result<Option<String>, Status>;
+
+    /// End the actor handler registration `registration_id`: its polls end
+    /// at once, handed nothing.
+    async fn deregister_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+    );
+
+    /// Watch the task `token` names, sending the token to `to` once a
+    /// cancellation stops it, until the returned guard is dropped.
+    fn watch_cancel(
+        &self,
+        token: &[u8],
+        to: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> Option<cancels::Watching>;
 
     /// Register the worker as serving `task_queue` (empty for a worker that
     /// serves only actors). Returns the registration's id, if it was
@@ -213,6 +238,7 @@ pub(crate) struct Engine {
     execution: Arc<ExecutionService>,
     actors: Option<ActorServiceImpl>,
     workers: Option<WorkerServiceImpl>,
+    cancels: Arc<cancels::CancelWatch>,
 }
 
 impl Engine {
@@ -386,17 +412,52 @@ impl Delivery for Engine {
         Ok(Some(answer))
     }
 
-    async fn register_handlers(&self, caller: &Caller, hello: &SessionHello) -> Result<(), Status> {
-        if !hello.actor_handlers.is_empty() {
-            self.actors()?
-                .register_handlers(caller.request(RegisterHandlersRequest {
-                    service_id: hello.worker_instance_id.clone(),
-                    handlers: hello.actor_handlers.clone(),
-                    metadata: hello.metadata.clone(),
-                }))
-                .await?;
+    async fn register_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+    ) -> Result<Option<String>, Status> {
+        if hello.actor_handlers.is_empty() {
+            return Ok(None);
         }
-        Ok(())
+        let registered = self
+            .actors()?
+            .register_handlers(caller.request(RegisterHandlersRequest {
+                service_id: hello.worker_instance_id.clone(),
+                handlers: hello.actor_handlers.clone(),
+                metadata: hello.metadata.clone(),
+            }))
+            .await?
+            .into_inner();
+        Ok(Some(registered.registration_id).filter(|id| registered.success && !id.is_empty()))
+    }
+
+    async fn deregister_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+    ) {
+        let Ok(actors) = self.actors() else {
+            return;
+        };
+        if let Err(e) = actors
+            .deregister_handlers(caller.request(DeregisterHandlersRequest {
+                service_id: hello.worker_instance_id.clone(),
+                registration_id: registration_id.to_string(),
+            }))
+            .await
+        {
+            debug!(error = %e, "worker session: ending the actor registration refused");
+        }
+    }
+
+    fn watch_cancel(
+        &self,
+        token: &[u8],
+        to: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> Option<cancels::Watching> {
+        self.cancels.watch(token, to)
     }
 
     async fn register(
@@ -521,6 +582,7 @@ impl WorkerSessionService {
     ) -> Self {
         Self {
             delivery: Arc::new(Engine {
+                cancels: cancels::CancelWatch::new(execution.task_executions()),
                 execution,
                 actors,
                 workers,
@@ -718,6 +780,13 @@ struct Shared {
     settings: SessionSettings,
     out: mpsc::Sender<Result<EngineMessage, Status>>,
     held_runs: Mutex<HashSet<String>>,
+    /// The actor handler registration the session polls under, if the
+    /// worker declared handlers.
+    actor_registration: Option<String>,
+    /// The tasks pushed and not yet reported, watched for cancellation.
+    running_tasks: Mutex<HashMap<Vec<u8>, cancels::Watching>>,
+    /// Where the watch sends the token of a task a cancellation stopped.
+    stopped_tasks: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 impl Shared {
@@ -793,6 +862,7 @@ impl Shared {
                     };
                     match self.delivery.tasks(&self.caller, poll, max).await {
                         Ok(items) => {
+                            self.watch_tasks(&items);
                             self.push(&ledger, items, engine_message::Message::Task)
                                 .await
                         }
@@ -804,7 +874,7 @@ impl Shared {
                         service_id: hello.worker_instance_id.clone(),
                         max_operations: max,
                         timeout_ms: self.settings.poll_wait.as_millis() as u64,
-                        registration_id: String::new(),
+                        registration_id: self.actor_registration.clone().unwrap_or_default(),
                     };
                     match self.delivery.actor_operations(&self.caller, poll).await {
                         Ok(items) => {
@@ -834,6 +904,20 @@ impl Shared {
                     let _ = self.out.send(Err(status)).await;
                     return;
                 }
+            }
+        }
+    }
+
+    /// Watch the tasks about to be pushed for cancellation, until the worker
+    /// reports them.
+    fn watch_tasks(&self, tasks: &[PollTaskExecutionResponse]) {
+        let mut running = self.running_tasks.lock().expect("running tasks lock");
+        for task in tasks {
+            if let Some(watching) = self
+                .delivery
+                .watch_cancel(&task.task_token, self.stopped_tasks.clone())
+            {
+                running.insert(task.task_token.clone(), watching);
             }
         }
     }
@@ -886,6 +970,8 @@ struct Session<S> {
     serving: JoinSet<()>,
     replies: JoinSet<()>,
     draining: bool,
+    /// Tokens of the session's tasks a cancellation stopped.
+    stopped: mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
 impl<S> Session<S>
@@ -911,7 +997,8 @@ where
             ));
         };
         let hello = accept_hello(&caller, hello)?;
-        delivery.register_handlers(&caller, &hello).await?;
+        let actor_registration = delivery.register_handlers(&caller, &hello).await?;
+        let (stopped_tasks, stopped) = mpsc::unbounded_channel();
         let accepted = SessionAccepted {
             session_id: Uuid::new_v4().to_string(),
             resumed: false,
@@ -933,6 +1020,9 @@ where
             settings,
             out,
             held_runs: Mutex::new(HashSet::new()),
+            actor_registration,
+            running_tasks: Mutex::new(HashMap::new()),
+            stopped_tasks,
         });
         if !shared
             .send(engine_message::Message::Accepted(accepted))
@@ -950,6 +1040,7 @@ where
             serving: JoinSet::new(),
             replies: JoinSet::new(),
             draining: false,
+            stopped,
         })
     }
 
@@ -971,6 +1062,15 @@ where
                 },
                 Some(_) = self.serving.join_next(), if !self.serving.is_empty() => {}
                 Some(_) = self.replies.join_next(), if !self.replies.is_empty() => {}
+                Some(token) = self.stopped.recv() => {
+                    self.shared.running_tasks.lock().expect("running tasks lock").remove(&token);
+                    self.shared
+                        .send(engine_message::Message::Cancel(CancelRequested {
+                            target: Some(cancel_requested::Target::TaskToken(token)),
+                            reason: String::new(),
+                        }))
+                        .await;
+                }
                 () = self.shared.out.closed() => break None,
             }
         };
@@ -979,6 +1079,17 @@ where
         }
         self.serving.abort_all();
         self.presences.clear();
+        self.shared
+            .running_tasks
+            .lock()
+            .expect("running tasks lock")
+            .clear();
+        if let Some(registration_id) = &self.shared.actor_registration {
+            self.shared
+                .delivery
+                .deregister_handlers(&self.shared.caller, &self.shared.hello, registration_id)
+                .await;
+        }
         if let Some(registration_id) = &self.registration_id {
             self.shared
                 .delivery
@@ -1042,6 +1153,16 @@ where
                     .delivery
                     .drain(&self.shared.caller, &self.shared.hello)
                     .await;
+                if let Some(registration_id) = &self.shared.actor_registration {
+                    self.shared
+                        .delivery
+                        .deregister_handlers(
+                            &self.shared.caller,
+                            &self.shared.hello,
+                            registration_id,
+                        )
+                        .await;
+                }
                 reply_to(&self.shared, request_id, Ok(None)).await;
                 Ok(())
             }
@@ -1061,6 +1182,13 @@ where
                 Ok(())
             }
             mut message => {
+                if let Some(token) = reported_task(&message) {
+                    self.shared
+                        .running_tasks
+                        .lock()
+                        .expect("running tasks lock")
+                        .remove(token);
+                }
                 let shared = Arc::clone(&self.shared);
                 self.replies.spawn(async move {
                     let answer = match fill_from_session(&shared.hello, &mut message) {
@@ -1154,6 +1282,18 @@ where
             ledger.granted.notify_one();
         }
         Ok(())
+    }
+}
+
+/// The task an outcome reports the end of, if it reports one.
+fn reported_task(message: &worker_message::Message) -> Option<&Vec<u8>> {
+    use worker_message::Message as M;
+    match message {
+        M::CompleteTask(m) => Some(&m.task_token),
+        M::FailTask(m) => Some(&m.task_token),
+        M::CancelTask(m) => Some(&m.task_token),
+        M::ReleaseTask(m) => Some(&m.task_token),
+        _ => None,
     }
 }
 

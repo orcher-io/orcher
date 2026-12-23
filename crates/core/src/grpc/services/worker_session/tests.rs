@@ -9,7 +9,28 @@ use orcher_proto::orcher::v1::{
 use std::collections::VecDeque;
 use std::time::Instant;
 
+/// The tasks a cancellation has stopped, by task id.
 #[derive(Default)]
+struct Stopped(Mutex<Vec<String>>);
+
+#[async_trait]
+impl cancels::StoppedTasks for Stopped {
+    async fn stopped(&self, attempts: &[(String, String)]) -> Vec<usize> {
+        let stopped = self.0.lock().unwrap();
+        attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, (raw, _))| {
+                let task_id = crate::grpc::task_token::decode(raw.as_bytes())
+                    .map(|t| t.task_id)
+                    .unwrap_or_default();
+                stopped.contains(&task_id)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
 struct Fake {
     tasks: Mutex<VecDeque<PollTaskExecutionResponse>>,
     activations: Mutex<VecDeque<PollWorkflowExecutionResponse>>,
@@ -24,6 +45,34 @@ struct Fake {
     deregistrations: Mutex<Vec<String>>,
     /// The queue of every registration.
     registered_queues: Mutex<Vec<String>>,
+    /// Every actor handler registration ended.
+    handlers_ended: Mutex<Vec<String>>,
+    /// The registration id of every actor poll.
+    actor_polls: Mutex<Vec<String>>,
+    stopped: Arc<Stopped>,
+    cancels: Arc<cancels::CancelWatch>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        let stopped = Arc::new(Stopped::default());
+        Self {
+            tasks: Default::default(),
+            activations: Default::default(),
+            ready: Default::default(),
+            asked: Default::default(),
+            held_polls: Default::default(),
+            handled: Default::default(),
+            drained: Default::default(),
+            deregistered: Default::default(),
+            deregistrations: Default::default(),
+            registered_queues: Default::default(),
+            handlers_ended: Default::default(),
+            actor_polls: Default::default(),
+            cancels: cancels::CancelWatch::with(stopped.clone(), Duration::from_millis(10)),
+            stopped,
+        }
+    }
 }
 
 impl Fake {
@@ -90,8 +139,9 @@ impl Delivery for Fake {
     async fn actor_operations(
         &self,
         _caller: &Caller,
-        _poll: PollActorOperationRequest,
+        poll: PollActorOperationRequest,
     ) -> Result<Vec<ActorOperation>, Status> {
+        self.actor_polls.lock().unwrap().push(poll.registration_id);
         tokio::time::sleep(Duration::from_millis(200)).await;
         Ok(Vec::new())
     }
@@ -110,9 +160,29 @@ impl Delivery for Fake {
     async fn register_handlers(
         &self,
         _caller: &Caller,
+        hello: &SessionHello,
+    ) -> Result<Option<String>, Status> {
+        Ok((!hello.actor_handlers.is_empty()).then(|| "actors-1".to_string()))
+    }
+
+    async fn deregister_handlers(
+        &self,
+        _caller: &Caller,
         _hello: &SessionHello,
-    ) -> Result<(), Status> {
-        Ok(())
+        registration_id: &str,
+    ) {
+        self.handlers_ended
+            .lock()
+            .unwrap()
+            .push(registration_id.to_string());
+    }
+
+    fn watch_cancel(
+        &self,
+        token: &[u8],
+        to: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> Option<cancels::Watching> {
+        self.cancels.watch(token, to)
     }
 
     async fn register(
@@ -569,5 +639,111 @@ async fn the_worker_is_registered_under_its_first_credited_queue() {
     assert_eq!(
         *fake.registered_queues.lock().unwrap(),
         vec!["orders".to_string()]
+    );
+}
+
+fn task_token(task_id: &str) -> Vec<u8> {
+    crate::grpc::task_token::encode(&crate::grpc::task_token::NewTaskToken {
+        workflow_id: &Uuid::new_v4().to_string(),
+        execution_id: "exec",
+        task_id,
+        attempt: 1,
+        started_at_ms: 0,
+        organization_id: None,
+    })
+    .into_bytes()
+}
+
+/// A task the session pushed is sent a cancel as soon as a cancellation
+/// stops it, and a task the worker already reported is not.
+#[tokio::test]
+async fn a_cancellation_reaches_the_running_task_at_once() {
+    let fake = Arc::new(Fake::default());
+    {
+        let mut tasks = fake.tasks.lock().unwrap();
+        for task_id in ["charge", "ship"] {
+            tasks.push_back(PollTaskExecutionResponse {
+                task_token: task_token(task_id),
+                ..Default::default()
+            });
+        }
+    }
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 2)]).await;
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let engine_message::Message::Task(task) = worker.next().await else {
+            panic!("expected a task");
+        };
+        tokens.push(task.task_token);
+    }
+    // The worker reports "ship" before anything stops it.
+    worker
+        .send(
+            1,
+            worker_message::Message::CompleteTask(CompleteTaskExecutionRequest {
+                task_token: tokens[1].clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Reply(_)
+    ));
+    fake.stopped
+        .0
+        .lock()
+        .unwrap()
+        .extend(["charge".to_string(), "ship".to_string()]);
+    let engine_message::Message::Cancel(cancel) = worker.next().await else {
+        panic!("expected a cancel");
+    };
+    assert_eq!(
+        cancel.target,
+        Some(cancel_requested::Target::TaskToken(tokens[0].clone()))
+    );
+    worker.quiet().await;
+}
+
+/// A worker that declared actor handlers polls under its registration, and
+/// the registration ends when the session does.
+#[tokio::test]
+async fn actors_poll_under_the_sessions_registration() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(
+        &fake,
+        SessionHello {
+            actor_handlers: vec![orcher_proto::orcher::v1::ActorHandler {
+                actor_name: "Cart".into(),
+                operation: "add".into(),
+                ..Default::default()
+            }],
+            ..hello()
+        },
+    )
+    .await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::ActorOperation.into(),
+            grant: 1,
+            ..Default::default()
+        }])
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.actor_polls.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no actor poll");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fake.actor_polls.lock().unwrap()[0], "actors-1");
+    drop(worker);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.handlers_ended.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the registration was not ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *fake.handlers_ended.lock().unwrap(),
+        vec!["actors-1".to_string()]
     );
 }
