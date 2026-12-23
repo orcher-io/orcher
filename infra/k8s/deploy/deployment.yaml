@@ -18,7 +18,7 @@ spec:
         component: coordination
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        prometheus.io/port: "9464"
         prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: orchestrator
@@ -36,6 +36,9 @@ spec:
               protocol: TCP
             - name: http
               containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9464
               protocol: TCP
           env:
             # Where the mounted ConfigMap is. The binary reads a config file
@@ -92,6 +95,11 @@ spec:
               value: "true"
             - name: HTTP_BIND_ADDR
               value: "0.0.0.0:8080"
+            # Metrics name every organization's namespaces and workflow
+            # types: reachable by the cluster's Prometheus, so keep this port
+            # out of any Service or Ingress that others reach.
+            - name: METRICS_BIND_ADDR
+              value: "0.0.0.0:9464"
           resources:
             requests:
               memory: "512Mi"

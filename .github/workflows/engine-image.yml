@@ -221,10 +221,13 @@ jobs:
             postgres:17-alpine
           # The engine refuses to serve without authentication off loopback,
           # and in a container it listens on every interface, so it is started
-          # the way docker/engine/README.md tells a user to start it.
+          # the way docker/engine/README.md tells a user to start it. Without
+          # sign-in it answers only names it is told, and this job reaches it
+          # by its container name.
           docker run -d --name "$NAME-engine" --network "$NAME" \
             -e DATABASE_URL="postgresql://orcher:orcher@$NAME-pg:5432/orcher" \
             -e ORCHER_INSECURE=true \
+            -e ORCHER_ALLOWED_HOSTS="$NAME-engine" \
             "$LOCAL"
 
           fail() {
@@ -298,7 +301,7 @@ jobs:
           done
           docker exec "$NAME-engine" grep -q 'ORCHER dashboard' /NOTICE \
             || fail "/NOTICE does not mention the dashboard"
-          grep -q 'endpoints="health,metrics,api/v1,dashboard"' <<<"$logs" \
+          grep -q 'endpoints="health,api/v1,dashboard"' <<<"$logs" \
             || fail "the engine did not report serving the dashboard"
           # Not just present: the notices of crates every build links, and the
           # standard library's.

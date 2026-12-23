@@ -38,7 +38,8 @@ orchestrator. Other commands run as given:
 |---|---|---|
 | `DATABASE_URL` | — (required) | PostgreSQL 14+ connection URL. |
 | `GRPC_BIND_ADDR` | `0.0.0.0:50051` | gRPC API the SDKs and CLI connect to. |
-| `HTTP_BIND_ADDR` | `0.0.0.0:8080` | The REST API (`/api/v1`), `/health`, `/health/ready`, `/health/live`, `/metrics`, and the dashboard at every other path. |
+| `HTTP_BIND_ADDR` | `0.0.0.0:8080` | The REST API (`/api/v1`), `/health`, `/health/ready`, `/health/live`, and the dashboard at every other path. |
+| `METRICS_BIND_ADDR` | `127.0.0.1:9464` | Prometheus metrics (`/metrics`). Inside the container only by default: set `0.0.0.0:9464` and publish the port to a network only your scraper reaches, since metrics name every organization's namespaces and workflow types. Set it to `HTTP_BIND_ADDR`'s value to serve them beside the API. |
 | `ORCHER_UI_ENABLED` | `true` | `false` serves the API without the dashboard (as does `orchestrator --no-ui`). |
 | `LOG_LEVEL` | `info` | `trace` … `error`. Logs go to stdout. |
 | `LOG_FORMAT` | `compact` | `compact`, `pretty` or `json`. |
@@ -53,6 +54,7 @@ orchestrator. Other commands run as given:
 | `ORCHER_PAYLOAD_MAX_BYTES` | `8388608` (8 MiB) | Largest single payload (workflow input or result, task input or result, event payload); larger ones are refused with an error naming them. Must be below the message limit. |
 | `ORCHER_ORCHESTRATOR_CONFIG` | unset | Path of a TOML config file (mount it in). Unset, built-in defaults apply. |
 | `ORCHER_INSECURE` | unset | `true` serves the API without authentication on `GRPC_BIND_ADDR` and `HTTP_BIND_ADDR`. Required when authentication is off, because the container listens on every interface. |
+| `ORCHER_ALLOWED_HOSTS` | unset | With authentication off, the REST API answers only `localhost`, IP addresses and the names listed here (comma-separated). List the container's name when other containers reach it by that name. |
 
 The defaults are a single node with authentication off (`auth_mode = "none"`).
 The container listens on every interface, and whether that reaches beyond

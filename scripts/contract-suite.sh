@@ -29,6 +29,7 @@ SDK_RUST="$(cd "${CONTRACT_SDK_RUST_DIR:-$REPO_ROOT/../sdk-rust}" 2>/dev/null &&
 
 GRPC_PORT="${CONTRACT_GRPC_PORT:-50251}"
 HTTP_PORT="${CONTRACT_HTTP_PORT:-8201}"
+METRICS_PORT="${CONTRACT_METRICS_PORT:-9465}"
 NAMESPACE="${CONTRACT_NAMESPACE:-contract}"
 : "${VERIFY_DATABASE_URL:=postgresql://${USER}@localhost:5432/orcher_verify}"
 LOG="${CONTRACT_ENGINE_LOG:-/tmp/orcher-contract-engine.log}"
@@ -57,9 +58,9 @@ DATABASE_URL="$VERIFY_DATABASE_URL" cargo run -q --bin orcher-migrate -- run >/d
 # The ports must be free. If an engine left over from an earlier run holds
 # them, the new one cannot bind, and the health check below is answered by the
 # old one — so the suite passes against a binary that is not this build.
-for port in "$GRPC_PORT" "$HTTP_PORT"; do
+for port in "$GRPC_PORT" "$HTTP_PORT" "$METRICS_PORT"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-    echo "contract-suite: port $port is already in use — stop whatever holds it, or set CONTRACT_GRPC_PORT / CONTRACT_HTTP_PORT." >&2
+    echo "contract-suite: port $port is already in use — stop whatever holds it, or set CONTRACT_GRPC_PORT / CONTRACT_HTTP_PORT / CONTRACT_METRICS_PORT." >&2
     exit 1
   fi
 done
@@ -75,6 +76,7 @@ ORCHER_TIMEOUT_WATCHER_GRACE_SECS=1 \
 DATABASE_URL="$VERIFY_DATABASE_URL" \
 GRPC_BIND_ADDR="127.0.0.1:$GRPC_PORT" \
 HTTP_BIND_ADDR="127.0.0.1:$HTTP_PORT" \
+METRICS_BIND_ADDR="127.0.0.1:$METRICS_PORT" \
 LOG_LEVEL="${CONTRACT_ENGINE_LOG_LEVEL:-warn}" \
 LOG_FORMAT=compact \
   "$BIN_DIR/orchestrator" >"$LOG" 2>&1 &
@@ -147,6 +149,7 @@ fi
 # other's work. Everything it creates is removed afterwards.
 T_GRPC_PORT="${CONTRACT_TENANCY_GRPC_PORT:-$((GRPC_PORT + 1))}"
 T_HTTP_PORT="${CONTRACT_TENANCY_HTTP_PORT:-$((HTTP_PORT + 1))}"
+T_METRICS_PORT="${CONTRACT_TENANCY_METRICS_PORT:-$((METRICS_PORT + 1))}"
 T_LOG="${CONTRACT_TENANCY_ENGINE_LOG:-/tmp/orcher-contract-tenancy-engine.log}"
 # A directory, so the file can end in .toml: BSD `mktemp -t` takes a bare
 # prefix but GNU's wants trailing X's, and without them the config landed in
@@ -156,9 +159,9 @@ T_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orcher-tenancy.XXXXXX")" || {
   exit 1
 }
 T_CONFIG="$T_DIR/config.toml"
-for port in "$T_GRPC_PORT" "$T_HTTP_PORT"; do
+for port in "$T_GRPC_PORT" "$T_HTTP_PORT" "$T_METRICS_PORT"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-    echo "contract-suite: port $port is already in use — set CONTRACT_TENANCY_GRPC_PORT / CONTRACT_TENANCY_HTTP_PORT." >&2
+    echo "contract-suite: port $port is already in use — set CONTRACT_TENANCY_GRPC_PORT / CONTRACT_TENANCY_HTTP_PORT / CONTRACT_TENANCY_METRICS_PORT." >&2
     exit 1
   fi
 done
@@ -199,6 +202,7 @@ cat > "$T_CONFIG" <<TOML
 [server]
 grpc_addr = "127.0.0.1:$T_GRPC_PORT"
 http_addr = "127.0.0.1:$T_HTTP_PORT"
+metrics_addr = "127.0.0.1:$T_METRICS_PORT"
 max_concurrent_streams = 1000
 [orchestrator]
 max_workers = 100

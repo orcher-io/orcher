@@ -83,6 +83,7 @@ PGUSER="${PGUSER:-$(whoami)}"
 TEST_DB="${ORCHER_CLUSTER_E2E_DB:-orcher_cluster_e2e}"
 GRPC_BASE=50151             # node i → grpc GRPC_BASE+i, http HTTP_BASE+i
 HTTP_BASE=50161
+METRICS_BASE=50181
 PG_MAX_CONN=25             # per orchestrator; N*PG_MAX_CONN must stay < PG max_connections
 NAMESPACE="examples"
 TASK_QUEUE="durable-execution-queue"
@@ -280,6 +281,7 @@ for i in $(seq 0 $((NODES-1))); do
     ORCHER_SHARD_DATABASE_URLS="$SHARD_URLS_CSV" \
     GRPC_BIND_ADDR="0.0.0.0:${grpc}" \
     HTTP_BIND_ADDR="0.0.0.0:${http}" \
+    METRICS_BIND_ADDR="127.0.0.1:$((METRICS_BASE+i))" \
     ORCHER_INSECURE=true \
     ORCHER_PG_MAX_CONNECTIONS="$PG_MAX_CONN" \
     ORCHER_PG_MIN_CONNECTIONS=5 \
@@ -307,7 +309,7 @@ if [ "$STRESS" = true ]; then
     # Each engine's relay counts, read before a killed engine takes them along.
     scrape_forwarded() {
         for i in $(seq 0 $((NODES-1))); do
-            curl -s "http://127.0.0.1:$((HTTP_BASE+i))/metrics" 2>/dev/null \
+            curl -s "http://127.0.0.1:$((METRICS_BASE+i))/metrics" 2>/dev/null \
                 | grep '^orcher_forwarded_requests_total' | sed "s/^/  node-$i /" \
                 > "$LOG_DIR/forwarded-$i.txt" || true
         done
@@ -341,7 +343,7 @@ if [ "$STRESS" = true ]; then
     # Keep the survivor's count current in the kill run too.
     if [ "$FAULT" = "kill" ]; then
         for i in $(seq 1 $((NODES-1))); do
-            curl -s "http://127.0.0.1:$((HTTP_BASE+i))/metrics" 2>/dev/null \
+            curl -s "http://127.0.0.1:$((METRICS_BASE+i))/metrics" 2>/dev/null \
                 | grep '^orcher_forwarded_requests_total' | sed "s/^/  node-$i /" \
                 > "$LOG_DIR/forwarded-$i.txt" || true
         done
