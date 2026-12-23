@@ -497,12 +497,16 @@ impl WorkerRepository {
     /// Used by the worker registration gRPC service to persist worker state.
     /// If a worker with the same `worker_id` already exists, updates its fields
     /// instead of failing with a unique constraint violation.
-    pub async fn upsert(&self, entity: &Worker) -> OrcherResult<()> {
+    ///
+    /// A row of another organization with the same worker id is left as it
+    /// is, and `false` returned: a worker id is one organization's. Before,
+    /// registering another organization's worker id took its row over.
+    pub async fn upsert(&self, entity: &Worker) -> OrcherResult<bool> {
         debug!("Upserting worker: worker_id={}", entity.worker_id);
 
         let params = worker_to_params(entity);
 
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             INSERT INTO workers (
                 id, organization_id, worker_id, name, worker_type, status,
@@ -534,6 +538,7 @@ impl WorkerRepository {
                 last_heartbeat = NOW(),
                 health_status = EXCLUDED.health_status,
                 updated_at = NOW()
+            WHERE workers.organization_id = EXCLUDED.organization_id
             "#,
         )
         .bind(params.0)
@@ -561,8 +566,11 @@ impl WorkerRepository {
             orcher_common::error::OrcherError::internal(format!("Failed to upsert worker: {}", e))
         })?;
 
-        info!("Worker upserted: worker_id={}", entity.worker_id);
-        Ok(())
+        let written = result.rows_affected() > 0;
+        if written {
+            info!("Worker upserted: worker_id={}", entity.worker_id);
+        }
+        Ok(written)
     }
 
     /// Age out workers that have stopped reporting.

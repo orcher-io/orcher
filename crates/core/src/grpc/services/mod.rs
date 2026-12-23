@@ -36,6 +36,7 @@ pub mod worker;
 pub mod worker_session;
 
 /// Live query dispatch infrastructure for querying running workflows.
+pub mod pending_answers;
 pub mod query_dispatch;
 
 /// Live update dispatch infrastructure for synchronous workflow mutations.
