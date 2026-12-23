@@ -2904,7 +2904,7 @@ impl ExecutionService {
 
         // Resolve any query results piggybacked on this completion
         if !req.query_results.is_empty() {
-            self.resolve_query_results(&req.query_results);
+            self.resolve_query_results(&req.execution_id, &req.query_results);
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
@@ -2915,7 +2915,8 @@ impl ExecutionService {
 
         // Resolve any update results piggybacked on this completion
         if !req.update_results.is_empty() {
-            self.resolve_update_results(&req.update_results).await;
+            self.resolve_update_results(&req.execution_id, &req.update_results)
+                .await;
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
@@ -5991,6 +5992,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &request.get_ref().namespace,
         )?;
 
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
 
         debug!(
@@ -6008,8 +6010,12 @@ impl ExecutionServiceTrait for ExecutionService {
             return Ok(Response::new(RespondQueryTaskResponse {}));
         }
 
+        let execution_id = self
+            .run_answered_for(&req.task_token, caller, &req.namespace)
+            .await?;
+
         // Resolve pending queries — delivers results to waiting clients
-        self.resolve_query_results(&req.query_results);
+        self.resolve_query_results(&execution_id, &req.query_results);
 
         info!(
             query_count = req.query_results.len(),
@@ -6036,6 +6042,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &request.get_ref().namespace,
         )?;
 
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
 
         debug!(
@@ -6053,8 +6060,13 @@ impl ExecutionServiceTrait for ExecutionService {
             return Ok(Response::new(RespondUpdateTaskResponse {}));
         }
 
+        let execution_id = self
+            .run_answered_for(&req.task_token, caller, &req.namespace)
+            .await?;
+
         // Resolve pending updates — journals results and delivers to waiting clients
-        self.resolve_update_results(&req.update_results).await;
+        self.resolve_update_results(&execution_id, &req.update_results)
+            .await;
 
         info!(
             update_count = req.update_results.len(),
@@ -6907,6 +6919,51 @@ impl ExecutionService {
             .unwrap_or(false)
     }
 
+    /// The run whose queries or updates a `RespondQueryTask` or
+    /// `RespondUpdateTask` answers: the one its activation token names, which
+    /// must be a run the caller may act on, in the namespace it named, and an
+    /// activation of it that has been handed out.
+    ///
+    /// These requests name no run but in the token, and their answers used to
+    /// reach whichever run's question had the id they carried, whoever sent
+    /// them. Workers answer on the completion of the activation the questions
+    /// came with, which is fenced; no SDK calls these, so an answer here
+    /// without the activation token is refused rather than guessed at.
+    async fn run_answered_for(
+        &self,
+        task_token: &[u8],
+        caller: Option<uuid::Uuid>,
+        namespace: &str,
+    ) -> Result<String, Status> {
+        let token = crate::grpc::activation_token::decode(task_token).ok_or_else(|| {
+            Status::invalid_argument(
+                "task_token must be the activation token of the workflow activation \
+                     the answers are for",
+            )
+        })??;
+        let run = self
+            .workflow_execution_repository
+            .find_by_execution_id(&token.execution_id)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to find the workflow execution: {e}")))?
+            .filter(|run| {
+                crate::grpc::tenant::may_act_on(run.organization_id, caller)
+                    && run.namespace == namespace
+                    && token.activation_seq <= run.activation_seq
+            });
+        match run {
+            Some(run) => Ok(run.execution_id),
+            None => {
+                warn!(
+                    execution_id = %token.execution_id,
+                    "Refusing answers for a workflow execution outside the caller's \
+                     organization or namespace"
+                );
+                Err(execution_not_found(&token.execution_id))
+            }
+        }
+    }
+
     /// Collect pending queries for a given execution_id from the shared registry.
     ///
     /// Returns `QueryRequest` proto messages to attach to the poll response.
@@ -6919,12 +6976,7 @@ impl ExecutionService {
             return vec![];
         };
 
-        let mut queries = Vec::new();
-        for entry in registry.iter() {
-            if entry.value().execution_id == execution_id {
-                queries.push(entry.value().request.clone());
-            }
-        }
+        let queries = registry.questions_for(execution_id);
 
         if !queries.is_empty() {
             debug!(
@@ -6937,31 +6989,32 @@ impl ExecutionService {
         queries
     }
 
-    /// Resolve pending queries with results from a worker.
+    /// Resolve pending queries of the run `execution_id` with a worker's results.
     ///
     /// Called by both `respond_query_task` and `complete_workflow_execution`
-    /// when query_results are returned.
-    fn resolve_query_results(&self, query_results: &[orcher_proto::orcher::v1::QueryResult]) {
+    /// when query_results are returned, once each has shown that the caller
+    /// acts for that run: a result reaches only that run's queries.
+    fn resolve_query_results(
+        &self,
+        execution_id: &str,
+        query_results: &[orcher_proto::orcher::v1::QueryResult],
+    ) {
         let Some(ref registry) = self.pending_queries else {
             return;
         };
 
         for qr in query_results {
-            if let Some((_, pending)) = registry.remove(&qr.query_id) {
-                // Write the result and notify the waiting client
-                if let Ok(mut result) = pending.result.lock() {
-                    *result = Some(qr.clone());
-                }
-                pending.notify.notify_one();
-
+            if let Some(answering) = registry.answer(execution_id, &qr.query_id) {
+                answering.deliver(qr.clone());
                 debug!(
                     query_id = %qr.query_id,
                     "Query result delivered to waiting client"
                 );
             } else {
                 warn!(
+                    execution_id = %execution_id,
                     query_id = %qr.query_id,
-                    "Received query result for unknown/expired query ID"
+                    "Received a query result for no query of this run waiting"
                 );
             }
         }
@@ -6979,12 +7032,7 @@ impl ExecutionService {
             return vec![];
         };
 
-        let mut updates = Vec::new();
-        for entry in registry.iter() {
-            if entry.value().execution_id == execution_id {
-                updates.push(entry.value().request.clone());
-            }
-        }
+        let updates = registry.questions_for(execution_id);
 
         if !updates.is_empty() {
             debug!(
@@ -6997,13 +7045,16 @@ impl ExecutionService {
         updates
     }
 
-    /// Resolve pending updates with results from a worker.
+    /// Resolve pending updates of the run `execution_id` with a worker's results.
     ///
     /// Called by both `respond_update_task` and `complete_workflow_execution`
-    /// when update_results are returned. Unlike queries, updates are journaled
-    /// for replay durability before notifying the waiting client.
+    /// when update_results are returned, once each has shown that the caller
+    /// acts for that run: a result reaches only that run's updates. Unlike
+    /// queries, updates are journaled for replay durability before notifying
+    /// the waiting client.
     async fn resolve_update_results(
         &self,
+        execution_id: &str,
         update_results: &[orcher_proto::orcher::v1::UpdateResult],
     ) {
         let Some(ref registry) = self.pending_updates else {
@@ -7013,7 +7064,7 @@ impl ExecutionService {
         let journal_service = JournalService::new(self.journal_repository.clone());
 
         for ur in update_results {
-            if let Some((_, pending)) = registry.remove(&ur.update_id) {
+            if let Some(pending) = registry.answer(execution_id, &ur.update_id) {
                 // Journal UpdateAccepted entry
                 let accepted_attrs = serde_json::json!({
                     "update_id": ur.update_id,
@@ -7024,7 +7075,7 @@ impl ExecutionService {
                 if let Err(e) = journal_service
                     .append_entry(
                         &pending.workflow_id,
-                        &pending.execution_id,
+                        execution_id,
                         "UpdateAccepted",
                         accepted_attrs,
                     )
@@ -7063,7 +7114,7 @@ impl ExecutionService {
                 if let Err(e) = journal_service
                     .append_entry(
                         &pending.workflow_id,
-                        &pending.execution_id,
+                        execution_id,
                         "UpdateCompleted",
                         completed_attrs,
                     )
@@ -7076,11 +7127,8 @@ impl ExecutionService {
                     );
                 }
 
-                // Write the result and notify the waiting client
-                if let Ok(mut result) = pending.result.lock() {
-                    *result = Some(ur.clone());
-                }
-                pending.notify.notify_one();
+                // Hand the result to the waiting clients
+                pending.deliver(ur.clone());
 
                 debug!(
                     update_id = %ur.update_id,
@@ -7088,8 +7136,9 @@ impl ExecutionService {
                 );
             } else {
                 warn!(
+                    execution_id = %execution_id,
                     update_id = %ur.update_id,
-                    "Received update result for unknown/expired update ID"
+                    "Received an update result for no update of this run waiting"
                 );
             }
         }
