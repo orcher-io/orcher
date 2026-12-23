@@ -53,6 +53,7 @@ orchestrator. Other commands run as given:
 | `ORCHER_PAYLOAD_MAX_BYTES` | `8388608` (8 MiB) | Largest single payload (workflow input or result, task input or result, event payload); larger ones are refused with an error naming them. Must be below the message limit. |
 | `ORCHER_ORCHESTRATOR_CONFIG` | unset | Path of a TOML config file (mount it in). Unset, built-in defaults apply. |
 | `ORCHER_INSECURE` | unset | `true` serves the API without authentication on `GRPC_BIND_ADDR` and `HTTP_BIND_ADDR`. Required when authentication is off, because the container listens on every interface. |
+| `ORCHER_ALLOWED_HOSTS` | unset | With authentication off, the REST API answers only `localhost`, IP addresses and the names listed here (comma-separated). List the container's name when other containers reach it by that name. |
 
 The defaults are a single node with authentication off (`auth_mode = "none"`).
 The container listens on every interface, and whether that reaches beyond
