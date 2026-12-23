@@ -355,6 +355,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_reclaimer_reclaims_expired() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let notifier = Notifier::new();
@@ -369,7 +371,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         let created = repo.create(&execution).await.unwrap();
@@ -408,6 +410,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_reclaimer_preserves_active_claims() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let notifier = Notifier::new();
@@ -422,7 +426,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         let created = repo.create(&execution).await.unwrap();
@@ -461,13 +465,15 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_reclaimer_notifies_on_reclaim() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let notifier = Notifier::new();
         let reclaimer = Reclaimer::new(repo.clone(), notifier.clone());
 
         // Set up a waiter
-        let notify = notifier.get_or_create("test-queue", "test").await;
+        let notify = notifier.get_or_create(&queue, "test").await;
         let waiter = tokio::spawn({
             let notify = Arc::clone(&notify);
             async move {
@@ -488,7 +494,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         let created = repo.create(&execution).await.unwrap();
@@ -549,6 +555,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_reclaimer_multiple_expired() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let notifier = Notifier::new();
@@ -565,7 +573,7 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = "running".to_string();
 
             let created = repo.create(&execution).await.unwrap();

@@ -637,6 +637,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_poll_task_immediate_work() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", uuid::Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
         let outbox = Arc::new(OutboxQueue::new(repo));
@@ -645,12 +647,8 @@ mod tests {
         // TODO: Create test task in outbox
         // For now, test structure is in place
 
-        let request = PollTaskRequest::new(
-            "test-queue",
-            "default",
-            "test-worker",
-            Duration::from_secs(1),
-        );
+        let request =
+            PollTaskRequest::new(&queue, "default", "test-worker", Duration::from_secs(1));
 
         // If task exists, should return immediately
         let result = manager.poll_task(request).await;
@@ -687,6 +685,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database with outbox_queue schema (organization_id column)
     async fn test_poll_task_with_notification() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", uuid::Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
         let outbox = Arc::new(OutboxQueue::new(repo));
@@ -694,9 +694,10 @@ mod tests {
 
         // Spawn a task that polls (will wait for notification)
         let manager_clone = Arc::clone(&manager);
+        let polled_queue = queue.clone();
         let poll_handle = tokio::spawn(async move {
             let request = PollTaskRequest::new(
-                "test-queue",
+                polled_queue,
                 "default",
                 "test-worker",
                 Duration::from_secs(10),
@@ -708,9 +709,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Send notification
-        manager
-            .notify_work_available(None, "test-queue", "default")
-            .await;
+        manager.notify_work_available(None, &queue, "default").await;
 
         // Poller should wake up and check for work
         // (In this test, it will still return None since no task was added,
