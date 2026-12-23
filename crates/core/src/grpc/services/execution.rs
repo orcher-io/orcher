@@ -2043,6 +2043,64 @@ impl ExecutionService {
         ExecutionServiceServer::from_arc(self.into_shared())
     }
 
+    /// The task executions this service reads and writes.
+    pub(crate) fn task_executions(&self) -> Arc<TaskExecutionRepository> {
+        Arc::clone(&self.task_execution_repository)
+    }
+
+    /// Hand back the task attempt `request`'s token names, uncounted, for
+    /// another worker to be handed at once: its worker was handed it and
+    /// will not run it, as a worker session shutting down tells. An attempt
+    /// that has completed, failed or been handed elsewhere is left as it is,
+    /// and that is not an error.
+    pub async fn release_task_attempt(
+        &self,
+        request: Request<orcher_proto::orcher::v1::ReleaseTask>,
+    ) -> Result<(), Status> {
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let token = crate::grpc::task_token::decode(&request.get_ref().task_token)?;
+        let task = match self
+            .task_execution_repository
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
+            .await
+        {
+            Ok(Some(found)) if may_act_on_task(&found, caller, &token) => found,
+            // Another organization's, or no longer under this token: there
+            // is nothing of the caller's to hand back.
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                return Err(Status::unavailable(format!(
+                    "Could not read the task to hand back: {e}"
+                )))
+            }
+        };
+        authorize_op(
+            &request,
+            ServiceOperation::CompleteActivityTask,
+            &task.namespace,
+        )?;
+        let released = self
+            .task_execution_repository
+            .release_started_attempt(&token.raw, &token.workflow_id)
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not hand back the task: {e}")))?;
+        if let Some(released) = released {
+            info!(
+                task_id = %task.task_id,
+                attempt = task.attempt_number,
+                reason = %request.get_ref().reason,
+                "Task handed back by its worker, uncounted, for another worker"
+            );
+            if let Some(ref task_manager) = self.task_polling_manager {
+                task_manager
+                    .notify_work_available(&released.task_queue, &released.namespace)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
     /// This service, shared: to serve it and also hand it to another
     /// service that calls it, as worker sessions do.
     pub fn into_shared(self) -> Arc<Self> {

@@ -33,7 +33,7 @@ use orcher_proto::orcher::v1::execution_service_server::ExecutionService as Exec
 use orcher_proto::orcher::v1::{
     command, Command, CommandType, CompleteWorkflowExecutionRequest, FailTaskExecutionRequest,
     Failure, PollTaskExecutionRequest, PollTaskExecutionResponse, PollWorkflowExecutionRequest,
-    RetryPolicy, ScheduleTaskCommandAttributes,
+    ReleaseTask, RetryPolicy, ScheduleTaskCommandAttributes,
 };
 use orcher_storage::repositories::domains::matching::{MatchTask, MatchingStore, PgMatchingStore};
 use orcher_storage::repositories::domains::{
@@ -415,6 +415,69 @@ async fn a_first_attempt_is_handed_out_as_1_and_its_first_retry_as_2() {
 
     retries.abort();
     cleanup(&pool, &[eager_workflow, polled_workflow]).await;
+}
+
+/// A task its worker hands back is handed to the next worker as the same
+/// attempt, as if it had never been handed out, and handing it back again
+/// under the token it no longer runs under changes nothing.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_handed_back_goes_out_again_as_the_same_attempt() {
+    let pool = pool().await;
+    let (service, _coordinator) = engine(&pool, None).await;
+    let session_queue = format!("{}__session__{WORKER}", queue("released"));
+    let (none, id) = scheduled(
+        &pool,
+        &service,
+        &queue("released"),
+        vec![schedule("released_0", &session_queue)],
+    )
+    .await;
+    assert!(none.is_empty(), "a task on another queue came back eagerly");
+    let first = polled(&service, &session_queue).await;
+    assert_eq!(handed_out_as(&first), (1, 1));
+
+    let release = |token: &[u8]| {
+        Request::new(ReleaseTask {
+            task_token: token.to_vec(),
+            reason: "shutting down".to_string(),
+        })
+    };
+    service
+        .release_task_attempt(release(&first.task_token))
+        .await
+        .expect("hand the task back");
+    let again = polled(&service, &session_queue).await;
+    assert_eq!(again.task_id, "released_0");
+    assert_eq!(
+        handed_out_as(&again),
+        (1, 1),
+        "a task handed back went out again as another attempt"
+    );
+    assert_ne!(
+        again.task_token, first.task_token,
+        "handed out under the old token"
+    );
+
+    service
+        .release_task_attempt(release(&first.task_token))
+        .await
+        .expect("a stale release is acknowledged");
+    let (status, attempts): (String, i64) = sqlx::query_as(
+        "SELECT MIN(status), COUNT(*) FROM task_executions \
+          WHERE workflow_id = $1 AND task_id = 'released_0'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the task");
+    assert_eq!(
+        (status.as_str(), attempts),
+        ("started", 1),
+        "a stale release touched the attempt now running"
+    );
+
+    cleanup(&pool, &[id]).await;
 }
 
 /// A task delivered from a matching partition, whose row carries the outbox

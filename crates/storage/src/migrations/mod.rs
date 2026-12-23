@@ -570,6 +570,11 @@ pub mod sql {
         /// V117 — run migration: runs on older releases move to the current
         /// release when its code replays them, per a move policy.
         pub const V117_RUN_MIGRATION: &str = include_str!("sql/postgres/V117__run_migration.sql");
+        /// V119 — when a worker process's claims were last released, so a
+        /// resuming worker session can be told whether its claims outlived
+        /// the session it resumes.
+        pub const V119_WORKER_INSTANCE_RELEASES: &str =
+            include_str!("sql/postgres/V119__worker_instance_releases.sql");
     }
 }
 
