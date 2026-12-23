@@ -1,6 +1,7 @@
 //! Bridges the eager dispatch system with the execution service.
 
 use std::sync::Arc;
+use uuid::Uuid;
 
 use super::dispatcher::{
     EagerDispatchConfig, EagerDispatchMetrics, EagerDispatchStats, EagerDispatchable, EagerTask,
@@ -78,6 +79,7 @@ impl EagerDispatchIntegration {
         &self,
         scheduled_tasks: &[T],
         workflow_type: &str,
+        organization_id: Option<Uuid>,
         worker_identity: &str,
         worker_task_queue: &str,
         worker_namespace: &str,
@@ -89,6 +91,7 @@ impl EagerDispatchIntegration {
         self.dispatcher.select_tasks(
             scheduled_tasks,
             workflow_type,
+            organization_id,
             worker_identity,
             worker_task_queue,
             worker_namespace,
@@ -253,7 +256,7 @@ mod tests {
 
     fn create_integration_with_worker() -> EagerDispatchIntegration {
         let registry = Arc::new(CapacityRegistry::new());
-        registry.get_or_register("test-queue", "default", "worker-1", 100);
+        registry.get_or_register(None, "test-queue", "default", "worker-1", 100);
         EagerDispatchIntegration::new(registry)
     }
 
@@ -377,8 +380,14 @@ mod tests {
 
         let tasks = vec![TestTask::new("task1", "test-queue", "default")];
 
-        let selected =
-            integration.select_tasks(&tasks, "OrderWorkflow", "worker-1", "test-queue", "default");
+        let selected = integration.select_tasks(
+            &tasks,
+            "OrderWorkflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
         assert!(selected.is_empty());
     }
 
@@ -391,8 +400,14 @@ mod tests {
             TestTask::new("process", "test-queue", "default"),
         ];
 
-        let selected =
-            integration.select_tasks(&tasks, "OrderWorkflow", "worker-1", "test-queue", "default");
+        let selected = integration.select_tasks(
+            &tasks,
+            "OrderWorkflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
 
         assert_eq!(selected.len(), 2);
     }
@@ -429,7 +444,14 @@ mod tests {
 
         let tasks = vec![TestTask::new("task1", "test-queue", "default")];
 
-        integration.select_tasks(&tasks, "Workflow", "worker-1", "test-queue", "default");
+        integration.select_tasks(
+            &tasks,
+            "Workflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
 
         let stats = integration.stats();
         assert!(stats.total_dispatched >= 1);
@@ -441,7 +463,14 @@ mod tests {
 
         let tasks = vec![TestTask::new("task1", "test-queue", "default")];
 
-        integration.select_tasks(&tasks, "Workflow", "worker-1", "test-queue", "default");
+        integration.select_tasks(
+            &tasks,
+            "Workflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
 
         let metrics = integration.metrics();
         assert!(
