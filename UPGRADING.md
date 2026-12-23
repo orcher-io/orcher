@@ -24,6 +24,17 @@ for every release between the one you run and the one you are moving to.
   serves one namespace of its organization at a time: registering it in
   another namespace moves it there. Give workers of different namespaces
   different identities.
+- Actor workers and the clients or workflows that call them must agree on the
+  namespace. sdk-core 0.27.2 and later (and the SDKs built on it) name the
+  connection's namespace on every actor call and registration; older ones
+  name none, which now means `default`. Actors used only in `default` are not
+  affected. In any other namespace, a worker on 0.27.2 or later registers its
+  actors there, so callers on an older SDK, whose calls now land in `default`,
+  get `NO_HANDLER`; and a worker on an older SDK registers in `default`, so
+  callers on 0.27.2 or later miss it. Before you upgrade the engine, move both
+  the actor workers and everything that calls their actors in such a
+  namespace to sdk-core 0.27.2 or later: the engine before this release
+  ignores the namespace on actor calls, so they keep working there meanwhile.
 - Without sign-in (`security.auth_mode = "none"`), the REST API answers only
   requests whose `Host` is `localhost`, an IP address, the name the HTTP
   address is bound to, or a name in `ORCHER_ALLOWED_HOSTS` (comma-separated).
