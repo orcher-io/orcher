@@ -421,10 +421,12 @@ impl BatchProcessor {
             labels: None,
             search: None,
             submitted_after: None,
+            submitted_before: None,
+            statuses: Vec::new(),
+            order: Default::default(),
+            cursor: None,
             limit: self.config.page_size,
             offset,
-            cursor_submitted_at: None,
-            cursor_execution_id: None,
         }
     }
 
