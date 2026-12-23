@@ -1037,6 +1037,7 @@ pub struct ActivationFence {
     organization_id: Option<Uuid>,
     namespace: String,
     cancel_requested_at: Option<Timestamptz>,
+    workflow_id: Option<String>,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -1161,6 +1162,17 @@ impl ActivationFence {
     /// rest of the fence, so a completion learns it without another query.
     pub fn cancel_requested_at(&self) -> Option<Timestamptz> {
         self.cancel_requested_at
+    }
+
+    /// The workflow id the run was started under, if it was given one.
+    pub fn workflow_id(&self) -> Option<&str> {
+        self.workflow_id.as_deref()
+    }
+
+    /// The id a client knows the run by: its workflow id, or its execution
+    /// id when it has none, as [`WorkflowExecution::client_workflow_id`].
+    pub fn client_workflow_id(&self) -> &str {
+        self.workflow_id.as_deref().unwrap_or(&self.execution_id)
     }
 
     /// Leave the fence having changed nothing, and wait until the lock is
@@ -3567,9 +3579,11 @@ impl WorkflowExecutionRepository {
             Option<Uuid>,
             String,
             Option<Timestamptz>,
+            Option<String>,
         )> = sqlx::query_as(
             "SELECT activation_seq, completed_activation, status, claimed_by, task_queue, \
-                 parent_execution_id, organization_id, namespace, cancel_requested_at \
+                 parent_execution_id, organization_id, namespace, cancel_requested_at, \
+                 workflow_id \
                  FROM workflow_executions WHERE execution_id = $1",
         )
         .bind(execution_id)
@@ -3588,6 +3602,7 @@ impl WorkflowExecutionRepository {
                 organization_id,
                 namespace,
                 cancel_requested_at,
+                workflow_id,
             )| {
                 ActivationFence {
                     tx,
@@ -3601,6 +3616,7 @@ impl WorkflowExecutionRepository {
                     organization_id,
                     namespace,
                     cancel_requested_at,
+                    workflow_id,
                     _slot: slot,
                 }
             },
