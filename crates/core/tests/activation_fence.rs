@@ -652,7 +652,7 @@ async fn poll(service: &ExecutionService, task_queue: &str, worker: &str) -> Str
 fn permits_used(service: &ExecutionService, task_queue: &str, worker: &str) -> usize {
     service
         .capacity_registry()
-        .get(task_queue, NAMESPACE, worker)
+        .get(None, task_queue, NAMESPACE, worker)
         .map(|permits| permits.used())
         .unwrap_or(0)
 }

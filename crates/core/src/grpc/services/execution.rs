@@ -590,6 +590,7 @@ fn claim_released_after_completion(
 /// registered, say so: a silently dropped permit is the whole bug.
 fn release_activation_permit(
     registry: &orcher_dispatch::capacity::CapacityRegistry,
+    organization_id: Option<Uuid>,
     task_queue: &str,
     namespace: &str,
     claimed_by: Option<&str>,
@@ -602,7 +603,7 @@ fn release_activation_permit(
         .filter(|identity| !identity.is_empty());
 
     for identity in candidates {
-        if let Some(permits) = registry.get(task_queue, namespace, identity) {
+        if let Some(permits) = registry.get(organization_id, task_queue, namespace, identity) {
             if permits.release_for(execution_id) {
                 debug!(
                     identity = %identity,
@@ -1570,12 +1571,14 @@ impl ExecutionService {
     fn return_permit(
         &self,
         workflow: &WorkflowExecution,
+        organization_id: Option<Uuid>,
         namespace: &str,
         identity: &str,
         execution_id: &str,
         activation: Option<i64>,
     ) {
         self.return_permit_on(
+            organization_id,
             &workflow.task_queue,
             workflow.claimed_by.as_deref(),
             namespace,
@@ -1589,6 +1592,7 @@ impl ExecutionService {
     /// claimed by `claimed_by`, without its row.
     fn return_permit_on(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         claimed_by: Option<&str>,
         namespace: &str,
@@ -1599,6 +1603,7 @@ impl ExecutionService {
         match activation {
             Some(activation) => {
                 if !self.capacity_registry.release_activation(
+                    organization_id,
                     task_queue,
                     namespace,
                     execution_id,
@@ -1613,6 +1618,7 @@ impl ExecutionService {
             }
             None if !identity.is_empty() => release_activation_permit(
                 &self.capacity_registry,
+                organization_id,
                 task_queue,
                 namespace,
                 claimed_by,
@@ -1668,7 +1674,14 @@ impl ExecutionService {
     /// applied. The permit this replica gave out with that activation, if it
     /// still holds one, is returned — it is keyed by the activation, so the
     /// newer activation's permit is not touched.
-    fn finish_stale(&self, namespace: &str, identity: &str, execution_id: &str, settled: &Settled) {
+    fn finish_stale(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        identity: &str,
+        execution_id: &str,
+        settled: &Settled,
+    ) {
         info!(
             execution_id = %execution_id,
             activation = ?settled.activation,
@@ -1677,7 +1690,7 @@ impl ExecutionService {
              nothing applied"
         );
         orcher_monitoring::metrics::lifecycle::stale_completion(namespace);
-        self.return_stale_permit(namespace, identity, execution_id, settled);
+        self.return_stale_permit(organization_id, namespace, identity, execution_id, settled);
     }
 
     /// Return the permit this replica gave out with an activation that has
@@ -1685,6 +1698,7 @@ impl ExecutionService {
     /// activation, so the newer activation's permit is not touched.
     fn return_stale_permit(
         &self,
+        organization_id: Option<Uuid>,
         namespace: &str,
         identity: &str,
         execution_id: &str,
@@ -1693,6 +1707,7 @@ impl ExecutionService {
         match settled.activation {
             Some(activation) => {
                 self.capacity_registry.release_activation(
+                    organization_id,
                     &settled.task_queue,
                     namespace,
                     execution_id,
@@ -1704,9 +1719,9 @@ impl ExecutionService {
             // looked at — the claim, and the current activation's permit,
             // belong to another worker, whose are never touched.
             None if !identity.is_empty() => {
-                for permits in self
-                    .capacity_registry
-                    .workers(&settled.task_queue, namespace)
+                for permits in
+                    self.capacity_registry
+                        .workers(organization_id, &settled.task_queue, namespace)
                 {
                     if claim_belongs_to(permits.identity(), identity)
                         && permits.release_for(execution_id)
@@ -1885,7 +1900,11 @@ impl ExecutionService {
         completer: Completer<'_>,
         refusal: Option<Refusal>,
     ) -> Result<(), Status> {
-        let (namespace, identity) = (completer.namespace, completer.identity);
+        let (organization_id, namespace, identity) = (
+            completer.organization_id,
+            completer.namespace,
+            completer.identity,
+        );
         let admission = self
             .admit_completion(
                 workflow_id,
@@ -1945,6 +1964,7 @@ impl ExecutionService {
                         .await;
                 }
                 self.capacity_registry.release_activation(
+                    organization_id,
                     &task_queue,
                     namespace,
                     execution_id,
@@ -1967,7 +1987,13 @@ impl ExecutionService {
                     current = settled.current,
                     "Release of an activation handed out again since; nothing to do"
                 );
-                self.return_stale_permit(namespace, identity, execution_id, &settled);
+                self.return_stale_permit(
+                    organization_id,
+                    namespace,
+                    identity,
+                    execution_id,
+                    &settled,
+                );
             }
         }
         Ok(())
@@ -1984,9 +2010,16 @@ impl ExecutionService {
     /// announced to pollers. The alternative — recording the activation only
     /// after all of that — cannot be done: those steps write the same row from
     /// other connections, and would wait on the lock the record holds.
-    async fn finish_replayed(&self, namespace: &str, execution_id: &str, settled: &Settled) {
+    async fn finish_replayed(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        execution_id: &str,
+        settled: &Settled,
+    ) {
         if let Some(activation) = settled.activation {
             self.capacity_registry.release_activation(
+                organization_id,
                 &settled.task_queue,
                 namespace,
                 execution_id,
@@ -2022,10 +2055,12 @@ impl ExecutionService {
     /// - Total available permits
     pub fn capacity_stats(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         namespace: &str,
     ) -> orcher_dispatch::capacity::QueueCapacityStats {
-        self.capacity_registry.queue_stats(task_queue, namespace)
+        self.capacity_registry
+            .queue_stats(organization_id, task_queue, namespace)
     }
 
     /// Get global capacity statistics across all queues
@@ -2771,14 +2806,20 @@ impl ExecutionService {
                 token,
             } => (fence, activation, token),
             Admission::Replayed(settled) => {
-                self.finish_replayed(&req.namespace, &req.execution_id, &settled)
+                self.finish_replayed(caller, &req.namespace, &req.execution_id, &settled)
                     .await;
                 return Ok(Response::new(CompleteWorkflowExecutionResponse {
                     eager_tasks: vec![],
                 }));
             }
             Admission::Stale(settled) => {
-                self.finish_stale(&req.namespace, &req.identity, &req.execution_id, &settled);
+                self.finish_stale(
+                    caller,
+                    &req.namespace,
+                    &req.identity,
+                    &req.execution_id,
+                    &settled,
+                );
                 return Ok(Response::new(CompleteWorkflowExecutionResponse {
                     eager_tasks: vec![],
                 }));
@@ -3057,6 +3098,7 @@ impl ExecutionService {
             // Release worker capacity permit
             if let Some((task_queue, claimed_by)) = run_permit {
                 self.return_permit_on(
+                    caller,
                     task_queue,
                     claimed_by,
                     &req.namespace,
@@ -3079,6 +3121,7 @@ impl ExecutionService {
             // resume path releases it.
             if let Some((task_queue, claimed_by)) = run_permit {
                 self.return_permit_on(
+                    caller,
                     task_queue,
                     claimed_by,
                     &req.namespace,
@@ -3397,6 +3440,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // Register worker in capacity registry and acquire permit
         // This enables intelligent dispatch based on worker capacity
         let worker_permits = self.capacity_registry.get_or_register(
+            organization_id,
             &req.task_queue,
             &req.namespace,
             &req.identity,
@@ -4014,12 +4058,18 @@ impl ExecutionServiceTrait for ExecutionService {
                 token,
             } => (fence, activation, token),
             Admission::Replayed(settled) => {
-                self.finish_replayed(&req.namespace, &req.execution_id, &settled)
+                self.finish_replayed(caller, &req.namespace, &req.execution_id, &settled)
                     .await;
                 return Ok(Response::new(FailWorkflowExecutionResponse {}));
             }
             Admission::Stale(settled) => {
-                self.finish_stale(&req.namespace, &req.identity, &req.execution_id, &settled);
+                self.finish_stale(
+                    caller,
+                    &req.namespace,
+                    &req.identity,
+                    &req.execution_id,
+                    &settled,
+                );
                 return Ok(Response::new(FailWorkflowExecutionResponse {}));
             }
         };
@@ -4127,6 +4177,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 {
                     self.return_permit(
                         &workflow,
+                        caller,
                         &req.namespace,
                         &req.identity,
                         &req.execution_id,
@@ -4264,6 +4315,7 @@ impl ExecutionServiceTrait for ExecutionService {
             // being offered work at all.
             self.return_permit(
                 &workflow,
+                caller,
                 &req.namespace,
                 &req.identity,
                 &req.execution_id,
@@ -7777,11 +7829,11 @@ mod tests {
     #[test]
     fn a_permit_taken_by_a_poller_is_released_by_the_worker() {
         let registry = CapacityRegistry::new();
-        let permits = registry.register(QUEUE, NS, POLLER, 2);
+        let permits = registry.register(None, QUEUE, NS, POLLER, 2);
         permits.try_acquire_guard().expect("a permit").keep(EXEC);
         assert_eq!(permits.available(), 1);
 
-        release_activation_permit(&registry, QUEUE, NS, Some(POLLER), WORKER, EXEC);
+        release_activation_permit(&registry, None, QUEUE, NS, Some(POLLER), WORKER, EXEC);
 
         assert_eq!(permits.available(), 2, "the poller got its permit back");
     }
@@ -7791,10 +7843,10 @@ mod tests {
     #[test]
     fn without_a_claim_holder_the_completing_worker_is_used() {
         let registry = CapacityRegistry::new();
-        let permits = registry.register(QUEUE, NS, WORKER, 1);
+        let permits = registry.register(None, QUEUE, NS, WORKER, 1);
         permits.try_acquire_guard().expect("a permit").keep(EXEC);
 
-        release_activation_permit(&registry, QUEUE, NS, None, WORKER, EXEC);
+        release_activation_permit(&registry, None, QUEUE, NS, None, WORKER, EXEC);
 
         assert_eq!(permits.available(), 1);
     }
@@ -7806,7 +7858,7 @@ mod tests {
     #[test]
     fn a_completion_for_another_replicas_activation_takes_nothing_here() {
         let registry = CapacityRegistry::new();
-        let permits = registry.register(QUEUE, NS, POLLER, 2);
+        let permits = registry.register(None, QUEUE, NS, POLLER, 2);
         permits
             .try_acquire_guard()
             .expect("a permit")
@@ -7814,6 +7866,7 @@ mod tests {
 
         release_activation_permit(
             &registry,
+            None,
             QUEUE,
             NS,
             Some(POLLER),
@@ -7829,7 +7882,15 @@ mod tests {
     #[test]
     fn an_unknown_worker_releases_nothing_and_survives() {
         let registry = CapacityRegistry::new();
-        release_activation_permit(&registry, QUEUE, NS, Some("ghost"), "also-ghost", EXEC);
+        release_activation_permit(
+            &registry,
+            None,
+            QUEUE,
+            NS,
+            Some("ghost"),
+            "also-ghost",
+            EXEC,
+        );
     }
 
     #[test]
