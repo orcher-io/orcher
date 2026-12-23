@@ -155,7 +155,7 @@ pub async fn list_namespaces(
     let (namespaces, total) = client
         .list_namespaces(query.limit, query.offset)
         .await
-        .map_err(|e| ServerError::internal(format!("Failed to list namespaces: {}", e)))?;
+        .map_err(ServerError::from_status)?;
 
     let count = namespaces.len();
     let response = ListNamespacesResponse {
@@ -186,14 +186,10 @@ pub async fn get_namespace(
     debug!(name = %name, "Getting namespace");
 
     let client = namespace_client!(state);
-    let ns = client.get_namespace(&name).await.map_err(|e| {
-        let msg = e.to_string();
-        if msg.to_lowercase().contains("not found") {
-            ServerError::not_found(format!("Namespace not found: {}", name))
-        } else {
-            ServerError::internal(format!("Failed to get namespace: {}", e))
-        }
-    })?;
+    let ns = client
+        .get_namespace(&name)
+        .await
+        .map_err(ServerError::from_status)?;
 
     Ok(Json(proto_to_response(ns)))
 }
@@ -231,7 +227,7 @@ pub async fn create_namespace(
             &request.owner_email,
         )
         .await
-        .map_err(|e| ServerError::internal(format!("Failed to create namespace: {}", e)))?;
+        .map_err(ServerError::from_status)?;
 
     info!(name = %ns.name, "Namespace created successfully");
     Ok((StatusCode::CREATED, Json(proto_to_response(ns))))
@@ -264,14 +260,7 @@ pub async fn update_namespace(
     let ns = client
         .update_namespace(&name, &request.description, request.retention_period_days)
         .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.to_lowercase().contains("not found") {
-                ServerError::not_found(format!("Namespace not found: {}", name))
-            } else {
-                ServerError::internal(format!("Failed to update namespace: {}", e))
-            }
-        })?;
+        .map_err(ServerError::from_status)?;
 
     info!(name = %ns.name, "Namespace updated successfully");
     Ok(Json(proto_to_response(ns)))
@@ -293,14 +282,10 @@ pub async fn delete_namespace(
     info!(name = %name, "Deleting namespace");
 
     let client = namespace_client!(state);
-    client.delete_namespace(&name).await.map_err(|e| {
-        let msg = e.to_string();
-        if msg.to_lowercase().contains("not found") {
-            ServerError::not_found(format!("Namespace not found: {}", name))
-        } else {
-            ServerError::internal(format!("Failed to delete namespace: {}", e))
-        }
-    })?;
+    client
+        .delete_namespace(&name)
+        .await
+        .map_err(ServerError::from_status)?;
 
     info!(name = %name, "Namespace deleted successfully");
     Ok(StatusCode::NO_CONTENT)
@@ -324,14 +309,10 @@ pub async fn deprecate_namespace(
     info!(name = %name, "Deprecating namespace");
 
     let client = namespace_client!(state);
-    let ns = client.deprecate_namespace(&name).await.map_err(|e| {
-        let msg = e.to_string();
-        if msg.to_lowercase().contains("not found") {
-            ServerError::not_found(format!("Namespace not found: {}", name))
-        } else {
-            ServerError::internal(format!("Failed to deprecate namespace: {}", e))
-        }
-    })?;
+    let ns = client
+        .deprecate_namespace(&name)
+        .await
+        .map_err(ServerError::from_status)?;
 
     info!(name = %ns.name, "Namespace deprecated successfully");
     Ok(Json(proto_to_response(ns)))

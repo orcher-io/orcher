@@ -25,6 +25,12 @@ impl ScheduleQueue {
         Self { repository }
     }
 
+    /// A listener told each time a schedule is created, changed or resumed:
+    /// see [`ScheduleRepository::announce_changed`].
+    pub async fn listen_for_changes(&self) -> sqlx::Result<sqlx::postgres::PgListener> {
+        self.repository.listen_for_changes().await
+    }
+
     /// Say where runs are, once they are spread over several databases, so a
     /// schedule's overlap check finds the runs its fires started.
     pub fn set_shard_resolver(

@@ -6,6 +6,16 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- REST refusals now keep their status instead of a 500: a namespace or
+  schedule name that is taken is a 409, deleting `default` is a 400 with its
+  reason, and a `rateLimitPerSecond` outside 1 to 1000 is a 400. A batch
+  operation that names no rate runs at 50 a second. `GET /api/v1/version`
+  lists only `v1`, the one version served, and has no migration guides.
+  Runs started with `tags` show them in their status and in listings, and
+  a schedule's `successCount` and `failureCount` count its runs as they end
+  (each is counted at the schedule's next tick after its run ends). A
+  schedule created, changed or resumed is picked up at once, not up to 30
+  seconds later.
 - Actors are kept apart by namespace, as workflows and tasks are. Every actor
   request names a namespace (orcher-proto 0.37); one naming none is in
   `default`. A worker is handed only operations invoked in its namespace, an

@@ -507,3 +507,69 @@ async fn replace_names_only_the_open_run_of_a_carried_on_fire() {
     assert_eq!(fires[1], [open], "only the open run is replaced");
     h.cleanup().await;
 }
+
+/// A schedule's success and failure counts follow its fires: each fire is
+/// counted once, when it is settled to how its run ended.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn settled_fires_are_counted_as_successes_and_failures() {
+    let mut h = Harness::new(OverlapPolicy::Skip, 1).await;
+
+    h.tick().await;
+    h.end_run(0).await;
+    h.tick().await;
+    assert_eq!(h.schedule.success_count, 1, "the completed run counts");
+    assert_eq!(h.schedule.failure_count, 0);
+
+    set_status(&h.run_db, h.run(1).0, "failed").await;
+    h.tick().await;
+    assert_eq!(h.schedule.success_count, 1);
+    assert_eq!(h.schedule.failure_count, 1, "the failed run counts");
+
+    // Settling again counts nothing twice.
+    h.tick().await;
+    assert_eq!(
+        (h.schedule.success_count, h.schedule.failure_count),
+        (1, 1),
+        "an open run counts nothing yet, and settled fires are not recounted"
+    );
+    h.cleanup().await;
+}
+
+/// A second schedule of the same name in the same organization is refused as
+/// a conflict, not an internal error.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_taken_schedule_name_is_a_conflict() {
+    let h = Harness::new(OverlapPolicy::Skip, 1).await;
+    let duplicate = Schedule::new(
+        h.schedule.name.clone(),
+        "0 0 0 * * *".to_string(),
+        "UTC".to_string(),
+        serde_json::json!({ "workflow_type": "overlap-test" }),
+    );
+    let refused = CrudOperations::create(&h.repo, duplicate)
+        .await
+        .expect_err("the name is taken");
+    assert!(
+        matches!(refused, orcher_common::error::OrcherError::Conflict { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(refused.http_status(), 409);
+    h.cleanup().await;
+}
+
+/// A schedule change is announced to every listener, so a processor
+/// sleeping until a later fire reads again at once.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_schedule_change_is_announced() {
+    let pool = pool().await;
+    let repo = ScheduleRepository::new(pool);
+    let mut listener = repo.listen_for_changes().await.expect("listen");
+    repo.announce_changed().await;
+    tokio::time::timeout(Duration::from_secs(5), listener.recv())
+        .await
+        .expect("announced within 5 s")
+        .expect("heard");
+}

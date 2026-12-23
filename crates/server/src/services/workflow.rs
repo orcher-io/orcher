@@ -669,7 +669,9 @@ impl WorkflowService {
             // filtering on NULL would return nothing at all.
             organization_id: orcher_core::grpc::tenant::current_organization(),
             parent_execution_id: None,
-            labels: None,
+            // A run's tags are the labels it was started with: the database
+            // keeps only the runs carrying every one asked for.
+            labels: (!tags.is_empty()).then(|| serde_json::json!(tags)),
             search,
             submitted_after,
             submitted_before: None,
@@ -688,48 +690,28 @@ impl WorkflowService {
             ServerError::internal(format!("Failed to list executions: {e}"))
         })?;
 
-        // Filter by tags if provided (database doesn't support JSONB tag filtering yet)
-        let filtered_executions: Vec<_> = if tags.is_empty() {
-            executions
-        } else {
-            executions
-                .into_iter()
-                .filter(|e| {
-                    let exec_tags = Self::parse_tags(&e.tags);
-                    tags.iter().all(|(k, v)| exec_tags.get(k) == Some(v))
-                })
-                .collect()
-        };
-
         // Total number of executions matching the query, across all pages.
-        // Tag filtering happens in-app (the DB has no JSONB tag filtering yet),
-        // so when tags are requested the DB-side COUNT can't reflect them — fall
-        // back to the filtered length in that case. Making `total` exact for
-        // tag-filtered lists needs tag filtering pushed into the query.
-        let total = if tags.is_empty() {
-            self.execution_repository
-                .count(count_filters)
-                .await
-                .map_err(|e| {
-                    error!(error = %e, "Failed to count executions from database");
-                    ServerError::internal(format!("Failed to count executions: {e}"))
-                })? as u64
-        } else {
-            filtered_executions.len() as u64
-        };
+        let total = self
+            .execution_repository
+            .count(count_filters)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to count executions from database");
+                ServerError::internal(format!("Failed to count executions: {e}"))
+            })? as u64;
 
         // Convert to summaries
         // Each open run with the refusal that stands on it. The page is still
         // answered if they cannot be read; they are left out, and why logged.
         let mut refusals = self
             .execution_repository
-            .activation_refusals(&filtered_executions)
+            .activation_refusals(&executions)
             .await
             .unwrap_or_else(|e| {
                 warn!(error = %e, "Could not read the page's activation refusals");
                 Default::default()
             });
-        let summaries: Vec<ExecutionSummary> = filtered_executions
+        let summaries: Vec<ExecutionSummary> = executions
             .iter()
             .map(|execution| {
                 let mut summary = Self::entity_to_summary(execution);
@@ -1121,7 +1103,7 @@ impl WorkflowService {
             progress: entity.progress.as_ref().map(Self::parse_progress),
             error: entity.error.clone(),
             refusal: None,
-            tags: Self::parse_tags(&entity.tags),
+            tags: Self::parse_tags(&entity.labels),
         }
     }
 
@@ -1156,7 +1138,7 @@ impl WorkflowService {
             namespace: Some(entity.namespace.clone()),
             task_queue: Some(entity.task_queue.clone()),
             refusal: None,
-            tags: Self::parse_tags(&entity.tags),
+            tags: Self::parse_tags(&entity.labels),
         }
     }
 
