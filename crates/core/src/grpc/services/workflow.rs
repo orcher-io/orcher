@@ -24,7 +24,7 @@ use orcher_storage::repositories::domains::workflow_execution::{
 use orcher_storage::schema::types::OverlapPolicy;
 use orcher_storage::traits::domain::NamespaceRepositoryTrait;
 use std::sync::Arc;
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 use tracing::{debug, error, info, instrument, warn};
 
 /// A run's final outcome, as handed to the clients waiting on its result.
@@ -113,8 +113,9 @@ impl WorkflowCompletionNotifier {
 use crate::engine::dispatch::PollingManager;
 use crate::engine::queues::ScheduleQueue;
 use crate::grpc::runs::find_named_run;
-use crate::grpc::services::query_dispatch::{PendingQuery, PendingQueryRegistry};
-use crate::grpc::services::update_dispatch::{PendingUpdate, PendingUpdateRegistry};
+use crate::grpc::services::pending_answers::wait_for_answer;
+use crate::grpc::services::query_dispatch::PendingQueryRegistry;
+use crate::grpc::services::update_dispatch::PendingUpdateRegistry;
 use crate::utils::payload_handler::decode_input_payload;
 use crate::workflows::execution::{run_was_replaced, string_map};
 use crate::workflows::retry::convert_retry_policy;
@@ -126,7 +127,6 @@ use orcher_common::types::time::Timestamptz;
 use orcher_proto::orcher::v1::QueryRequest;
 use orcher_storage::repositories::domains::child_workflow::ChildWorkflowRepository;
 use orcher_storage::repositories::domains::journal::JournalRepository;
-use std::sync::Mutex;
 
 /// Default timeout for GetWorkflowResult if not specified (60 seconds)
 const DEFAULT_RESULT_TIMEOUT_SECS: i64 = 60;
@@ -2243,24 +2243,17 @@ impl WorkflowServiceTrait for WorkflowService {
         // Generate unique query ID
         let query_id = uuid::Uuid::new_v4().to_string();
 
-        // Create pending query entry
-        let notify = Arc::new(Notify::new());
-        let result: Arc<Mutex<Option<orcher_proto::orcher::v1::QueryResult>>> =
-            Arc::new(Mutex::new(None));
-
-        let pending = PendingQuery {
-            request: QueryRequest {
+        // Put the query to the run; only an answer for this run reaches it.
+        let mut answer = self.pending_queries.join(
+            &execution.execution_id,
+            &query_id,
+            &execution.id.to_string(),
+            || QueryRequest {
                 query_id: query_id.clone(),
                 query_type: req.query_type.clone(),
                 query_args: req.query_args.clone(),
             },
-            execution_id: execution.execution_id.clone(),
-            notify: notify.clone(),
-            result: result.clone(),
-        };
-
-        // Register in shared pending query map
-        self.pending_queries.insert(query_id.clone(), pending);
+        );
 
         debug!(
             query_id = %query_id,
@@ -2288,12 +2281,13 @@ impl WorkflowServiceTrait for WorkflowService {
 
         // Wait for the worker to respond (with timeout)
         let timeout = tokio::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS);
-        let answered = tokio::time::timeout(timeout, notify.notified()).await;
+        let answered = wait_for_answer(&mut answer, timeout).await;
 
         // Clean up the pending query entry regardless of outcome
-        self.pending_queries.remove(&query_id);
+        self.pending_queries
+            .leave(&execution.execution_id, &query_id);
 
-        if answered.is_err() {
+        let Some(query_result) = answered else {
             warn!(
                 query_id = %query_id,
                 query_type = %req.query_type,
@@ -2303,14 +2297,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 "Query '{}' timed out after {}s — worker may not have a handler registered",
                 req.query_type, DEFAULT_QUERY_TIMEOUT_SECS
             )));
-        }
-
-        // Extract the result
-        let query_result = result
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| Status::internal("Query was notified but no result found"))?;
+        };
 
         // Check if the query handler returned an error
         match query_result.result {
@@ -2405,25 +2392,19 @@ impl WorkflowServiceTrait for WorkflowService {
             req.update_id.clone()
         };
 
-        // Create pending update entry
-        let notify = Arc::new(Notify::new());
-        let result: Arc<Mutex<Option<orcher_proto::orcher::v1::UpdateResult>>> =
-            Arc::new(Mutex::new(None));
-
-        let pending = PendingUpdate {
-            request: orcher_proto::orcher::v1::UpdateRequest {
+        // Put the update to the run; only an answer for this run reaches it.
+        // The same id asked again while it waits joins it: the id is the
+        // client's idempotency key.
+        let mut answer = self.pending_updates.join(
+            &execution.execution_id,
+            &update_id,
+            &execution.id.to_string(),
+            || orcher_proto::orcher::v1::UpdateRequest {
                 update_id: update_id.clone(),
                 update_type: req.update_type.clone(),
                 args: req.args.clone(),
             },
-            execution_id: execution.execution_id.clone(),
-            workflow_id: execution.id.to_string(),
-            notify: notify.clone(),
-            result: result.clone(),
-        };
-
-        // Register in shared pending update map
-        self.pending_updates.insert(update_id.clone(), pending);
+        );
 
         debug!(
             update_id = %update_id,
@@ -2450,12 +2431,13 @@ impl WorkflowServiceTrait for WorkflowService {
 
         // Wait for the worker to respond (with timeout)
         let timeout = tokio::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS);
-        let answered = tokio::time::timeout(timeout, notify.notified()).await;
+        let answered = wait_for_answer(&mut answer, timeout).await;
 
         // Clean up the pending update entry regardless of outcome
-        self.pending_updates.remove(&update_id);
+        self.pending_updates
+            .leave(&execution.execution_id, &update_id);
 
-        if answered.is_err() {
+        let Some(update_result) = answered else {
             warn!(
                 update_id = %update_id,
                 update_type = %req.update_type,
@@ -2465,14 +2447,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 "Update '{}' timed out after {}s — worker may not have an update handler registered",
                 req.update_type, DEFAULT_UPDATE_TIMEOUT_SECS
             )));
-        }
-
-        // Extract the result
-        let update_result = result
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| Status::internal("Update was notified but no result found"))?;
+        };
 
         // Map to response
         match update_result.result {

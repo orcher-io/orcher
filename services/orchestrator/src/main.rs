@@ -2605,6 +2605,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             orcher_server::server::ServerConfig {
                 host: String::new(),
                 port: 0,
+                // Without sign-in, a request's Host is all that tells a
+                // browser's page of a rebound name from a local caller.
+                request_origins:
+                    orcher_server::middleware::request_origin::RequestOrigins::from_env(
+                        config.security.auth_mode == orcher_core::grpc::auth_layer::AuthMode::None,
+                        config
+                            .server
+                            .http_addr
+                            .rsplit_once(':')
+                            .map_or(config.server.http_addr.as_str(), |(host, _)| host),
+                    ),
                 ..Default::default()
             },
             state,
@@ -2643,6 +2654,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         orcher_core::grpc::services::worker_session::SessionSettings {
             resume_window: std::time::Duration::from_millis(
                 config.worker_liveness.disconnect_grace_ms,
+            ),
+            worker_instances: Some(
+                orcher_storage::repositories::domains::worker::WorkerInstanceRepository::new(
+                    pool.clone(),
+                ),
             ),
             ..Default::default()
         }
