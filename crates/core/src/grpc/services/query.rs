@@ -11,12 +11,13 @@ use orcher_proto::orcher::v1::{
     GetReplayActivationRequest, GetReplayActivationResponse, GetTaskExecutionsRequest,
     GetTaskExecutionsResponse, GetWorkflowExecutionStatsRequest, GetWorkflowExecutionStatsResponse,
     ListWorkflowsRequest, ListWorkflowsResponse, PollWorkflowExecutionResponse,
-    SearchWorkflowsRequest, SearchWorkflowsResponse, TaskExecutionInfo, WorkflowExecutionInfo,
-    WorkflowExecutionStatus,
+    SearchWorkflowsRequest, SearchWorkflowsResponse, TaskExecutionInfo,
+    WorkflowExecutionConfiguration, WorkflowExecutionInfo, WorkflowExecutionStatus,
 };
 use orcher_proto::tonic::{Request, Response, Status};
 use orcher_storage::repositories::domains::coordination::CoordinationRepository;
 use orcher_storage::repositories::domains::journal::JournalRepository;
+use orcher_storage::repositories::domains::schedule::ScheduleRepository;
 use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
 use orcher_storage::repositories::domains::workflow_execution::{
     ListExecutionsFilters, WorkflowExecutionLogsRepository, WorkflowExecutionRepository,
@@ -51,6 +52,10 @@ pub struct QueryService {
     /// they were journal entries. Without it, such a run's replay activation
     /// is refused.
     execution_log_repository: Option<Arc<dyn ExecutionLogRepository>>,
+
+    /// Schedules, read for the cron expression of a run a schedule started.
+    /// Without it, DescribeWorkflowExecution reports no cron schedule.
+    schedule_repository: Option<Arc<ScheduleRepository>>,
 }
 /// The filters a SQL-like search query names (see `parse_search_query`).
 #[derive(Debug, Default, PartialEq)]
@@ -78,7 +83,18 @@ impl QueryService {
             task_execution_repository,
             coordination_repository,
             execution_log_repository: None,
+            schedule_repository: None,
         }
+    }
+
+    /// Read schedules, so a run a schedule started reports its cron
+    /// expression.
+    pub fn with_schedule_repository(
+        mut self,
+        schedule_repository: Arc<ScheduleRepository>,
+    ) -> Self {
+        self.schedule_repository = Some(schedule_repository);
+        self
     }
 
     /// Read the step log for runs whose step results predate the journal, so
@@ -136,6 +152,31 @@ impl QueryService {
             "reset" => WorkflowExecutionStatus::Reset,
             "pending" => WorkflowExecutionStatus::Pending,
             _ => WorkflowExecutionStatus::Unspecified,
+        }
+    }
+
+    /// The settings a run was started with, as DescribeWorkflowExecution
+    /// reports them: its queue, its time limits (none for a limit it wasn't
+    /// given), its retry policy (none if it isn't retried) and the cron
+    /// expression of the schedule that started it (empty if none did).
+    fn execution_config(
+        execution: &WorkflowExecution,
+        cron_schedule: String,
+    ) -> WorkflowExecutionConfiguration {
+        let duration = |secs: Option<i32>| {
+            secs.filter(|secs| *secs > 0)
+                .map(|secs| prost_types::Duration {
+                    seconds: i64::from(secs),
+                    nanos: 0,
+                })
+        };
+        WorkflowExecutionConfiguration {
+            task_queue: execution.task_queue.clone(),
+            execution_timeout: duration(execution.timeout_secs),
+            run_timeout: duration(execution.run_timeout_secs),
+            default_task_timeout: duration(execution.task_timeout_secs),
+            retry_policy: crate::workflows::retry::WorkflowRetryPolicy::proto_of(execution),
+            cron_schedule,
         }
     }
 
@@ -211,38 +252,6 @@ impl QueryService {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    /// Encode a pagination cursor into an opaque base64 token.
-    ///
-    /// Token format (base64 of JSON): `{"ms":<submitted_at_millis>,"e":"<execution_id>"}`
-    fn encode_page_token(
-        submitted_at: orcher_common::types::time::Timestamptz,
-        execution_id: &str,
-    ) -> Vec<u8> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        let json = format!(
-            r#"{{"ms":{},"e":"{}"}}"#,
-            submitted_at.timestamp_millis(),
-            execution_id
-        );
-        STANDARD.encode(json).into_bytes()
-    }
-
-    /// Decode an opaque pagination token back into cursor fields.
-    fn decode_page_token(
-        token: &[u8],
-    ) -> Option<(orcher_common::types::time::Timestamptz, String)> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        if token.is_empty() {
-            return None;
-        }
-        let json_bytes = STANDARD.decode(token).ok()?;
-        let v: serde_json::Value = serde_json::from_slice(&json_bytes).ok()?;
-        let ms = v.get("ms")?.as_i64()?;
-        let e = v.get("e")?.as_str()?.to_string();
-        let ts = orcher_common::types::time::Timestamptz::from_millisecond(ms)?;
-        Some((ts, e))
     }
 
     /// Parse a SQL-like search query string into list execution filters.
@@ -332,22 +341,6 @@ impl QueryService {
             workflow_version,
             task_queue,
             labels,
-        }
-    }
-
-    /// Convert proto WorkflowExecutionStatus to database status string
-    fn proto_to_status(status: WorkflowExecutionStatus) -> Option<String> {
-        match status {
-            WorkflowExecutionStatus::Unspecified => None,
-            WorkflowExecutionStatus::Running => Some("running".to_string()),
-            WorkflowExecutionStatus::Completed => Some("completed".to_string()),
-            WorkflowExecutionStatus::Failed => Some("failed".to_string()),
-            WorkflowExecutionStatus::Canceled => Some("cancelled".to_string()),
-            WorkflowExecutionStatus::Terminated => Some("terminated".to_string()),
-            WorkflowExecutionStatus::RestartedFresh => Some("restarted_fresh".to_string()),
-            WorkflowExecutionStatus::TimedOut => Some("timed_out".to_string()),
-            WorkflowExecutionStatus::Reset => Some("reset".to_string()),
-            WorkflowExecutionStatus::Pending => Some("pending".to_string()),
         }
     }
 }
@@ -462,8 +455,18 @@ impl QueryServiceTrait for QueryService {
             req.namespace
         };
 
-        // Decode cursor from next_page_token if provided
-        let cursor = Self::decode_page_token(&req.next_page_token);
+        let order = super::run_listing::order_of(req.sort_order);
+        let cursor = super::run_listing::cursor_of(&req.next_page_token, order)?;
+        let submitted_after = req
+            .start_time_begin
+            .as_ref()
+            .map(|t| super::run_listing::timestamp_of(t, "start_time_begin"))
+            .transpose()?;
+        let submitted_before = req
+            .start_time_end
+            .as_ref()
+            .map(|t| super::run_listing::timestamp_of(t, "start_time_end"))
+            .transpose()?;
 
         // Build filters
         let mut filters = ListExecutionsFilters {
@@ -471,10 +474,13 @@ impl QueryServiceTrait for QueryService {
             // organisation that shares a namespace name.
             organization_id,
             namespace: Some(namespace),
+            statuses: super::run_listing::stored_statuses_of(&req.status_filter),
+            submitted_after,
+            submitted_before,
+            order,
+            cursor,
             limit: req.page_size.clamp(1, 1000) as i64,
             offset: 0,
-            cursor_submitted_at: cursor.as_ref().map(|(ts, _)| *ts),
-            cursor_execution_id: cursor.map(|(_, e)| e),
             ..Default::default()
         };
 
@@ -483,15 +489,6 @@ impl QueryServiceTrait for QueryService {
         }
         if !req.task_queue.is_empty() {
             filters.task_queue = Some(req.task_queue);
-        }
-
-        // Handle status filter (take first status if multiple provided)
-        if !req.status_filter.is_empty() {
-            if let Some(status) = req.status_filter.first() {
-                let proto_status = WorkflowExecutionStatus::try_from(*status)
-                    .unwrap_or(WorkflowExecutionStatus::Unspecified);
-                filters.status = Self::proto_to_status(proto_status);
-            }
         }
 
         let page_limit = filters.limit as usize;
@@ -510,7 +507,7 @@ impl QueryServiceTrait for QueryService {
         let next_page_token = if executions.len() == page_limit {
             executions
                 .last()
-                .map(|e| Self::encode_page_token(e.submitted_at, &e.execution_id))
+                .map(|last| super::run_listing::page_token(order, last))
                 .unwrap_or_default()
         } else {
             vec![]
@@ -561,8 +558,8 @@ impl QueryServiceTrait for QueryService {
         // Parse the SQL-like query string into filter fields
         let search = Self::parse_search_query(&req.query);
 
-        // Decode cursor from next_page_token if provided
-        let cursor = Self::decode_page_token(&req.next_page_token);
+        let order = orcher_storage::repositories::domains::workflow_execution::ListOrder::default();
+        let cursor = super::run_listing::cursor_of(&req.next_page_token, order)?;
 
         let filters = ListExecutionsFilters {
             // Scoped to the caller. Without this a list spans every
@@ -576,8 +573,8 @@ impl QueryServiceTrait for QueryService {
             labels: search.labels,
             limit: req.page_size.clamp(1, 1000) as i64,
             offset: 0,
-            cursor_submitted_at: cursor.as_ref().map(|(ts, _)| *ts),
-            cursor_execution_id: cursor.map(|(_, e)| e),
+            order,
+            cursor,
             ..Default::default()
         };
 
@@ -596,7 +593,7 @@ impl QueryServiceTrait for QueryService {
         let next_page_token = if executions.len() == page_limit {
             executions
                 .last()
-                .map(|e| Self::encode_page_token(e.submitted_at, &e.execution_id))
+                .map(|last| super::run_listing::page_token(order, last))
                 .unwrap_or_default()
         } else {
             vec![]
@@ -768,6 +765,17 @@ impl QueryServiceTrait for QueryService {
         .ok_or_else(|| Status::not_found("Execution not found"))?;
 
         let workflow_row_id = execution.id.as_uuid();
+        let cron_schedule = match &self.schedule_repository {
+            Some(schedules) => schedules
+                .cron_of_run(workflow_row_id)
+                .await
+                .map_err(|e| {
+                    Status::unavailable(format!("Failed to read the run's schedule: {e}"))
+                })?
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let execution_config = Self::execution_config(&execution, cron_schedule);
         let refusal = self
             .workflow_execution_repository
             .activation_refusal(&execution)
@@ -802,7 +810,7 @@ impl QueryServiceTrait for QueryService {
             pending_tasks,
             pending_timers,
             pending_events: 0, // EventGate not yet wired into QueryService
-            execution_config: None,
+            execution_config: Some(execution_config),
         }))
     }
 

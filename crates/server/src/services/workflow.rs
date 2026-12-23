@@ -672,10 +672,12 @@ impl WorkflowService {
             labels: None,
             search,
             submitted_after,
+            submitted_before: None,
+            statuses: Vec::new(),
+            order: Default::default(),
+            cursor: None,
             limit: i64::from(limit),
             offset: i64::from(offset),
-            cursor_execution_id: None,
-            cursor_submitted_at: None,
         };
 
         // Fetch from database (paginated). Keep a copy of the filters for the

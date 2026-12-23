@@ -1865,7 +1865,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         task_execution_repo.clone(),
         coordination_repo.clone(),
     )
-    .with_execution_log_repository(execution_log_repo.clone());
+    .with_execution_log_repository(execution_log_repo.clone())
+    .with_schedule_repository(Arc::new(
+        orcher_storage::repositories::domains::schedule::ScheduleRepository::new(pool.clone()),
+    ));
 
     info!(
         service = "grpc",

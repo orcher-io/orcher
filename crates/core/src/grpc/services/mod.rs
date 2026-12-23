@@ -26,6 +26,7 @@ pub(crate) mod refusal;
 /// Query service for searching and querying workflow executions
 /// Note: Using ORCHER terminology - "Execution Journal" not "History"
 pub mod query;
+mod run_listing;
 
 /// Worker registration service for lifecycle tracking
 /// Handles RegisterWorker, WorkerHeartbeat, and DeregisterWorker RPCs.
