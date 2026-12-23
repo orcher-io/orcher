@@ -432,12 +432,42 @@ impl HttpServerManager {
             .http_addr
             .parse::<SocketAddr>()
             .context("Invalid HTTP address")?;
+        let metrics_addr = self
+            .config
+            .metrics_addr
+            .parse::<SocketAddr>()
+            .context("Invalid metrics address")?;
+        // On the HTTP address too only when told to by giving both the same.
+        let metrics_apart = metrics_addr != addr;
+        // Metrics ask for no credential, so a page of another site must not
+        // read them through a name rebound to this machine: their Host is
+        // checked as the REST API's is without sign-in.
+        let metrics_hosts = orcher_server::middleware::request_origin::RequestOrigins::from_env(
+            true,
+            &metrics_addr.ip().to_string(),
+        );
+        let metrics_router = self
+            .health
+            .clone()
+            .metrics_router()
+            .route_layer(axum::middleware::from_fn(move |request, next| {
+                orcher_server::middleware::request_origin::guard(
+                    metrics_hosts.clone(),
+                    request,
+                    next,
+                )
+            }));
 
         info!("Starting HTTP server on {}", addr);
 
         let router = match self.rest_api {
-            Some(rest_api) => self.health.router().merge(rest_api),
-            None => self.health.router(),
+            Some(rest_api) => self.health.clone().router().merge(rest_api),
+            None => self.health.clone().router(),
+        };
+        let router = if metrics_apart {
+            router
+        } else {
+            router.merge(metrics_router.clone())
         };
         let router = match &self.dashboard {
             Some(dir) => router.fallback_service(crate::ui::service(dir)),
@@ -447,15 +477,34 @@ impl HttpServerManager {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("Failed to bind HTTP server on {addr}"))?;
+        let metrics = if metrics_apart {
+            let listener = tokio::net::TcpListener::bind(metrics_addr)
+                .await
+                .with_context(|| format!("Failed to bind the metrics server on {metrics_addr}"))?;
+            info!("Serving metrics on {}", metrics_addr);
+            Some((listener, metrics_router))
+        } else {
+            None
+        };
+        let mut metrics_shutdown = shutdown.resubscribe();
 
         Ok(tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown.recv().await;
-                    info!("HTTP server received shutdown signal");
-                })
-                .await
-                .context("HTTP server failed")?;
+            let http = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown.recv().await;
+                info!("HTTP server received shutdown signal");
+            });
+            match metrics {
+                Some((listener, metrics_router)) => {
+                    let metrics =
+                        axum::serve(listener, metrics_router).with_graceful_shutdown(async move {
+                            let _ = metrics_shutdown.recv().await;
+                        });
+                    let (http, metrics) = tokio::join!(http, metrics);
+                    http.context("HTTP server failed")?;
+                    metrics.context("Metrics server failed")?;
+                }
+                None => http.await.context("HTTP server failed")?,
+            }
 
             info!("HTTP server stopped");
             Ok(())
@@ -555,6 +604,89 @@ impl tokio::io::AsyncWrite for TrackedStream {
 mod tests {
     use super::*;
     use crate::config::OrchestratorConfig;
+
+    /// The status of `GET path` on `addr`, over a bare HTTP/1.1 exchange.
+    async fn status_of(addr: SocketAddr, path: &str) -> u16 {
+        status_with_host(addr, path, "localhost").await
+    }
+
+    /// The same, sent to the name `host`.
+    async fn status_with_host(addr: SocketAddr, path: &str, host: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("send");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.expect("read");
+        answer
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("a status line")
+    }
+
+    fn free_address() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("address")
+    }
+
+    /// Metrics name every organization's namespaces and workflow types, so
+    /// they are served on their own address, not beside the API.
+    #[tokio::test]
+    async fn metrics_are_served_on_their_own_address() {
+        let (http, metrics) = (free_address(), free_address());
+        let config = ServerConfig {
+            http_addr: http.to_string(),
+            metrics_addr: metrics.to_string(),
+            ..ServerConfig::default()
+        };
+        let (stop, _) = broadcast::channel(1);
+        let server = HttpServerManager::new(config, HealthManager::new())
+            .start(stop.subscribe())
+            .await
+            .expect("start");
+
+        assert_eq!(status_of(metrics, "/metrics").await, 200);
+        assert_eq!(status_of(http, "/metrics").await, 404);
+        assert_ne!(status_of(http, "/health/live").await, 404);
+        assert_eq!(status_of(metrics, "/health/live").await, 404);
+        assert_eq!(
+            status_with_host(metrics, "/metrics", "evil.example").await,
+            403,
+            "a name rebound to this machine"
+        );
+
+        let _ = stop.send(());
+        server.await.expect("join").expect("stopped");
+    }
+
+    /// Given the HTTP address, metrics are served beside the API, as before.
+    #[tokio::test]
+    async fn metrics_on_the_http_address_are_served_beside_the_api() {
+        let http = free_address();
+        let config = ServerConfig {
+            http_addr: http.to_string(),
+            metrics_addr: http.to_string(),
+            ..ServerConfig::default()
+        };
+        let (stop, _) = broadcast::channel(1);
+        let server = HttpServerManager::new(config, HealthManager::new())
+            .start(stop.subscribe())
+            .await
+            .expect("start");
+
+        assert_eq!(status_of(http, "/metrics").await, 200);
+
+        let _ = stop.send(());
+        server.await.expect("join").expect("stopped");
+    }
 
     #[tokio::test]
     async fn peers_are_not_dialed_over_tls_without_a_ca_to_verify_them() {

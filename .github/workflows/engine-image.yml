@@ -298,7 +298,7 @@ jobs:
           done
           docker exec "$NAME-engine" grep -q 'ORCHER dashboard' /NOTICE \
             || fail "/NOTICE does not mention the dashboard"
-          grep -q 'endpoints="health,metrics,api/v1,dashboard"' <<<"$logs" \
+          grep -q 'endpoints="health,api/v1,dashboard"' <<<"$logs" \
             || fail "the engine did not report serving the dashboard"
           # Not just present: the notices of crates every build links, and the
           # standard library's.

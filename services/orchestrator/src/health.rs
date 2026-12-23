@@ -177,6 +177,13 @@ impl HealthManager {
             .route("/health/ready", get(readiness_handler))
             .route("/health/live", get(liveness_handler))
             .route("/health", get(health_handler))
+            .with_state(self)
+    }
+
+    /// The metrics endpoints, served on the metrics address
+    /// (`server.metrics_addr`), apart from the API.
+    pub fn metrics_router(self) -> Router {
+        Router::new()
             .route("/metrics/orchestration", get(orchestration_summary_handler))
             .route("/metrics", get(prometheus_metrics_handler))
             .with_state(self)

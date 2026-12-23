@@ -47,6 +47,7 @@ PG_URLS="${PG_URLS:-}"           # comma-separated, pool 0 first; empty: local c
 PG_PORT_BASE=55400
 GRPC_BASE=50251
 HTTP_BASE=50271
+METRICS_BASE=50291
 PROXY_PORT=50290
 PG_MAX_CONN="${PG_MAX_CONN:-40}"  # per engine and pool
 NAMESPACE="${NAMESPACE:-default}"
@@ -151,6 +152,7 @@ for i in $(seq 0 $((ENGINES-1))); do
     grpc=$((GRPC_BASE+i)); http=$((HTTP_BASE+i))
     DATABASE_URL="$COORD" ORCHER_SHARD_DATABASE_URLS="$SHARD_CSV" \
     GRPC_BIND_ADDR="0.0.0.0:${grpc}" HTTP_BIND_ADDR="0.0.0.0:${http}" \
+    METRICS_BIND_ADDR="127.0.0.1:$((METRICS_BASE+i))" \
     ORCHER_INSECURE=true ORCHER_PG_MAX_CONNECTIONS="$PG_MAX_CONN" ORCHER_PG_MIN_CONNECTIONS=5 \
     ORCHER_CLUSTER_ENABLED=true ORCHER_NODE_ID="node-$i" ORCHER_CLUSTER_HEARTBEAT_SECS=2 \
     ORCHER_ADVERTISE_ADDR="127.0.0.1:${grpc}" \
@@ -218,7 +220,7 @@ for i in "${!DB_URLS[@]}"; do
          FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 25" > "$OUT/statements-$i.tsv"
 done
 for i in $(seq 0 $((ENGINES-1))); do
-    curl -s "http://127.0.0.1:$((HTTP_BASE+i))/metrics" > "$OUT/metrics-$i.txt" 2>/dev/null || true
+    curl -s "http://127.0.0.1:$((METRICS_BASE+i))/metrics" > "$OUT/metrics-$i.txt" 2>/dev/null || true
 done
 
 secs=$(echo "$ended - $started" | bc)
