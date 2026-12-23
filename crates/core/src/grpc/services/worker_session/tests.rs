@@ -49,6 +49,14 @@ struct Fake {
     handlers_ended: Mutex<Vec<String>>,
     /// The registration id of every actor poll.
     actor_polls: Mutex<Vec<String>>,
+    /// The actor registration still current: polls under any other are
+    /// answered at once with nothing, as the engine answers them. Emptied
+    /// to have it lapse.
+    actor_registration: Mutex<String>,
+    /// How many actor registrations were made.
+    actor_registrations: std::sync::atomic::AtomicUsize,
+    /// The registration id of every actor heartbeat.
+    actor_heartbeats: Mutex<Vec<String>>,
     stopped: Arc<Stopped>,
     cancels: Arc<cancels::CancelWatch>,
 }
@@ -69,6 +77,9 @@ impl Default for Fake {
             registered_queues: Default::default(),
             handlers_ended: Default::default(),
             actor_polls: Default::default(),
+            actor_registration: Default::default(),
+            actor_registrations: Default::default(),
+            actor_heartbeats: Default::default(),
             cancels: cancels::CancelWatch::with(stopped.clone(), Duration::from_millis(10)),
             stopped,
         }
@@ -141,8 +152,11 @@ impl Delivery for Fake {
         _caller: &Caller,
         poll: PollActorOperationRequest,
     ) -> Result<Vec<ActorOperation>, Status> {
+        let current = *self.actor_registration.lock().unwrap() == poll.registration_id;
         self.actor_polls.lock().unwrap().push(poll.registration_id);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        if current {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         Ok(Vec::new())
     }
 
@@ -151,6 +165,17 @@ impl Delivery for Fake {
         _caller: &Caller,
         message: worker_message::Message,
     ) -> Result<Option<session_reply::Answer>, Status> {
+        if let worker_message::Message::CompleteWorkflow(_) = &message {
+            self.handled.lock().unwrap().push(message);
+            return Ok(Some(session_reply::Answer::CompleteWorkflow(
+                orcher_proto::orcher::v1::CompleteWorkflowExecutionResponse {
+                    eager_tasks: vec![PollTaskExecutionResponse {
+                        task_token: task_token("eager"),
+                        ..Default::default()
+                    }],
+                },
+            )));
+        }
         self.handled.lock().unwrap().push(message);
         Ok(Some(session_reply::Answer::CompleteTask(
             CompleteTaskExecutionResponse::default(),
@@ -162,7 +187,29 @@ impl Delivery for Fake {
         _caller: &Caller,
         hello: &SessionHello,
     ) -> Result<Option<String>, Status> {
-        Ok((!hello.actor_handlers.is_empty()).then(|| "actors-1".to_string()))
+        if hello.actor_handlers.is_empty() {
+            return Ok(None);
+        }
+        let n = self
+            .actor_registrations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let id = format!("actors-{n}");
+        *self.actor_registration.lock().unwrap() = id.clone();
+        Ok(Some(id))
+    }
+
+    async fn heartbeat_handlers(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        registration_id: &str,
+    ) -> bool {
+        self.actor_heartbeats
+            .lock()
+            .unwrap()
+            .push(registration_id.to_string());
+        *self.actor_registration.lock().unwrap() == registration_id
     }
 
     async fn deregister_handlers(
@@ -300,6 +347,7 @@ fn tasks(task_queue: &str, grant: u32) -> Credit {
 async fn serve(fake: Arc<Fake>) -> WorkerSessionClient<tonic::transport::Channel> {
     let settings = SessionSettings {
         poll_wait: Duration::from_millis(200),
+        actor_heartbeat: Duration::from_millis(50),
         retry_after: Duration::from_millis(10),
         ..Default::default()
     };
@@ -787,5 +835,114 @@ async fn actors_poll_under_the_sessions_registration() {
     assert_eq!(
         *fake.handlers_ended.lock().unwrap(),
         vec!["actors-1".to_string()]
+    );
+}
+
+fn with_actors() -> SessionHello {
+    SessionHello {
+        actor_handlers: vec![orcher_proto::orcher::v1::ActorHandler {
+            actor_name: "Cart".into(),
+            operation: "add".into(),
+            ..Default::default()
+        }],
+        ..hello()
+    }
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// While the stream is open, the session keeps its actor registration
+/// alive, and makes it again once it has lapsed.
+#[tokio::test]
+async fn the_session_keeps_its_actor_registration_alive() {
+    let fake = Arc::new(Fake::default());
+    let (_worker, _) = open(&fake, with_actors()).await;
+    until("no heartbeat", || {
+        fake.actor_heartbeats.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert!(fake
+        .actor_heartbeats
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|id| id == "actors-1"));
+
+    fake.actor_registration.lock().unwrap().clear();
+    until("not registered again", || {
+        *fake.actor_registration.lock().unwrap() == "actors-2"
+    })
+    .await;
+}
+
+/// An actor poll answered at once with nothing, its registration having
+/// ended, is not asked again in a loop: the session registers again and
+/// polls under the new registration.
+#[tokio::test]
+async fn an_ended_registration_is_made_again_not_polled_in_a_loop() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, with_actors()).await;
+    fake.actor_registration.lock().unwrap().clear();
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::ActorOperation.into(),
+            grant: 1,
+            ..Default::default()
+        }])
+        .await;
+    until("no poll under a new registration", || {
+        fake.actor_polls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "actors-2")
+    })
+    .await;
+    let early = fake
+        .actor_polls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| *id == "actors-1")
+        .count();
+    assert!(
+        early <= 2,
+        "asked {early} times under the ended registration"
+    );
+}
+
+/// A task handed out eagerly in the answer to a workflow's completion is
+/// watched as a pushed one is: its cancellation reaches it at once.
+#[tokio::test]
+async fn a_cancellation_reaches_an_eagerly_handed_task_at_once() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .send(
+            1,
+            worker_message::Message::CompleteWorkflow(Default::default()),
+        )
+        .await;
+    let engine_message::Message::Reply(reply) = worker.next().await else {
+        panic!("expected the answer");
+    };
+    let Some(session_reply::Answer::CompleteWorkflow(done)) = reply.answer else {
+        panic!("expected the completion's answer");
+    };
+    fake.stopped.0.lock().unwrap().push("eager".to_string());
+    let engine_message::Message::Cancel(cancel) = worker.next().await else {
+        panic!("expected a cancel");
+    };
+    assert_eq!(
+        cancel.target,
+        Some(cancel_requested::Target::TaskToken(
+            done.eager_tasks[0].task_token.clone()
+        ))
     );
 }
