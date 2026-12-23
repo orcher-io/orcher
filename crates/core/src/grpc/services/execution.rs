@@ -433,6 +433,8 @@ struct Settled {
     claimed_by: Option<String>,
     task_queue: String,
     parent_execution_id: Option<String>,
+    /// The organization the run belongs to, whose polls may take it.
+    organization_id: Option<Uuid>,
 }
 
 impl Settled {
@@ -447,6 +449,7 @@ impl Settled {
             claimed_by: fence.claimed_by().map(str::to_string),
             task_queue: fence.task_queue().to_string(),
             parent_execution_id: fence.parent_execution_id().map(str::to_string),
+            organization_id: fence.organization_id(),
         }
     }
 }
@@ -1647,7 +1650,12 @@ impl ExecutionService {
                     preferred_worker,
                 );
                 self.polling_manager
-                    .notify_run_ready(&resume.task_queue, &resume.namespace, execution_id)
+                    .notify_run_ready(
+                        resume.organization_id,
+                        &resume.task_queue,
+                        &resume.namespace,
+                        execution_id,
+                    )
                     .await;
             }
             Ok(None) => {}
@@ -1941,7 +1949,12 @@ impl ExecutionService {
                         None,
                     );
                     self.polling_manager
-                        .notify_run_ready(&resume.task_queue, &resume.namespace, execution_id)
+                        .notify_run_ready(
+                            resume.organization_id,
+                            &resume.task_queue,
+                            &resume.namespace,
+                            execution_id,
+                        )
                         .await;
                 }
                 self.capacity_registry.release_activation(
@@ -2008,7 +2021,12 @@ impl ExecutionService {
         }
         if !ended && settled.claimed_by.is_none() {
             self.polling_manager
-                .notify_run_ready(&settled.task_queue, namespace, execution_id)
+                .notify_run_ready(
+                    settled.organization_id,
+                    &settled.task_queue,
+                    namespace,
+                    execution_id,
+                )
                 .await;
         }
     }
@@ -2878,7 +2896,12 @@ impl ExecutionService {
                 preferred_worker,
             );
             self.polling_manager
-                .notify_run_ready(&resume.task_queue, &resume.namespace, &req.execution_id)
+                .notify_run_ready(
+                    resume.organization_id,
+                    &resume.task_queue,
+                    &resume.namespace,
+                    &req.execution_id,
+                )
                 .await;
         }
 
@@ -4905,6 +4928,7 @@ impl ExecutionServiceTrait for ExecutionService {
                     // Fast path: skip the internal find_by_id since we already have the data
                     self.requeue_workflow_for_continuation_inner(
                         workflow_id_uuid,
+                        wf.organization_id,
                         &wf.execution_id,
                         &wf.namespace,
                         &wf.task_queue,
@@ -7127,6 +7151,7 @@ impl ExecutionService {
 
         self.requeue_workflow_for_continuation_inner(
             workflow_id,
+            workflow_execution.organization_id,
             &workflow_execution.execution_id,
             &workflow_execution.namespace,
             &workflow_execution.task_queue,
@@ -7147,13 +7172,20 @@ impl ExecutionService {
     async fn requeue_workflow_for_continuation_inner(
         &self,
         workflow_id: Uuid,
+        organization_id: Option<Uuid>,
         execution_id: &str,
         namespace: &str,
         task_queue: &str,
     ) -> OrcherResult<()> {
         let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) else {
             return self
-                .wake_for_continuation(workflow_id, execution_id, namespace, task_queue)
+                .wake_for_continuation(
+                    workflow_id,
+                    organization_id,
+                    execution_id,
+                    namespace,
+                    task_queue,
+                )
                 .await;
         };
         let (execution, namespace, task_queue) = (
@@ -7169,7 +7201,13 @@ impl ExecutionService {
                     (execution.clone(), namespace.clone(), task_queue.clone());
                 async move {
                     if let Err(e) = this
-                        .wake_for_continuation(workflow_id, &execution, &namespace, &task_queue)
+                        .wake_for_continuation(
+                            workflow_id,
+                            organization_id,
+                            &execution,
+                            &namespace,
+                            &task_queue,
+                        )
                         .await
                     {
                         error!(
@@ -7190,6 +7228,7 @@ impl ExecutionService {
     async fn wake_for_continuation(
         &self,
         workflow_id: Uuid,
+        organization_id: Option<Uuid>,
         execution_id: &str,
         namespace: &str,
         task_queue: &str,
@@ -7219,6 +7258,7 @@ impl ExecutionService {
         let handed = self
             .polling_manager
             .hand_to_waiting_poll(
+                organization_id,
                 task_queue,
                 namespace,
                 execution_id,
@@ -7240,6 +7280,7 @@ impl ExecutionService {
                 return self
                     .queue_released_run(
                         workflow_id,
+                        organization_id,
                         execution_id,
                         namespace,
                         task_queue,
@@ -7281,6 +7322,7 @@ impl ExecutionService {
 
         self.queue_released_run(
             workflow_id,
+            organization_id,
             execution_id,
             namespace,
             task_queue,
@@ -7293,6 +7335,7 @@ impl ExecutionService {
     async fn queue_released_run(
         &self,
         workflow_id: Uuid,
+        organization_id: Option<Uuid>,
         execution_id: &str,
         namespace: &str,
         task_queue: &str,
@@ -7313,7 +7356,7 @@ impl ExecutionService {
 
         // Notify polling manager to wake a waiting poller
         self.polling_manager
-            .notify_run_ready(task_queue, namespace, execution_id)
+            .notify_run_ready(organization_id, task_queue, namespace, execution_id)
             .await;
 
         trace!(

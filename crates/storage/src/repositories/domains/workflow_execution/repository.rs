@@ -1181,6 +1181,8 @@ pub struct DeferredResume {
     pub task_queue: String,
     /// The execution's namespace, for the continuation.
     pub namespace: String,
+    /// The organization the execution belongs to, whose polls may take it.
+    pub organization_id: Option<Uuid>,
 }
 
 /// An engine whose heartbeat has gone stale, as
@@ -1355,6 +1357,7 @@ impl ActivationFence {
     /// acknowledged without being applied; the newer activation replays what
     /// the journal holds, which includes whatever part of the batch went in.
     pub async fn abandon(mut self, activation: i64) -> OrcherResult<Option<DeferredResume>> {
+        let organization_id = self.organization_id;
         let released: Option<(String, String, String)> = sqlx::query_as(
             r#"
             UPDATE workflow_executions
@@ -1389,6 +1392,7 @@ impl ActivationFence {
             .then_some(DeferredResume {
                 task_queue,
                 namespace,
+                organization_id,
             })
         }))
     }
@@ -1508,6 +1512,7 @@ impl ActivationFence {
     /// starts after the completion, it is seen. A task's outcome counts only
     /// once the task has no attempt still open, as for the ordinary wake-up.
     pub async fn applied(mut self, activation: i64) -> OrcherResult<Option<DeferredResume>> {
+        let organization_id = self.organization_id;
         let deferred: Option<(bool, String, String)> = sqlx::query_as(
             r#"
             WITH before AS (
@@ -1579,6 +1584,7 @@ impl ActivationFence {
             pending.then_some(DeferredResume {
                 task_queue,
                 namespace,
+                organization_id,
             })
         }))
     }
@@ -7851,23 +7857,23 @@ impl WorkflowExecutionRepository {
     /// claimed, its workflow waited until the claim timed out. Only while the
     /// claim is still exactly that one, the activation not completed; one
     /// taken back or handed on since is left alone. Returns the execution's
-    /// queue and namespace if it was released and its run has not ended, for
-    /// the caller to wake.
+    /// queue, namespace and organization if it was released and its run has
+    /// not ended, for the caller to wake.
     pub async fn release_undelivered(
         &self,
         execution_id: &str,
         activation: i64,
         claimed_by: &str,
-    ) -> OrcherResult<Option<(String, String)>> {
+    ) -> OrcherResult<Option<DeferredResume>> {
         for pool in self.scan_pools() {
-            let released: Option<(String, String, String)> = sqlx::query_as(
+            let released: Option<(String, String, String, Option<Uuid>)> = sqlx::query_as(
                 "UPDATE workflow_executions \
                  SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
                      claimed_on_node = NULL, claimed_by_instance = NULL, \
                      pending_requeue = FALSE, pending_requeue_at = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
                    AND COALESCE(completed_activation, 0) < activation_seq \
-                 RETURNING task_queue, namespace, status",
+                 RETURNING task_queue, namespace, status, organization_id",
             )
             .bind(execution_id)
             .bind(activation)
@@ -7877,12 +7883,16 @@ impl WorkflowExecutionRepository {
             .map_err(|e| {
                 OrcherError::internal(format!("Failed to release an undelivered claim: {e}"))
             })?;
-            if let Some((task_queue, namespace, status)) = released {
+            if let Some((task_queue, namespace, status, organization_id)) = released {
                 let ended = matches!(
                     status.as_str(),
                     "completed" | "failed" | "cancelled" | "terminated" | "timed_out"
                 );
-                return Ok((!ended).then_some((task_queue, namespace)));
+                return Ok((!ended).then_some(DeferredResume {
+                    task_queue,
+                    namespace,
+                    organization_id,
+                }));
             }
         }
         Ok(None)

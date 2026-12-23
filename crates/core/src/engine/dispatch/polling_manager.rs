@@ -591,9 +591,18 @@ impl PollingManager {
 
     /// Tell one poll of `task_queue` in `namespace` waiting here, that may be
     /// relayed, to relay itself to the engine `node`, whose shards have
-    /// ready runs (#283). `false` when no such poll waits.
-    pub fn relay_a_waiting_poll(&self, task_queue: &str, namespace: &str, node: &str) -> bool {
-        self.handoffs.relay_one(task_queue, namespace, node)
+    /// ready runs (#283): a poll of the runs' `organization` (`Some`), or of
+    /// any organization when that is not known. `false` when no such poll
+    /// waits.
+    pub fn relay_a_waiting_poll(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        node: &str,
+    ) -> bool {
+        self.handoffs
+            .relay_one(organization, task_queue, namespace, node)
     }
 
     /// Poll for work by claiming from PostgreSQL
@@ -1223,15 +1232,20 @@ impl PollingManager {
             .release_undelivered(execution_id, activation, identity)
             .await
         {
-            Ok(Some((task_queue, namespace))) => {
+            Ok(Some(released)) => {
                 info!(
                     execution_id = %execution_id,
                     activation,
                     identity = %identity,
                     "Activation not delivered to its poll; handed back for the next one"
                 );
-                self.notify_run_ready(&task_queue, &namespace, execution_id)
-                    .await;
+                self.notify_run_ready(
+                    released.organization_id,
+                    &released.task_queue,
+                    &released.namespace,
+                    execution_id,
+                )
+                .await;
             }
             Ok(None) => {}
             Err(e) => warn!(
@@ -1435,20 +1449,28 @@ impl PollingManager {
             .await;
     }
 
-    /// Tell polls that the run `execution_id` on `task_queue` is ready to
-    /// be claimed. With work signals (#251), this marks the run's database
+    /// Tell polls that the run `execution_id` of `organization_id` on
+    /// `task_queue` is ready to be claimed. With work signals (#251), this marks the run's database
     /// for the queue, here or, when another engine claims from it or owns
     /// the run's shard, there; polls then read that database alone, and an
     /// engine that may not claim the run relays a waiting poll to the one
     /// that may (#283). Without them, as
     /// [`Self::notify_work_available`].
-    pub async fn notify_run_ready(&self, task_queue: &str, namespace: &str, execution_id: &str) {
+    pub async fn notify_run_ready(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+    ) {
         let signals = self.execution_repo.work_signals();
         match (signals, uuid::Uuid::parse_str(execution_id)) {
             (Some(signals), Ok(routing_id)) => signals.run_ready(
                 routing_id,
                 WorkKey::runs(namespace, task_queue),
-                self.handoffs.has_waiting(task_queue, namespace),
+                organization_id,
+                self.handoffs
+                    .has_waiting(organization_id, task_queue, namespace),
             ),
             _ => self.notify_work_available(task_queue, namespace).await,
         }
@@ -1469,25 +1491,35 @@ impl PollingManager {
         }
     }
 
-    /// Whether a poll of `task_queue` in `namespace` waits here, as one a
-    /// woken run is handed to.
-    pub fn poll_waits_for_a_run(&self, task_queue: &str, namespace: &str) -> bool {
-        self.handoffs.has_waiting(task_queue, namespace)
+    /// Whether a poll of `organization_id`'s `task_queue` in `namespace`
+    /// waits here, as one a woken run of that organization is handed to.
+    pub fn poll_waits_for_a_run(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> bool {
+        self.handoffs
+            .has_waiting(organization_id, task_queue, namespace)
     }
 
-    /// Hand the woken run `execution_id` of `task_queue` to a poll waiting
-    /// here for it, the worker process `held_for` (which keeps its journal)
+    /// Hand the woken run `execution_id` of `organization_id`'s `task_queue`
+    /// to a poll of that organization waiting here for it, the worker process `held_for` (which keeps its journal)
     /// first: its claim released and the run claimed for the poll in one
     /// transaction, so no other claim takes it meanwhile (#276). With no
     /// poll waiting, nothing is done and the caller wakes the run as before.
     pub async fn hand_to_waiting_poll(
         &self,
+        organization_id: Option<uuid::Uuid>,
         task_queue: &str,
         namespace: &str,
         execution_id: &str,
         held_for: Option<&str>,
     ) -> Handed {
-        let Some(picked) = self.handoffs.pick(task_queue, namespace, held_for) else {
+        let Some(picked) = self
+            .handoffs
+            .pick(organization_id, task_queue, namespace, held_for)
+        else {
             return Handed::NoPollWaiting;
         };
         let claimer = self.claimer.for_term(picked.claim().claim_term_secs());

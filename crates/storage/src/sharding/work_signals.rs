@@ -107,12 +107,37 @@ struct Announcement {
     /// that does (#283). Left out of announcements of no one run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shard: Option<i32>,
+    /// The organization of the runs made ready, when the announcement is for
+    /// one run: `Some(None)` for a run of no organization. Only a poll of
+    /// that organization is relayed for it, whose claim can take the run.
+    /// Left out (`None`) where it is not known, by older engines among them:
+    /// a poll of any organization may be relayed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    organization: Option<Option<Uuid>>,
 }
+
+/// A field that is present, its value `null` or not: `Some`. Absent, serde's
+/// default leaves it `None`.
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<Uuid>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Uuid>::deserialize(deserializer).map(Some)
+}
+
+/// An announcement waiting to be sent: the work, and for one run its shard
+/// and organization (see [`Announcement`]).
+type OutgoingKey = (WorkKey, Option<i32>, Option<Option<Uuid>>);
 
 /// What an engine does when it hears that runs are ready for a queue on a
 /// shard it does not own: see [`WorkSignals::on_runs_elsewhere`]. Called
-/// with the queue's namespace, the queue and the shard.
-pub type RunsElsewhereHook = Arc<dyn Fn(&str, &str, i32) + Send + Sync>;
+/// with the queue's namespace, the queue, the shard and the runs'
+/// organization (`Some(None)` for none; `None` when not known).
+pub type RunsElsewhereHook = Arc<dyn Fn(&str, &str, i32, Option<Option<Uuid>>) + Send + Sync>;
 
 /// One queue's marks, and the polls waiting on it.
 ///
@@ -219,7 +244,7 @@ fn bit(database: usize) -> u64 {
 /// Announcements waiting to be sent to one database.
 #[derive(Default)]
 struct Outgoing {
-    keys: Mutex<HashSet<(WorkKey, Option<i32>)>>,
+    keys: Mutex<HashSet<OutgoingKey>>,
     ready: Notify,
 }
 
@@ -372,18 +397,25 @@ impl WorkSignals {
                 .keys
                 .lock()
                 .expect("work signals lock")
-                .insert((key, None));
+                .insert((key, None, None));
             outgoing.ready.notify_one();
         }
     }
 
-    /// The run routed by `routing_id` is ready for `key`'s queue: mark its
-    /// database here, and announce it, with its shard, unless this engine
-    /// claims from its database, owns its shard and has a poll of the queue
-    /// waiting (`polled_here`). An engine that hears of it on a shard it does
+    /// The run routed by `routing_id`, of `organization_id`, is ready for
+    /// `key`'s queue: mark its database here, and announce it, with its shard
+    /// and organization, unless this engine claims from its database, owns
+    /// its shard and has a poll of the queue for that organization waiting
+    /// (`polled_here`). An engine that hears of it on a shard it does
     /// not own relays a waiting poll to the owner
     /// ([`Self::on_runs_elsewhere`], #283).
-    pub fn run_ready(&self, routing_id: Uuid, key: WorkKey, polled_here: bool) {
+    pub fn run_ready(
+        &self,
+        routing_id: Uuid,
+        key: WorkKey,
+        organization_id: Option<Uuid>,
+        polled_here: bool,
+    ) {
         let database = self.database_of_run(routing_id);
         let shard = self.resolver.as_ref().map(|r| r.shard_of(routing_id));
         if let Some(waiting) = self.queues.get(&key) {
@@ -395,11 +427,11 @@ impl WorkSignals {
             return;
         }
         if let Some(outgoing) = self.outgoing.get(database) {
-            outgoing
-                .keys
-                .lock()
-                .expect("work signals lock")
-                .insert((key, shard));
+            outgoing.keys.lock().expect("work signals lock").insert((
+                key,
+                shard,
+                Some(organization_id),
+            ));
             outgoing.ready.notify_one();
         }
     }
@@ -433,6 +465,7 @@ impl WorkSignals {
                     execution_id: execution_id.to_string(),
                 },
                 None,
+                None,
             ));
             outgoing.ready.notify_one();
         }
@@ -456,7 +489,7 @@ impl WorkSignals {
                     .keys
                     .lock()
                     .expect("work signals lock")
-                    .insert((key.clone(), None));
+                    .insert((key.clone(), None, None));
                 outgoing.ready.notify_one();
             }
         }
@@ -563,7 +596,7 @@ impl WorkSignals {
         loop {
             outgoing.ready.notified().await;
             tokio::time::sleep(COALESCE).await;
-            let keys: Vec<(WorkKey, Option<i32>)> = outgoing
+            let keys: Vec<OutgoingKey> = outgoing
                 .keys
                 .lock()
                 .expect("work signals lock")
@@ -574,11 +607,12 @@ impl WorkSignals {
             }
             let payloads: Vec<String> = keys
                 .into_iter()
-                .filter_map(|(key, shard)| {
+                .filter_map(|(key, shard, organization)| {
                     serde_json::to_string(&Announcement {
                         from: self.instance,
                         key,
                         shard,
+                        organization,
                     })
                     .ok()
                 })
@@ -650,7 +684,7 @@ impl WorkSignals {
                     self.runs_elsewhere.get(),
                 ) {
                     if self.owns_shard(shard) == Some(false) {
-                        hook(namespace, task_queue, shard);
+                        hook(namespace, task_queue, shard, announcement.organization);
                     }
                 }
             }
@@ -894,6 +928,7 @@ mod tests {
             from: signals.instance,
             key: key(),
             shard: None,
+            organization: None,
         })
         .unwrap();
         signals.heard(1, &own);
@@ -902,6 +937,7 @@ mod tests {
             from: Uuid::new_v4(),
             key: key(),
             shard: None,
+            organization: None,
         })
         .unwrap();
         signals.heard(1, &other);
@@ -931,11 +967,11 @@ mod tests {
         }
         // The databases this engine does not claim from are always read.
         assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 2, 3]);
-        signals.run_ready(mine, key(), true);
+        signals.run_ready(mine, key(), None, true);
         assert_eq!(outgoing(&signals, 1), 0);
         assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 1, 2, 3]);
         // With no poll of the queue waiting here, announced for another's.
-        signals.run_ready(mine, key(), false);
+        signals.run_ready(mine, key(), None, false);
         let announced: Vec<_> = signals.outgoing[1]
             .keys
             .lock()
@@ -943,9 +979,9 @@ mod tests {
             .iter()
             .cloned()
             .collect();
-        assert_eq!(announced, vec![(key(), Some(4))]);
+        assert_eq!(announced, vec![(key(), Some(4), Some(None))]);
         // On another engine's database: announced with its shard.
-        signals.run_ready(run_on(3), key(), true);
+        signals.run_ready(run_on(3), key(), None, true);
         let announced: Vec<_> = signals.outgoing[3]
             .keys
             .lock()
@@ -953,7 +989,7 @@ mod tests {
             .iter()
             .cloned()
             .collect();
-        assert_eq!(announced, vec![(key(), Some(12))]);
+        assert_eq!(announced, vec![(key(), Some(12), Some(None))]);
     }
 
     #[tokio::test]
@@ -963,27 +999,44 @@ mod tests {
         let heard = Arc::new(Mutex::new(Vec::new()));
         signals.on_runs_elsewhere({
             let heard = heard.clone();
-            Arc::new(move |namespace: &str, task_queue: &str, shard: i32| {
-                heard
-                    .lock()
-                    .unwrap()
-                    .push((namespace.to_string(), task_queue.to_string(), shard))
-            })
+            Arc::new(
+                move |namespace: &str,
+                      task_queue: &str,
+                      shard: i32,
+                      organization: Option<Option<Uuid>>| {
+                    heard.lock().unwrap().push((
+                        namespace.to_string(),
+                        task_queue.to_string(),
+                        shard,
+                        organization,
+                    ))
+                },
+            )
         });
-        let ready = |shard: Option<i32>| {
+        let organization = Uuid::new_v4();
+        let ready = |shard: Option<i32>, organization: Option<Option<Uuid>>| {
             serde_json::to_string(&Announcement {
                 from: Uuid::new_v4(),
                 key: key(),
                 shard,
+                organization,
             })
             .unwrap()
         };
-        signals.heard(1, &ready(Some(5)));
-        signals.heard(1, &ready(None));
-        signals.heard(3, &ready(Some(12)));
+        signals.heard(1, &ready(Some(5), None));
+        signals.heard(1, &ready(None, None));
+        signals.heard(3, &ready(Some(12), Some(Some(organization))));
+        signals.heard(3, &ready(Some(13), Some(None)));
+        signals.heard(3, &ready(Some(14), None));
+        let queue =
+            |shard, organization| ("ns".to_string(), "queue".to_string(), shard, organization);
         assert_eq!(
             *heard.lock().unwrap(),
-            vec![("ns".to_string(), "queue".to_string(), 12)]
+            vec![
+                queue(12, Some(Some(organization))),
+                queue(13, Some(None)),
+                queue(14, None),
+            ]
         );
     }
 
@@ -1038,6 +1091,7 @@ mod tests {
                     execution_id: execution_id.to_string(),
                 },
                 shard: None,
+                organization: None,
             })
             .unwrap()
         };

@@ -104,7 +104,12 @@ impl ScheduleExecutionService {
 
         // Notify pollers so a worker picks up the new workflow
         self.polling_manager
-            .notify_run_ready(&task_queue, &namespace, &execution.execution_id)
+            .notify_run_ready(
+                execution.organization_id,
+                &task_queue,
+                &namespace,
+                &execution.execution_id,
+            )
             .await;
 
         info!(

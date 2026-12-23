@@ -598,7 +598,12 @@ impl ChildOutcomeDelivery {
             preferred_worker,
         );
         self.polling_manager
-            .notify_run_ready(&parent.task_queue, &parent.namespace, &parent.execution_id)
+            .notify_run_ready(
+                parent.organization_id,
+                &parent.task_queue,
+                &parent.namespace,
+                &parent.execution_id,
+            )
             .await;
     }
 }

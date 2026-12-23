@@ -1528,17 +1528,26 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // A worker's poll reaches whichever engine its balancer picked, and
         // claims only this engine's shards. When another engine says runs
         // are ready on a shard this one does not own, one poll waiting here
-        // relays itself to that shard's owner (orcher-io/orcher#283).
+        // relays itself to that shard's owner (orcher-io/orcher#283): a poll
+        // of the runs' organization, which can claim them.
         if let (Some(shard_map), true) = (shard_map.clone(), owner_forwarder.is_some()) {
             let polling_manager = polling_manager.clone();
-            signals.on_runs_elsewhere(Arc::new(move |namespace, task_queue, shard| {
-                let Some(owner) = shard_map.owner_of(orcher_cluster::ShardId(shard as u32)) else {
-                    return;
-                };
-                if !shard_map.owns(orcher_cluster::ShardId(shard as u32)) {
-                    polling_manager.relay_a_waiting_poll(task_queue, namespace, owner.as_str());
-                }
-            }));
+            signals.on_runs_elsewhere(Arc::new(
+                move |namespace, task_queue, shard, organization| {
+                    let Some(owner) = shard_map.owner_of(orcher_cluster::ShardId(shard as u32))
+                    else {
+                        return;
+                    };
+                    if !shard_map.owns(orcher_cluster::ShardId(shard as u32)) {
+                        polling_manager.relay_a_waiting_poll(
+                            organization,
+                            task_queue,
+                            namespace,
+                            owner.as_str(),
+                        );
+                    }
+                },
+            ));
         }
         signals.start();
         // And each database's outbox processor claims when its database is
