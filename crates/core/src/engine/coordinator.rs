@@ -983,24 +983,23 @@ impl WorkflowCoordinator {
             "COORDINATOR: Task dispatched successfully"
         );
 
-        // Wake one waiting task poller (notify_one, not notify_all)
-        // Sync-match (direct task delivery) is disabled — it caused task loss
-        // under high concurrency. Wake-match is safe: poller wakes and claims
-        // from the outbox, which has durability guarantees.
+        // Wake one waiting task poll of the task's organization, which claims
+        // it from the outbox. The organization is the one the dispatch row was
+        // stamped with (see `outbox_task`): a poll of another organization's
+        // queue of the same name could not claim it.
         let task_manager_guard = self.task_polling_manager.read().await;
         if let Some(ref task_manager) = *task_manager_guard {
             if let (Some(queue), Some(ns)) = (
                 payload.get("task_queue").and_then(|v| v.as_str()),
                 payload.get("namespace").and_then(|v| v.as_str()),
             ) {
-                let woken = task_manager.waiters_registry().wake_waiters(ns, queue);
-                if woken == 0 {
-                    // No waiters — fall back to broadcast notifier
-                    task_manager
-                        .notifier()
-                        .notify_work_available(queue, ns)
-                        .await;
-                }
+                let organization_id = payload
+                    .get("organization_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| Uuid::parse_str(v).ok());
+                task_manager
+                    .notify_work_available(Some(organization_id), queue, ns)
+                    .await;
                 debug!(
                     task_queue = queue,
                     namespace = ns,

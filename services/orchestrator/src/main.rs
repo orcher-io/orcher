@@ -1165,45 +1165,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         }
     };
 
-    // Start sync-match cleanup task for expired waiters
-    let _sync_match_cleanup_handle: Option<tokio::task::JoinHandle<()>> =
-        if config.polling.use_sync_match && polling_manager.is_sync_match_enabled() {
-            let pm = polling_manager.clone();
-            let interval_secs = config.polling.routing_cleanup_interval_secs;
-            let mut shutdown_rx = shutdown.subscribe();
-            let handle = tokio::spawn(async move {
-                let mut interval =
-                    tokio::time::interval(std::time::Duration::from_secs(interval_secs));
-                interval.tick().await; // skip immediate tick
-                loop {
-                    tokio::select! {
-                        _ = interval.tick() => {
-                            if let Some(registry) = pm.waiters_registry() {
-                                let expired = registry.cleanup_expired();
-                                if expired > 0 {
-                                    tracing::debug!(
-                                        expired_count = expired,
-                                        "Sync-match cleanup: removed expired waiters"
-                                    );
-                                }
-                            }
-                        }
-                        _ = shutdown_rx.recv() => {
-                            tracing::info!("Sync-match cleanup task shutting down");
-                            break;
-                        }
-                    }
-                }
-            });
-            info!(
-                cleanup_interval_secs = interval_secs,
-                "Sync-match cleanup task started for expired waiters"
-            );
-            Some(handle)
-        } else {
-            None
-        };
-
     // Start reclaimer background task if notifications enabled
     let _reclaimer_handle = if config.polling.enable_notifications {
         info!(
@@ -1612,9 +1573,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // commands are processed, the CommandProcessor needs to notify TaskPollingManager
     // so task pollers are immediately woken up instead of waiting for poll timeout.
     use orcher_core::engine::dispatch::TaskPollingManager;
-    let task_polling_manager = Arc::new(TaskPollingManager::new(Arc::clone(
-        workflow_coordinator.outbox(),
-    )));
+    let task_polling_manager = Arc::new(
+        TaskPollingManager::new(Arc::clone(workflow_coordinator.outbox()))
+            .with_max_waiters_per_queue(config.polling.max_waiters_per_queue),
+    );
     info!(
         service = "grpc",
         component = "TaskPollingManager",

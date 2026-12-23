@@ -346,11 +346,7 @@ pub struct WorkflowExecutionService {
     /// Workflow execution logs repository for user-facing logs
     logs_repository: Arc<WorkflowExecutionLogsRepository>,
 
-    /// Optional direct dispatch service for sync-match fast path.
-    /// When set, start_workflow calls dispatch_with_sync_match immediately
-    /// after the outbox write, bypassing the outbox processor poll delay.
-    /// The outbox entry is marked completed after successful sync-match.
-    /// Uses std::sync::OnceLock for safe one-time initialization after Arc wrapping.
+    /// The task dispatch service, set once at startup after Arc wrapping.
     task_dispatch: std::sync::OnceLock<Arc<TaskDispatchService>>,
 
     /// Ends the queued tasks a cancellation request interrupts as the request

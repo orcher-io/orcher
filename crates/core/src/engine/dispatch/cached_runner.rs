@@ -1,6 +1,5 @@
 //! Cached workflow runner for replay optimization.
 
-use super::waiters::RoutedTask;
 use crate::engine::state::high_perf_cache::HighPerfCache;
 use crate::engine::state::types::WorkflowExecutionState;
 use orcher_common::error::{OrcherError, OrcherResult};
@@ -615,25 +614,6 @@ impl CachedWorkflowRunner {
             }
         }
     }
-}
-
-// ============================================================================
-// Convenience Functions
-// ============================================================================
-
-/// Check if a routed task has cached state
-pub fn has_cached_state(task: &RoutedTask) -> bool {
-    task.cached_state.is_some()
-}
-
-/// Get the workflow ID from a routed task
-pub fn get_workflow_id(task: &RoutedTask) -> &str {
-    &task.response.workflow_id
-}
-
-/// Get the execution ID from a routed task
-pub fn get_execution_id(task: &RoutedTask) -> &str {
-    &task.response.execution_id
 }
 
 // ============================================================================

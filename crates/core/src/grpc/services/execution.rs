@@ -2380,153 +2380,6 @@ impl ExecutionService {
         Ok(Response::new(response))
     }
 
-    /// Build task response from a sync-matched task (no outbox claim DB reads).
-    ///
-    /// The task data comes directly from the dispatch side through the oneshot channel.
-    /// The only DB write is mark_started (for observability), which is non-blocking.
-    async fn build_task_response_from_sync_match(
-        &self,
-        sync_task: crate::engine::dispatch::task_manager::SyncMatchedTask,
-        req: PollTaskExecutionRequest,
-        organization_id: Option<Uuid>,
-    ) -> Result<Response<PollTaskExecutionResponse>, Status> {
-        let payload = &sync_task.payload;
-        let workflow_id = payload
-            .get("workflow_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let execution_id = payload
-            .get("execution_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let task_id = payload
-            .get("task_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let task_type = payload
-            .get("task_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let input_bytes = payload
-            .get("input")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as u8))
-                    .collect::<Vec<u8>>()
-            })
-            .unwrap_or_default();
-
-        let task_execution_id_str = payload
-            .get("task_execution_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        let auto_heartbeat_timeout = self.auto_heartbeat_timeout(req.task_capabilities.as_ref());
-
-        // Create task token
-        let started_at_ms = Timestamptz::now().timestamp_millis();
-        let task_token = crate::grpc::task_token::encode(&crate::grpc::task_token::NewTaskToken {
-            workflow_id,
-            execution_id,
-            task_id,
-            attempt: dispatched_attempt(payload),
-            started_at_ms,
-            organization_id,
-        });
-
-        if !self
-            .take_task_attempt(
-                task_execution_id_str,
-                &req.identity,
-                &task_token,
-                task_id,
-                auto_heartbeat_timeout,
-                &req.worker_instance_id,
-            )
-            .await
-        {
-            // One refused because its workflow's cancellation stops it is
-            // ended now rather than handed out again and again.
-            if !self.task_already_taken(task_execution_id_str).await {
-                self.cancel_interrupted_queued_tasks(workflow_id).await;
-            }
-            return Ok(Response::new(Self::empty_task_response(req)));
-        }
-
-        // Taking the attempt settled its outbox row in the same statement (see
-        // `TaskExecutionRepository::mark_started_as`). A row left open could
-        // not have redelivered a lost response anyway: the attempt is started,
-        // so a later poll could not take it. A lost response is recovered by
-        // the attempt's timeouts, as for any polled task.
-
-        // Convert timeouts from payload
-        let schedule_to_start_timeout = payload
-            .get("schedule_to_start_timeout_secs")
-            .and_then(|v| v.as_i64())
-            .map(|secs| orcher_proto::prost_types::Duration {
-                seconds: secs,
-                nanos: 0,
-            });
-        let start_to_close_timeout = payload
-            .get("start_to_close_timeout_secs")
-            .and_then(|v| v.as_i64())
-            .map(|secs| orcher_proto::prost_types::Duration {
-                seconds: secs,
-                nanos: 0,
-            });
-        // The timeout the attempt runs under: the task's own, or the default
-        // it was just given for a worker that heartbeats on its own.
-        let heartbeat_timeout = payload
-            .get("heartbeat_timeout_secs")
-            .and_then(|v| v.as_i64())
-            .or(auto_heartbeat_timeout.map(i64::from))
-            .map(|secs| orcher_proto::prost_types::Duration {
-                seconds: secs,
-                nanos: 0,
-            });
-
-        // The task's retry policy, as the engine enforces it.
-        let retry_policy = payload
-            .get("retry_policy")
-            .map(crate::retries::retry_policy::stored_to_proto);
-
-        debug!(
-            workflow_id = %workflow_id,
-            execution_id = %execution_id,
-            task_id = %task_id,
-            task_type = %task_type,
-            "Returning sync-matched task to worker (0 DB reads on poll side)"
-        );
-
-        let response = PollTaskExecutionResponse {
-            task_token: task_token.into_bytes(),
-            workflow_id: workflow_id.to_string(),
-            execution_id: execution_id.to_string(),
-            task_id: task_id.to_string(),
-            task_type: task_type.to_string(),
-            task_queue: req.task_queue.clone(),
-            namespace: req.namespace.clone(),
-            input: input_bytes,
-            headers: crate::workflows::task_headers::from_stored(payload.get("headers")),
-            scheduled_time: Some(orcher_proto::prost_types::Timestamp {
-                seconds: sync_task.created_at.timestamp(),
-                nanos: sync_task.created_at.timestamp_subsec_nanos() as i32,
-            }),
-            attempt: dispatched_attempt(payload),
-            schedule_to_start_timeout,
-            start_to_close_timeout,
-            heartbeat_timeout,
-            retry_policy,
-            // Named by `deliverable_task`, which every polled task passes.
-            client_workflow_id: String::new(),
-            priority: dispatched_priority(payload),
-            rate_limit: rate_limit_of_payload(payload),
-        };
-
-        Ok(Response::new(response))
-    }
-
     /// The poll response of a task started for the completing worker as it
     /// was scheduled; see [`crate::workflows::commands::EagerReturn`].
     fn eager_task_response(
@@ -4475,7 +4328,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 .map_err(|e| poll_failure("Failed to poll for a task", e))?;
 
             return match task_opt {
-                Some(crate::engine::dispatch::task_manager::PollTaskResult::Claimed(task)) => {
+                Some(task) => {
                     poll_guard.success();
                     orcher_monitoring::metrics::record_poll_served(
                         "claimed",
@@ -4483,20 +4336,6 @@ impl ExecutionServiceTrait for ExecutionService {
                         &req.namespace,
                     );
                     let built = self.build_task_response(task, req, organization_id).await;
-                    self.deliverable_task(built, &caller).await
-                }
-                Some(crate::engine::dispatch::task_manager::PollTaskResult::SyncMatched(
-                    sync_task,
-                )) => {
-                    poll_guard.success();
-                    orcher_monitoring::metrics::record_poll_served(
-                        "sync_match",
-                        &req.task_queue,
-                        &req.namespace,
-                    );
-                    let built = self
-                        .build_task_response_from_sync_match(sync_task, req, organization_id)
-                        .await;
                     self.deliverable_task(built, &caller).await
                 }
                 None => {

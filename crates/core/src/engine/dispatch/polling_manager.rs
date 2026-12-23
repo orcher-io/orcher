@@ -15,7 +15,6 @@ use tokio::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 
 use super::converter::Converter;
-use super::waiters::WaitersRegistry;
 use orcher_common::types::dispatch::polling::{
     HeldRuns, PollExecutionRequest, PollExecutionResponse, QueueStats,
 };
@@ -32,7 +31,7 @@ use crate::engine::state::high_perf_cache::HighPerfCache;
 /// Coordinates long-polling, claim operations, notifications, and crash recovery
 /// to provide efficient work distribution to services.
 ///
-/// Serves polls from the sync-match waiters and the continuation queue first,
+/// Serves polls from runs handed to them and the continuation queue first,
 /// and claims from PostgreSQL otherwise.
 pub struct PollingManager {
     /// Claimer for atomic claim operations
@@ -64,9 +63,6 @@ pub struct PollingManager {
 
     /// Shutdown signal for reclaimer
     shutdown: Arc<Notify>,
-
-    /// Waiters registry for sync-match
-    waiters_registry: Option<Arc<WaitersRegistry>>,
 
     /// Workflow state cache for fast-path optimization
     state_cache: Option<Arc<HighPerfCache>>,
@@ -284,7 +280,6 @@ impl PollingManager {
             execution_repo,
             claim_timeout_secs,
             shutdown: Arc::new(Notify::new()),
-            waiters_registry: None,
             state_cache: None,
             prefetch_buffer: None,
             task_execution_repo: None,
@@ -339,9 +334,8 @@ impl PollingManager {
         self
     }
 
-    /// Create with sync-match support
-    ///
-    /// Enables direct dispatch to workers already waiting on a queue.
+    /// Create with the workflow state cache, so journals are loaded
+    /// incrementally.
     pub fn with_sync_match(
         execution_repo: Arc<WorkflowExecutionRepository>,
         journal_repo: Arc<JournalRepository>,
@@ -350,8 +344,7 @@ impl PollingManager {
     ) -> Self {
         info!(
             claim_timeout_secs = routing_config.claim_timeout_secs,
-            max_waiters_per_queue = routing_config.max_waiters_per_queue,
-            "Creating polling manager with sync-match"
+            "Creating polling manager with the state cache"
         );
 
         let notifier = Notifier::new();
@@ -361,7 +354,6 @@ impl PollingManager {
         );
         // Use cache-enabled converter for incremental journal loading
         let converter = Converter::with_cache(journal_repo, state_cache.clone());
-        let waiters_registry = Arc::new(WaitersRegistry::new(routing_config.max_waiters_per_queue));
 
         Self {
             claimer,
@@ -373,7 +365,6 @@ impl PollingManager {
             execution_repo,
             claim_timeout_secs: routing_config.claim_timeout_secs,
             shutdown: Arc::new(Notify::new()),
-            waiters_registry: Some(waiters_registry),
             state_cache: Some(state_cache),
             prefetch_buffer: None,
             task_execution_repo: None,
@@ -1753,23 +1744,6 @@ impl PollingManager {
     /// Get the claim timeout in seconds
     pub fn claim_timeout_secs(&self) -> i64 {
         self.claim_timeout_secs
-    }
-
-    /// Check if sync-match is enabled
-    pub fn is_sync_match_enabled(&self) -> bool {
-        self.waiters_registry.is_some()
-    }
-
-    /// Peek at waiting worker without removing from queue (sync-match)
-    pub fn peek_waiting_worker(&self, namespace: &str, task_queue: &str) -> Option<String> {
-        self.waiters_registry
-            .as_ref()
-            .and_then(|registry| registry.peek_waiter(namespace, task_queue))
-    }
-
-    /// Get waiters registry for sync-match (used by polling logic)
-    pub fn waiters_registry(&self) -> Option<Arc<WaitersRegistry>> {
-        self.waiters_registry.clone()
     }
 
     /// Get state cache for fast-path optimization

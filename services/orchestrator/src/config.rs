@@ -431,11 +431,9 @@ pub struct PollingConfig {
     #[serde(default = "default_use_sync_match")]
     pub use_sync_match: bool,
 
-    /// Maximum waiters per queue (sync-match)
-    /// Limits memory usage by capping the number of workers that can
-    /// register as waiting for work on a single queue.
-    /// Recommended: 10,000 (~2MB per queue at ~200 bytes per waiter)
-    /// Default: 10,000
+    /// The most task polls of one organization's queue that wait to be woken
+    /// by new work. Polls past it wait on the queue's shared notifier
+    /// instead. Must be above 0. Default: 10,000
     #[serde(default = "default_max_waiters_per_queue")]
     pub max_waiters_per_queue: usize,
 
@@ -485,9 +483,9 @@ pub struct PollingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_max_lease_secs: Option<u64>,
 
-    /// Cleanup interval for expired waiters in seconds (sync-match)
-    /// How often the background cleanup task runs.
-    /// Default: 30 seconds
+    /// No longer used: a waiting poll leaves its queue when its wait ends, so
+    /// there is nothing left to sweep. Kept so that configurations setting it
+    /// still load. Default: 30 seconds
     #[serde(default = "default_routing_cleanup_interval_secs")]
     pub routing_cleanup_interval_secs: u64,
 
@@ -1224,12 +1222,13 @@ impl OrchestratorConfig {
             );
         }
 
+        anyhow::ensure!(
+            self.polling.max_waiters_per_queue > 0,
+            "max_waiters_per_queue must be greater than 0"
+        );
+
         // Validate sync-match configuration
         if self.polling.use_sync_match {
-            anyhow::ensure!(
-                self.polling.max_waiters_per_queue > 0,
-                "max_waiters_per_queue must be greater than 0"
-            );
             anyhow::ensure!(
                 self.polling.routing_cleanup_interval_secs > 0,
                 "routing_cleanup_interval_secs must be greater than 0"

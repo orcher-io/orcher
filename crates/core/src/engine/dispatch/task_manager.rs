@@ -2,38 +2,17 @@
 
 use orcher_common::{error::OrcherError, OrcherResult};
 use orcher_storage::schema::types::coordination::OutboxTask;
-use serde_json::Value;
-use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use crate::engine::dispatch::waiters::{TaskQueueKey, WaitersRegistry};
+use crate::engine::dispatch::waiters::WaitersRegistry;
 use crate::engine::queues::outbox::OutboxQueue;
-use dashmap::DashMap;
 use orcher_dispatch::polling::notifier::Notifier;
 
-/// Task delivered via sync-match (bypasses outbox claim on poll side)
-#[derive(Debug)]
-pub struct SyncMatchedTask {
-    /// The full outbox task payload (contains all fields needed for response),
-    /// the attempt it delivers among them as `attempt_number`
-    pub payload: Value,
-    /// Outbox task ID (to mark as completed after delivery)
-    pub outbox_task_id: uuid::Uuid,
-    /// When the outbox task was created (for scheduled_time field)
-    pub created_at: orcher_common::types::time::Timestamptz,
-}
-
-/// Result of polling for a task — either claimed from outbox or sync-matched
-#[allow(clippy::large_enum_variant)]
-pub enum PollTaskResult {
-    /// Task claimed from outbox via DB (existing path)
-    Claimed(OutboxTask),
-    /// Task delivered directly via sync-match channel (fast path)
-    SyncMatched(SyncMatchedTask),
-}
+/// How many polls of one organization's queue wait to be woken, unless set
+/// otherwise; see [`TaskPollingManager::with_max_waiters_per_queue`].
+pub const DEFAULT_MAX_WAITERS_PER_QUEUE: usize = 10_000;
 
 /// Request for polling task execution work
 #[derive(Debug, Clone)]
@@ -100,22 +79,6 @@ impl PollTaskRequest {
     }
 }
 
-/// Task polling manager for orchestrating task execution polling
-///
-/// Coordinates long-polling, claim operations, and notifications
-/// to provide efficient work distribution to services with minimal CPU usage.
-/// A waiter for task sync-match: oneshot sender + expiry tracking
-struct TaskWaiter {
-    sender: oneshot::Sender<SyncMatchedTask>,
-    timeout_at: Instant,
-}
-
-impl TaskWaiter {
-    fn is_expired(&self) -> bool {
-        Instant::now() >= self.timeout_at
-    }
-}
-
 /// Task polling manager for distributing task work to service workers.
 pub struct TaskPollingManager {
     /// Outbox queue for claiming tasks
@@ -124,12 +87,9 @@ pub struct TaskPollingManager {
     /// Notifier for waking waiting services (fallback)
     notifier: Arc<Notifier>,
 
-    /// Waiters registry for workflow sync-match (kept for wake_waiters)
+    /// The polls waiting for work, per organization's queue, for new work to
+    /// wake one of them.
     waiters_registry: Arc<WaitersRegistry>,
-
-    /// Task-specific sync-match waiters: task_queue:namespace → FIFO queue of waiters
-    /// Dispatchers try to send SyncMatchedTask directly through these channels
-    task_waiters: DashMap<TaskQueueKey, VecDeque<TaskWaiter>>,
 
     /// Short retry interval when notification-based polling is active
     retry_interval: Duration,
@@ -160,17 +120,22 @@ impl TaskPollingManager {
     /// let manager = TaskPollingManager::new(outbox_queue);
     /// ```
     pub fn new(outbox: Arc<OutboxQueue>) -> Self {
-        info!("Creating task polling manager with sync-match support");
-
         Self {
             outbox,
             notifier: Arc::new(Notifier::new()),
-            waiters_registry: Arc::new(WaitersRegistry::new(10_000)),
-            task_waiters: DashMap::new(),
+            waiters_registry: Arc::new(WaitersRegistry::new(DEFAULT_MAX_WAITERS_PER_QUEUE)),
             retry_interval: Duration::from_millis(200),
             matching_store: std::sync::OnceLock::new(),
             worker_shutdowns: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Let at most `max` polls of one organization's queue wait to be woken
+    /// by new work; polls past it wait on the queue's shared notifier. At
+    /// least 1.
+    pub fn with_max_waiters_per_queue(mut self, max: usize) -> Self {
+        self.waiters_registry = Arc::new(WaitersRegistry::new(max.max(1)));
+        self
     }
 
     /// Answer the polls of workers that have said they are shutting down with
@@ -257,66 +222,6 @@ impl TaskPollingManager {
         &self.waiters_registry
     }
 
-    /// Try to deliver a task directly to a waiting poller (sync-match).
-    ///
-    /// If a poller is registered and waiting, sends the task through its oneshot
-    /// channel — the poller gets the task without any DB reads.
-    /// If no poller is waiting, falls back to wake notification so the poller
-    /// claims from the outbox.
-    ///
-    /// Returns true if sync-match succeeded (task delivered directly).
-    pub fn try_sync_match_task(
-        &self,
-        task_queue: &str,
-        namespace: &str,
-        task: SyncMatchedTask,
-    ) -> bool {
-        use orcher_monitoring::metrics::sync_match as prom;
-
-        let started = Instant::now();
-        prom::record_sync_match_attempt(task_queue, namespace);
-        let key = TaskQueueKey::from_refs(namespace, task_queue);
-
-        if let Some(mut queue) = self.task_waiters.get_mut(&key) {
-            // Pop waiters from front until we find a valid one
-            while let Some(waiter) = queue.pop_front() {
-                if waiter.is_expired() || waiter.sender.is_closed() {
-                    continue;
-                }
-                match waiter.sender.send(task) {
-                    Ok(()) => {
-                        prom::record_sync_match_success(task_queue, namespace, started.elapsed());
-                        debug!(
-                            task_queue = %task_queue,
-                            namespace = %namespace,
-                            "Sync-match: task delivered directly to poller (0 DB reads)"
-                        );
-                        return true;
-                    }
-                    Err(_returned_task) => {
-                        // Channel closed between check and send — try next waiter
-                        // But we lost the task data. Fall through to wake path.
-                        warn!("Sync-match channel closed during send, falling back to wake");
-                        break;
-                    }
-                }
-            }
-        }
-
-        // No sync-match — fall back to wake notification
-        prom::record_sync_match_miss(task_queue, namespace);
-        let woken = self.waiters_registry.wake_waiters(namespace, task_queue);
-        if woken == 0 {
-            let notifier = self.notifier.clone();
-            let tq = task_queue.to_string();
-            let ns = namespace.to_string();
-            tokio::spawn(async move {
-                notifier.notify_work_available(&tq, &ns).await;
-            });
-        }
-        false
-    }
-
     /// Poll for task execution work (long-poll with notifications)
     ///
     /// Attempts to claim a task from the outbox queue. If no task is
@@ -358,10 +263,7 @@ impl TaskPollingManager {
     ///     }
     /// }
     /// ```
-    pub async fn poll_task(
-        &self,
-        request: PollTaskRequest,
-    ) -> OrcherResult<Option<PollTaskResult>> {
+    pub async fn poll_task(&self, request: PollTaskRequest) -> OrcherResult<Option<OutboxTask>> {
         debug!(
             task_queue = %request.task_queue,
             namespace = %request.namespace,
@@ -375,7 +277,7 @@ impl TaskPollingManager {
 
         // First attempt: try claiming from outbox (handles tasks dispatched before we registered)
         if let Some(task) = self.claim_unless_shut_down(&request).await? {
-            return Ok(Some(PollTaskResult::Claimed(task)));
+            return Ok(Some(task));
         }
 
         // Ends the waits below when a shutdown covering this poll is added.
@@ -384,7 +286,7 @@ impl TaskPollingManager {
             request.as_shutdown_poll(),
         );
 
-        // Main loop: register for sync-match and fall back to outbox claim
+        // Main loop: wait to be woken, then claim
         loop {
             // A worker that has said it is shutting down is answered now, not
             // at the end of its poll timeout.
@@ -412,21 +314,22 @@ impl TaskPollingManager {
 
             let wait_duration = remaining.min(self.retry_interval);
 
-            // Register with WaitersRegistry for targeted wake (notify_one)
-            if let Some((wait_id, _receiver, wake_notify)) =
-                self.waiters_registry.register_with_wake(
-                    &request.namespace,
-                    &request.task_queue,
-                    &request.identity,
-                    wait_duration,
-                )
-            {
+            // Wait among this organization's polls of the queue, for new work
+            // of its own to wake one of them.
+            if let Some((wait_id, wake_notify)) = self.waiters_registry.register_with_wake(
+                request.organization_id,
+                &request.namespace,
+                &request.task_queue,
+                &request.identity,
+                wait_duration,
+            ) {
                 // Out of the queue's waiters once this wait ends, however it
                 // ends: on drop, so a poll cancelled while it waits leaves too.
                 // Left there, every pass of every poll stayed in the list
                 // until it was full, and each poll after that was refused.
                 let _registered = Registered {
                     registry: &self.waiters_registry,
+                    organization_id: request.organization_id,
                     namespace: &request.namespace,
                     task_queue: &request.task_queue,
                     wait_id,
@@ -438,7 +341,8 @@ impl TaskPollingManager {
                     _ = shutdown.wait() => continue,
                 }
             } else {
-                // Registry full — fall back to generic notifier
+                // This organization's queue is full: wait on the generic
+                // notifier instead.
                 let notify = self
                     .notifier
                     .get_or_create(&request.task_queue, &request.namespace)
@@ -449,7 +353,7 @@ impl TaskPollingManager {
                 }
             }
             if let Some(task) = self.claim_unless_shut_down(&request).await? {
-                return Ok(Some(PollTaskResult::Claimed(task)));
+                return Ok(Some(task));
             }
 
             tokio::task::yield_now().await;
@@ -548,34 +452,32 @@ impl TaskPollingManager {
         }
     }
 
-    /// Notify waiting pollers that new task work is available
+    /// Wake a poll waiting for task work on `task_queue` in `namespace`,
+    /// now that some is there: one of `organization`'s polls, whose claim can
+    /// take it, or, when the work's organization is not known (`None`), one of
+    /// each organization's waiting on those names.
     ///
-    /// This should be called by:
-    /// - CommandProcessor when tasks are dispatched to outbox
-    /// - Retry logic when tasks are scheduled for retry
-    /// - Any component that adds work to the outbox
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// // After dispatching tasks to outbox
-    /// outbox.enqueue_tasks(tasks).await?;
-    /// task_manager.notify_work_available("etl-jobs", "data-pipeline").await;
-    /// ```
-    pub async fn notify_work_available(&self, task_queue: &str, namespace: &str) {
+    /// Call it once the work is committed: the woken poll claims from
+    /// PostgreSQL, so delivery stays the claim's and a wake only saves the
+    /// poll its retry interval.
+    pub async fn notify_work_available(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+    ) {
         debug!(
             task_queue = %task_queue,
             namespace = %namespace,
+            organization = ?organization,
             "Notifying waiting services that task work is available"
         );
-        // Wake a parked poller directly so it claims the new task immediately,
-        // rather than idling the full `retry_interval` before its next scan.
-        // `wake_waiters` notifies exactly one waiter (avoiding claim races), and
-        // delivery still goes through the atomic outbox scan-claim, so
-        // exactly-once execution is unchanged — this only removes wake latency.
-        self.waiters_registry.wake_waiters(namespace, task_queue);
-        // Also poke the generic notifier, which covers pollers that fell back to
-        // it when the waiter registry was full.
+        // One poll per organization, not all: every poll woken would race to
+        // claim the same task.
+        self.waiters_registry
+            .wake_waiters(organization, namespace, task_queue);
+        // The polls that found their organization's queue full wait on the
+        // generic notifier, shared by every organization's polls of the queue.
         self.notifier
             .notify_work_available(task_queue, namespace)
             .await;
@@ -602,6 +504,7 @@ pub struct TaskPollingStats {
 /// A poll's place among its queue's waiters, given up when dropped.
 struct Registered<'a> {
     registry: &'a WaitersRegistry,
+    organization_id: Option<uuid::Uuid>,
     namespace: &'a str,
     task_queue: &'a str,
     wait_id: uuid::Uuid,
@@ -609,8 +512,12 @@ struct Registered<'a> {
 
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
-        self.registry
-            .unregister(self.namespace, self.task_queue, self.wait_id);
+        self.registry.unregister(
+            self.organization_id,
+            self.namespace,
+            self.task_queue,
+            self.wait_id,
+        );
     }
 }
 
@@ -627,32 +534,6 @@ mod tests {
         PgPool::connect(&database_url)
             .await
             .expect("Failed to connect to test database")
-    }
-
-    /// A task offered with no poller waiting is counted as a sync-match
-    /// attempt and a miss, and left for a poller to claim.
-    #[test]
-    fn an_offer_with_no_poller_waiting_is_counted_as_a_miss() {
-        use orcher_monitoring::metrics::sync_match::names;
-        use orcher_monitoring::metrics::testing::Recorded;
-
-        let recorded = Recorded::capture_async(async {
-            // Never connects: an offer reads nothing from the database.
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .connect_lazy("postgres://localhost/unused")
-                .expect("a lazy pool");
-            let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
-            let manager = TaskPollingManager::new(Arc::new(OutboxQueue::new(repo)));
-            let task = SyncMatchedTask {
-                payload: serde_json::json!({}),
-                outbox_task_id: uuid::Uuid::new_v4(),
-                created_at: orcher_common::types::time::Timestamptz::now(),
-            };
-            assert!(!manager.try_sync_match_task("q", "ns", task));
-        });
-        assert_eq!(recorded.counter(names::SYNC_MATCH_TOTAL), 1);
-        assert_eq!(recorded.counter(names::SYNC_MATCH_MISS_TOTAL), 1);
-        assert_eq!(recorded.counter(names::SYNC_MATCH_SUCCESS_TOTAL), 0);
     }
 
     /// A poll that waits out its timeout with nothing to claim leaves no
@@ -679,7 +560,9 @@ mod tests {
             .expect("poll");
         assert!(polled.is_none());
         assert_eq!(
-            manager.waiters_registry().waiter_count("default", &queue),
+            manager
+                .waiters_registry()
+                .waiter_count(None, "default", &queue),
             0,
             "the idle poll's waiters are still registered"
         );
@@ -697,7 +580,9 @@ mod tests {
         .await;
         assert!(cancelled.is_err(), "the poll was not still waiting");
         assert_eq!(
-            manager.waiters_registry().waiter_count("default", &queue),
+            manager
+                .waiters_registry()
+                .waiter_count(None, "default", &queue),
             0,
             "the cancelled poll's waiter is still registered"
         );
@@ -777,7 +662,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Send notification
-        manager.notify_work_available("test-queue", "default").await;
+        manager
+            .notify_work_available(Some(None), "test-queue", "default")
+            .await;
 
         // Poller should wake up and check for work
         // (In this test, it will still return None since no task was added,
