@@ -2111,8 +2111,14 @@ impl ExecutionService {
                 "Task handed back by its worker, uncounted, for another worker"
             );
             if let Some(ref task_manager) = self.task_polling_manager {
+                // The task's organization: its dispatch row is stamped with
+                // it, or, written before rows were stamped, is claimed by it.
                 task_manager
-                    .notify_work_available(&released.task_queue, &released.namespace)
+                    .notify_work_available(
+                        task.organization_id,
+                        &released.task_queue,
+                        &released.namespace,
+                    )
                     .await;
             }
         }
