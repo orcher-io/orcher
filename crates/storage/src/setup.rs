@@ -1993,34 +1993,51 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    #[ignore] // Run only with --ignored flag and a test database
-    async fn test_database_setup_development() {
-        let config =
-            SetupConfig::development("postgresql://orcher:orcher@localhost:5432/orcher_test_dev");
-        let result = setup_database(config).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    #[ignore] // Run only with --ignored flag and a test database
-    async fn test_migration_status_check() {
-        let config = PostgresConfig {
-            url: "postgresql://orcher:orcher@localhost:5432/orcher_test".to_string(),
-            ..Default::default()
-        };
-
-        let backend = PostgresBackend::new(config).await.unwrap();
-        let status = check_migration_status(backend.pool()).await;
-
-        // Should succeed or fail gracefully
-        match status {
-            Ok(s) => {
-                println!("Migration status: {:?}", s);
-            }
-            Err(e) => {
-                println!("Expected error (no migrations table): {}", e);
+    /// The test database's URL, or, given `database`, the URL of that
+    /// database on the same server.
+    fn test_url_for(database: Option<&str>) -> String {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5432/orcher_test".into());
+        match database {
+            None => url,
+            Some(database) => {
+                let (server, _) = url
+                    .rsplit_once('/')
+                    .expect("a database URL names a database");
+                format!("{server}/{database}")
             }
         }
+    }
+
+    /// A development setup creates its database when it is missing, and
+    /// brings it to the current schema.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL: TEST_DATABASE_URL
+    async fn a_development_setup_creates_and_migrates_its_database() {
+        let name = format!("orcher_setup_dev_{}", uuid::Uuid::new_v4().simple());
+        let url = test_url_for(Some(&name));
+        let result = setup_database(SetupConfig::development(url.as_str())).await;
+        let admin = sqlx::PgPool::connect(&test_url_for(None))
+            .await
+            .expect("connect to the test database");
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+            .execute(&admin)
+            .await;
+        result.expect("set up a development database");
+    }
+
+    /// The migration status of a migrated database reads.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL: TEST_DATABASE_URL
+    async fn the_migration_status_of_a_migrated_database_reads() {
+        let config = PostgresConfig {
+            url: test_url_for(None),
+            ..Default::default()
+        };
+        let backend = PostgresBackend::new(config).await.unwrap();
+        run_migrations(backend.pool()).await.expect("migrate");
+        check_migration_status(backend.pool())
+            .await
+            .expect("read the migration status");
     }
 }

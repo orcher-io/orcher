@@ -8980,6 +8980,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_atomic() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test atomic creation of workflow execution + outbox task
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -8998,7 +9000,7 @@ mod tests {
         });
 
         let idempotency_key = format!("test_key_{}", Uuid::new_v4());
-        let task_queue = "test-queue";
+        let task_queue = &queue;
 
         // Create execution and outbox task atomically
         let result = repo
@@ -9042,13 +9044,15 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_idempotency() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test idempotency - duplicate key should not fail
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
         let execution_id = format!("test_exec_{}", Uuid::new_v4());
         let idempotency_key = format!("test_key_{}", Uuid::new_v4());
-        let task_queue = "test-queue";
+        let task_queue = &queue;
 
         let execution1 = WorkflowExecution::builder()
             .execution_id(execution_id.clone())
@@ -9091,6 +9095,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_rollback_on_error() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test transaction rollback if outbox creation fails
         // This is harder to test directly, but we can verify that if the transaction
         // fails, neither the execution nor the outbox task are created
@@ -9115,7 +9121,7 @@ mod tests {
         let idempotency_key = format!("test_key_{}", Uuid::new_v4());
 
         let result = repo
-            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), "test-queue")
+            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), &queue)
             .await;
 
         // Should fail
@@ -9144,6 +9150,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_prevents_orphans() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Verify that we cannot have orphan executions
         // (execution created but no outbox task) with the atomic approach
 
@@ -9164,7 +9172,7 @@ mod tests {
 
         // Create atomically
         let result = repo
-            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), "test-queue")
+            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), &queue)
             .await;
 
         assert!(result.is_ok());
@@ -9199,6 +9207,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_success() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test successful claiming of next available execution
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9212,14 +9222,14 @@ mod tests {
             .parameters(serde_json::json!({"key": "value"}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         let created = repo.create(&execution).await.unwrap();
 
         // Claim the execution
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -9235,6 +9245,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_skip_locked() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test that SELECT FOR UPDATE SKIP LOCKED works
         // When one service claims, another service should skip it
         let pool = create_test_pool().await;
@@ -9249,14 +9261,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Service 1 claims
         let claimed1 = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -9264,7 +9276,7 @@ mod tests {
 
         // Service 2 tries to claim - should get nothing (execution already claimed)
         let claimed2 = repo
-            .claim_and_get_next("test-queue", "test", "service-2", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-2", 60, None, None)
             .await
             .unwrap();
 
@@ -9329,6 +9341,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_respects_priority() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test that claims respect priority ordering
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9343,7 +9357,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        low_priority.task_queue = "test-queue".to_string();
+        low_priority.task_queue = queue.clone();
         low_priority.status = "running".to_string();
 
         let mut high_priority = WorkflowExecution::builder()
@@ -9355,7 +9369,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        high_priority.task_queue = "test-queue".to_string();
+        high_priority.task_queue = queue.clone();
         high_priority.status = "running".to_string();
 
         // Create low priority first
@@ -9365,7 +9379,7 @@ mod tests {
 
         // Claim should get high priority first
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -9380,6 +9394,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_success() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test releasing a claim
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9393,13 +9409,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -9425,6 +9441,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_allows_reclaim() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test that releasing allows another service to claim
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9437,14 +9455,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Service 1 claims
         let claimed1 = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -9454,7 +9472,7 @@ mod tests {
 
         // Service 2 can now claim
         let claimed2 = repo
-            .claim_and_get_next("test-queue", "test", "service-2", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-2", 60, None, None)
             .await
             .unwrap();
 
@@ -9465,6 +9483,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test releasing stale claims from crashed services
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9478,7 +9498,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         let created = repo.create(&execution).await.unwrap();
@@ -9519,6 +9539,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_get_available_count() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -9532,7 +9554,7 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = if i == 0 { "pending" } else { "queued" }.to_string();
 
             repo.create(&execution).await.unwrap();
@@ -9547,11 +9569,11 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        claimed_exec.task_queue = "test-queue".to_string();
+        claimed_exec.task_queue = queue.clone();
         claimed_exec.status = "running".to_string();
 
         let _created = repo.create(&claimed_exec).await.unwrap();
-        repo.claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+        repo.claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -9564,21 +9586,18 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        completed_exec.task_queue = "test-queue".to_string();
+        completed_exec.task_queue = queue.clone();
         completed_exec.status = "completed".to_string();
         repo.create(&completed_exec).await.unwrap();
 
         // Count available (unclaimed, non-terminal)
-        let count = repo
-            .get_available_count("test-queue", "test")
-            .await
-            .unwrap();
+        let count = repo.get_available_count(&queue, "test").await.unwrap();
 
         assert_eq!(count, 3, "Should have 3 available executions");
 
         // Different namespace should have 0
         let count_other = repo
-            .get_available_count("test-queue", "other-namespace")
+            .get_available_count(&queue, "other-namespace")
             .await
             .unwrap();
 
@@ -9588,6 +9607,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_execution_for_poll_alias() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Verify the polling alias works correctly
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9600,7 +9621,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
@@ -9608,7 +9629,7 @@ mod tests {
         // Use the polling-friendly alias
         let claimed = repo
             .claim_execution_for_poll(
-                "test-queue",
+                &queue,
                 "test",
                 "service-1",
                 60,
@@ -9631,6 +9652,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_reclaim_expired_returns_execution_ids() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -9645,7 +9668,7 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = "running".to_string();
 
             let created = repo.create(&execution).await.unwrap();
@@ -9677,11 +9700,11 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        active_exec.task_queue = "test-queue".to_string();
+        active_exec.task_queue = queue.clone();
         active_exec.status = "running".to_string();
 
         let active = repo.create(&active_exec).await.unwrap();
-        repo.claim_and_get_next("test-queue", "test", "active-service", 3600, None, None)
+        repo.claim_and_get_next(&queue, "test", "active-service", 3600, None, None)
             .await
             .unwrap();
 
@@ -9717,6 +9740,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims_preserves_active() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test that active claims are not released
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9729,14 +9754,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Claim with future timeout (active claim)
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "active-service", 3600, None, None)
+            .claim_and_get_next(&queue, "test", "active-service", 3600, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -9760,6 +9785,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims_multiple() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test releasing multiple stale claims at once
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -9774,7 +9801,7 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = "running".to_string();
 
             let created = repo.create(&execution).await.unwrap();
