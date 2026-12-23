@@ -83,6 +83,14 @@ impl EagerReturn {
         }
     }
 
+    /// For a run on `task_queue` in `namespace`, as the completion's fence
+    /// read them: only tasks on the run's own queue go back, and with the
+    /// queue known no statement reads it from the run's row.
+    pub fn on_run_queue(self, task_queue: impl Into<String>, namespace: impl Into<String>) -> Self {
+        self.lock().run_queue = Some((task_queue.into(), namespace.into()));
+        self
+    }
+
     /// The tasks started for the worker, in the order they were.
     pub fn take_started(&self) -> Vec<EagerStart> {
         std::mem::take(&mut self.lock().started)
