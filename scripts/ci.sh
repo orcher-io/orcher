@@ -131,6 +131,7 @@ GUARDS=(
   "Startup — a shard database behind this build refuses the start|--lib a_shard_behind_this_build_refuses_the_start -- --ignored"
   "Starts — a workflow id is started once while open, per organization, as its reuse policy allows|--test workflow_id_reuse -- --ignored --test-threads=1"
   "Dispatch — a new run wakes a waiting workflow poll, also one that reads only the databases marked with new runs|--test start_wakes_polls -- --ignored --test-threads=1"
+  "Results — a client waiting on another engine than the one that ends its run is answered when it ends, not at its next look|--test results_heard_across_engines -- --ignored --test-threads=1"
   "Dispatch — a workflow poll that may not wait still claims what is ready|--test poll_without_waiting -- --ignored --test-threads=1"
   "Heartbeats — the heartbeats of several running tasks are found and recorded together|--test batched_heartbeats -- --ignored --test-threads=1"
   "Timeouts — a run timeout ends the run and is retried by a fresh run, the execution timeout bounds every run and is never retried, an unanswered activation is handed on after its task timeout|--test start_timeouts -- --ignored --test-threads=1"

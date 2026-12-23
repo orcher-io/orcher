@@ -1679,6 +1679,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     )))
     .with_payload_limits(config.limits.payload_limits());
 
+    // A client waiting on a run's result here hears of its end on another
+    // engine when that engine says so, not at its next look (#280).
+    if let Some(signals) = workflow_execution_repo.work_signals() {
+        signals.on_run_ended(workflow_service.answer_runs_ended_elsewhere());
+    }
+
     // Create ExecutionService for gRPC server with both polling managers
     let execution_service = ExecutionService::new(
         command_processor,

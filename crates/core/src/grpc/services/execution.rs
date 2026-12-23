@@ -6614,6 +6614,12 @@ impl ExecutionService {
     /// re-reads the chain on its own within a few seconds, so a lookup that
     /// fails costs latency, not an answer.
     async fn answer_result_waiters(&self, execution_id: &str) {
+        // The other engines' waiters too: a client often waits on another
+        // engine than the one that ended its run, which otherwise heard of
+        // the end only at its next look (#280).
+        if let Some(signals) = self.workflow_execution_repository.work_signals() {
+            signals.run_ended(Uuid::parse_str(execution_id).ok(), execution_id);
+        }
         let Some(ref notifier) = self.workflow_completion_notifier else {
             return;
         };
