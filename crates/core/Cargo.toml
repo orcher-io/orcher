@@ -18,7 +18,7 @@ orcher-monitoring = { path = "../monitoring" }
 orcher-dispatch = { path = "../dispatch" }
 
 orcher-events = { path = "../events", features = ["bus", "publisher", "storage", "projections"] }
-orcher-proto = "0.35"
+orcher-proto = "0.36"
 
 # Cluster ownership + routing types (ShardOwnership for the write-path fencing
 # guard; ShardRouter for per-shard pool selection). The `storage` feature exposes

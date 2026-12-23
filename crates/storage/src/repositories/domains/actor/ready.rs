@@ -147,10 +147,13 @@ impl ActorReadyOperationRepository {
         } else {
             "priority DESC, seq"
         };
+        // The rows are picked once, apart from the delete. As a subquery of
+        // the delete, the planner may run the pick again for each row it
+        // scans, and with SKIP LOCKED each run picks another row, so a claim
+        // of one took several.
         let sql = format!(
             r#"
-            DELETE FROM actor_ready_operations
-            WHERE operation_id IN (
+            WITH picked AS MATERIALIZED (
                 SELECT operation_id
                 FROM actor_ready_operations
                 WHERE ($1::uuid IS NULL OR organization_id = $1)
@@ -162,6 +165,8 @@ impl ActorReadyOperationRepository {
                 LIMIT $5
                 FOR UPDATE SKIP LOCKED
             )
+            DELETE FROM actor_ready_operations
+            WHERE operation_id IN (SELECT operation_id FROM picked)
             RETURNING seq, operation_id, owner_node, organization_id, actor_name, operation,
                       key, payload, mode, execution_id, metadata, priority
             "#
