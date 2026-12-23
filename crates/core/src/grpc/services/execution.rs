@@ -556,6 +556,15 @@ fn older_worker_cancellation() -> orcher_proto::orcher::v1::Command {
 /// long as the event took to arrive. Holding the claim makes a parked workflow
 /// behave like one waiting on a timer, with the claim-timeout reclaimer as the
 /// same backstop.
+/// What a completion's fence read of its run, under the activation's lock,
+/// that does not change while the run is open.
+struct AdmittedRun {
+    task_queue: String,
+    namespace: String,
+    claimed_by: Option<String>,
+    client_workflow_id: String,
+}
+
 fn claim_released_after_completion(
     workflow_completed: bool,
     workflow_failed: bool,
@@ -1521,10 +1530,31 @@ impl ExecutionService {
         execution_id: &str,
         activation: Option<i64>,
     ) {
+        self.return_permit_on(
+            &workflow.task_queue,
+            workflow.claimed_by.as_deref(),
+            namespace,
+            identity,
+            execution_id,
+            activation,
+        )
+    }
+
+    /// [`return_permit`](Self::return_permit) for a run on `task_queue`
+    /// claimed by `claimed_by`, without its row.
+    fn return_permit_on(
+        &self,
+        task_queue: &str,
+        claimed_by: Option<&str>,
+        namespace: &str,
+        identity: &str,
+        execution_id: &str,
+        activation: Option<i64>,
+    ) {
         match activation {
             Some(activation) => {
                 if !self.capacity_registry.release_activation(
-                    &workflow.task_queue,
+                    task_queue,
                     namespace,
                     execution_id,
                     activation,
@@ -1538,9 +1568,9 @@ impl ExecutionService {
             }
             None if !identity.is_empty() => release_activation_permit(
                 &self.capacity_registry,
-                &workflow.task_queue,
+                task_queue,
                 namespace,
-                workflow.claimed_by.as_deref(),
+                claimed_by,
                 identity,
                 execution_id,
             ),
@@ -2268,7 +2298,7 @@ impl ExecutionService {
             task_queue: req.task_queue.clone(),
             namespace: req.namespace.clone(),
             input: input_bytes,
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(payload.get("headers")),
             scheduled_time: Some(orcher_proto::prost_types::Timestamp {
                 seconds: task.created_at.timestamp(),
                 nanos: task.created_at.timestamp_subsec_nanos() as i32,
@@ -2415,7 +2445,7 @@ impl ExecutionService {
             task_queue: req.task_queue.clone(),
             namespace: req.namespace.clone(),
             input: input_bytes,
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(payload.get("headers")),
             scheduled_time: Some(orcher_proto::prost_types::Timestamp {
                 seconds: sync_task.created_at.timestamp(),
                 nanos: sync_task.created_at.timestamp_subsec_nanos() as i32,
@@ -2477,7 +2507,7 @@ impl ExecutionService {
             task_queue: task.task_queue.clone(),
             namespace: task.namespace.clone(),
             input: task.input.clone().unwrap_or_default(),
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(Some(&task.headers)),
             scheduled_time: Some(prost_types::Timestamp {
                 seconds: task.scheduled_at.timestamp(),
                 nanos: task.scheduled_at.timestamp_subsec_nanos() as i32,
@@ -2652,6 +2682,16 @@ impl ExecutionService {
             }
         };
 
+        // What the fence read of the run under its lock, and what stays so
+        // while the run is open: a completion that suspends the run needs no
+        // other read of the row (#266).
+        let admitted = fence.as_ref().map(|fence| AdmittedRun {
+            task_queue: fence.task_queue().to_string(),
+            namespace: fence.namespace().to_string(),
+            claimed_by: fence.claimed_by().map(str::to_string),
+            client_workflow_id: fence.client_workflow_id().to_string(),
+        });
+
         // A worker from before cancellation requests did not hand the request
         // to the workflow, so what it reports is the workflow carrying on as if
         // nothing had been asked. Its commands are replaced by the
@@ -2690,14 +2730,18 @@ impl ExecutionService {
         // and started in the transactions that schedule them, so no poller is
         // woken for, or handed, one of them (orcher-io/orcher#214).
         let eager = (req.eager_task_slots > 0).then(|| {
-            crate::workflows::commands::EagerReturn::new(
+            let eager = crate::workflows::commands::EagerReturn::new(
                 req.identity.clone(),
                 req.eager_task_slots as usize,
                 receive_limit,
                 std::time::Duration::from_secs(10),
                 self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
                 self.fairness_gate.clone(),
-            )
+            );
+            match admitted.as_ref() {
+                Some(run) => eager.on_run_queue(run.task_queue.clone(), run.namespace.clone()),
+                None => eager,
+            }
         });
 
         // Process commands through CommandProcessor with result for eager task return
@@ -2836,7 +2880,10 @@ impl ExecutionService {
         }
 
         // Single DB lookup shared by claim/permit release, the child→parent
-        // resume, and eager dispatch below.
+        // resume, and eager dispatch below. A completion that suspends the
+        // run, as most do, takes what those need from the fence's read and
+        // reads nothing more; one that ends it reads the row as the ending
+        // left it.
         //
         // It used to be skipped entirely when `identity` was empty, because the
         // round-trip was hoisted here for permit release — which does need an
@@ -2847,22 +2894,38 @@ impl ExecutionService {
         //
         // A lookup error is also not "no such row": `.ok().flatten()` made a
         // failing query indistinguishable from a workflow that has no parent.
-        let workflow_info = match self
-            .workflow_execution_repository
-            .find_by_execution_id(&req.execution_id)
-            .await
-        {
-            Ok(found) => found,
-            Err(e) => {
-                error!(
-                    execution_id = %req.execution_id,
-                    error = %e,
-                    "Could not load the completed execution: if it is a child, its \
-                     parent will not be resumed, and its permit is not returned"
-                );
-                None
+        let read_run = should_release_claim || admitted.is_none();
+        let workflow_info = if read_run {
+            match self
+                .workflow_execution_repository
+                .find_by_execution_id(&req.execution_id)
+                .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    error!(
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Could not load the completed execution: if it is a child, its \
+                         parent will not be resumed, and its permit is not returned"
+                    );
+                    None
+                }
             }
+        } else {
+            None
         };
+
+        // The run's queue and claim, for its permit: from the row when it was
+        // read, else from the fence.
+        let run_permit = workflow_info
+            .as_ref()
+            .map(|w| (w.task_queue.as_str(), w.claimed_by.as_deref()))
+            .or_else(|| {
+                admitted
+                    .as_ref()
+                    .map(|r| (r.task_queue.as_str(), r.claimed_by.as_deref()))
+            });
 
         // Only release claim if workflow is truly finished (CompleteWorkflow or FailWorkflow).
         // If the workflow is just suspending — on tasks, a timer, a child workflow,
@@ -2888,9 +2951,10 @@ impl ExecutionService {
                 .ok();
 
             // Release worker capacity permit
-            if let Some(ref workflow) = workflow_info {
-                self.return_permit(
-                    workflow,
+            if let Some((task_queue, claimed_by)) = run_permit {
+                self.return_permit_on(
+                    task_queue,
+                    claimed_by,
                     &req.namespace,
                     &req.identity,
                     &req.execution_id,
@@ -2909,9 +2973,10 @@ impl ExecutionService {
             // The permit is released so the worker can poll for other work.
             // The claim is kept so this workflow won't be re-polled until its
             // resume path releases it.
-            if let Some(ref workflow) = workflow_info {
-                self.return_permit(
-                    workflow,
+            if let Some((task_queue, claimed_by)) = run_permit {
+                self.return_permit_on(
+                    task_queue,
+                    claimed_by,
                     &req.namespace,
                     &req.identity,
                     &req.execution_id,
@@ -2977,12 +3042,16 @@ impl ExecutionService {
         // The tasks started for the worker as they were scheduled, named by
         // the run's own row, already read: an eager task skips the poll that
         // names the others.
-        let eager_tasks: Vec<PollTaskExecutionResponse> = match workflow_info.as_ref() {
-            Some(workflow) => processing_result
+        let client_workflow_id = workflow_info
+            .as_ref()
+            .map(|w| w.client_workflow_id())
+            .or_else(|| admitted.as_ref().map(|r| r.client_workflow_id.as_str()));
+        let eager_tasks: Vec<PollTaskExecutionResponse> = match client_workflow_id {
+            Some(client_workflow_id) => processing_result
                 .eager_started
                 .iter()
                 .map(|start| PollTaskExecutionResponse {
-                    client_workflow_id: workflow.client_workflow_id().to_string(),
+                    client_workflow_id: client_workflow_id.to_string(),
                     ..Self::eager_task_response(start)
                 })
                 .collect(),

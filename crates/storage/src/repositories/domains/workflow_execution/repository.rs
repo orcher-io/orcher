@@ -1154,6 +1154,7 @@ pub struct ActivationFence {
     organization_id: Option<Uuid>,
     namespace: String,
     cancel_requested_at: Option<Timestamptz>,
+    workflow_id: Option<String>,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -1278,6 +1279,17 @@ impl ActivationFence {
     /// rest of the fence, so a completion learns it without another query.
     pub fn cancel_requested_at(&self) -> Option<Timestamptz> {
         self.cancel_requested_at
+    }
+
+    /// The workflow id the run was started under, if it was given one.
+    pub fn workflow_id(&self) -> Option<&str> {
+        self.workflow_id.as_deref()
+    }
+
+    /// The id a client knows the run by: its workflow id, or its execution
+    /// id when it has none, as [`WorkflowExecution::client_workflow_id`].
+    pub fn client_workflow_id(&self) -> &str {
+        self.workflow_id.as_deref().unwrap_or(&self.execution_id)
     }
 
     /// Leave the fence having changed nothing, and wait until the lock is
@@ -1578,6 +1590,17 @@ fn organization_predicate(organization_id: Option<Uuid>, param: &str) -> String 
 }
 
 /// Whichever of two rows was submitted later.
+/// What [`WorkflowExecutionRepository::start_lookups`] found.
+#[derive(Debug, Default)]
+pub struct StartLookups {
+    /// The run an earlier start with the same request id made.
+    pub by_request: Option<WorkflowExecution>,
+    /// The open run holding the workflow id.
+    pub holder: Option<WorkflowExecution>,
+    /// The latest run of the workflow id, open or closed.
+    pub latest: Option<WorkflowExecution>,
+}
+
 fn later_submitted(
     a: Option<WorkflowExecutionRow>,
     b: Option<WorkflowExecutionRow>,
@@ -2801,6 +2824,82 @@ impl WorkflowExecutionRepository {
         Ok(found.map(Into::into))
     }
 
+    /// What a start looks up before it starts a run, in one statement per
+    /// database: the run the start with request id `request_id` made
+    /// ([`Self::find_by_start_request`]), the open run holding `workflow_id`
+    /// ([`Self::open_run_holding`]) and the latest run of it
+    /// ([`Self::latest_run_named`]). Each was a statement on every database
+    /// of its own, so a start under a workflow id with a request id cost
+    /// three statements a database (#266). Those not given are not looked
+    /// up.
+    pub async fn start_lookups(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        workflow_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> OrcherResult<StartLookups> {
+        let mut found = StartLookups::default();
+        if workflow_id.is_none() && request_id.is_none() {
+            return Ok(found);
+        }
+        #[derive(sqlx::FromRow)]
+        struct Found {
+            looked_for: String,
+            #[sqlx(flatten)]
+            row: WorkflowExecutionRow,
+        }
+        let sql = format!(
+            concat!(
+                "(SELECT 'request' AS looked_for, ",
+                crate::repositories::columns::workflow_executions!(),
+                " FROM workflow_executions \
+                 WHERE $4::text IS NOT NULL \
+                   AND COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid) \
+                       = COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid) \
+                   AND namespace = $2 AND start_request_id = $4 \
+                 LIMIT 1) \
+                 UNION ALL \
+                 (SELECT 'holder' AS looked_for, ",
+                crate::repositories::columns::workflow_executions!(),
+                " FROM workflow_executions \
+                 WHERE $3::text IS NOT NULL AND {HOLD_SCOPE} AND {HOLDS_OPEN} \
+                 ORDER BY submitted_at DESC LIMIT 1) \
+                 UNION ALL \
+                 (SELECT 'latest' AS looked_for, ",
+                crate::repositories::columns::workflow_executions!(),
+                " FROM workflow_executions \
+                 WHERE $3::text IS NOT NULL AND {HOLD_SCOPE} \
+                   AND (holds_workflow_id OR parent_execution_id IS NULL) \
+                 ORDER BY submitted_at DESC LIMIT 1)"
+            ),
+            HOLD_SCOPE = HOLD_SCOPE,
+            HOLDS_OPEN = HOLDS_OPEN,
+        );
+        let (mut by_request, mut holder, mut latest) = (None, None, None);
+        for pool in self.scan_pools() {
+            let rows: Vec<Found> = sqlx::query_as(&sql)
+                .bind(organization_id)
+                .bind(namespace)
+                .bind(workflow_id)
+                .bind(request_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("Failed to look up a start: {}", e)))?;
+            for Found { looked_for, row } in rows {
+                match looked_for.as_str() {
+                    "request" => by_request = by_request.or(Some(row)),
+                    "holder" => holder = later_submitted(holder, Some(row)),
+                    _ => latest = later_submitted(latest, Some(row)),
+                }
+            }
+        }
+        found.by_request = by_request.map(Into::into);
+        found.holder = holder.map(Into::into);
+        found.latest = latest.map(Into::into);
+        Ok(found)
+    }
+
     /// The run the start with request id `request_id` made in
     /// `organization_id`'s `namespace`, on any shard, whatever has become of
     /// it since.
@@ -3597,9 +3696,11 @@ impl WorkflowExecutionRepository {
             Option<Uuid>,
             String,
             Option<Timestamptz>,
+            Option<String>,
         )> = sqlx::query_as(
             "SELECT activation_seq, completed_activation, status, claimed_by, task_queue, \
-                 parent_execution_id, organization_id, namespace, cancel_requested_at \
+                 parent_execution_id, organization_id, namespace, cancel_requested_at, \
+                 workflow_id \
                  FROM workflow_executions WHERE execution_id = $1",
         )
         .bind(execution_id)
@@ -3618,6 +3719,7 @@ impl WorkflowExecutionRepository {
                 organization_id,
                 namespace,
                 cancel_requested_at,
+                workflow_id,
             )| {
                 ActivationFence {
                     tx,
@@ -3631,6 +3733,7 @@ impl WorkflowExecutionRepository {
                     organization_id,
                     namespace,
                     cancel_requested_at,
+                    workflow_id,
                     _slot: slot,
                 }
             },
@@ -6771,6 +6874,17 @@ impl WorkflowExecutionRepository {
         .await
     }
 
+    /// Whether the run `execution_id` is on `pool`'s database.
+    async fn execution_is_on(&self, pool: &PgPool, execution_id: &str) -> OrcherResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE execution_id = $1)",
+        )
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to look for a run: {e}")))
+    }
+
     /// The claim of [`claim_execution_by_id_from`](Self::claim_execution_by_id_from)
     /// and [`claim_one_of_from`](Self::claim_one_of_from): the same row
     /// changes under the same rules, and only how the run is picked differs.
@@ -7015,6 +7129,20 @@ impl WorkflowExecutionRepository {
                 break;
             }
             read.found_nothing(pool);
+            // A claim of one run that missed on the database its id names,
+            // where the run nearly always is, asks whether it is there:
+            // then it was not claimable, as when another poll took it first,
+            // and the other databases are not read for it. They were, one
+            // statement each, for every such miss (#266). A run whose id
+            // names another database than its own is still looked for there.
+            if let ClaimedBy::Id(id) = &claimed {
+                if std::ptr::eq(pool, *read.pools().first().expect("this pool"))
+                    && read.pools().len() > 1
+                    && self.execution_is_on(pool, id).await?
+                {
+                    break;
+                }
+            }
         }
 
         if let Some(ref exec) = execution {

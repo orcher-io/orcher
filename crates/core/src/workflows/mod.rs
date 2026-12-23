@@ -6,6 +6,7 @@ pub mod event_delivery;
 pub mod execution;
 pub mod journal;
 pub mod retry;
+pub mod task_headers;
 
 // Re-export main types
 pub use commands::{CommandProcessingResult, CommandProcessor};

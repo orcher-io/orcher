@@ -821,6 +821,8 @@ impl WorkflowCoordinator {
             "start_to_close_timeout_secs": task.start_to_close_timeout_secs,
             "heartbeat_timeout_secs": task.heartbeat_timeout_secs,
             "retry_policy": task.retry_policy,
+            // As task_executions keeps them; see workflows::task_headers.
+            "headers": task.headers,
             "task_execution_id": task.id.as_uuid().to_string(),
             "attempt_number": task.attempt_number,
             // Carried so the dispatch is stamped with its organization, which
