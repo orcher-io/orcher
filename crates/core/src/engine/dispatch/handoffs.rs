@@ -15,6 +15,12 @@
 //! and answers with the run, so a run claimed for a poll is never dropped. A
 //! poll whose caller has gone cannot answer: the claim made for it is then
 //! given back by the waker, which wakes the run as before.
+//!
+//! A poll may also be sent on (#283). A worker's poll reaches whichever
+//! engine its balancer picked, and an engine claims only the runs on its own
+//! shards. When this engine hears that runs are ready on another engine's
+//! shards, one poll waiting here that may be relayed is told which engine,
+//! and relays itself there for the rest of its wait.
 
 use orcher_common::types::dispatch::polling::PollExecutionRequest;
 use orcher_storage::repositories::domains::workflow_execution::ClaimFor;
@@ -76,17 +82,38 @@ impl PollClaim {
 /// it could not be claimed for the poll.
 pub type Outcome = Option<WorkflowExecution>;
 
+/// What a picked poll is told.
+#[derive(Debug)]
+pub enum Handed {
+    /// The outcome of the claim made for it.
+    Claimed(Option<Box<WorkflowExecution>>),
+    /// Ready runs are on the shards of the engine named, which this one may
+    /// not claim: relay the poll there.
+    RelayTo(String),
+}
+
+impl Handed {
+    /// The run claimed for the poll, if one was.
+    pub fn run(self) -> Outcome {
+        match self {
+            Handed::Claimed(outcome) => outcome.map(|run| *run),
+            Handed::RelayTo(_) => None,
+        }
+    }
+}
+
 struct Entry {
     id: u64,
     claim: PollClaim,
-    answer: oneshot::Sender<Outcome>,
+    relayable: bool,
+    answer: oneshot::Sender<Handed>,
 }
 
 /// A poll picked to be handed a run: claim it with [`claim`](Self::claim),
 /// then [`answer`](Self::answer).
 pub struct Picked {
     claim: PollClaim,
-    answer: oneshot::Sender<Outcome>,
+    answer: oneshot::Sender<Handed>,
 }
 
 impl Picked {
@@ -99,10 +126,10 @@ impl Picked {
     /// run when the poll has gone and cannot answer with it: the caller
     /// gives the claim back.
     pub fn answer(self, outcome: Outcome) -> Result<(), WorkflowExecution> {
-        match self.answer.send(outcome) {
+        match self.answer.send(Handed::Claimed(outcome.map(Box::new))) {
             Ok(()) => Ok(()),
-            Err(Some(run)) => Err(run),
-            Err(None) => Ok(()),
+            Err(Handed::Claimed(Some(run))) => Err(*run),
+            Err(_) => Ok(()),
         }
     }
 }
@@ -127,14 +154,24 @@ impl Handoffs {
     /// Register a poll of `task_queue` in `namespace` that may claim as
     /// `claim` as waiting. It waits until the returned [`Waiting`] is
     /// dropped or [`left`](Waiting::left).
-    pub fn wait(self: &Arc<Self>, task_queue: &str, namespace: &str, claim: PollClaim) -> Waiting {
+    /// A `relayable` poll may be told to relay itself to another engine
+    /// ([`relay_one`](Self::relay_one)).
+    pub fn wait(
+        self: &Arc<Self>,
+        task_queue: &str,
+        namespace: &str,
+        claim: PollClaim,
+        relayable: bool,
+    ) -> Waiting {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (answer, outcome) = oneshot::channel();
         let key = (task_queue.to_string(), namespace.to_string());
-        self.lock()
-            .entry(key.clone())
-            .or_default()
-            .push(Entry { id, claim, answer });
+        self.lock().entry(key.clone()).or_default().push(Entry {
+            id,
+            claim,
+            relayable,
+            answer,
+        });
         Waiting {
             handoffs: self.clone(),
             key,
@@ -174,6 +211,30 @@ impl Handoffs {
         })
     }
 
+    /// Tell the longest waiting poll of `task_queue` in `namespace` that may
+    /// be relayed to relay itself to the engine `node`. `false` when no such
+    /// poll waits.
+    pub fn relay_one(&self, task_queue: &str, namespace: &str, node: &str) -> bool {
+        let mut queues = self.lock();
+        let key = (task_queue.to_string(), namespace.to_string());
+        let Some(entries) = queues.get_mut(&key) else {
+            return false;
+        };
+        entries.retain(|entry| !entry.answer.is_closed());
+        let mut relayed = false;
+        while let Some(at) = entries.iter().position(|entry| entry.relayable) {
+            let entry = entries.remove(at);
+            if entry.answer.send(Handed::RelayTo(node.to_string())).is_ok() {
+                relayed = true;
+                break;
+            }
+        }
+        if entries.is_empty() {
+            queues.remove(&key);
+        }
+        relayed
+    }
+
     /// Whether a poll of `task_queue` in `namespace` waits here.
     pub fn has_waiting(&self, task_queue: &str, namespace: &str) -> bool {
         self.lock()
@@ -203,16 +264,17 @@ pub struct Waiting {
     handoffs: Arc<Handoffs>,
     key: (String, String),
     id: u64,
-    outcome: Option<oneshot::Receiver<Outcome>>,
+    outcome: Option<oneshot::Receiver<Handed>>,
 }
 
 impl Waiting {
-    /// Resolves with the outcome of a claim made for this poll once it has
-    /// been picked. Pending until then.
-    pub async fn handed(&mut self) -> Outcome {
+    /// Resolves with what this poll is told once it has been picked: the
+    /// outcome of a claim made for it, or where to relay itself. Pending
+    /// until then.
+    pub async fn handed(&mut self) -> Handed {
         match self.outcome.as_mut() {
             Some(outcome) => {
-                let handed = outcome.await.ok().flatten();
+                let handed = outcome.await.unwrap_or(Handed::Claimed(None));
                 self.outcome = None;
                 handed
             }
@@ -220,15 +282,16 @@ impl Waiting {
         }
     }
 
-    /// Stop waiting. When the poll was picked already, wait for the claim
-    /// made for it and return its run, which the poll answers with.
-    pub async fn left(mut self) -> Outcome {
+    /// Stop waiting. When the poll was picked already, wait for what it is
+    /// told: the run claimed for it, which the poll answers with, or where
+    /// to relay itself.
+    pub async fn left(mut self) -> Handed {
         if self.handoffs.leave(&self.key, self.id) {
-            return None;
+            return Handed::Claimed(None);
         }
         match self.outcome.take() {
-            Some(outcome) => outcome.await.ok().flatten(),
-            None => None,
+            Some(outcome) => outcome.await.unwrap_or(Handed::Claimed(None)),
+            None => Handed::Claimed(None),
         }
     }
 }
@@ -260,9 +323,9 @@ mod tests {
     #[tokio::test]
     async fn the_process_holding_the_run_is_picked_first_then_the_longest_waiting() {
         let handoffs = Arc::new(Handoffs::new());
-        let _a = handoffs.wait("q", "ns", claim("a"));
-        let _b = handoffs.wait("q", "ns", claim("b"));
-        let _c = handoffs.wait("q", "ns", claim("c"));
+        let _a = handoffs.wait("q", "ns", claim("a"), false);
+        let _b = handoffs.wait("q", "ns", claim("b"), false);
+        let _c = handoffs.wait("q", "ns", claim("c"), false);
         let picked = handoffs.pick("q", "ns", Some("b")).expect("a poll");
         assert_eq!(picked.claim().worker_instance_id(), Some("b"));
         let picked = handoffs.pick("q", "ns", Some("nobody")).expect("a poll");
@@ -273,13 +336,13 @@ mod tests {
     #[tokio::test]
     async fn a_poll_that_leaves_is_not_picked() {
         let handoffs = Arc::new(Handoffs::new());
-        let waiting = handoffs.wait("q", "ns", claim("a"));
+        let waiting = handoffs.wait("q", "ns", claim("a"), false);
         assert!(handoffs.has_waiting("q", "ns"));
-        assert!(waiting.left().await.is_none());
+        assert!(waiting.left().await.run().is_none());
         assert!(!handoffs.has_waiting("q", "ns"));
         assert!(handoffs.pick("q", "ns", None).is_none());
         {
-            let _dropped = handoffs.wait("q", "ns", claim("b"));
+            let _dropped = handoffs.wait("q", "ns", claim("b"), false);
         }
         assert!(handoffs.pick("q", "ns", None).is_none());
     }
@@ -287,21 +350,36 @@ mod tests {
     #[tokio::test]
     async fn a_poll_picked_as_it_leaves_still_gets_its_answer() {
         let handoffs = Arc::new(Handoffs::new());
-        let waiting = handoffs.wait("q", "ns", claim("a"));
+        let waiting = handoffs.wait("q", "ns", claim("a"), false);
         let picked = handoffs.pick("q", "ns", None).expect("a poll");
         let leaving = tokio::spawn(waiting.left());
         tokio::task::yield_now().await;
         picked.answer(None).expect("the poll is there");
-        assert!(leaving.await.expect("left").is_none());
+        assert!(leaving.await.expect("left").run().is_none());
     }
 
     #[tokio::test]
     async fn a_poll_gone_before_its_answer_hands_the_answer_back() {
         let handoffs = Arc::new(Handoffs::new());
-        let waiting = handoffs.wait("q", "ns", claim("a"));
+        let waiting = handoffs.wait("q", "ns", claim("a"), false);
         let picked = handoffs.pick("q", "ns", None).expect("a poll");
         drop(waiting);
         // No run to give back: a missed claim is answered with nothing.
         assert!(picked.answer(None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_a_poll_that_may_be_relayed_is_told_where_to_go() {
+        let handoffs = Arc::new(Handoffs::new());
+        let _fixed = handoffs.wait("q", "ns", claim("a"), false);
+        let mut relayable = handoffs.wait("q", "ns", claim("b"), true);
+        assert!(handoffs.relay_one("q", "ns", "node-2"));
+        match relayable.handed().await {
+            Handed::RelayTo(node) => assert_eq!(node, "node-2"),
+            other => panic!("told {other:?}"),
+        }
+        // None left that may be relayed; the other still waits for a run.
+        assert!(!handoffs.relay_one("q", "ns", "node-2"));
+        assert!(handoffs.has_waiting("q", "ns"));
     }
 }

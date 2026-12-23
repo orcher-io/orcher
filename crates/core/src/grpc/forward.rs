@@ -76,9 +76,10 @@ use orcher_proto::orcher::v1::{
     CheckpointWorkflowExecutionResponse, CompleteActorOperationRequest,
     CompleteActorOperationResponse, CompleteWorkflowExecutionRequest,
     CompleteWorkflowExecutionResponse, DeleteStateRequest, DeleteStateResponse,
-    InvokeOperationRequest, InvokeOperationResponse, ReadActorStreamRequest,
-    ReadActorStreamResponse, ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse,
-    SetStateRequest, SetStateResponse,
+    InvokeOperationRequest, InvokeOperationResponse, PollWorkflowExecutionRequest,
+    PollWorkflowExecutionResponse, ReadActorStreamRequest, ReadActorStreamResponse,
+    ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse, SetStateRequest,
+    SetStateResponse,
 };
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -119,6 +120,10 @@ const RPC_SET_STATE: &str = "SetState";
 const RPC_DELETE_STATE: &str = "DeleteState";
 const RPC_APPEND_ACTOR_STREAM: &str = "AppendRunStream";
 const RPC_READ_ACTOR_STREAM: &str = "ReadActorStream";
+const RPC_POLL_WORKFLOW_EXECUTION: &str = "PollWorkflowExecution";
+
+/// Beyond a relayed poll's own wait, for the owner to answer at its end.
+const POLL_RELAY_MARGIN: Duration = Duration::from_secs(5);
 
 /// Attempts at opening a connection to the owner before handling the request
 /// here instead. The second covers a connection refused while the owner was
@@ -440,6 +445,40 @@ impl OwnerForwarder {
             |channel, limit, request| async move {
                 execution_client(channel, limit)
                     .complete_workflow_execution(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay the rest of a workflow poll to `owner` at `address`, whose
+    /// shards have ready runs this node may not claim (#283). `body` carries
+    /// what is left of the poll's wait; the relay may take that long, and a
+    /// little more for the owner to answer at its end.
+    pub async fn poll_workflow_execution(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: PollWorkflowExecutionRequest,
+        received_at: Instant,
+    ) -> Relayed<PollWorkflowExecutionRequest, PollWorkflowExecutionResponse> {
+        let wait = body
+            .poll_timeout
+            .as_ref()
+            .map(|t| Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32))
+            .unwrap_or_default();
+        self.relay(
+            RPC_POLL_WORKFLOW_EXECUTION,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            wait + POLL_RELAY_MARGIN,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .poll_workflow_execution(request)
                     .await
             },
         )
