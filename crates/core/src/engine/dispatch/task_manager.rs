@@ -453,27 +453,32 @@ impl TaskPollingManager {
     }
 
     /// Wake a poll waiting for task work on `task_queue` in `namespace`,
-    /// now that some is there: one of `organization`'s polls, whose claim can
-    /// take it, or, when the work's organization is not known (`None`), one of
-    /// each organization's waiting on those names.
+    /// now that some is there, whose claim can take it. `organization_id` is
+    /// the organization the task's row is stamped with. A stamped task wakes
+    /// one of its organization's polls, or, with none waiting, one acting for
+    /// no organization, which claims any organization's task. A row without a
+    /// stamp is claimed by its workflow's organization too, which is not
+    /// known here, so it wakes one poll of each organization waiting on those
+    /// names.
     ///
     /// Call it once the work is committed: the woken poll claims from
     /// PostgreSQL, so delivery stays the claim's and a wake only saves the
     /// poll its retry interval.
     pub async fn notify_work_available(
         &self,
-        organization: Option<Option<uuid::Uuid>>,
+        organization_id: Option<uuid::Uuid>,
         task_queue: &str,
         namespace: &str,
     ) {
+        let organization = organization_id.map(Some);
         debug!(
             task_queue = %task_queue,
             namespace = %namespace,
             organization = ?organization,
             "Notifying waiting services that task work is available"
         );
-        // One poll per organization, not all: every poll woken would race to
-        // claim the same task.
+        // One poll, not all: every poll woken would race to claim the same
+        // task.
         self.waiters_registry
             .wake_waiters(organization, namespace, task_queue);
         // The polls that found their organization's queue full wait on the
@@ -534,6 +539,47 @@ mod tests {
         PgPool::connect(&database_url)
             .await
             .expect("Failed to connect to test database")
+    }
+
+    /// A task's wake reaches the polls whose claim can take it: a task
+    /// stamped with an organization none of whose polls wait wakes a poll
+    /// acting for no organization, and a row without a stamp, which its
+    /// workflow's organization claims too, wakes a poll of each organization.
+    #[tokio::test]
+    async fn a_task_wakes_the_polls_that_can_claim_it() {
+        // Never connects: a wake reads nothing from the database.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("a lazy pool");
+        let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
+        let manager = TaskPollingManager::new(Arc::new(OutboxQueue::new(repo)));
+        let registry = manager.waiters_registry();
+        let wait = Duration::from_secs(30);
+        let woken = |notify: Arc<tokio::sync::Notify>| async move {
+            tokio::time::timeout(Duration::from_secs(1), notify.notified())
+                .await
+                .is_ok()
+        };
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (_, any) = registry
+            .register_with_wake(None, "ns", "q", "worker-any", wait)
+            .unwrap();
+        let (_, of_a) = registry
+            .register_with_wake(Some(a), "ns", "q", "worker-a", wait)
+            .unwrap();
+
+        manager.notify_work_available(Some(b), "q", "ns").await;
+        assert!(
+            woken(any.clone()).await,
+            "b's task did not wake the poll of no organization"
+        );
+
+        manager.notify_work_available(None, "q", "ns").await;
+        assert!(
+            woken(any).await,
+            "an unstamped task did not wake the poll of no organization"
+        );
+        assert!(woken(of_a).await, "an unstamped task did not wake a's poll");
     }
 
     /// A poll that waits out its timeout with nothing to claim leaves no
@@ -663,7 +709,7 @@ mod tests {
 
         // Send notification
         manager
-            .notify_work_available(Some(None), "test-queue", "default")
+            .notify_work_available(None, "test-queue", "default")
             .await;
 
         // Poller should wake up and check for work

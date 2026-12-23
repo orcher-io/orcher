@@ -194,7 +194,7 @@ impl TaskDispatchService {
         // poller claims. When the manager isn't wired, pollers wait for their
         // retry.
         if let Some(tpm) = self.task_polling_manager.get() {
-            tpm.notify_work_available(Some(task.organization_id), &task_queue, &namespace)
+            tpm.notify_work_available(task.organization_id, &task_queue, &namespace)
                 .await;
         }
 

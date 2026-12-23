@@ -10,8 +10,12 @@
 //! organizations can poll queues of the same names. Kept together, one's new
 //! work could wake the other's poll, whose claim, scoped to its own
 //! organization, finds nothing, and one organization's polls could fill the
-//! queue's limit for both. A wake that does not know its work's organization
-//! wakes one poll of every organization waiting on those names.
+//! queue's limit for both.
+//!
+//! A wake follows the claim. A poll acting for no organization claims any
+//! organization's work, so an organization's work with none of its own polls
+//! waiting wakes one of those instead. A wake that does not know its work's
+//! organization wakes one poll of every organization waiting on those names.
 //!
 //! A queue's entry, its polls and the notifier they wait on, is removed once
 //! its last poll leaves, so queue names that callers make up do not pile up.
@@ -225,10 +229,13 @@ impl WaitersRegistry {
             .remove_if(&key, |_, queue| queue.waiters.is_empty());
     }
 
-    /// Wake one poll waiting for work on `task_queue` in `namespace`: one of
-    /// `organization` (`Some`), whose claim can take the new work, or, when
-    /// the work's organization is not known (`None`), one of each
-    /// organization waiting on those names. Returns how many were woken.
+    /// Wake a poll waiting for work on `task_queue` in `namespace` whose
+    /// claim can take the new work. For `Some(Some(organization))`, one of
+    /// that organization's polls, or, with none waiting, one acting for no
+    /// organization, which claims any organization's work. For `Some(None)`,
+    /// one acting for no organization. When the work's organization is not
+    /// known (`None`), one of each organization waiting on those names.
+    /// Returns how many were woken.
     pub fn wake_waiters(
         &self,
         organization: Option<Option<Uuid>>,
@@ -236,7 +243,15 @@ impl WaitersRegistry {
         task_queue: &str,
     ) -> usize {
         let keys: Vec<WaitKey> = match organization {
-            Some(organization_id) => vec![wait_key(organization_id, namespace, task_queue)],
+            Some(Some(organization_id)) => {
+                let own = wait_key(Some(organization_id), namespace, task_queue);
+                if self.has_waiters(&own) {
+                    vec![own]
+                } else {
+                    vec![wait_key(None, namespace, task_queue)]
+                }
+            }
+            Some(None) => vec![wait_key(None, namespace, task_queue)],
             None => self
                 .queues
                 .iter()
@@ -269,6 +284,12 @@ impl WaitersRegistry {
             );
         }
         woken
+    }
+
+    fn has_waiters(&self, key: &WaitKey) -> bool {
+        self.queues
+            .get(key)
+            .is_some_and(|queue| !queue.waiters.is_empty())
     }
 
     /// How many wakes reached a waiting poll.
@@ -385,6 +406,37 @@ mod tests {
             "b's poll was woken for a's work"
         );
         assert_eq!(registry.wake_waiters(Some(None), "ns", "q"), 0);
+    }
+
+    /// A poll acting for no organization claims any organization's work, so
+    /// it is woken for an organization's work none of whose polls wait, and
+    /// only then.
+    #[tokio::test]
+    async fn work_with_no_poll_of_its_own_wakes_a_poll_of_no_organization() {
+        let registry = WaitersRegistry::new(10);
+        let (a, b) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+        let (_, any_notify) = registry
+            .register_with_wake(None, "ns", "q", "worker-any", WAIT)
+            .unwrap();
+        let (_, a_notify) = registry
+            .register_with_wake(a, "ns", "q", "worker-a", WAIT)
+            .unwrap();
+
+        assert_eq!(registry.wake_waiters(Some(a), "ns", "q"), 1);
+        tokio::time::timeout(Duration::from_secs(1), a_notify.notified())
+            .await
+            .expect("a's own poll is woken");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), any_notify.notified())
+                .await
+                .is_err(),
+            "the poll of no organization was woken though a's own waits"
+        );
+
+        assert_eq!(registry.wake_waiters(Some(b), "ns", "q"), 1);
+        tokio::time::timeout(Duration::from_secs(1), any_notify.notified())
+            .await
+            .expect("b's work, with no poll of b waiting, wakes the poll of no organization");
     }
 
     /// A wake that does not know its work's organization reaches a poll of

@@ -213,11 +213,7 @@ impl DeadNodeClaims {
         let returned = side.matching.release_to_ready(&unstarted, dead).await?;
         for task in &returned {
             side.polling
-                .notify_work_available(
-                    Some(task.organization_id),
-                    &task.task_queue,
-                    &task.namespace,
-                )
+                .notify_work_available(task.organization_id, &task.task_queue, &task.namespace)
                 .await;
         }
         if !returned.is_empty() {

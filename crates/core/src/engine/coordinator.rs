@@ -983,10 +983,10 @@ impl WorkflowCoordinator {
             "COORDINATOR: Task dispatched successfully"
         );
 
-        // Wake one waiting task poll of the task's organization, which claims
-        // it from the outbox. The organization is the one the dispatch row was
-        // stamped with (see `outbox_task`): a poll of another organization's
-        // queue of the same name could not claim it.
+        // Wake one waiting task poll that can claim the task from the outbox,
+        // by the organization the dispatch row was stamped with (see
+        // `outbox_task`): a poll of another organization's queue of the same
+        // name could not claim it.
         let task_manager_guard = self.task_polling_manager.read().await;
         if let Some(ref task_manager) = *task_manager_guard {
             if let (Some(queue), Some(ns)) = (
@@ -998,7 +998,7 @@ impl WorkflowCoordinator {
                     .and_then(|v| v.as_str())
                     .and_then(|v| Uuid::parse_str(v).ok());
                 task_manager
-                    .notify_work_available(Some(organization_id), queue, ns)
+                    .notify_work_available(organization_id, queue, ns)
                     .await;
                 debug!(
                     task_queue = queue,
