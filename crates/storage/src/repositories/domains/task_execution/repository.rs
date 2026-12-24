@@ -2486,7 +2486,7 @@ impl TaskExecutionRepository {
             count += n;
         }
 
-        Ok((count > 0).then(|| seconds / count as f64))
+        Ok((count > 0).then_some(seconds / count as f64))
     }
 
     /// Calculate success rate for a task type

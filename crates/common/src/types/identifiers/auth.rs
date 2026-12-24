@@ -223,253 +223,6 @@ impl From<PermissionId> for uuid::Uuid {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_role_id_creation() {
-        let id = RoleId::new_v4();
-        assert!(id.is_valid());
-        assert!(!id.is_nil());
-    }
-
-    #[test]
-    fn test_role_id_display() {
-        let id = RoleId::new_v4();
-        let display = id.to_string();
-        assert!(display.starts_with("rol_"));
-        assert_eq!(display.len(), 36); // "rol_" + 32 hex digits
-    }
-
-    #[test]
-    fn test_role_id_from_str() {
-        let id = RoleId::new_v4();
-        let id_str = id.to_string();
-        let parsed = RoleId::from_str(&id_str).unwrap();
-        assert_eq!(id, parsed);
-    }
-
-    #[test]
-    fn test_role_id_validation() {
-        let id = RoleId::new_v4();
-        assert!(id.validate_format().is_ok());
-        assert!(id.validate().is_ok());
-
-        let nil_id = RoleId::from_uuid(uuid::Uuid::nil());
-        assert!(nil_id.validate_format().is_err());
-    }
-
-    #[test]
-    fn test_permission_id_creation() {
-        let id = PermissionId::new_v4();
-        assert!(id.is_valid());
-        assert!(!id.is_nil());
-    }
-
-    #[test]
-    fn test_permission_id_display() {
-        let id = PermissionId::new_v4();
-        let display = id.to_string();
-        assert!(display.starts_with("prm_"));
-        assert_eq!(display.len(), 36); // "prm_" + 32 hex digits
-    }
-
-    #[test]
-    fn test_permission_id_from_str() {
-        let id = PermissionId::new_v4();
-        let id_str = id.to_string();
-        let parsed = PermissionId::from_str(&id_str).unwrap();
-        assert_eq!(id, parsed);
-    }
-
-    #[test]
-    fn test_identifier_trait_role_id() {
-        let id1 = RoleId::generate();
-        let id2 = RoleId::generate();
-        assert_ne!(id1, id2);
-        assert!(id1.is_valid());
-        assert_eq!(RoleId::type_name(), "RoleId");
-    }
-
-    #[test]
-    fn test_identifier_trait_permission_id() {
-        let id1 = PermissionId::generate();
-        let id2 = PermissionId::generate();
-        assert_ne!(id1, id2);
-        assert!(id1.is_valid());
-        assert_eq!(PermissionId::type_name(), "PermissionId");
-    }
-
-    #[test]
-    fn test_policy_id_creation() {
-        let id = PolicyId::new_v4();
-        assert!(id.is_valid());
-        assert!(!id.is_nil());
-    }
-
-    #[test]
-    fn test_policy_id_display() {
-        let id = PolicyId::new_v4();
-        let display = id.to_string();
-        assert!(display.starts_with("pol_"));
-        assert_eq!(display.len(), 36); // "pol_" + 32 hex digits
-    }
-
-    #[test]
-    fn test_policy_id_from_str() {
-        let id = PolicyId::new_v4();
-        let id_str = id.to_string();
-        let parsed = PolicyId::from_str(&id_str).unwrap();
-        assert_eq!(id, parsed);
-    }
-
-    #[test]
-    fn test_policy_id_validation() {
-        let id = PolicyId::new_v4();
-        assert!(id.validate_format().is_ok());
-        assert!(id.validate().is_ok());
-
-        let nil_id = PolicyId::from_uuid(uuid::Uuid::nil());
-        assert!(nil_id.validate_format().is_err());
-    }
-
-    #[test]
-    fn test_identifier_trait_policy_id() {
-        let id1 = PolicyId::generate();
-        let id2 = PolicyId::generate();
-        assert_ne!(id1, id2);
-        assert!(id1.is_valid());
-        assert_eq!(PolicyId::type_name(), "PolicyId");
-    }
-
-    #[test]
-    fn test_crypto_key_id_creation() {
-        let id = CryptoKeyId::new_v4();
-        assert!(id.is_valid());
-        assert!(!id.is_nil());
-    }
-
-    #[test]
-    fn test_crypto_key_id_display() {
-        let id = CryptoKeyId::new_v4();
-        let display = id.to_string();
-        assert!(display.starts_with("key_"));
-        assert_eq!(display.len(), 36); // "key_" + 32 hex digits
-    }
-
-    #[test]
-    fn test_crypto_key_id_from_str() {
-        let id = CryptoKeyId::new_v4();
-        let id_str = id.to_string();
-        let parsed = CryptoKeyId::from_str(&id_str).unwrap();
-        assert_eq!(id, parsed);
-    }
-
-    #[test]
-    fn test_crypto_key_id_validation() {
-        let id = CryptoKeyId::new_v4();
-        assert!(id.validate_format().is_ok());
-        assert!(id.validate().is_ok());
-
-        let nil_id = CryptoKeyId::from_uuid(uuid::Uuid::nil());
-        assert!(nil_id.validate_format().is_err());
-    }
-
-    #[test]
-    fn test_identifier_trait_crypto_key_id() {
-        let id1 = CryptoKeyId::generate();
-        let id2 = CryptoKeyId::generate();
-        assert_ne!(id1, id2);
-        assert!(id1.is_valid());
-        assert_eq!(CryptoKeyId::type_name(), "CryptoKeyId");
-    }
-
-    #[test]
-    fn test_certificate_id_creation() {
-        let id = CertificateId::new_v4();
-        assert!(id.is_valid());
-        assert!(!id.is_nil());
-    }
-
-    #[test]
-    fn test_certificate_id_display() {
-        let id = CertificateId::new_v4();
-        let display = id.to_string();
-        assert!(display.starts_with("crt_"));
-        assert_eq!(display.len(), 36); // "crt_" + 32 hex digits
-    }
-
-    #[test]
-    fn test_certificate_id_from_str() {
-        let id = CertificateId::new_v4();
-        let id_str = id.to_string();
-        let parsed = CertificateId::from_str(&id_str).unwrap();
-        assert_eq!(id, parsed);
-    }
-
-    #[test]
-    fn test_certificate_id_validation() {
-        let id = CertificateId::new_v4();
-        assert!(id.validate_format().is_ok());
-        assert!(id.validate().is_ok());
-
-        let nil_id = CertificateId::from_uuid(uuid::Uuid::nil());
-        assert!(nil_id.validate_format().is_err());
-    }
-
-    #[test]
-    fn test_identifier_trait_certificate_id() {
-        let id1 = CertificateId::generate();
-        let id2 = CertificateId::generate();
-        assert_ne!(id1, id2);
-        assert!(id1.is_valid());
-        assert_eq!(CertificateId::type_name(), "CertificateId");
-    }
-
-    #[test]
-    fn test_refresh_token_id_creation() {
-        let id = RefreshTokenId::new_v4();
-        assert!(id.is_valid());
-        assert!(!id.is_nil());
-    }
-
-    #[test]
-    fn test_refresh_token_id_display() {
-        let id = RefreshTokenId::new_v4();
-        let display = id.to_string();
-        assert!(display.starts_with("rtk_"));
-        assert_eq!(display.len(), 36); // "rtk_" + 32 hex digits
-    }
-
-    #[test]
-    fn test_refresh_token_id_from_str() {
-        let id = RefreshTokenId::new_v4();
-        let id_str = id.to_string();
-        let parsed = RefreshTokenId::from_str(&id_str).unwrap();
-        assert_eq!(id, parsed);
-    }
-
-    #[test]
-    fn test_refresh_token_id_validation() {
-        let id = RefreshTokenId::new_v4();
-        assert!(id.validate_format().is_ok());
-        assert!(id.validate().is_ok());
-
-        let nil_id = RefreshTokenId::from_uuid(uuid::Uuid::nil());
-        assert!(nil_id.validate_format().is_err());
-    }
-
-    #[test]
-    fn test_identifier_trait_refresh_token_id() {
-        let id1 = RefreshTokenId::generate();
-        let id2 = RefreshTokenId::generate();
-        assert_ne!(id1, id2);
-        assert!(id1.is_valid());
-        assert_eq!(RefreshTokenId::type_name(), "RefreshTokenId");
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PolicyId(uuid::Uuid);
 
@@ -904,5 +657,252 @@ impl From<uuid::Uuid> for RefreshTokenId {
 impl From<RefreshTokenId> for uuid::Uuid {
     fn from(id: RefreshTokenId) -> Self {
         id.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_role_id_creation() {
+        let id = RoleId::new_v4();
+        assert!(id.is_valid());
+        assert!(!id.is_nil());
+    }
+
+    #[test]
+    fn test_role_id_display() {
+        let id = RoleId::new_v4();
+        let display = id.to_string();
+        assert!(display.starts_with("rol_"));
+        assert_eq!(display.len(), 36); // "rol_" + 32 hex digits
+    }
+
+    #[test]
+    fn test_role_id_from_str() {
+        let id = RoleId::new_v4();
+        let id_str = id.to_string();
+        let parsed = RoleId::from_str(&id_str).unwrap();
+        assert_eq!(id, parsed);
+    }
+
+    #[test]
+    fn test_role_id_validation() {
+        let id = RoleId::new_v4();
+        assert!(id.validate_format().is_ok());
+        assert!(id.validate().is_ok());
+
+        let nil_id = RoleId::from_uuid(uuid::Uuid::nil());
+        assert!(nil_id.validate_format().is_err());
+    }
+
+    #[test]
+    fn test_permission_id_creation() {
+        let id = PermissionId::new_v4();
+        assert!(id.is_valid());
+        assert!(!id.is_nil());
+    }
+
+    #[test]
+    fn test_permission_id_display() {
+        let id = PermissionId::new_v4();
+        let display = id.to_string();
+        assert!(display.starts_with("prm_"));
+        assert_eq!(display.len(), 36); // "prm_" + 32 hex digits
+    }
+
+    #[test]
+    fn test_permission_id_from_str() {
+        let id = PermissionId::new_v4();
+        let id_str = id.to_string();
+        let parsed = PermissionId::from_str(&id_str).unwrap();
+        assert_eq!(id, parsed);
+    }
+
+    #[test]
+    fn test_identifier_trait_role_id() {
+        let id1 = RoleId::generate();
+        let id2 = RoleId::generate();
+        assert_ne!(id1, id2);
+        assert!(id1.is_valid());
+        assert_eq!(RoleId::type_name(), "RoleId");
+    }
+
+    #[test]
+    fn test_identifier_trait_permission_id() {
+        let id1 = PermissionId::generate();
+        let id2 = PermissionId::generate();
+        assert_ne!(id1, id2);
+        assert!(id1.is_valid());
+        assert_eq!(PermissionId::type_name(), "PermissionId");
+    }
+
+    #[test]
+    fn test_policy_id_creation() {
+        let id = PolicyId::new_v4();
+        assert!(id.is_valid());
+        assert!(!id.is_nil());
+    }
+
+    #[test]
+    fn test_policy_id_display() {
+        let id = PolicyId::new_v4();
+        let display = id.to_string();
+        assert!(display.starts_with("pol_"));
+        assert_eq!(display.len(), 36); // "pol_" + 32 hex digits
+    }
+
+    #[test]
+    fn test_policy_id_from_str() {
+        let id = PolicyId::new_v4();
+        let id_str = id.to_string();
+        let parsed = PolicyId::from_str(&id_str).unwrap();
+        assert_eq!(id, parsed);
+    }
+
+    #[test]
+    fn test_policy_id_validation() {
+        let id = PolicyId::new_v4();
+        assert!(id.validate_format().is_ok());
+        assert!(id.validate().is_ok());
+
+        let nil_id = PolicyId::from_uuid(uuid::Uuid::nil());
+        assert!(nil_id.validate_format().is_err());
+    }
+
+    #[test]
+    fn test_identifier_trait_policy_id() {
+        let id1 = PolicyId::generate();
+        let id2 = PolicyId::generate();
+        assert_ne!(id1, id2);
+        assert!(id1.is_valid());
+        assert_eq!(PolicyId::type_name(), "PolicyId");
+    }
+
+    #[test]
+    fn test_crypto_key_id_creation() {
+        let id = CryptoKeyId::new_v4();
+        assert!(id.is_valid());
+        assert!(!id.is_nil());
+    }
+
+    #[test]
+    fn test_crypto_key_id_display() {
+        let id = CryptoKeyId::new_v4();
+        let display = id.to_string();
+        assert!(display.starts_with("key_"));
+        assert_eq!(display.len(), 36); // "key_" + 32 hex digits
+    }
+
+    #[test]
+    fn test_crypto_key_id_from_str() {
+        let id = CryptoKeyId::new_v4();
+        let id_str = id.to_string();
+        let parsed = CryptoKeyId::from_str(&id_str).unwrap();
+        assert_eq!(id, parsed);
+    }
+
+    #[test]
+    fn test_crypto_key_id_validation() {
+        let id = CryptoKeyId::new_v4();
+        assert!(id.validate_format().is_ok());
+        assert!(id.validate().is_ok());
+
+        let nil_id = CryptoKeyId::from_uuid(uuid::Uuid::nil());
+        assert!(nil_id.validate_format().is_err());
+    }
+
+    #[test]
+    fn test_identifier_trait_crypto_key_id() {
+        let id1 = CryptoKeyId::generate();
+        let id2 = CryptoKeyId::generate();
+        assert_ne!(id1, id2);
+        assert!(id1.is_valid());
+        assert_eq!(CryptoKeyId::type_name(), "CryptoKeyId");
+    }
+
+    #[test]
+    fn test_certificate_id_creation() {
+        let id = CertificateId::new_v4();
+        assert!(id.is_valid());
+        assert!(!id.is_nil());
+    }
+
+    #[test]
+    fn test_certificate_id_display() {
+        let id = CertificateId::new_v4();
+        let display = id.to_string();
+        assert!(display.starts_with("crt_"));
+        assert_eq!(display.len(), 36); // "crt_" + 32 hex digits
+    }
+
+    #[test]
+    fn test_certificate_id_from_str() {
+        let id = CertificateId::new_v4();
+        let id_str = id.to_string();
+        let parsed = CertificateId::from_str(&id_str).unwrap();
+        assert_eq!(id, parsed);
+    }
+
+    #[test]
+    fn test_certificate_id_validation() {
+        let id = CertificateId::new_v4();
+        assert!(id.validate_format().is_ok());
+        assert!(id.validate().is_ok());
+
+        let nil_id = CertificateId::from_uuid(uuid::Uuid::nil());
+        assert!(nil_id.validate_format().is_err());
+    }
+
+    #[test]
+    fn test_identifier_trait_certificate_id() {
+        let id1 = CertificateId::generate();
+        let id2 = CertificateId::generate();
+        assert_ne!(id1, id2);
+        assert!(id1.is_valid());
+        assert_eq!(CertificateId::type_name(), "CertificateId");
+    }
+
+    #[test]
+    fn test_refresh_token_id_creation() {
+        let id = RefreshTokenId::new_v4();
+        assert!(id.is_valid());
+        assert!(!id.is_nil());
+    }
+
+    #[test]
+    fn test_refresh_token_id_display() {
+        let id = RefreshTokenId::new_v4();
+        let display = id.to_string();
+        assert!(display.starts_with("rtk_"));
+        assert_eq!(display.len(), 36); // "rtk_" + 32 hex digits
+    }
+
+    #[test]
+    fn test_refresh_token_id_from_str() {
+        let id = RefreshTokenId::new_v4();
+        let id_str = id.to_string();
+        let parsed = RefreshTokenId::from_str(&id_str).unwrap();
+        assert_eq!(id, parsed);
+    }
+
+    #[test]
+    fn test_refresh_token_id_validation() {
+        let id = RefreshTokenId::new_v4();
+        assert!(id.validate_format().is_ok());
+        assert!(id.validate().is_ok());
+
+        let nil_id = RefreshTokenId::from_uuid(uuid::Uuid::nil());
+        assert!(nil_id.validate_format().is_err());
+    }
+
+    #[test]
+    fn test_identifier_trait_refresh_token_id() {
+        let id1 = RefreshTokenId::generate();
+        let id2 = RefreshTokenId::generate();
+        assert_ne!(id1, id2);
+        assert!(id1.is_valid());
+        assert_eq!(RefreshTokenId::type_name(), "RefreshTokenId");
     }
 }

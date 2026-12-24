@@ -755,46 +755,6 @@ fn parse_execution_status(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::rest::v1::models::workflows::ExecutionStatus;
-
-    #[test]
-    fn test_parse_execution_status() {
-        assert_eq!(
-            parse_execution_status("PENDING").ok(),
-            Some(ExecutionStatus::Pending)
-        );
-        assert_eq!(
-            parse_execution_status("running").ok(),
-            Some(ExecutionStatus::Running)
-        );
-        assert_eq!(
-            parse_execution_status("COMPLETED").ok(),
-            Some(ExecutionStatus::Completed)
-        );
-        assert_eq!(
-            parse_execution_status("terminated").ok(),
-            Some(ExecutionStatus::Terminated)
-        );
-        assert_eq!(
-            parse_execution_status("restarted_fresh").ok(),
-            Some(ExecutionStatus::RestartedFresh)
-        );
-        assert_eq!(
-            parse_execution_status("canceled").ok(),
-            Some(ExecutionStatus::Cancelled)
-        );
-        assert!(parse_execution_status("invalid").is_err());
-    }
-
-    #[test]
-    fn test_default_limit() {
-        assert_eq!(default_limit(), 1000);
-    }
-}
-
 /// Journal entry for REST API response
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -896,4 +856,44 @@ pub async fn get_execution_journal(
     );
 
     Ok(Json(JournalResponse { entries, total }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::rest::v1::models::workflows::ExecutionStatus;
+
+    #[test]
+    fn test_parse_execution_status() {
+        assert_eq!(
+            parse_execution_status("PENDING").ok(),
+            Some(ExecutionStatus::Pending)
+        );
+        assert_eq!(
+            parse_execution_status("running").ok(),
+            Some(ExecutionStatus::Running)
+        );
+        assert_eq!(
+            parse_execution_status("COMPLETED").ok(),
+            Some(ExecutionStatus::Completed)
+        );
+        assert_eq!(
+            parse_execution_status("terminated").ok(),
+            Some(ExecutionStatus::Terminated)
+        );
+        assert_eq!(
+            parse_execution_status("restarted_fresh").ok(),
+            Some(ExecutionStatus::RestartedFresh)
+        );
+        assert_eq!(
+            parse_execution_status("canceled").ok(),
+            Some(ExecutionStatus::Cancelled)
+        );
+        assert!(parse_execution_status("invalid").is_err());
+    }
+
+    #[test]
+    fn test_default_limit() {
+        assert_eq!(default_limit(), 1000);
+    }
 }
