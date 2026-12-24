@@ -6,6 +6,11 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- The engine checks at start that each database delivers notifications
+  (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
+  to start where it does not. A connection pooler in transaction mode, such
+  as PgBouncer with `pool_mode = transaction`, delivers none: connect the
+  engine to PostgreSQL directly, or through a pooler in session mode.
 - REST refusals now keep their status instead of a 500: a namespace or
   schedule name that is taken is a 409, deleting `default` is a 400 with its
   reason, and a `rateLimitPerSecond` outside 1 to 1000 is a 400. A batch

@@ -215,43 +215,107 @@ impl ApiKeyStore {
     }
 }
 
+/// How often the revocation feed shows it still hears.
+const FEED_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Forget what `cache` remembers about each key revoked anywhere, as the
-/// revocation is published. Runs until the process ends, reconnecting if the
-/// connection drops; on reconnecting it forgets every key, since a
-/// revocation may have been missed while it was away.
+/// revocation is published. Runs until the process ends.
+///
+/// Remembered keys are trusted only while the feed is shown to work: every
+/// [`FEED_CHECK_EVERY`] it sends itself a notification on a channel of its
+/// own, over another connection, and expects to hear it. Until it does, and
+/// whenever one is not heard within
+/// [`PROBE_TIMEOUT`](orcher_storage::notifications::PROBE_TIMEOUT), or the
+/// connection is lost, the cache forgets every key and asks the database
+/// about each request ([`CachedAuthenticator::distrust`]): a revocation may
+/// have been missed meanwhile.
 pub async fn follow_revocations(pool: sqlx::PgPool, cache: Arc<CachedAuthenticator>) {
+    use orcher_storage::notifications::{
+        probe_channel, send_probe, CONNECT_DIRECTLY, PROBE_TIMEOUT,
+    };
     use sqlx::postgres::PgListener;
-    let mut first = true;
+    use tokio::time::{sleep_until, Instant};
+
+    cache.distrust();
+    let probe = probe_channel();
     loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
+        let listener = async {
+            let mut listener = PgListener::connect_with(&pool).await?;
+            listener
+                .listen_all([REVOKED_CHANNEL, probe.as_str()])
+                .await?;
+            Ok::<_, sqlx::Error>(listener)
+        };
+        let mut listener = match listener.await {
             Ok(listener) => listener,
             Err(e) => {
+                cache.distrust();
                 warn!(error = %e, "Cannot follow API key revocations; retrying");
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 continue;
             }
         };
-        if let Err(e) = listener.listen(REVOKED_CHANNEL).await {
-            warn!(error = %e, "Cannot follow API key revocations; retrying");
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            continue;
-        }
-        if !first {
-            cache.invalidate_all();
-        }
-        first = false;
+        // When the next check is sent, and when the one sent is overdue.
+        let mut next_check = Instant::now();
+        let mut overdue: Option<Instant> = None;
+        let mut warned = false;
         loop {
-            match listener.recv().await {
-                Ok(notification) => match notification.payload().parse::<Uuid>() {
-                    Ok(id) => cache.invalidate_subject(&format!("key_{id}")),
-                    Err(_) => warn!(
-                        payload = notification.payload(),
-                        "Unreadable API key revocation"
-                    ),
+            let wake = overdue.map_or(next_check, |at| at.min(next_check));
+            tokio::select! {
+                received = listener.try_recv() => match received {
+                    Ok(Some(notification)) if notification.channel() == probe => {
+                        overdue = None;
+                        if !cache.is_trusted() {
+                            info!("Following API key revocations");
+                        }
+                        warned = false;
+                        cache.trust();
+                    }
+                    Ok(Some(notification)) => match notification.payload().parse::<Uuid>() {
+                        Ok(id) => cache.invalidate_subject(&format!("key_{id}")),
+                        Err(_) => warn!(
+                            payload = notification.payload(),
+                            "Unreadable API key revocation"
+                        ),
+                    },
+                    // The connection closed. The next call connects again
+                    // and listens again; anything sent meanwhile is missed.
+                    Ok(None) => {
+                        cache.distrust();
+                        overdue = None;
+                        next_check = Instant::now();
+                    }
+                    Err(e) => {
+                        cache.distrust();
+                        warn!(error = %e, "Lost the API key revocation feed; reconnecting");
+                        break;
+                    }
                 },
-                Err(e) => {
-                    warn!(error = %e, "Lost the API key revocation feed; reconnecting");
-                    break;
+                () = sleep_until(wake) => {
+                    let now = Instant::now();
+                    if overdue.is_some_and(|at| at <= now) {
+                        overdue = None;
+                        if cache.is_trusted() || !warned {
+                            warn!(
+                                "API key revocations are not being heard, so every request \
+                                 is checked against the database until they are; {CONNECT_DIRECTLY}"
+                            );
+                            warned = true;
+                        }
+                        cache.distrust();
+                    }
+                    if next_check <= now {
+                        next_check = now + FEED_CHECK_EVERY;
+                        match send_probe(&pool, &probe).await {
+                            Ok(()) => {
+                                overdue.get_or_insert(now + PROBE_TIMEOUT);
+                            }
+                            Err(e) => {
+                                cache.distrust();
+                                warn!(error = %e, "Cannot check the API key revocation feed");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -347,6 +411,91 @@ mod tests {
 
         sqlx::query("DELETE FROM api_keys WHERE id = $1")
             .bind(issued.info.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// A remembered key is refused once revoked, also when the revocation was
+    /// sent while the feed's connection was lost: on losing it, every key is
+    /// forgotten and checked against the database until the feed is heard
+    /// again.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn a_revocation_sent_while_the_feed_is_down_is_not_missed() {
+        use super::super::{ApiKeyAuthenticator, Authenticator, Credential};
+        use std::time::Duration;
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let store = ApiKeyStore::new(pool.clone());
+        let issue = || async {
+            store
+                .issue(NewKey {
+                    name: "feed test".into(),
+                    description: None,
+                    organization_id: None,
+                    scopes: Scopes::parse(["workflows:read"]).0,
+                    expires_at: None,
+                    created_by: "test".into(),
+                })
+                .await
+                .unwrap()
+        };
+        let (first, second) = (issue().await, issue().await);
+        let cache = Arc::new(CachedAuthenticator::new(Arc::new(
+            ApiKeyAuthenticator::new(pool.clone()),
+        )));
+        tokio::spawn(follow_revocations(pool.clone(), cache.clone()));
+        let until = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+            for _ in 0..100 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{what}");
+        };
+        let watched = cache.clone();
+        until("the feed is heard", Box::new(move || watched.is_trusted())).await;
+
+        // Remembered, then revoked while the feed hears: refused at once.
+        let accepted = |key: String| {
+            let cache = cache.clone();
+            async move { cache.authenticate(Credential::Bearer(&key)).await.is_ok() }
+        };
+        assert!(accepted(first.key.clone()).await);
+        assert!(accepted(second.key.clone()).await);
+        store.revoke(None, first.info.id, "test").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!accepted(first.key.clone()).await, "refused once revoked");
+
+        // The feed's connection is cut, and the key revoked before it is back.
+        let cut: Vec<bool> = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND query LIKE 'LISTEN%' \
+               AND pid <> pg_backend_pid()",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(cut.contains(&true), "the feed's connection was cut");
+        store.revoke(None, second.info.id, "test").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !accepted(second.key.clone()).await,
+            "a revocation sent while the feed was down is not missed"
+        );
+        let watched = cache.clone();
+        until(
+            "the feed is heard again",
+            Box::new(move || watched.is_trusted()),
+        )
+        .await;
+
+        sqlx::query("DELETE FROM api_keys WHERE id = ANY($1)")
+            .bind(vec![first.info.id, second.info.id])
             .execute(&pool)
             .await
             .unwrap();

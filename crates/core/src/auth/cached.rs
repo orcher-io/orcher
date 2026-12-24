@@ -3,6 +3,7 @@
 use super::{AuthError, Authenticator, Credential, Principal};
 use async_trait::async_trait;
 use moka::future::Cache;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
@@ -32,6 +33,14 @@ impl Default for AuthCacheConfig {
 pub struct CachedAuthenticator {
     inner: Arc<dyn Authenticator>,
     cache: Cache<String, Principal>,
+    /// Whether remembered callers may be answered from memory: false while
+    /// the revocations that would make this engine forget one may not reach
+    /// it ([`distrust`](Self::distrust)). Then every request is asked about.
+    trusted: AtomicBool,
+    /// Counts each time callers are forgotten. A lookup that saw it change
+    /// while it asked does not remember its answer: a revocation may have
+    /// arrived after the answer was read and before it was stored.
+    forgotten: AtomicU64,
 }
 
 impl CachedAuthenticator {
@@ -47,17 +56,42 @@ impl CachedAuthenticator {
             .time_to_live(config.ttl)
             .support_invalidation_closures()
             .build();
-        Self { inner, cache }
+        Self {
+            inner,
+            cache,
+            trusted: AtomicBool::new(true),
+            forgotten: AtomicU64::new(0),
+        }
+    }
+
+    /// Stop answering from memory, and forget every caller: revocations may
+    /// not be reaching this engine. Until [`trust`](Self::trust) is called,
+    /// every request is asked about.
+    pub fn distrust(&self) {
+        self.trusted.store(false, Ordering::SeqCst);
+        self.invalidate_all();
+    }
+
+    /// Answer from memory again: revocations are shown to reach this engine.
+    pub fn trust(&self) {
+        self.trusted.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether callers are answered from memory.
+    pub fn is_trusted(&self) -> bool {
+        self.trusted.load(Ordering::SeqCst)
     }
 
     /// Forget what `token` identified, so the next request asks again.
     pub async fn invalidate(&self, token: &str) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
         self.cache.invalidate(token).await;
     }
 
     /// Forget every token that identified `subject`, so a revoked credential
     /// is asked about again, and refused, on its next request.
     pub fn invalidate_subject(&self, subject: &str) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
         let subject = subject.to_string();
         if let Err(e) = self
             .cache
@@ -72,6 +106,7 @@ impl CachedAuthenticator {
 
     /// Forget every caller.
     pub fn invalidate_all(&self) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
         self.cache.invalidate_all();
     }
 }
@@ -82,6 +117,9 @@ impl Authenticator for CachedAuthenticator {
         let Credential::Bearer(token) = credential else {
             return self.inner.authenticate(credential).await;
         };
+        if !self.is_trusted() {
+            return self.inner.authenticate(credential).await;
+        }
         if let Some(principal) = self.cache.get(token).await {
             if still_valid(&principal) {
                 debug!(subject = %principal.subject, "Auth cache hit");
@@ -89,8 +127,14 @@ impl Authenticator for CachedAuthenticator {
             }
             self.cache.invalidate(token).await;
         }
+        let forgotten = self.forgotten.load(Ordering::SeqCst);
         let principal = self.inner.authenticate(credential).await?;
         if !still_valid(&principal) {
+            return Ok(principal);
+        }
+        if !self.is_trusted() || self.forgotten.load(Ordering::SeqCst) != forgotten {
+            // Callers were forgotten while this one was asked about: the
+            // answer may predate a revocation, so it is not remembered.
             return Ok(principal);
         }
         debug!(subject = %principal.subject, "Auth cache miss - cached");
@@ -215,5 +259,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inner.asked.load(Ordering::SeqCst), 4);
+    }
+
+    /// While revocations may not arrive, nothing is answered from memory, and
+    /// what was remembered is forgotten.
+    #[tokio::test]
+    async fn a_distrusted_cache_asks_every_time() {
+        let inner = Arc::new(Counting {
+            asked: AtomicUsize::new(0),
+        });
+        let cached = CachedAuthenticator::new(inner.clone());
+        cached
+            .authenticate(Credential::Bearer("good"))
+            .await
+            .unwrap();
+        cached.distrust();
+        for _ in 0..2 {
+            cached
+                .authenticate(Credential::Bearer("good"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 3);
+        cached.cache.run_pending_tasks().await;
+        assert!(cached.cache.get("good").await.is_none());
+
+        cached.trust();
+        for _ in 0..2 {
+            cached
+                .authenticate(Credential::Bearer("good"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 4);
+    }
+
+    /// Revokes while it is asked, as a revocation arriving mid-lookup would.
+    struct RevokedWhileAsked(std::sync::OnceLock<Arc<CachedAuthenticator>>);
+
+    #[async_trait]
+    impl Authenticator for RevokedWhileAsked {
+        async fn authenticate(&self, _credential: Credential<'_>) -> Result<Principal, AuthError> {
+            self.0.get().unwrap().invalidate_subject("anyone");
+            Ok(Principal::anonymous())
+        }
+    }
+
+    /// An answer read before a revocation arrived is not remembered after it.
+    #[tokio::test]
+    async fn an_answer_overtaken_by_a_revocation_is_not_remembered() {
+        let inner = Arc::new(RevokedWhileAsked(std::sync::OnceLock::new()));
+        let cached = Arc::new(CachedAuthenticator::new(inner.clone()));
+        let _ = inner.0.set(cached.clone());
+        cached.authenticate(Credential::Bearer("t")).await.unwrap();
+        cached.cache.run_pending_tasks().await;
+        assert!(cached.cache.get("t").await.is_none());
     }
 }
