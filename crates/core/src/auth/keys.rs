@@ -229,18 +229,32 @@ const FEED_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// connection is lost, the cache forgets every key and asks the database
 /// about each request ([`CachedAuthenticator::distrust`]): a revocation may
 /// have been missed meanwhile.
-pub async fn follow_revocations(pool: sqlx::PgPool, cache: Arc<CachedAuthenticator>) {
+///
+/// The cache is distrusted before this returns, so nothing is answered from
+/// memory before the feed is heard.
+pub fn follow_revocations(
+    pool: sqlx::PgPool,
+    cache: Arc<CachedAuthenticator>,
+) -> tokio::task::JoinHandle<()> {
+    cache.distrust();
+    tokio::spawn(feed_revocations(pool, cache))
+}
+
+async fn feed_revocations(pool: sqlx::PgPool, cache: Arc<CachedAuthenticator>) {
     use orcher_storage::notifications::{
         probe_channel, send_probe, CONNECT_DIRECTLY, PROBE_TIMEOUT,
     };
     use sqlx::postgres::PgListener;
     use tokio::time::{sleep_until, Instant};
 
-    cache.distrust();
     let probe = probe_channel();
     loop {
         let listener = async {
             let mut listener = PgListener::connect_with(&pool).await?;
+            // A lost connection is reported as `None` at once, and connected
+            // again by the next read: reconnecting inside the read could be
+            // cut short by the select below, and the `None` lost with it.
+            listener.eager_reconnect(false);
             listener
                 .listen_all([REVOKED_CHANNEL, probe.as_str()])
                 .await?;
@@ -306,15 +320,16 @@ pub async fn follow_revocations(pool: sqlx::PgPool, cache: Arc<CachedAuthenticat
                     }
                     if next_check <= now {
                         next_check = now + FEED_CHECK_EVERY;
-                        match send_probe(&pool, &probe).await {
-                            Ok(()) => {
-                                overdue.get_or_insert(now + PROBE_TIMEOUT);
-                            }
-                            Err(e) => {
+                        overdue.get_or_insert(now + PROBE_TIMEOUT);
+                        // Sent beside this loop, never in it: waiting for a
+                        // busy pool here would stop revocations being read.
+                        let (pool, probe, cache) = (pool.clone(), probe.clone(), cache.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = send_probe(&pool, &probe).await {
                                 cache.distrust();
                                 warn!(error = %e, "Cannot check the API key revocation feed");
                             }
-                        }
+                        });
                     }
                 }
             }
@@ -447,7 +462,7 @@ mod tests {
         let cache = Arc::new(CachedAuthenticator::new(Arc::new(
             ApiKeyAuthenticator::new(pool.clone()),
         )));
-        tokio::spawn(follow_revocations(pool.clone(), cache.clone()));
+        follow_revocations(pool.clone(), cache.clone());
         let until = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
             for _ in 0..100 {
                 if done() {
@@ -497,6 +512,78 @@ mod tests {
         sqlx::query("DELETE FROM api_keys WHERE id = ANY($1)")
             .bind(vec![first.info.id, second.info.id])
             .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// A revocation is heard at once while the pool is busy: waiting for a
+    /// connection to check the feed does not stop the feed being read.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn a_revocation_is_heard_while_the_pool_is_busy() {
+        use super::super::ApiKeyAuthenticator;
+        use std::time::Duration;
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let other = sqlx::PgPool::connect(&url).await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect(&url)
+            .await
+            .unwrap();
+        let issued = ApiKeyStore::new(other.clone())
+            .issue(NewKey {
+                name: "busy pool test".into(),
+                description: None,
+                organization_id: None,
+                scopes: Scopes::parse(["workflows:read"]).0,
+                expires_at: None,
+                created_by: "test".into(),
+            })
+            .await
+            .unwrap();
+        let cache = Arc::new(CachedAuthenticator::new(Arc::new(
+            ApiKeyAuthenticator::new(pool.clone()),
+        )));
+        follow_revocations(pool.clone(), cache.clone());
+        for _ in 0..100 {
+            if cache.is_trusted() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(cache.is_trusted(), "the feed is heard");
+        use super::super::{Authenticator, Credential};
+        cache
+            .authenticate(Credential::Bearer(&issued.key))
+            .await
+            .unwrap();
+        assert!(cache.remembers(&issued.key).await);
+
+        // Every connection the pool may open is taken.
+        let mut held = Vec::new();
+        while let Ok(Ok(conn)) =
+            tokio::time::timeout(Duration::from_millis(300), pool.acquire()).await
+        {
+            held.push(conn);
+        }
+        // Past the next check, which now waits for a connection.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        ApiKeyStore::new(other.clone())
+            .revoke(None, issued.info.id, "test")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !cache.remembers(&issued.key).await,
+            "the revoked key is forgotten while the pool is busy"
+        );
+        drop(held);
+        sqlx::query("DELETE FROM api_keys WHERE id = $1")
+            .bind(issued.info.id)
+            .execute(&other)
             .await
             .unwrap();
     }

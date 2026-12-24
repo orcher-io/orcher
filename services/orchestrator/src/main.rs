@@ -2592,10 +2592,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 let cached = Arc::new(CachedAuthenticator::with_config(accepted, cache.clone()));
                 // A key revoked anywhere is forgotten here at once, rather
                 // than accepted until its cache entry expires.
-                tokio::spawn(orcher_core::auth::keys::follow_revocations(
-                    pool.clone(),
-                    cached.clone(),
-                ));
+                orcher_core::auth::keys::follow_revocations(pool.clone(), cached.clone());
                 cached
             }
             // No credential is asked for: the layer never consults it.

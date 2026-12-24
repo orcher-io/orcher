@@ -77,6 +77,13 @@ impl CachedAuthenticator {
         self.trusted.store(true, Ordering::SeqCst);
     }
 
+    /// Whether `token`'s caller is remembered.
+    #[cfg(test)]
+    pub(crate) async fn remembers(&self, token: &str) -> bool {
+        self.cache.run_pending_tasks().await;
+        self.cache.get(token).await.is_some()
+    }
+
     /// Whether callers are answered from memory.
     pub fn is_trusted(&self) -> bool {
         self.trusted.load(Ordering::SeqCst)
@@ -141,6 +148,10 @@ impl Authenticator for CachedAuthenticator {
         self.cache
             .insert(token.to_string(), principal.clone())
             .await;
+        if self.forgotten.load(Ordering::SeqCst) != forgotten {
+            // Forgotten while being stored: forget this one too.
+            self.cache.invalidate(token).await;
+        }
         Ok(principal)
     }
 }
