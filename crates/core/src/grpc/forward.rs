@@ -393,6 +393,13 @@ impl OwnerForwarder {
         }
     }
 
+    /// Whether this node is where `workflow_id`'s work is handed out: it owns
+    /// the workflow, or no node it could relay to does. Only the owner claims
+    /// a run for a poll.
+    pub fn hands_out_here(&self, workflow_id: &str) -> bool {
+        matches!(self.route(workflow_id, &MetadataMap::new()), Route::Local)
+    }
+
     /// Refuse, as retryable, a request for a workflow this node may not write.
     ///
     /// The fence would refuse it anyway, but only at the first fenced write,

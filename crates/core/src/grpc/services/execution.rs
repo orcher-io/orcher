@@ -7264,17 +7264,31 @@ impl ExecutionService {
         // claim released and the run claimed for the poll in one
         // transaction, so no scan takes it meanwhile (#276). Held for the
         // worker process that keeps its journal, that process's poll first.
+        //
+        // Only on the run's owner. Claims are the owner's alone (#283): a poll
+        // here handed a run another engine owns took its permit here, and the
+        // run's completions, relayed to the owner, never returned it, so under
+        // load every worker's permits ran out and no run was handed out at
+        // all. Elsewhere the run is released below, and the announcement of
+        // its release wakes a poll on the owner.
         let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
-        let handed = self
-            .polling_manager
-            .hand_to_waiting_poll(
-                organization_id,
-                task_queue,
-                namespace,
-                execution_id,
-                preferred_worker.as_deref(),
-            )
-            .await;
+        let handed = if self
+            .owner_forwarder
+            .as_ref()
+            .is_none_or(|forwarder| forwarder.hands_out_here(&workflow_id.to_string()))
+        {
+            self.polling_manager
+                .hand_to_waiting_poll(
+                    organization_id,
+                    task_queue,
+                    namespace,
+                    execution_id,
+                    preferred_worker.as_deref(),
+                )
+                .await
+        } else {
+            crate::engine::dispatch::polling_manager::Handed::NoPollWaiting
+        };
         match handed {
             crate::engine::dispatch::polling_manager::Handed::ToPoll => {
                 debug!(
