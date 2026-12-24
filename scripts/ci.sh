@@ -132,6 +132,7 @@ GUARDS=(
   "Events — an event one workflow sends another is replayed by the target once, on any shard|--test workflow_sent_event -- --include-ignored --test-threads=1"
   "Events — an event a client sends with a request id is delivered once per run, however often or concurrently the request is repeated, by SendEvent and by an event-with-start finding the workflow running; another request id, or none, is another event|--test event_delivery_once -- --include-ignored --test-threads=1"
   "Upgrades — a column added under a live pool breaks no claim and no journal read or write|--test additive_migration -- --include-ignored --test-threads=1"
+  "Upgrades — migration runners that start together take turns, and each succeeds|--test concurrent_migrations -- --include-ignored --test-threads=1"
   "Upgrades — a migrated database, new or upgraded, holds none of the tables and functions of the features the engine never had or never used (alerts, notifications, plugins, integrations, a message queue, an event store)|--test dropped_tables -- --include-ignored --test-threads=1"
   "Failures — a run that fails with an error longer than a notification can carry is still recorded as failed|--test long_failure_error -- --include-ignored --test-threads=1"
   "Tenancy — an organization id is a key the engine never looks up: no engine table references the account tables, and a run or key is stored for an organization they do not hold|--test opaque_organizations -- --include-ignored --test-threads=1"
