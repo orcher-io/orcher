@@ -822,3 +822,111 @@ async fn a_completion_without_commands_is_handled_wherever_it_lands() {
 
     cleanup(&pool, id, &names).await;
 }
+
+/// Record `shard` as `owner`'s, renewed `age_secs` ago.
+async fn record_shard(pool: &PgPool, shard: i32, owner: &NodeId, age_secs: i64) {
+    sqlx::query(
+        r#"INSERT INTO cluster_shards (shard_id, owner_node, generation, updated_at)
+           VALUES ($1, $2, 7, now() - make_interval(secs => $3::double precision))
+           ON CONFLICT (shard_id) DO UPDATE
+             SET owner_node = EXCLUDED.owner_node,
+                 generation = cluster_shards.generation + 1,
+                 updated_at = EXCLUDED.updated_at"#,
+    )
+    .bind(shard)
+    .bind(owner.as_str())
+    .bind(age_secs)
+    .execute(pool)
+    .await
+    .expect("record shard");
+}
+
+async fn recorded_owner(pool: &PgPool, shard: i32) -> Option<String> {
+    sqlx::query_scalar("SELECT owner_node FROM cluster_shards WHERE shard_id = $1")
+        .bind(shard)
+        .fetch_one(pool)
+        .await
+        .expect("read shard")
+}
+
+/// A node restarted under its name before its peers saw it go: the shards its
+/// earlier process held are still recorded as its own, and it is live, so the
+/// range owner cannot take them. Released at start, they are the range
+/// owner's to take at once.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_node_restarted_under_its_name_gives_up_what_it_held_before() {
+    let pool = pool().await;
+    let names = Names::new();
+    let store = register(&pool, &names).await;
+    let a_view = names.view(&names.a, None);
+    let a = ShardOwnership::new(
+        names.a.clone(),
+        store.clone(),
+        a_view.clone(),
+        STALE_AFTER_SECS,
+    );
+    // A shard in a's range, recorded as b's by b's earlier process.
+    let (id, _) = workflow_owned_by(&pool, &a_view, &names.a).await;
+    let shard = a_view.shard_of(&id.to_string());
+    record_shard(&pool, shard.0 as i32, &names.b, 0).await;
+    assert!(
+        a.acquire_for(&id.to_string()).await.unwrap().is_none(),
+        "b is live, so a cannot take it"
+    );
+
+    let b_view = names.view(&names.b, None);
+    let restarted = ShardOwnership::new(names.b.clone(), store.clone(), b_view, STALE_AFTER_SECS);
+    assert_eq!(restarted.release_earlier_life().await.unwrap(), 1);
+
+    assert!(
+        a.acquire_for(&id.to_string()).await.unwrap().is_some(),
+        "released, the range owner takes it"
+    );
+    cleanup(&pool, id, &names).await;
+}
+
+/// Maintenance gives up a shard recorded as this node's that it does not hold
+/// once it has gone unrenewed as long as peers wait for a heartbeat, and
+/// leaves one renewed since, which it may have just acquired.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn maintenance_gives_up_a_shard_recorded_but_not_held() {
+    let pool = pool().await;
+    let names = Names::new();
+    let store = register(&pool, &names).await;
+    let b_view = names.view(&names.b, None);
+    let b = ShardOwnership::new(
+        names.b.clone(),
+        store.clone(),
+        b_view.clone(),
+        STALE_AFTER_SECS,
+    );
+
+    let (old, _) = workflow_owned_by(&pool, &b_view, &names.b).await;
+    let old_shard = b_view.shard_of(&old.to_string()).0 as i32;
+    let fresh_shard = (0..orcher_cluster::DEFAULT_VSHARDS as i32)
+        .find(|s| *s != old_shard)
+        .unwrap();
+    record_shard(&pool, old_shard, &names.b, STALE_AFTER_SECS + 5).await;
+    record_shard(&pool, fresh_shard, &names.b, 0).await;
+
+    b.maintain().await.unwrap();
+
+    assert_eq!(
+        recorded_owner(&pool, old_shard).await,
+        None,
+        "unrenewed: released"
+    );
+    assert_eq!(
+        recorded_owner(&pool, fresh_shard).await.as_deref(),
+        Some(names.b.as_str()),
+        "renewed just now: kept"
+    );
+    sqlx::query("UPDATE cluster_shards SET owner_node = NULL WHERE owner_node = $1")
+        .bind(names.b.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup(&pool, old, &names).await;
+}

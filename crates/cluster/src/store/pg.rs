@@ -92,4 +92,20 @@ impl ClusterStore for ClusterMembershipRepository {
         ClusterMembershipRepository::release_shards(self, node.as_str(), &held).await?;
         Ok(())
     }
+
+    async fn release_unheld_shards(
+        &self,
+        node: &NodeId,
+        held: &[ShardId],
+        stale_after_secs: i64,
+    ) -> StoreResult<u64> {
+        let held: Vec<i32> = held.iter().map(|s| s.0 as i32).collect();
+        Ok(ClusterMembershipRepository::release_unheld_shards(
+            self,
+            node.as_str(),
+            &held,
+            stale_after_secs,
+        )
+        .await?)
+    }
 }

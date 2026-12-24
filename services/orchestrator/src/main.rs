@@ -693,6 +693,18 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             ownership = ownership.with_range_strict(forwarder.peers());
         }
         let ownership = Arc::new(ownership);
+        // An earlier process under this name may have left shards recorded
+        // as this node's; this one holds none of them yet.
+        match ownership.release_earlier_life().await {
+            Ok(0) => {}
+            Ok(released) => info!(
+                released,
+                "cluster: released the shards an earlier process under this name held"
+            ),
+            Err(e) => {
+                warn!(error = %e, "cluster: could not release the shards an earlier process under this name held; maintenance retries")
+            }
+        }
 
         // Register before serving so we're in the live set from the start.
         match cluster.register(&address).await {
