@@ -55,6 +55,9 @@ pub struct NamespaceServiceClient {
     endpoint: String,
 }
 
+// Calls answer with the engine's own `Status`, so the REST API can keep its
+// meaning (`ServerError::from_status`); tonic's `Status` is large.
+#[allow(clippy::result_large_err)]
 impl NamespaceServiceClient {
     /// Connect to a namespace service
     ///
