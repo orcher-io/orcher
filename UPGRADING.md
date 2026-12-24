@@ -16,6 +16,10 @@ for every release between the one you run and the one you are moving to.
 - Migration runners take turns: each takes a Postgres advisory lock for its
   run, so replicas that start together, each migrating, no longer collide.
   One that finds another at work waits for it and then applies nothing.
+- While the database does not answer, gRPC calls are answered UNAVAILABLE at
+  once, which clients retry, instead of INTERNAL after the pool's 30-second
+  wait for a connection. The engine asks the database once a second, on a
+  connection of its own, so a busy pool never makes it look down.
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such
