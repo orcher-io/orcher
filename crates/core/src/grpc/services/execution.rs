@@ -1591,6 +1591,41 @@ impl ExecutionService {
         )
     }
 
+    /// Give back the permit taken when activation `activation` of
+    /// `execution_id` was handed out, wherever that was. Held here, it is
+    /// returned here. Otherwise another engine handed the activation out: a
+    /// sweep poll there, a run put back in its queue, or a call the balancer
+    /// sent to an engine other than the one polled. That engine holds the
+    /// permit and is told to return it now, rather than when the claim
+    /// expires. Every path that settles an activation, completed, handed back,
+    /// replayed or stale, returns its permit through here.
+    fn give_back_permit(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+        activation: i64,
+    ) {
+        if self.capacity_registry.release_activation(
+            organization_id,
+            task_queue,
+            namespace,
+            execution_id,
+            activation,
+        ) {
+            return;
+        }
+        debug!(
+            execution_id = %execution_id,
+            activation,
+            "No permit held here for this activation; telling the engine that handed it out"
+        );
+        if let Some(signals) = self.workflow_execution_repository.work_signals() {
+            signals.permit_returned(Uuid::parse_str(execution_id).ok(), execution_id, activation);
+        }
+    }
+
     /// [`return_permit`](Self::return_permit) for a run on `task_queue`
     /// claimed by `claimed_by`, without its row.
     fn return_permit_on(
@@ -1605,31 +1640,13 @@ impl ExecutionService {
     ) {
         match activation {
             Some(activation) => {
-                if !self.capacity_registry.release_activation(
+                self.give_back_permit(
                     organization_id,
                     task_queue,
                     namespace,
                     execution_id,
                     activation,
-                ) {
-                    // Another engine handed it out: a sweep poll there, a run
-                    // put back in its queue, or a completion the balancer sent
-                    // to an engine other than the one polled. Whichever, it
-                    // holds the permit, and hears to return it now rather than
-                    // when the claim expires.
-                    debug!(
-                        execution_id = %execution_id,
-                        activation,
-                        "No permit held here for this activation; telling the engine that handed it out"
-                    );
-                    if let Some(signals) = self.workflow_execution_repository.work_signals() {
-                        signals.permit_returned(
-                            Uuid::parse_str(execution_id).ok(),
-                            execution_id,
-                            activation,
-                        );
-                    }
-                }
+                );
             }
             None if !identity.is_empty() => release_activation_permit(
                 &self.capacity_registry,
@@ -1726,7 +1743,7 @@ impl ExecutionService {
     ) {
         match settled.activation {
             Some(activation) => {
-                self.capacity_registry.release_activation(
+                self.give_back_permit(
                     organization_id,
                     &settled.task_queue,
                     namespace,
@@ -1988,7 +2005,7 @@ impl ExecutionService {
                         )
                         .await;
                 }
-                self.capacity_registry.release_activation(
+                self.give_back_permit(
                     organization_id,
                     &task_queue,
                     namespace,
@@ -2043,7 +2060,7 @@ impl ExecutionService {
         settled: &Settled,
     ) {
         if let Some(activation) = settled.activation {
-            self.capacity_registry.release_activation(
+            self.give_back_permit(
                 organization_id,
                 &settled.task_queue,
                 namespace,
