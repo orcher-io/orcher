@@ -60,7 +60,7 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], defau
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "macros"] }
 
 # Security and cryptography
-jsonwebtoken = "9.2"
+jsonwebtoken = { version = "10.3", default-features = false, features = ["use_pem", "rust_crypto"] }
 hmac = "0.12"
 sha2 = "0.10"
 subtle = "2.6"

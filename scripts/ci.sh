@@ -245,7 +245,8 @@ every_suite_is_a_guard() {
   for file in crates/*/tests/*.rs services/*/tests/*.rs; do
     [ -e "$file" ] || continue
     suite=$(basename "$file" .rs)
-    if ! printf '%s\n' "${GUARDS[@]}" | grep -q -- "--test $suite "; then
+    # grep -q would stop reading early and fail printf with a broken pipe.
+    if ! printf '%s\n' "${GUARDS[@]}" | grep -- "--test $suite " >/dev/null; then
       echo "not a guard: $file" >&2
       missing=1
     fi
