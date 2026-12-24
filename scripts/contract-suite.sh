@@ -27,7 +27,9 @@ BIN_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug"
 # Beside this repository by default; CI checks it out inside the workspace.
 SDK_RUST="$(cd "${CONTRACT_SDK_RUST_DIR:-$REPO_ROOT/../sdk-rust}" 2>/dev/null && pwd || true)"
 
-GRPC_PORT="${CONTRACT_GRPC_PORT:-50251}"
+# Below Linux's ephemeral range (32768-60999): a port there can already be
+# the local end of one of the suite's own connections, and the bind fails.
+GRPC_PORT="${CONTRACT_GRPC_PORT:-7251}"
 HTTP_PORT="${CONTRACT_HTTP_PORT:-8201}"
 METRICS_PORT="${CONTRACT_METRICS_PORT:-9465}"
 NAMESPACE="${CONTRACT_NAMESPACE:-contract}"
