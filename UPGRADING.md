@@ -6,6 +6,12 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- Retention now deletes runs that ended in any way once they are older than
+  `[retention] workflow_executions` (90 days by default): terminated,
+  timed-out, reset and restarted runs, and their journals, were kept for
+  ever. So were timed-out and cancelled task executions. The first clean-up
+  after upgrading deletes all such rows older than the period at once; back
+  them up first if you need them.
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such
