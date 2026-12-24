@@ -2628,12 +2628,14 @@ impl ExecutionService {
         // fenced write would go through and the rest be refused; the owner
         // applies all of it.
         //
-        // A completion with no commands writes nothing the fence guards — it
-        // carries query or update results, or parks the workflow — so it is
-        // handled wherever it lands, as it always was.
-        let forwarding = (!req.commands.is_empty())
-            .then_some(())
-            .and(self.owner_forwarder.as_ref().zip(metadata.as_ref()));
+        // A completion with no commands goes there too, though it writes
+        // nothing the fence guards: the owner handed the activation out, so it
+        // holds the worker's permit, and the queries and updates it answered.
+        // Handled where it landed, it returned no permit, and the owner's came
+        // back only when its claim expired: under a balancer spreading calls
+        // over engines, every worker's permits ran out and no run was handed
+        // out until they did.
+        let forwarding = self.owner_forwarder.as_ref().zip(metadata.as_ref());
         if let Some((forwarder, metadata)) = forwarding {
             use crate::grpc::forward::{Relayed, Route};
             if let Route::Owner { node, address } = forwarder.route(&req.workflow_id, metadata) {
@@ -2654,7 +2656,11 @@ impl ExecutionService {
                     Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
                 }
             }
-            forwarder.ensure_owned_here(&req.workflow_id).await?;
+            // One that writes nothing the fence guards may still be handled
+            // here when the owner cannot be reached, as before.
+            if !req.commands.is_empty() {
+                forwarder.ensure_owned_here(&req.workflow_id).await?;
+            }
         }
 
         // Only now, on the node that applies it, is the completion checked
