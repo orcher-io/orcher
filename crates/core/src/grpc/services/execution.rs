@@ -2779,7 +2779,8 @@ impl ExecutionService {
                 std::time::Duration::from_secs(10),
                 self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
                 self.fairness_gate.clone(),
-            );
+            )
+            .for_instance(&req.worker_instance_id);
             match admitted.as_ref() {
                 Some(run) => eager.on_run_queue(run.task_queue.clone(), run.namespace.clone()),
                 None => eager,

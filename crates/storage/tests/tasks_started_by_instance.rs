@@ -136,3 +136,49 @@ async fn only_the_processs_earlier_started_attempts_are_read() {
             .await;
     }
 }
+
+/// A task handed out with a workflow's completion is recorded as the
+/// completing process's, so it is read for that process like a polled one.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_eagerly_started_task_is_the_completing_processs() {
+    let pool = pool().await;
+    let repository = TaskExecutionRepository::new(pool.clone());
+    let organization = Uuid::new_v4();
+    let instance = format!("instance-{}", Uuid::new_v4());
+    let token = format!("eager-{}", Uuid::new_v4());
+    let run = attempt(&pool, organization, "", "scheduled", 0, "").await;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM task_executions WHERE workflow_id = $1")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .expect("read the task");
+
+    let started_at = Timestamptz::now() - std::time::Duration::from_secs(5);
+    let mut conn = pool.acquire().await.expect("a connection");
+    let started = TaskExecutionRepository::mark_started_eager_on(
+        &mut conn,
+        orcher_common::types::identifiers::TaskExecutionId::from_uuid(id),
+        "worker@host",
+        &token,
+        started_at,
+        started_at + std::time::Duration::from_secs(10),
+        None,
+        Some(&instance),
+    )
+    .await
+    .expect("start the task eagerly");
+    assert!(started.is_some(), "the task was not started");
+    drop(conn);
+
+    let read = repository
+        .started_by_instance_before(organization, &instance, Timestamptz::now())
+        .await
+        .expect("read the process's tasks");
+    assert_eq!(read, vec![(token, run.to_string())]);
+
+    let _ = sqlx::query("DELETE FROM task_executions WHERE workflow_id = $1")
+        .bind(run)
+        .execute(&pool)
+        .await;
+}
