@@ -1544,7 +1544,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                         return;
                     };
                     if !shard_map.owns(orcher_cluster::ShardId(shard as u32)) {
-                        polling_manager.relay_a_waiting_poll(
+                        polling_manager.relay_or_owe(
                             organization,
                             task_queue,
                             namespace,
