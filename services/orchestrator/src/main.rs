@@ -511,6 +511,22 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{}", e))?;
     }
 
+    // Engines hear each other's changes through LISTEN/NOTIFY on every
+    // database. A pooler in transaction mode starts and serves as usual but
+    // delivers no notifications, so refuse it here rather than run unheard.
+    orcher_storage::notifications::ensure_notifications_heard("database", &pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    for (i, shard) in shard_pools.iter().enumerate() {
+        orcher_storage::notifications::ensure_notifications_heard(
+            &format!("shard database {}", i + 1),
+            shard,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    }
+    info!("Databases deliver notifications");
+
     // ── Cluster membership + shard-ownership fencing (opt-in) ─────────────────
     // With ORCHER_CLUSTER_ENABLED=true this node registers itself in
     // cluster_members and heartbeats on a timer, refreshing its view of the live
@@ -2576,10 +2592,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 let cached = Arc::new(CachedAuthenticator::with_config(accepted, cache.clone()));
                 // A key revoked anywhere is forgotten here at once, rather
                 // than accepted until its cache entry expires.
-                tokio::spawn(orcher_core::auth::keys::follow_revocations(
-                    pool.clone(),
-                    cached.clone(),
-                ));
+                orcher_core::auth::keys::follow_revocations(pool.clone(), cached.clone());
                 cached
             }
             // No credential is asked for: the layer never consults it.
