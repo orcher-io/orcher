@@ -31,6 +31,21 @@ ignore = [
     # timestamp uses them, so moving to another crate is a change of its own
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
+    # Ignore the rsa crate's timing side channel (Marvin), which has no fixed
+    # version: it leaks a private key through decryption or signing timing.
+    # rsa is here only through jsonwebtoken's rust_crypto backend, which the
+    # engine uses to verify provider tokens with public keys; it holds no RSA
+    # private key and never decrypts or signs with one. The other backend,
+    # aws-lc-rs, clashes with the engine's ring-only rustls.
+    "RUSTSEC-2023-0071",
+    # The same backend's crypto-bigint 0.5 (through p256) and curve25519-dalek
+    # 4.1 (through ed25519-dalek): timing variation in operations on secret
+    # values, and a wrong result from the AVX-512 backend, which 4.1 selects
+    # only on a nightly compiler. The engine only verifies signatures, on
+    # public keys and public tokens, and builds on stable. Fixed versions
+    # are new majors the backend does not use yet.
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
