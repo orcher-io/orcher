@@ -1799,6 +1799,13 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         None
     };
 
+    // An activation handed out here and completed on another engine: that
+    // engine, holding no permit for it, says so, and the permit taken here is
+    // returned at once.
+    if let Some(signals) = workflow_execution_repo.work_signals() {
+        signals.on_permit_returned(execution_service.return_permits_completed_elsewhere());
+    }
+
     // Return activation permits whose completion never came back here.
     //
     // A permit is returned by its activation's completion, but with more than
