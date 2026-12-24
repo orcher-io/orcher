@@ -803,6 +803,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_execution_success() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let claimer = Claimer::new(repo.clone(), 300);
@@ -816,23 +818,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Claim it
         let claimed = claimer
-            .claim_execution(
-                "test-queue",
-                "test",
-                "service-1",
-                None,
-                None,
-                None,
-                &[],
-                false,
-            )
+            .claim_execution(&queue, "test", "service-1", None, None, None, &[], false)
             .await
             .unwrap();
 
@@ -871,6 +864,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_execution_atomic() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test that two services can't claim the same execution
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
@@ -886,33 +881,15 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Both services try to claim simultaneously
         let (result1, result2) = tokio::join!(
-            claimer1.claim_execution(
-                "test-queue",
-                "test",
-                "service-1",
-                None,
-                None,
-                None,
-                &[],
-                false
-            ),
-            claimer2.claim_execution(
-                "test-queue",
-                "test",
-                "service-2",
-                None,
-                None,
-                None,
-                &[],
-                false
-            )
+            claimer1.claim_execution(&queue, "test", "service-1", None, None, None, &[], false),
+            claimer2.claim_execution(&queue, "test", "service-2", None, None, None, &[], false)
         );
 
         let claimed1 = result1.unwrap();
@@ -937,6 +914,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let claimer = Claimer::new(repo.clone(), 300);
@@ -950,22 +929,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         let _created = repo.create(&execution).await.unwrap();
 
         let claimed = claimer
-            .claim_execution(
-                "test-queue",
-                "test",
-                "service-1",
-                None,
-                None,
-                None,
-                &[],
-                false,
-            )
+            .claim_execution(&queue, "test", "service-1", None, None, None, &[], false)
             .await
             .unwrap()
             .unwrap();
@@ -988,6 +958,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_allows_reclaim() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let claimer = Claimer::new(repo.clone(), 300);
@@ -1001,23 +973,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Service 1 claims
         let claimed1 = claimer
-            .claim_execution(
-                "test-queue",
-                "test",
-                "service-1",
-                None,
-                None,
-                None,
-                &[],
-                false,
-            )
+            .claim_execution(&queue, "test", "service-1", None, None, None, &[], false)
             .await
             .unwrap()
             .unwrap();
@@ -1027,16 +990,7 @@ mod tests {
 
         // Service 2 should be able to claim
         let claimed2 = claimer
-            .claim_execution(
-                "test-queue",
-                "test",
-                "service-2",
-                None,
-                None,
-                None,
-                &[],
-                false,
-            )
+            .claim_execution(&queue, "test", "service-2", None, None, None, &[], false)
             .await
             .unwrap();
 

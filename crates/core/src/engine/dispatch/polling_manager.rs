@@ -2142,6 +2142,8 @@ mod tests {
         let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
         let manager = PollingManager::new(execution_repo.clone(), journal_repo.clone(), 300);
 
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Create an execution
         let exec_id = format!("test_exec_{}", Uuid::new_v4());
         let workflow_id = "test_workflow".to_string();
@@ -2154,10 +2156,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
-        execution_repo.create(&execution).await.unwrap();
+        let created = execution_repo.create(&execution).await.unwrap();
+        // A run's journal is kept under its engine id, the one it was
+        // created with.
+        let workflow_id = created.id.as_uuid().to_string();
 
         // Create journal entry
         let entry = JournalEntry::new(
@@ -2170,15 +2175,19 @@ mod tests {
         journal_repo.append(entry).await.unwrap();
 
         // Poll (should return immediately)
-        let request =
-            PollExecutionRequest::new("test-queue", "test", "service-1", StdDuration::from_secs(1));
+        let request = PollExecutionRequest::new(
+            queue.as_str(),
+            "test",
+            "service-1",
+            StdDuration::from_secs(1),
+        );
 
         let result = manager.poll_execution(request).await.unwrap();
 
         assert!(result.is_some());
         let response = result.unwrap();
         assert_eq!(response.execution_id, exec_id);
-        assert_eq!(response.task_queue, "test-queue");
+        assert_eq!(response.task_queue, queue);
         assert_eq!(response.journal.len(), 1);
     }
 
@@ -2219,11 +2228,14 @@ mod tests {
             300,
         ));
 
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Start polling in background (no work initially)
+        let polled_queue = queue.clone();
         let manager_clone = Arc::clone(&manager);
         let poll_task = tokio::spawn(async move {
             let request = PollExecutionRequest::new(
-                "test-queue",
+                polled_queue,
                 "test",
                 "service-1",
                 StdDuration::from_secs(10),
@@ -2247,10 +2259,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
-        execution_repo.create(&execution).await.unwrap();
+        let created = execution_repo.create(&execution).await.unwrap();
+        // A run's journal is kept under its engine id, the one it was
+        // created with.
+        let workflow_id = created.id.as_uuid().to_string();
 
         // Create journal entry
         let entry = JournalEntry::new(
@@ -2263,7 +2278,7 @@ mod tests {
         journal_repo.append(entry).await.unwrap();
 
         // Notify
-        manager.notify_work_available("test-queue", "test").await;
+        manager.notify_work_available(&queue, "test").await;
 
         // Poller should wake up and claim work
         let result = timeout(StdDuration::from_secs(2), poll_task)
@@ -2280,6 +2295,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let execution_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
@@ -2297,7 +2314,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         execution_repo.create(&execution).await.unwrap();
@@ -2305,7 +2322,7 @@ mod tests {
         // Claim via repository
         let claimed = execution_repo
             .claim_execution_for_poll(
-                "test-queue",
+                &queue,
                 "test",
                 "service-1",
                 300,
@@ -2335,6 +2352,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_get_queue_stats() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let execution_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
@@ -2350,17 +2369,17 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = "pending".to_string();
 
             execution_repo.create(&execution).await.unwrap();
         }
 
         // Get stats
-        let stats = manager.get_queue_stats("test-queue", "test").await.unwrap();
+        let stats = manager.get_queue_stats(&queue, "test").await.unwrap();
 
         assert_eq!(stats.available_count, 3);
-        assert_eq!(stats.task_queue, "test-queue");
+        assert_eq!(stats.task_queue, queue);
         assert_eq!(stats.namespace, "test");
     }
 }
