@@ -69,10 +69,12 @@ echo "contract-suite: starting engine on :$GRPC_PORT (log: $LOG)"
 # A task nothing heartbeats is timed out within seconds rather than a minute,
 # so the worker-liveness scenarios — a task outliving its heartbeat timeout
 # on the worker's own heartbeats, a task retried after its worker dies — run
-# in the suite's time and can fail.
+# in the suite's time and can fail. Worker sessions are served, so the suite
+# can run on the stream as well as on polls (below).
 ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS=3 \
 ORCHER_TIMEOUT_WATCHER_POLL_INTERVAL_SECS=1 \
 ORCHER_TIMEOUT_WATCHER_GRACE_SECS=1 \
+ORCHER_WORKER_SESSIONS_ENABLED=true \
 DATABASE_URL="$VERIFY_DATABASE_URL" \
 GRPC_BIND_ADDR="127.0.0.1:$GRPC_PORT" \
 HTTP_BIND_ADDR="127.0.0.1:$HTTP_PORT" \
@@ -111,19 +113,36 @@ fi
 # `default` the wrong answer and the right one are the same string. The
 # harness creates it if it is missing, so the suite needs no CLI.
 
-echo "contract-suite: running scenarios in namespace '$NAMESPACE'"
-(
-  cd "$SDK_RUST" && \
-  RUSTFLAGS="${CONTRACT_SDK_RUSTFLAGS:-}" \
-  ORCHER_SERVER_URL="http://127.0.0.1:$GRPC_PORT" \
-  ORCHER_NAMESPACE="$NAMESPACE" \
-    ./contract/run.sh
-)
-SUITE_EXIT=$?
-
-if [ "$SUITE_EXIT" -ne 0 ]; then
-  echo "contract-suite: scenarios failed — engine log at $LOG" >&2
-fi
+# The scenarios run once per worker transport, one after the other: polling,
+# and the worker session's stream, where the engine pushes the work and the
+# worker reports on the stream. Each is a path every SDK on sdk-core can take,
+# so each must pass the same scenarios. CONTRACT_TRANSPORTS picks fewer.
+TRANSPORTS="${CONTRACT_TRANSPORTS:-poll stream}"
+SUITE_EXIT=0
+for transport in $TRANSPORTS; do
+  echo "contract-suite: running scenarios in namespace '$NAMESPACE' on the $transport transport"
+  RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/orcher-contract-$transport.XXXXXX")"
+  (
+    cd "$SDK_RUST" && \
+    RUSTFLAGS="${CONTRACT_SDK_RUSTFLAGS:-}" \
+    ORCHER_SERVER_URL="http://127.0.0.1:$GRPC_PORT" \
+    ORCHER_NAMESPACE="$NAMESPACE" \
+    ORCHER_CONTRACT_TRANSPORT="$transport" \
+      ./contract/run.sh
+  ) 2>&1 | tee "$RUN_LOG"
+  RUN_EXIT=${PIPESTATUS[0]}
+  # A harness older than the transport switch ignores it and polls: that is
+  # not a pass on the stream.
+  if [ "$RUN_EXIT" -eq 0 ] && ! grep -q "transport $transport" "$RUN_LOG"; then
+    echo "contract-suite: the harness did not say it ran on the $transport transport — is sdk-rust older than its transport switch?" >&2
+    RUN_EXIT=1
+  fi
+  rm -f "$RUN_LOG"
+  if [ "$RUN_EXIT" -ne 0 ]; then
+    echo "contract-suite: scenarios failed on the $transport transport — engine log at $LOG" >&2
+    SUITE_EXIT=$RUN_EXIT
+  fi
+done
 
 # A passing suite is not enough if the engine panicked on the way. For months
 # the workflow-completion RPC panicked on every completion wherever the
