@@ -325,6 +325,14 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(metrics_addr) = &cli.metrics_addr {
         config.server.metrics_addr = metrics_addr.clone();
     }
+    if let Ok(secs) = std::env::var("ORCHER_SHUTDOWN_DRAIN_SECS") {
+        match secs.trim().parse::<u64>() {
+            Ok(secs) => config.server.drain_timeout_secs = secs,
+            Err(_) => {
+                warn!(value = %secs, "ORCHER_SHUTDOWN_DRAIN_SECS is not a number of seconds; ignored")
+            }
+        }
+    }
     if let Some(database_url) = &cli.database_url {
         config.storage.database_url = database_url.clone();
     }
@@ -1696,6 +1704,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     if let Some(signals) = workflow_execution_repo.work_signals() {
         signals.on_run_ended(workflow_service.answer_runs_ended_elsewhere());
     }
+    let stop_result_waits = workflow_service.result_waits_stopper();
 
     // Create ExecutionService for gRPC server with both polling managers
     let execution_service = ExecutionService::new(
@@ -1762,6 +1771,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // A worker's polls reach any replica, so each one listens for the workers
     // shut down through the others.
     let _worker_shutdown_listener = execution_service.start_worker_shutdown_listener();
+    let stop_every_poll = execution_service.poll_stopper();
 
     // The child reconciliation sweep: delivers every child outcome the
     // completion paths did not — cancellations, timeouts, terminations, and
@@ -2821,6 +2831,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         signal = "shutdown",
         "Shutdown signal received, stopping services"
     );
+    // Waiting polls are answered now, with nothing, and none is handed more
+    // work, while the gRPC server lets the calls in flight finish.
+    stop_every_poll();
+    stop_result_waits();
 
     // Mark service as not ready
     health.set_ready(false).await;

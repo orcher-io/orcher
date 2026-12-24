@@ -157,6 +157,10 @@ pub struct WorkflowService {
     /// allowing waiters to return the result without querying the database.
     workflow_completion_notifier: WorkflowCompletionNotifier,
 
+    /// Set once this engine is stopping: a client waiting on a result is then
+    /// told to ask again, at once, rather than held until the engine exits.
+    stopping: Arc<tokio::sync::watch::Sender<bool>>,
+
     /// Journal repository for appending event entries to workflow journals
     journal_repository: Option<Arc<JournalRepository>>,
 
@@ -235,6 +239,7 @@ impl WorkflowService {
             workflow_execution_repository,
             schedule_queue: None,
             workflow_completion_notifier: WorkflowCompletionNotifier::default(),
+            stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
             journal_repository: None,
             polling_manager: None,
             pending_queries: crate::grpc::services::query_dispatch::new_pending_query_registry(),
@@ -361,6 +366,17 @@ impl WorkflowService {
     /// Get the shared workflow completion notifier for wiring to ExecutionService
     pub fn completion_notifier(&self) -> WorkflowCompletionNotifier {
         self.workflow_completion_notifier.clone()
+    }
+
+    /// Called when this engine is stopping: every client waiting here on a
+    /// result, and every one that asks from then on, is answered UNAVAILABLE,
+    /// which the SDKs retry, so it waits on another engine instead of being
+    /// cut off when this one exits.
+    pub fn result_waits_stopper(&self) -> impl Fn() + Send + Sync + 'static {
+        let stopping = self.stopping.clone();
+        move || {
+            stopping.send_replace(true);
+        }
     }
 
     /// What this engine does when another says a run has ended
@@ -1303,23 +1319,45 @@ impl WorkflowServiceTrait for WorkflowService {
             let sub_timeout = (overall_deadline - now).min(CHAIN_POLL_INTERVAL);
 
             let mut rx = self.workflow_completion_notifier.subscribe(&execution_id);
+            let mut stopping = self.stopping.subscribe();
 
             let outcome = tokio::time::timeout(sub_timeout, async {
                 loop {
                     if rx.borrow().is_some() {
-                        return rx.borrow().clone();
+                        return Some(rx.borrow().clone());
                     }
-                    if rx.changed().await.is_err() {
+                    if *stopping.borrow_and_update() {
                         return None;
                     }
+                    tokio::select! {
+                        changed = rx.changed() => if changed.is_err() {
+                            return Some(None);
+                        },
+                        _ = stopping.changed() => {}
+                    }
                     if rx.borrow().is_some() {
-                        return rx.borrow().clone();
+                        return Some(rx.borrow().clone());
                     }
                 }
             })
             .await;
 
             self.workflow_completion_notifier.remove(&execution_id);
+
+            let outcome = match outcome {
+                Ok(Some(outcome)) => Ok(outcome),
+                Ok(None) => {
+                    debug!(
+                        workflow_id = %workflow_id_display,
+                        execution_id = %execution_id,
+                        "This engine is stopping; the client is told to wait on another"
+                    );
+                    return Err(Status::unavailable(
+                        "this engine is stopping; ask again for the result",
+                    ));
+                }
+                Err(elapsed) => Err(elapsed),
+            };
 
             if let Ok(Some(completion)) = outcome {
                 // Only a run that has ended for good is ever handed over (see
