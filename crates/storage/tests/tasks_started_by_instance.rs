@@ -1,0 +1,138 @@
+//! The task attempts a worker process was handed before a time and still
+//! runs, read for a resuming worker session to hand back those the worker
+//! no longer holds.
+//!
+//! Requires PostgreSQL. Run with:
+//!
+//! ```bash
+//! export TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/orcher_test"
+//! cargo test -p orcher-storage --test tasks_started_by_instance -- --ignored --test-threads=1
+//! ```
+
+use orcher_common::types::time::Timestamptz;
+use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn pool() -> PgPool {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+        "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+    });
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+    pool
+}
+
+/// A task attempt of a new workflow, in `status`, started `seconds_ago` by
+/// `instance` of `organization` under `token`.
+async fn attempt(
+    pool: &PgPool,
+    organization: Uuid,
+    instance: &str,
+    status: &str,
+    seconds_ago: i32,
+    token: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task_executions (id, organization_id, task_id, task_type, workflow_id, \
+             execution_id, task_queue, status, scheduled_at, started_at, attempt_number, \
+             task_token, worker_instance_id) \
+         VALUES ($1, $2, 'charge', 'charge', $3, $3, 'started-by-instance', $4, NOW(), \
+             NOW() - make_interval(secs => $5), 1, $6, $7)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(organization)
+    .bind(id)
+    .bind(status)
+    .bind(seconds_ago)
+    .bind(token)
+    .bind(instance)
+    .execute(pool)
+    .await
+    .expect("insert the task");
+    id
+}
+
+/// Only the process's own attempts, of its organization, started before the
+/// time and still started, are read.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn only_the_processs_earlier_started_attempts_are_read() {
+    let pool = pool().await;
+    let repository = TaskExecutionRepository::new(pool.clone());
+    let organization = Uuid::new_v4();
+    let instance = format!("instance-{}", Uuid::new_v4());
+    let other = format!("instance-{}", Uuid::new_v4());
+    let tag = Uuid::new_v4();
+    let token = |name: &str| format!("{name}-{tag}");
+
+    let mut runs = vec![
+        attempt(
+            &pool,
+            organization,
+            &instance,
+            "started",
+            60,
+            &token("earlier"),
+        )
+        .await,
+        attempt(
+            &pool,
+            organization,
+            &instance,
+            "started",
+            -60,
+            &token("later"),
+        )
+        .await,
+        attempt(
+            &pool,
+            organization,
+            &instance,
+            "scheduled",
+            60,
+            &token("not-started"),
+        )
+        .await,
+        attempt(
+            &pool,
+            organization,
+            &other,
+            "started",
+            60,
+            &token("other-process"),
+        )
+        .await,
+    ];
+    runs.push(
+        attempt(
+            &pool,
+            Uuid::new_v4(),
+            &instance,
+            "started",
+            60,
+            &token("other-organization"),
+        )
+        .await,
+    );
+
+    let read = repository
+        .started_by_instance_before(organization, &instance, Timestamptz::now())
+        .await
+        .expect("read the process's tasks");
+    let tokens: Vec<&str> = read.iter().map(|(token, _)| token.as_str()).collect();
+    assert_eq!(tokens, vec![token("earlier").as_str()]);
+    assert_eq!(read[0].1, runs[0].to_string(), "the routing id of its run");
+
+    for id in runs.drain(..) {
+        let _ = sqlx::query("DELETE FROM task_executions WHERE workflow_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    }
+}

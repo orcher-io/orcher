@@ -200,6 +200,7 @@ GUARDS=(
   "Rate limits — the gate reads a namespace's limits, what runs and what a provider paused, and holds a key back for any of them|--test rate_limits -- --include-ignored --test-threads=1"
   "Releases — a run bound to an older release moves to the current one at its next activation|--test run_migration -- --include-ignored --test-threads=1"
   "Sessions — the tasks a cancellation stops are read for many attempts in one statement|--test stopped_tasks_batch -- --include-ignored --test-threads=1"
+  "Sessions — the tasks a worker process was handed before its session opened are read for it to hand back|--test tasks_started_by_instance -- --include-ignored --test-threads=1"
   "Sessions — a resuming worker session is told whether its process's claims outlived the session|--test worker_session_resume -- --include-ignored --test-threads=1"
   "Sharding — engines sharing a database split its sweeps by shard|--test sweeps_by_shard -- --include-ignored --test-threads=1"
   "Tasks — a header a workflow sets on a task reaches its worker|--test task_headers -- --include-ignored --test-threads=1"

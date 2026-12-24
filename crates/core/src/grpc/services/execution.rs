@@ -2160,6 +2160,27 @@ impl ExecutionService {
         Ok(())
     }
 
+    /// The task attempts worker process `worker_instance_id` of the caller's
+    /// organization was handed before `started_before` and that are still
+    /// started, as their task tokens: what a resuming worker session may
+    /// say it no longer holds.
+    pub async fn tasks_started_by_instance(
+        &self,
+        organization_id: Uuid,
+        worker_instance_id: &str,
+        started_before: orcher_common::types::time::Timestamptz,
+    ) -> Result<Vec<String>, Status> {
+        if worker_instance_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let attempts = self
+            .task_execution_repository
+            .started_by_instance_before(organization_id, worker_instance_id, started_before)
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not read the worker's tasks: {e}")))?;
+        Ok(attempts.into_iter().map(|(token, _)| token).collect())
+    }
+
     /// This service, shared: to serve it and also hand it to another
     /// service that calls it, as worker sessions do.
     pub fn into_shared(self) -> Arc<Self> {

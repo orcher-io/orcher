@@ -1430,6 +1430,39 @@ impl TaskExecutionRepository {
         Ok(None)
     }
 
+    /// The task attempts started under worker process `worker_instance_id`
+    /// of `organization_id` before `started_before` and still started, each
+    /// as its task token and the routing id of its run. Read on every
+    /// database, as a process's attempts may be on any.
+    pub async fn started_by_instance_before(
+        &self,
+        organization_id: Uuid,
+        worker_instance_id: &str,
+        started_before: Timestamptz,
+    ) -> OrcherResult<Vec<(String, String)>> {
+        let mut attempts = Vec::new();
+        for pool in self.scan_pools() {
+            let found: Vec<(String, String)> = sqlx::query_as(
+                "SELECT task_token, workflow_id::text FROM task_executions \
+                 WHERE worker_instance_id = $1 AND status = 'started' \
+                   AND organization_id = $2 AND started_at < $3 \
+                   AND task_token IS NOT NULL",
+            )
+            .bind(worker_instance_id)
+            .bind(organization_id)
+            .bind(started_before)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to read the tasks a worker process started: {e}"
+                ))
+            })?;
+            attempts.extend(found);
+        }
+        Ok(attempts)
+    }
+
     /// Of the task attempts given, each as its task token and the routing id
     /// of its run (as a heartbeat names them), the indexes of those whose
     /// work their workflow's cancellation stops (see
