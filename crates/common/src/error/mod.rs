@@ -56,6 +56,11 @@ pub enum OrcherError {
         resource: String,
         message: String,
     },
+    /// The request clashes with what already exists, such as a name that is
+    /// taken. Retrying the same request cannot succeed.
+    Conflict {
+        message: String,
+    },
     Workflow {
         workflow_id: String,
         message: String,
@@ -166,6 +171,7 @@ impl fmt::Display for OrcherError {
             OrcherError::ResourceExhausted { resource, message } => {
                 write!(f, "Resource exhausted: {}: {}", resource, message)
             }
+            OrcherError::Conflict { message } => write!(f, "Conflict: {}", message),
             OrcherError::Workflow {
                 workflow_id,
                 message,
@@ -187,6 +193,12 @@ impl std::error::Error for OrcherError {}
 pub type OrcherResult<T> = Result<T, OrcherError>;
 
 impl OrcherError {
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict {
+            message: message.into(),
+        }
+    }
+
     pub fn invalid_input(message: impl Into<String>) -> Self {
         Self::InvalidInput {
             message: message.into(),
@@ -271,6 +283,7 @@ impl OrcherError {
             OrcherError::Serialization { .. } => 400,
             OrcherError::Validation { .. } => 400,
             OrcherError::ResourceExhausted { .. } => 503,
+            OrcherError::Conflict { .. } => 409,
             OrcherError::Workflow { .. } => 500,
             OrcherError::Scheduling { .. } => 500,
             OrcherError::Storage { .. } => 500,
@@ -319,6 +332,7 @@ impl OrcherError {
                     resource
                 )
             }
+            OrcherError::Conflict { message } => message.clone(),
             OrcherError::Workflow { workflow_id, .. } => {
                 format!("Workflow '{}' failed to execute", workflow_id)
             }

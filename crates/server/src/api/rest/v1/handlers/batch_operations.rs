@@ -27,7 +27,7 @@ pub struct CreateBatchOperationRequest {
     pub filter_status: Option<String>,
     /// Optional: only include executions of this workflow type
     pub filter_workflow_type: Option<String>,
-    /// Optional: max operations per second (rate limiting)
+    /// Optional: max operations per second, 1 to 1000; 50 when left out
     pub rate_limit_per_second: Option<i32>,
     /// Event name (used when operation_type = "send_event")
     pub event_name: Option<String>,
@@ -202,9 +202,29 @@ fn row_to_response(row: BatchOperationRow) -> BatchOperationResponse {
 /// # Response
 ///
 /// Returns the created `BatchOperationResponse`.
+/// The rate an operation that names none runs at, in workflows a second: the
+/// column's default (migration V025), which an explicit NULL would bypass.
+const DEFAULT_RATE_LIMIT_PER_SECOND: i32 = 50;
+
+/// The highest rate the `batch_operations_rate_check` constraint accepts.
+const MAX_RATE_LIMIT_PER_SECOND: i32 = 1000;
+
+/// The rate an operation runs at: the one it names, or the default.
+fn rate_limit_of(body: &CreateBatchOperationRequest) -> i32 {
+    body.rate_limit_per_second
+        .unwrap_or(DEFAULT_RATE_LIMIT_PER_SECOND)
+}
+
 /// Refuse an operation that would fail on every workflow it matched, before
 /// it is queued: an unknown or unsupported type, or an event with no name.
 fn validate_operation(body: &CreateBatchOperationRequest) -> Result<()> {
+    if let Some(rate) = body.rate_limit_per_second {
+        if !(1..=MAX_RATE_LIMIT_PER_SECOND).contains(&rate) {
+            return Err(ServerError::validation(format!(
+                "rateLimitPerSecond must be between 1 and {MAX_RATE_LIMIT_PER_SECOND}"
+            )));
+        }
+    }
     match body.operation_type.as_str() {
         "cancel" | "terminate" => Ok(()),
         "send_event" => match body.event_name.as_deref() {
@@ -281,7 +301,7 @@ pub async fn create_batch_operation(
     .bind(&body.event_payload)
     .bind(body.reset_event_id)
     .bind(&body.reset_reason)
-    .bind(body.rate_limit_per_second)
+    .bind(rate_limit_of(&body))
     .fetch_one(pool)
     .await
     .map_err(|e| ServerError::internal(format!("Failed to create batch operation: {}", e)))?;
@@ -532,6 +552,31 @@ mod tests {
                 axum::http::StatusCode::BAD_REQUEST,
                 "{error}"
             );
+        }
+    }
+
+    /// An operation that names no rate runs at the default one; a rate the
+    /// table would refuse is refused as a bad request.
+    #[test]
+    fn the_rate_is_the_default_or_one_the_table_accepts() {
+        let request = |rate: serde_json::Value| {
+            serde_json::from_value::<CreateBatchOperationRequest>(serde_json::json!({
+                "operationType": "cancel",
+                "namespace": "default",
+                "rateLimitPerSecond": rate,
+            }))
+            .unwrap()
+        };
+        let unnamed = request(serde_json::Value::Null);
+        assert!(validate_operation(&unnamed).is_ok());
+        assert_eq!(rate_limit_of(&unnamed), DEFAULT_RATE_LIMIT_PER_SECOND);
+        assert_eq!(rate_limit_of(&request(serde_json::json!(10))), 10);
+        for allowed in [1, MAX_RATE_LIMIT_PER_SECOND] {
+            assert!(validate_operation(&request(serde_json::json!(allowed))).is_ok());
+        }
+        for refused in [0, -1, MAX_RATE_LIMIT_PER_SECOND + 1] {
+            let error = validate_operation(&request(serde_json::json!(refused))).unwrap_err();
+            assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
         }
     }
 }

@@ -38,7 +38,34 @@ pub struct ScheduleRepository {
     shard_resolver: Arc<OnceLock<Arc<dyn ShardPoolResolver>>>,
 }
 
+/// The channel a change to when schedules fire is announced on, on the
+/// database schedules are kept in: a processor sleeping until the next fire
+/// it knew of wakes and reads again, on whichever engine it runs.
+pub const SCHEDULES_CHANGED_CHANNEL: &str = "orcher_schedules_changed";
+
 impl ScheduleRepository {
+    /// Announce that a schedule's next fire may be sooner than any processor
+    /// knows: one was created, changed or resumed. A hint, sent after the
+    /// change has committed and outside its transaction; a processor that
+    /// misses it still reads again within its longest sleep.
+    pub async fn announce_changed(&self) {
+        if let Err(e) = sqlx::query("SELECT pg_notify($1, '')")
+            .bind(SCHEDULES_CHANGED_CHANNEL)
+            .execute(&self.pool)
+            .await
+        {
+            warn!(error = %e, "Could not announce a schedule change");
+        }
+    }
+
+    /// A listener on [`SCHEDULES_CHANGED_CHANNEL`], connected to the database
+    /// schedules are kept in.
+    pub async fn listen_for_changes(&self) -> sqlx::Result<sqlx::postgres::PgListener> {
+        let mut listener = sqlx::postgres::PgListener::connect_with(&self.pool).await?;
+        listener.listen(SCHEDULES_CHANGED_CHANNEL).await?;
+        Ok(listener)
+    }
+
     /// Create a new ScheduleRepository instance without caching
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -264,6 +291,7 @@ impl ScheduleRepository {
         })?;
 
         debug!("Schedule upserted successfully: name={}", schedule.name);
+        self.announce_changed().await;
         Ok(schedule)
     }
 
@@ -471,16 +499,29 @@ impl ScheduleRepository {
         if !settled.is_empty() {
             sqlx::query(
                 r#"
-                UPDATE schedule_executions se
-                SET status = s.outcome, completed_at = COALESCE(s.ended_at, NOW())
-                FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])
-                    AS s(id, outcome, ended_at)
-                WHERE se.id = s.id AND se.status = 'running'
+                WITH settled AS (
+                    UPDATE schedule_executions se
+                    SET status = s.outcome, completed_at = COALESCE(s.ended_at, NOW())
+                    FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])
+                        AS s(id, outcome, ended_at)
+                    WHERE se.id = s.id AND se.status = 'running'
+                    RETURNING se.status
+                )
+                -- Count each fire once, as it settles: the guard on 'running'
+                -- above keeps a fire settled twice from counting twice. A
+                -- start that failed was counted when it failed.
+                UPDATE schedules
+                SET success_count = success_count
+                        + (SELECT count(*) FROM settled WHERE status = 'completed'),
+                    failure_count = failure_count
+                        + (SELECT count(*) FROM settled WHERE status = 'failed')
+                WHERE id = $4
                 "#,
             )
             .bind(&settled)
             .bind(&outcomes)
             .bind(&ended_at)
+            .bind(schedule_id.as_uuid())
             .execute(&self.pool)
             .await
             .map_err(|e| failed("settling ended fires", e))?;
@@ -575,9 +616,7 @@ impl CrudOperations<Schedule, ScheduleId> for ScheduleRepository {
         .bind(&entity.created_by)
         .execute(&self.pool)
         .await
-        .map_err(|e| {
-            orcher_common::error::OrcherError::internal(format!("Failed to create schedule: {}", e))
-        })?;
+        .map_err(|e| schedule_write_error("create", &entity.name, e))?;
 
         if result.rows_affected() > 0 {
             debug!("Schedule created successfully: id={}", entity.id);
@@ -648,9 +687,7 @@ impl CrudOperations<Schedule, ScheduleId> for ScheduleRepository {
         .bind(&entity.created_by)
         .execute(&self.pool)
         .await
-        .map_err(|e| {
-            orcher_common::error::OrcherError::internal(format!("Failed to update schedule: {}", e))
-        })?;
+        .map_err(|e| schedule_write_error("update", &entity.name, e))?;
 
         if result.rows_affected() > 0 {
             debug!("Schedule updated successfully: id={}", entity.id);
@@ -1373,5 +1410,24 @@ mod tests {
     fn test_schedule_repository_repository_trait() {
         fn _assert_repository<T: Repository<Schedule>>() {}
         _assert_repository::<ScheduleRepository>();
+    }
+}
+
+/// A failed schedule write, as the caller can act on it: the name already
+/// taken in the organization is a conflict, anything else an internal error.
+fn schedule_write_error(
+    verb: &str,
+    name: &str,
+    error: sqlx::Error,
+) -> orcher_common::error::OrcherError {
+    match &error {
+        sqlx::Error::Database(e) if e.is_unique_violation() => {
+            orcher_common::error::OrcherError::conflict(format!(
+                "A schedule named '{name}' already exists"
+            ))
+        }
+        _ => orcher_common::error::OrcherError::internal(format!(
+            "Failed to {verb} schedule: {error}"
+        )),
     }
 }

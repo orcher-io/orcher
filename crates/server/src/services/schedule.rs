@@ -85,8 +85,9 @@ impl ScheduleService {
             .schedule_repository
             .create(schedule)
             .await
-            .map_err(|e| ServerError::internal(format!("Failed to create schedule: {e}")))?;
+            .map_err(|e| write_error("create", e))?;
 
+        self.schedule_repository.announce_changed().await;
         info!(schedule_id = %created.id, name = %created.name, "Schedule created");
         Ok(schedule_to_response(created))
     }
@@ -187,8 +188,9 @@ impl ScheduleService {
             .schedule_repository
             .update(schedule)
             .await
-            .map_err(|e| ServerError::internal(format!("Failed to update schedule: {e}")))?;
+            .map_err(|e| write_error("update", e))?;
 
+        self.schedule_repository.announce_changed().await;
         info!(schedule_id = %updated.id, "Schedule updated");
         Ok(schedule_to_response(updated))
     }
@@ -303,6 +305,7 @@ impl ScheduleService {
             .await
             .map_err(|e| ServerError::internal(format!("Failed to enable schedule: {e}")))?;
 
+        self.schedule_repository.announce_changed().await;
         info!(schedule_id = %id, "Schedule resumed");
         Ok(ScheduleActionResponse {
             id: id.to_string(),
@@ -361,6 +364,15 @@ fn overlap_to_dto(policy: OverlapPolicy) -> OverlapPolicyDto {
     }
 }
 
+/// A failed schedule write: a name already taken is the caller's to change
+/// (409), anything else an internal error.
+fn write_error(verb: &str, error: orcher_common::error::OrcherError) -> ServerError {
+    match error {
+        orcher_common::error::OrcherError::Conflict { message } => ServerError::conflict(message),
+        other => ServerError::internal(format!("Failed to {verb} schedule: {other}")),
+    }
+}
+
 fn parse_schedule_id(id: &str) -> Result<ScheduleId> {
     let raw = id.strip_prefix("sch_").unwrap_or(id);
     let uuid = uuid::Uuid::parse_str(raw)
@@ -398,3 +410,30 @@ fn compute_next_run(
 // `orcher_core::grpc::tenant::may_act_on`, which was byte-identical to it. Two
 // copies of one rule is a rule that will eventually be changed in one place,
 // and the tests that covered this copy are in `tenant.rs` beside the survivor.
+
+#[cfg(test)]
+mod write_error_tests {
+    use super::*;
+
+    /// A name already taken is the caller's to change: 409 with the reason,
+    /// not a 500.
+    #[test]
+    fn a_taken_name_is_a_conflict() {
+        let error = write_error(
+            "create",
+            orcher_common::error::OrcherError::conflict(
+                "A schedule named 'nightly' already exists",
+            ),
+        );
+        assert_eq!(error.status_code(), axum::http::StatusCode::CONFLICT);
+        assert!(error.to_string().contains("nightly"), "{error}");
+        let error = write_error(
+            "create",
+            orcher_common::error::OrcherError::internal("boom"),
+        );
+        assert_eq!(
+            error.status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}
