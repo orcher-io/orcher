@@ -1621,11 +1621,23 @@ impl ExecutionService {
                     execution_id,
                     activation,
                 ) {
+                    // Another engine handed it out: a sweep poll there, a run
+                    // put back in its queue, or a completion the balancer sent
+                    // to an engine other than the one polled. Whichever, it
+                    // holds the permit, and hears to return it now rather than
+                    // when the claim expires.
                     debug!(
                         execution_id = %execution_id,
                         activation,
-                        "No permit held here for this activation; the replica that handed it out returns it"
+                        "No permit held here for this activation; telling the engine that handed it out"
                     );
+                    if let Some(signals) = self.workflow_execution_repository.work_signals() {
+                        signals.permit_returned(
+                            Uuid::parse_str(execution_id).ok(),
+                            execution_id,
+                            activation,
+                        );
+                    }
                 }
             }
             None if !identity.is_empty() => release_activation_permit(
@@ -2098,6 +2110,25 @@ impl ExecutionService {
     /// Get the capacity registry for external access
     pub fn capacity_registry(&self) -> Arc<orcher_dispatch::capacity::CapacityRegistry> {
         Arc::clone(&self.capacity_registry)
+    }
+
+    /// What this engine does when another says it completed an activation it
+    /// holds no permit for (`WorkSignals::on_permit_returned`): return the
+    /// permit, if this engine handed the activation out. Every engine hears
+    /// it; only the one holding that activation's permit has one to return.
+    pub fn return_permits_completed_elsewhere(
+        &self,
+    ) -> orcher_storage::sharding::work_signals::PermitReturnedHook {
+        let capacity = Arc::clone(&self.capacity_registry);
+        Arc::new(move |execution_id: &str, activation: i64| {
+            if capacity.release_activation_anywhere(execution_id, activation) {
+                debug!(
+                    execution_id = %execution_id,
+                    activation,
+                    "Returned the permit of an activation completed on another engine"
+                );
+            }
+        })
     }
 
     /// Create a gRPC server for this service
