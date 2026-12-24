@@ -38,6 +38,8 @@ pub struct GrpcServerManager {
     loopback: Option<orcher_core::grpc::loopback::LoopbackIncoming>,
     /// Serve worker sessions, with these settings.
     worker_sessions: Option<orcher_core::grpc::services::worker_session::SessionSettings>,
+    /// Asked, when a call fails with INTERNAL, whether the database answers.
+    database_probe: Option<Arc<crate::database_down::DatabaseProbe>>,
 }
 
 impl GrpcServerManager {
@@ -70,7 +72,17 @@ impl GrpcServerManager {
             payload_service: None,
             loopback: None,
             worker_sessions: None,
+            database_probe: None,
         }
+    }
+
+    /// While the database on `pool` does not answer, answer calls with
+    /// UNAVAILABLE, which clients retry, at once.
+    pub fn with_database(mut self, pool: sqlx::PgPool) -> Self {
+        self.database_probe = Some(crate::database_down::DatabaseProbe::watch(
+            (*pool.connect_options()).clone(),
+        ));
+        self
     }
 
     /// Also serve the release service: current releases and release checks.
@@ -157,13 +169,16 @@ impl GrpcServerManager {
             );
         }
 
+        let database_down =
+            crate::database_down::DatabaseDownLayer::new(self.database_probe.clone());
         let loopback = self.loopback.map(|incoming| {
             let builder = Server::builder()
                 .max_concurrent_streams(Some(max_streams))
+                .layer(database_down.clone())
                 .layer(self.auth_layer.clone());
             (builder, incoming)
         });
-        let mut builder = builder.layer(self.auth_layer);
+        let mut builder = builder.layer(database_down).layer(self.auth_layer);
 
         // Build routes dynamically via RoutesBuilder — avoids combinatorial
         // match explosion as more services are added.
@@ -735,6 +750,7 @@ mod tests {
             payload_service: None,
             loopback: None,
             worker_sessions: None,
+            database_probe: None,
         };
         manager
             .start(shutdown)
