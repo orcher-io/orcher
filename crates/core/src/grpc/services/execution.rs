@@ -994,6 +994,7 @@ impl ExecutionService {
         )>,
         node: String,
         req: &PollWorkflowExecutionRequest,
+        organization_id: Option<Uuid>,
         wait: std::time::Duration,
         received_at: std::time::Instant,
     ) -> Option<Result<Response<PollWorkflowExecutionResponse>, Status>> {
@@ -1022,7 +1023,23 @@ impl ExecutionService {
             .poll_workflow_execution(&node, &address, &metadata, body, received_at)
             .await
         {
-            Relayed::Answered(answer) => Some(answer),
+            Relayed::Answered(answer) => {
+                // It came back with a run: the owner may have more, of which
+                // the one announcement told this engine once. The next poll
+                // that would wait here goes there too.
+                if answer
+                    .as_ref()
+                    .is_ok_and(|response| !response.get_ref().execution_id.is_empty())
+                {
+                    self.polling_manager.owe_relay(
+                        Some(organization_id),
+                        &req.task_queue,
+                        &req.namespace,
+                        node.as_str(),
+                    );
+                }
+                Some(answer)
+            }
             Relayed::NotSent(_) | Relayed::Unsupported(_) => None,
         }
     }
@@ -3476,7 +3493,10 @@ impl ExecutionServiceTrait for ExecutionService {
                 // owner takes its own for any activation it hands out.
                 let wait = std::time::Duration::from_secs(poll_timeout_secs)
                     .saturating_sub(received_at.elapsed());
-                if let Some(relayed) = self.relay_poll(relay, node, &req, wait, received_at).await {
+                if let Some(relayed) = self
+                    .relay_poll(relay, node, &req, organization_id, wait, received_at)
+                    .await
+                {
                     poll_guard.success();
                     return relayed;
                 }
