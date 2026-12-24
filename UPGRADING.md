@@ -6,6 +6,9 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- Migration runners take turns: each takes a Postgres advisory lock for its
+  run, so replicas that start together, each migrating, no longer collide.
+  One that finds another at work waits for it and then applies nothing.
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such
