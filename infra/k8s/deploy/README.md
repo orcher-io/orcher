@@ -52,12 +52,35 @@ and asserts exactly-once through an orchestrator pod kill.
 
 ### Sizing Postgres connections
 
-Each pod opens up to `ORCHER_PG_MAX_CONNECTIONS` (default in this bundle: `25`).
-Keep `replicas × ORCHER_PG_MAX_CONNECTIONS` plus headroom for migrations and
-admin sessions **below** the server's `max_connections`, otherwise a restarting
-or newly scheduled pod fails to connect and crash-loops. With the shipped values
-(3 × 25 = 75), a server configured for `max_connections=100` is already tight —
-raise it (e.g. `200`) before scaling replicas or the HPA maximum.
+Each pod opens up to `ORCHER_PG_MAX_CONNECTIONS` (in this bundle: `14`), and
+the HPA runs up to `maxReplicas` pods (`6`). Keep `maxReplicas ×
+ORCHER_PG_MAX_CONNECTIONS`, plus headroom for the migration Job and admin
+sessions, **below** the server's `max_connections`, or a pod scheduled at the
+peak fails to connect and crash-loops. The shipped values (6 × 14 = 84) fit
+PostgreSQL's default of `100`. To run more pods or bigger pools, raise
+`max_connections` first, then the two values here together.
+
+## Authentication
+
+The ConfigMap sets `[security] auth_mode = "api-key"`: every call, from
+workers, clients and the REST API, names an API key. Engines started without
+any key, and without `ORCHER_INSECURE`, would refuse to serve
+unauthenticated on a non-loopback address; this bundle never sets it.
+
+### Issue the first API key
+
+Once the migration Job has finished, issue a key with the engine's own
+command line, against the same database:
+
+```bash
+kubectl -n orcher exec deploy/orchestrator -- \
+  orchestrator api-key create --name admin --scope '*'
+```
+
+The key is printed once and not stored: keep it in a Secret. Issue workers a
+key of their own, with `--scope workers:run`, and clients one with the
+scopes they need (`workflows:read`, `workflows:write`, ...). On a
+multi-tenant deployment, add `--organization <id>`.
 
 ## Schema migrations
 
@@ -195,7 +218,8 @@ Override configuration via environment variables:
 - `LOG_FORMAT` - Log format (json, text)
 - `GRPC_BIND_ADDR` - gRPC server address
 - `HTTP_BIND_ADDR` - HTTP server address
-- `ORCHER_INSECURE` - `true` serves the API (gRPC, and REST on the HTTP port) without authentication on a non-loopback address (set in `deployment.yaml` for the in-cluster network; remove it once `[security] auth_mode` is set)
+- `ORCHER_INSECURE` - `true` serves the API (gRPC, and REST on the HTTP port) without authentication on a non-loopback address. This bundle does not set it: it authenticates with API keys (see "Authentication")
+- `ORCHER_SHUTDOWN_DRAIN_SECS` - how long a stopping engine lets open calls finish (default 25); keep it below `terminationGracePeriodSeconds` (30 here)
 
 ### Scaling
 
