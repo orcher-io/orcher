@@ -51,6 +51,9 @@ pub mod utils;
 /// Database setup and migration management
 pub mod setup;
 
+/// Whether a connection hears `NOTIFY`, which engines tell each other changes with.
+pub mod notifications;
+
 /// Testing utilities and framework (requires test-utils feature)
 #[cfg(feature = "test-utils")]
 pub mod testing;

@@ -1199,7 +1199,7 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
                 if is_comment_only {
                     continue;
                 }
-                conn.execute(stmt).await.map_err(&failed)?;
+                conn.execute(stmt).await.map_err(failed)?;
             }
 
             // A CONCURRENTLY build that fails partway leaves an INVALID index
@@ -1214,7 +1214,7 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
             )
             .fetch_all(&mut *conn)
             .await
-            .map_err(&failed)?;
+            .map_err(failed)?;
             if !invalid.is_empty() {
                 return Err(orcher_common::error::OrcherError::internal(format!(
                     "Migration V{:03} left invalid indexes {:?}. A concurrent index build \
@@ -1236,7 +1236,7 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
             sqlx::raw_sql(migration.sql)
                 .execute(&mut *tx)
                 .await
-                .map_err(&failed)?;
+                .map_err(failed)?;
             record_migration(&mut tx, migration).await?;
 
             tx.commit().await.map_err(|e| {
