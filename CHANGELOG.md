@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.17](https://github.com/orcher-io/orcher/compare/v0.7.16...v0.7.17) (2026-12-24)
+
+
+### Bug Fixes
+
+* **api:** keep REST refusals' status, show run tags and count schedule runs ([#296](https://github.com/orcher-io/orcher/issues/296)) ([1b87e09](https://github.com/orcher-io/orcher/commit/1b87e097eb1abb7003ca53474965ef4661b92afe))
+* **auth:** check provider tokens with jsonwebtoken 10 ([#302](https://github.com/orcher-io/orcher/issues/302)) ([9aee87f](https://github.com/orcher-io/orcher/commit/9aee87f88ad659af7c966eae2646b207ccf9c701))
+* **deps:** bump quinn-proto from 0.11.13 to 0.11.19 ([#299](https://github.com/orcher-io/orcher/issues/299)) ([038ba45](https://github.com/orcher-io/orcher/commit/038ba45ee1cbc4e99be110548de4d338de841b6b))
+* **deps:** bump serde_with from 3.16.1 to 3.25.0 ([#298](https://github.com/orcher-io/orcher/issues/298)) ([df180bb](https://github.com/orcher-io/orcher/commit/df180bb94711165b8a25e9084cbefa8ab5b5f1c2))
+* **storage:** refuse databases that don't deliver notifications ([#303](https://github.com/orcher-io/orcher/issues/303)) ([24292c9](https://github.com/orcher-io/orcher/commit/24292c90c48960d0f379c083e38d48606b2a66d5))
+
 ## [0.7.16](https://github.com/orcher-io/orcher/compare/v0.7.15...v0.7.16) (2026-12-23)
 
 
