@@ -1554,6 +1554,49 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 },
             ));
         }
+        // And runs no announcement told this engine of, made ready while no
+        // poll here could be relayed or before their shard changed hands: a
+        // look each second, while polls that may be relayed wait here, finds
+        // them, and one such poll goes to their owner.
+        if let (Some(shard_map), true) = (shard_map.clone(), owner_forwarder.is_some()) {
+            let polling_manager = polling_manager.clone();
+            let runs = workflow_execution_repo.clone();
+            let handle = tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    every.tick().await;
+                    for (organization, task_queue, namespace) in polling_manager.relayable_queues()
+                    {
+                        let shards = match runs
+                            .ready_shards_elsewhere(&task_queue, &namespace, organization, 8)
+                            .await
+                        {
+                            Ok(shards) => shards,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "could not look for ready runs elsewhere");
+                                continue;
+                            }
+                        };
+                        for shard in shards {
+                            let shard = orcher_cluster::ShardId(shard as u32);
+                            if shard_map.owns(shard) {
+                                continue;
+                            }
+                            if let Some(owner) = shard_map.owner_of(shard) {
+                                polling_manager.relay_a_waiting_poll(
+                                    Some(organization),
+                                    &task_queue,
+                                    &namespace,
+                                    owner.as_str(),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            engine_loops.watch("ready runs elsewhere", handle.abort_handle());
+        }
         signals.start();
         // And each database's outbox processor claims when its database is
         // marked, as a committed dispatch or start marks it.

@@ -387,6 +387,20 @@ impl Handoffs {
         taken
     }
 
+    /// The queues with a poll waiting here that may be relayed, as
+    /// (organization, task queue, namespace).
+    pub fn relayable_queues(&self) -> Vec<(Option<uuid::Uuid>, String, String)> {
+        self.lock()
+            .iter()
+            .filter(|(_, entries)| {
+                entries
+                    .iter()
+                    .any(|entry| entry.relayable && !entry.answer.is_closed())
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// Whether a poll of `organization_id`'s `task_queue` in `namespace`
     /// waits here.
     pub fn has_waiting(
@@ -510,6 +524,17 @@ mod tests {
         let mut next = handoffs.wait("q", "ns", claim_of(org, "d"), true);
         let waited = tokio::time::timeout(Duration::from_millis(20), next.handed());
         assert!(waited.await.is_err(), "the relay was owed once, not twice");
+    }
+
+    #[tokio::test]
+    async fn only_queues_with_a_poll_that_may_be_relayed_are_listed() {
+        let handoffs = Arc::new(Handoffs::new());
+        let _local = handoffs.wait("local", "ns", claim("a"), false);
+        let _sent = handoffs.wait("sent", "ns", claim("b"), true);
+        assert_eq!(
+            handoffs.relayable_queues(),
+            vec![(None, "sent".to_string(), "ns".to_string())]
+        );
     }
 
     /// One taken by a waiting poll is not owed as well.
