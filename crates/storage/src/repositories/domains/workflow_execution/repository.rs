@@ -2096,6 +2096,78 @@ impl WorkflowExecutionRepository {
     /// This poll's shard filter, and the databases it reads: those holding
     /// this engine's shards, plus one other in turn on a sweep poll.
     /// Unfiltered over every database when there is no scope.
+    /// The shards outside this engine's own ranges that hold runs a poll of
+    /// `task_queue` in `namespace`, for `organization_id` when it names one,
+    /// could claim now, at most `limit` of them; empty when this engine's
+    /// ranges are not known, for then its polls claim everywhere.
+    ///
+    /// A poll waiting here claims only this engine's shards, and is relayed to
+    /// another engine when that one announces ready runs (#283). Runs made
+    /// ready while no poll here could be relayed, or before their shard
+    /// changed hands (an engine stopping, or joining), are announced to no
+    /// one again: their owner, with no worker of the queue polling it, would
+    /// leave them to the occasional sweep. Asked while polls wait here, this
+    /// finds them, so a poll is relayed to their owner.
+    pub async fn ready_shards_elsewhere(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+        limit: i64,
+    ) -> OrcherResult<Vec<i32>> {
+        let Some(bounds) =
+            crate::sharding::claim_scope::ClaimBounds::for_owned(self.claim_scope.get())
+        else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            r#"
+            SELECT DISTINCT shard_id FROM (
+                SELECT shard_id
+                FROM workflow_executions
+                WHERE task_queue = $1
+                  AND namespace = $2
+                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                  AND claimed_at IS NULL
+                  AND cancelled_at IS NULL
+                  AND {due}
+                  {organization}
+                  AND shard_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM unnest($3::int[], $4::int[]) AS _r(lo, hi)
+                                  WHERE shard_id BETWEEN _r.lo AND _r.hi)
+                LIMIT $5
+            ) AS ready
+            "#,
+            due = START_DUE,
+            organization = organization_predicate(organization_id, "$6"),
+        );
+        let pools = match self.shard_resolver.get() {
+            Some(resolver) => resolver.all_pools(),
+            None => vec![&self.pool],
+        };
+        let mut shards = Vec::new();
+        for pool in pools {
+            let mut query = sqlx::query_scalar::<_, i32>(&sql)
+                .bind(task_queue)
+                .bind(namespace)
+                .bind(&bounds.los)
+                .bind(&bounds.his)
+                .bind(limit);
+            if let Some(organization_id) = organization_id {
+                query = query.bind(organization_id);
+            }
+            let found = query.fetch_all(pool).await.map_err(|e| {
+                OrcherError::internal(format!("Failed to look for ready runs elsewhere: {e}"))
+            })?;
+            shards.extend(found);
+            if shards.len() as i64 >= limit {
+                shards.truncate(limit as usize);
+                break;
+            }
+        }
+        Ok(shards)
+    }
+
     fn poll_scope(&self) -> ScopedPools<'_> {
         scoped_pools::for_poll(
             self.shard_resolver.get().map(|r| r.as_ref()),
