@@ -492,11 +492,23 @@ mod tests {
 
     /// A throwaway Ed25519 key, made for these tests and used nowhere else,
     /// and its public half as the provider would publish it.
-    const TEST_SIGNING_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIPLvBwY1R4xipyHqdFr0S7y9nPyyX01fykMHVeGqBdvK
------END PRIVATE KEY-----
-";
+    // As PKCS #8 DER.
+    const TEST_SIGNING_KEY: &str =
+        "MC4CAQAwBQYDK2VwBCIEIPLvBwY1R4xipyHqdFr0S7y9nPyyX01fykMHVeGqBdvK"; // gitleaks:allow
     const TEST_PUBLIC_KEY_X: &str = "ptmToIoANdyD7MNSVtc65eM98C3z3wYPgLFbXFlMx4s";
+
+    /// A throwaway 2048-bit RSA key, made for these tests and used nowhere
+    /// else, and its public modulus: RS256 is what most providers sign with.
+    // As PKCS #1 DER.
+    const TEST_RSA_SIGNING_KEY: &str = "MIIEowIBAAKCAQEA+XCXBRf54FomXy8bhN0sdRz8W0FtXj9aufRAn1SZBv5SrLg3mphga25fWjX/jMI66jJbu61NW4Yyf339deZU35N+okoxa3zjCXlLnOxa0ALZQiR54RRrMWZ9tZUfYarLJO7/VRrmPRPr8z8jj10qz1etvveClbcaUDY9E7J2yNurxrJ43i3tyA+vXnqwIJndQ7SusJWh1ihJhwdomudl9KML+aAqMQtgciDAr07AhOVNFhfDf93XrwONL7jD4/fLQoVOXaF2Y6uWnO6JinI7jfsY1fOQ+PAMGDewIt117nd3IqmZTVdNlaQG75at7D3EupNFzOxGegPnmg5AHn7+iQIDAQABAoIBAAVm8NOwFJNNSy4d4Q9cPY2TwSC2JrOMf7SDRlsCWVtov/We+mVODi3ayBSLaCtuPBm9BCDpEex82DR2pWSbm77z0iGa+xMEM2PjIptqwFS88GOZp/domncJbIjgNTvHl9AG9QoCI8uy1hYAig6ddUM5ojj+jJoddbkYU55M69GnFVE6vYBkRSMur3CdrLV0daY0yDtJNclYLEx+mqafYqqXHWJBiweMeR+XmqZ2DK2Ig3RLKulzVA0L5xIbkQQOOynZ+yUJwcsREqsmc1fahvOYVkdiLeY5uR5NS/5eCTpyTwpf/j8NPDhfY4jFjOuBzQuql3V0YYSxac2tDCuc8TkCgYEA/PpvlBjmW0WfUkG1y2URu0kIlaYvSCRuxggiRpoFHHHQA5Bd9DakKs9eulApIkTFbFx5CWM+lyoJtCsfjrqp4TRnFsrZpPRHB60nquh/jnP4hfxouvnznGHuxDaidPp7AE2KkJJPSGTXj2khPZlPdu60hAP9yZTEta1TEpkKikcCgYEA/GtVhRewJkSqVFcghWplizFtAsh8hblOrk1umxvP5dU7K0Z2C3SKcKn2Kss9lPJaI29v+ZwJo0roB8qGm46vkr4wjhXstBE0oO7agC+eevANieHBrSkE+Mk1Y4GRiELUZSdNVhmEPmCbLv0vRZEWXaT5+D9H5PQb/oEUTnglyK8CgYBzb4+Uo5wRz/44WbWr3y2tKVFagB+ZKs7FXJbPYp6scR67UZgdxQU6Z6/REp0CfyEbJkMwznGUJuGQrhDTX0f/dJsJ4nxX8gOrdA7ixP7XsQGZmijsEPxhwqpiLJALEvUnmTp+Z9T3stROI2nAowGIwrnqd6vJ3TG5uSJsHRubJwKBgQDizHohxL/0EnxMnaBN3+RvJbDB8GvaJz8n49D+swWgh2/LmVrVPhhp1HynxMeHPh55elZNG8OZIePLpFBAEvt0SUkNUWvF+zOjahmPVbn60hgIDH1d3d5mvzsmNjQSD6IRZTfapcCp31lv5fOEeTF0YJhtUkaB1EgW69nYC6I/ZwKBgClCo9OBSThS0e1Wqie9KGKXpBB6lfrkUufVjPfF2Eepz961W6pMbU5P+Ahr42XKhAUTyjjcCV+cMC7XBWBQNL7vtGX95MzeSpSB+APTwC+QxqYchd13zoxi+plB+T1OOp6QWvIamlSbJUe8Uq1AclHZ/iBHJ7h7zGXofysdJQBk"; // gitleaks:allow
+    const TEST_RSA_MODULUS: &str = "-XCXBRf54FomXy8bhN0sdRz8W0FtXj9aufRAn1SZBv5SrLg3mphga25fWjX_jMI66jJbu61NW4Yyf339deZU35N-okoxa3zjCXlLnOxa0ALZQiR54RRrMWZ9tZUfYarLJO7_VRrmPRPr8z8jj10qz1etvveClbcaUDY9E7J2yNurxrJ43i3tyA-vXnqwIJndQ7SusJWh1ihJhwdomudl9KML-aAqMQtgciDAr07AhOVNFhfDf93XrwONL7jD4_fLQoVOXaF2Y6uWnO6JinI7jfsY1fOQ-PAMGDewIt117nd3IqmZTVdNlaQG75at7D3EupNFzOxGegPnmg5AHn7-iQ";
+
+    fn der(base64: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(base64)
+            .unwrap()
+    }
 
     /// An authenticator holding the test key, as if fetched from the
     /// provider just now.
@@ -505,6 +517,9 @@ MC4CAQAwBQYDK2VwBCIEIPLvBwY1R4xipyHqdFr0S7y9nPyyX01fykMHVeGqBdvK
         let set: JwkSet = serde_json::from_value(serde_json::json!({"keys": [{
             "kty": "OKP", "crv": "Ed25519", "x": TEST_PUBLIC_KEY_X,
             "kid": "test", "alg": "EdDSA", "use": "sig",
+        }, {
+            "kty": "RSA", "n": TEST_RSA_MODULUS, "e": "AQAB",
+            "kid": "test-rsa", "alg": "RS256", "use": "sig",
         }]}))
         .unwrap();
         *authenticator.keys.write().await = Some(Keys {
@@ -514,8 +529,20 @@ MC4CAQAwBQYDK2VwBCIEIPLvBwY1R4xipyHqdFr0S7y9nPyyX01fykMHVeGqBdvK
         authenticator
     }
 
-    /// A token the provider signed, with `extra` claims beside valid ones.
+    /// A token the provider signed with its Ed25519 key, with `extra` claims
+    /// beside valid ones.
     fn signed(extra: serde_json::Value) -> String {
+        let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+        header.kid = Some("test".into());
+        let key = jsonwebtoken::EncodingKey::from_ed_der(&der(TEST_SIGNING_KEY));
+        signed_with(&header, &key, extra)
+    }
+
+    fn signed_with(
+        header: &jsonwebtoken::Header,
+        key: &jsonwebtoken::EncodingKey,
+        extra: serde_json::Value,
+    ) -> String {
         let mut claims = serde_json::json!({
             "sub": "u-1",
             "iss": "https://idp.example.com/realms/acme",
@@ -526,14 +553,7 @@ MC4CAQAwBQYDK2VwBCIEIPLvBwY1R4xipyHqdFr0S7y9nPyyX01fykMHVeGqBdvK
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
-        header.kid = Some("test".into());
-        jsonwebtoken::encode(
-            &header,
-            &claims,
-            &jsonwebtoken::EncodingKey::from_ed_pem(TEST_SIGNING_KEY.as_bytes()).unwrap(),
-        )
-        .unwrap()
+        jsonwebtoken::encode(header, &claims, key).unwrap()
     }
 
     /// A not-before the token cannot be checked against is refused, not
@@ -572,5 +592,30 @@ MC4CAQAwBQYDK2VwBCIEIPLvBwY1R4xipyHqdFr0S7y9nPyyX01fykMHVeGqBdvK
                 .await
                 .is_err()
         );
+    }
+
+    /// A token signed RS256, as most providers sign, is accepted, and one
+    /// whose signature does not match is refused.
+    #[tokio::test]
+    async fn an_rs256_token_is_verified() {
+        let authenticator = holding_the_test_key().await;
+        let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+        header.kid = Some("test-rsa".into());
+        let key = jsonwebtoken::EncodingKey::from_rsa_der(&der(TEST_RSA_SIGNING_KEY));
+        let token = signed_with(&header, &key, serde_json::json!({}));
+        let principal = authenticator
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .unwrap();
+        assert_eq!(principal.subject, "u-1");
+
+        // The same token with another subject, under the original signature.
+        let other = signed_with(&header, &key, serde_json::json!({"sub": "u-2"}));
+        let mut parts: Vec<&str> = token.split('.').collect();
+        parts[1] = other.split('.').nth(1).unwrap();
+        assert!(authenticator
+            .authenticate(Credential::Bearer(&parts.join(".")))
+            .await
+            .is_err());
     }
 }
