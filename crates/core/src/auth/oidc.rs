@@ -489,4 +489,88 @@ mod tests {
             .unwrap();
         assert_eq!(principal.scopes, Scopes::all());
     }
+
+    /// A throwaway Ed25519 key, made for these tests and used nowhere else,
+    /// and its public half as the provider would publish it.
+    const TEST_SIGNING_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIPLvBwY1R4xipyHqdFr0S7y9nPyyX01fykMHVeGqBdvK
+-----END PRIVATE KEY-----
+";
+    const TEST_PUBLIC_KEY_X: &str = "ptmToIoANdyD7MNSVtc65eM98C3z3wYPgLFbXFlMx4s";
+
+    /// An authenticator holding the test key, as if fetched from the
+    /// provider just now.
+    async fn holding_the_test_key() -> OidcAuthenticator {
+        let authenticator = authenticator(None);
+        let set: JwkSet = serde_json::from_value(serde_json::json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": TEST_PUBLIC_KEY_X,
+            "kid": "test", "alg": "EdDSA", "use": "sig",
+        }]}))
+        .unwrap();
+        *authenticator.keys.write().await = Some(Keys {
+            set,
+            fetched_at: Instant::now(),
+        });
+        authenticator
+    }
+
+    /// A token the provider signed, with `extra` claims beside valid ones.
+    fn signed(extra: serde_json::Value) -> String {
+        let mut claims = serde_json::json!({
+            "sub": "u-1",
+            "iss": "https://idp.example.com/realms/acme",
+            "aud": "orcher",
+            "exp": now_secs() + 300,
+        });
+        claims
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+        header.kid = Some("test".into());
+        jsonwebtoken::encode(
+            &header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_ed_pem(TEST_SIGNING_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A not-before the token cannot be checked against is refused, not
+    /// skipped as if the token had none: a signed token whose `nbf` is not a
+    /// number must not pass before its time.
+    #[tokio::test]
+    async fn a_token_is_used_only_from_its_not_before() {
+        let authenticator = holding_the_test_key().await;
+        let accepted = |extra| {
+            let token = signed(extra);
+            let authenticator = &authenticator;
+            async move {
+                authenticator
+                    .authenticate(Credential::Bearer(&token))
+                    .await
+                    .map(|p| p.subject)
+            }
+        };
+        assert_eq!(accepted(serde_json::json!({})).await.unwrap(), "u-1");
+        assert_eq!(
+            accepted(serde_json::json!({"nbf": now_secs() - 60}))
+                .await
+                .unwrap(),
+            "u-1"
+        );
+        let later = now_secs() + 3600;
+        assert!(accepted(serde_json::json!({"nbf": later})).await.is_err());
+        assert!(
+            accepted(serde_json::json!({"nbf": later.to_string()}))
+                .await
+                .is_err(),
+            "a not-before as a string is refused"
+        );
+        assert!(
+            accepted(serde_json::json!({"exp": (now_secs() + 300).to_string()}))
+                .await
+                .is_err()
+        );
+    }
 }
