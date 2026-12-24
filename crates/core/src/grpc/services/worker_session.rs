@@ -87,6 +87,13 @@ pub const SESSION_VERSION: u32 = 1;
 /// The most items one request on the poll path asks for, as a poll's own cap.
 const MAX_ITEMS_PER_REQUEST: u32 = 16;
 
+/// The most requests on the poll path one ledger keeps open at once, each
+/// for its share of the credit: as many as a polling worker keeps polls per
+/// kind (sdk-core's default pollers). With one, a ledger under load claimed
+/// one batch at a time, where a polling worker claims four at once, and
+/// credit granted while that one request waited could not widen it.
+const CLAIMS_PER_LEDGER: usize = 4;
+
 /// The most held runs passed on to the poll path, as `HeldRuns` reads them.
 const MAX_HELD_RUNS: usize = 1000;
 
@@ -873,13 +880,39 @@ struct Ledger {
 #[derive(Default, Clone, Copy)]
 struct LedgerState {
     credit: u32,
+    /// Of the credit, how much the requests now open asked for.
+    claiming: u32,
     held_runs_only: bool,
     or_journal_up_to: u32,
 }
 
 impl Ledger {
-    fn state(&self) -> LedgerState {
-        *self.state.lock().expect("ledger lock")
+    /// Set aside for one more request as much of the credit no request has
+    /// asked for as one may ask for, if any is left; with the state it is
+    /// made under.
+    fn reserve(&self) -> Option<(u32, LedgerState)> {
+        let mut state = self.state.lock().expect("ledger lock");
+        let free = state.credit.saturating_sub(state.claiming);
+        if free == 0 {
+            return None;
+        }
+        let max = free.min(MAX_ITEMS_PER_REQUEST);
+        state.claiming += max;
+        Some((max, *state))
+    }
+
+    /// A request that asked for `max` has been answered (what it was handed
+    /// is already taken from the credit). What it did not use is free again,
+    /// for whichever request asks next.
+    fn answered(&self, max: u32) {
+        let free = {
+            let mut state = self.state.lock().expect("ledger lock");
+            state.claiming = state.claiming.saturating_sub(max);
+            state.credit > state.claiming
+        };
+        if free {
+            self.granted.notify_waiters();
+        }
     }
 
     /// Take `n` from the credit: `n` items were pushed.
@@ -899,8 +932,6 @@ struct Shared {
     settings: SessionSettings,
     out: mpsc::Sender<Result<EngineMessage, Status>>,
     held_runs: Mutex<HashSet<String>>,
-    /// The actor handler registration the session polls under, if the
-    /// worker declared handlers.
     /// The actor handler registration the session made from its hello, if
     /// it declared handlers: polled under, kept alive while the stream is
     /// open, made again should it lapse, and ended with the session.
@@ -949,15 +980,21 @@ impl Shared {
             .heartbeat_handlers(&self.caller, &self.hello, &registration_id)
             .await
         {
-            self.renew_actor_registration().await;
+            self.renew_actor_registration(Some(&registration_id)).await;
         }
     }
 
     /// Register the session's actor handlers again, under a new
     /// registration, after the one it polled under ended.
-    async fn renew_actor_registration(&self) {
-        if self.actor_registration().is_none() {
-            return;
+    ///
+    /// `ended`, when given, is the registration found ended: only it is
+    /// made again, so that several requests that found it ended at once
+    /// make it again once, not each.
+    async fn renew_actor_registration(&self, ended: Option<&str>) {
+        match self.actor_registration() {
+            None => return,
+            Some(current) if ended.is_some_and(|ended| ended != current) => return,
+            Some(_) => {}
         }
         match self
             .delivery
@@ -1002,15 +1039,53 @@ impl Shared {
     async fn serve(self: Arc<Self>, kind: WorkKind, task_queue: String, ledger: Arc<Ledger>) {
         let wait = prost_types::Duration::try_from(self.settings.poll_wait).unwrap_or_default();
         loop {
-            let state = loop {
+            let (max, state) = loop {
                 let granted = ledger.granted.notified();
-                let state = ledger.state();
-                if state.credit > 0 {
-                    break state;
+                if let Some(reserved) = ledger.reserve() {
+                    break reserved;
                 }
                 granted.await;
             };
-            let max = state.credit.min(MAX_ITEMS_PER_REQUEST);
+            let pushed = self
+                .claim(kind, &task_queue, &ledger, wait, max, state)
+                .await;
+            ledger.answered(max);
+            match pushed {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(status) if retryable(&status) => {
+                    debug!(
+                        error = %status,
+                        task_queue = %task_queue,
+                        "worker session: the poll path failed; asking again"
+                    );
+                    tokio::time::sleep(self.settings.retry_after).await;
+                }
+                Err(status) => {
+                    // Refused for good (a queue the credential may not poll,
+                    // a malformed setting): end the session with it, as the
+                    // poll would have answered.
+                    let _ = self.out.send(Err(status)).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One request on the poll path for up to `max` items of `kind` on
+    /// `task_queue`, and the push of what it was handed. False once the
+    /// stream has ended.
+    async fn claim(
+        &self,
+        kind: WorkKind,
+        task_queue: &str,
+        ledger: &Ledger,
+        wait: prost_types::Duration,
+        max: u32,
+        state: LedgerState,
+    ) -> Result<bool, Status> {
+        let task_queue = task_queue.to_string();
+        {
             let hello = &self.hello;
             let pushed = match kind {
                 WorkKind::WorkflowActivation => {
@@ -1032,7 +1107,7 @@ impl Shared {
                     };
                     match self.delivery.activations(&self.caller, poll, max).await {
                         Ok(items) => {
-                            self.push(&ledger, items, engine_message::Message::Activation)
+                            self.push(ledger, items, engine_message::Message::Activation)
                                 .await
                         }
                         Err(e) => Err(e),
@@ -1051,18 +1126,19 @@ impl Shared {
                     match self.delivery.tasks(&self.caller, poll, max).await {
                         Ok(items) => {
                             self.watch_tasks(&items);
-                            self.push(&ledger, items, engine_message::Message::Task)
+                            self.push(ledger, items, engine_message::Message::Task)
                                 .await
                         }
                         Err(e) => Err(e),
                     }
                 }
                 WorkKind::ActorOperation => {
+                    let polled_under = self.actor_registration();
                     let poll = PollActorOperationRequest {
                         service_id: hello.worker_instance_id.clone(),
                         max_operations: max,
                         timeout_ms: self.settings.poll_wait.as_millis() as u64,
-                        registration_id: self.actor_registration().unwrap_or_default(),
+                        registration_id: polled_under.clone().unwrap_or_default(),
                         namespace: hello.namespace.clone(),
                     };
                     let asked = tokio::time::Instant::now();
@@ -1076,38 +1152,20 @@ impl Shared {
                             // asked again only after a pause, so a
                             // registration that cannot be made again is
                             // never asked under in a loop.
-                            self.renew_actor_registration().await;
+                            self.renew_actor_registration(polled_under.as_deref()).await;
                             tokio::time::sleep(self.settings.retry_after).await;
                             Ok(true)
                         }
                         Ok(items) => {
-                            self.push(&ledger, items, engine_message::Message::ActorOperation)
+                            self.push(ledger, items, engine_message::Message::ActorOperation)
                                 .await
                         }
                         Err(e) => Err(e),
                     }
                 }
-                WorkKind::Unspecified => return,
+                WorkKind::Unspecified => Ok(false),
             };
-            match pushed {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(status) if retryable(&status) => {
-                    debug!(
-                        error = %status,
-                        task_queue = %task_queue,
-                        "worker session: the poll path failed; asking again"
-                    );
-                    tokio::time::sleep(self.settings.retry_after).await;
-                }
-                Err(status) => {
-                    // Refused for good (a queue the credential may not poll,
-                    // a malformed setting): end the session with it, as the
-                    // poll would have answered.
-                    let _ = self.out.send(Err(status)).await;
-                    return;
-                }
-            }
+            pushed
         }
     }
 
@@ -1474,11 +1532,13 @@ where
                 }) {
                     self.presences.push(presence);
                 }
-                self.serving.spawn(Arc::clone(&self.shared).serve(
-                    kind,
-                    key.1.clone(),
-                    Arc::clone(&ledger),
-                ));
+                for _ in 0..CLAIMS_PER_LEDGER {
+                    self.serving.spawn(Arc::clone(&self.shared).serve(
+                        kind,
+                        key.1.clone(),
+                        Arc::clone(&ledger),
+                    ));
+                }
                 ledger
             }
         };
@@ -1494,7 +1554,7 @@ where
             }
         }
         if credit.grant > 0 {
-            ledger.granted.notify_one();
+            ledger.granted.notify_waiters();
         }
         Ok(())
     }

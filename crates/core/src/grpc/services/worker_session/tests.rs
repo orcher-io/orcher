@@ -509,6 +509,44 @@ async fn work_is_pushed_up_to_the_credit_granted() {
     );
 }
 
+/// Credit beyond one request's share is asked for by more requests at once,
+/// as a polling worker keeps several polls open; credit granted while one
+/// waits starts another rather than waiting for it.
+#[tokio::test]
+async fn credit_is_served_by_several_requests_at_once() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+
+    worker.grant(vec![tasks("orders", 40)]).await;
+    until("three requests open at once", || {
+        fake.asked.lock().unwrap().len() >= 3
+    })
+    .await;
+    let mut asked = fake.asked.lock().unwrap().clone();
+    asked.sort_unstable();
+    assert_eq!(asked, vec![8, 16, 16], "the credit split between requests");
+
+    worker.grant(vec![tasks("orders", 2)]).await;
+    until("a fourth request for the new credit", || {
+        fake.asked.lock().unwrap().len() >= 4
+    })
+    .await;
+    assert_eq!(fake.asked.lock().unwrap()[3], 2);
+
+    fake.add_tasks(42);
+    for _ in 0..42 {
+        assert!(matches!(
+            worker.next().await,
+            engine_message::Message::Task(_)
+        ));
+    }
+    worker.quiet().await;
+    assert!(
+        fake.tasks.lock().unwrap().is_empty(),
+        "every task was pushed"
+    );
+}
+
 /// Credit taken back is not used.
 #[tokio::test]
 async fn withdrawn_credit_is_not_used() {
