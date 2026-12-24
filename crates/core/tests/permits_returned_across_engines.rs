@@ -36,7 +36,7 @@ use orcher_proto::orcher::v1::workflow_service_server::WorkflowService as Workfl
 use orcher_proto::orcher::v1::{
     command, Command, CommandType, CompleteWorkflowCommandAttributes,
     CompleteWorkflowExecutionRequest, PollWorkflowExecutionRequest, PollWorkflowExecutionResponse,
-    StartWorkflowRequest,
+    ReleaseWorkflowExecutionRequest, StartWorkflowRequest,
 };
 use orcher_proto::prost_types;
 use orcher_storage::repositories::domains::{
@@ -217,6 +217,21 @@ impl Engine {
             .expect("complete the activation");
     }
 
+    /// Hand the activation back here, as a worker that cannot run it does.
+    async fn hand_back(&self, activation: &PollWorkflowExecutionResponse) {
+        self.execution
+            .release_workflow_execution(Request::new(ReleaseWorkflowExecutionRequest {
+                workflow_id: activation.workflow_id.clone(),
+                execution_id: activation.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                task_token: activation.stream_entry_id.clone().into_bytes(),
+                ..Default::default()
+            }))
+            .await
+            .expect("hand the activation back");
+    }
+
     /// The worker's permits held here.
     fn held(&self) -> usize {
         self.execution
@@ -304,4 +319,28 @@ async fn without_hearing_of_it_the_engine_keeps_the_permit() {
     a.cleanup().await;
     assert_eq!(took, None, "A returned the permit without hearing of it");
     assert_eq!(a.held(), 1);
+}
+
+/// An activation handed back, rather than completed, on another engine than
+/// the one that handed it out: its permit comes back the same way.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_permit_comes_back_when_the_activation_is_handed_back_elsewhere() {
+    let pool = pool().await;
+    let task_queue = format!("permits-handed-back-{}", Uuid::new_v4().simple());
+    let a = Engine::new(pool.clone(), &task_queue, true).await;
+    let b = Engine::new(pool, &task_queue, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let execution_id = a.start().await;
+    let activation = a.hand_out(&execution_id).await;
+    assert_eq!(a.held(), 1, "handing the activation out took a permit on A");
+
+    b.hand_back(&activation).await;
+    let took = returned(&a, RETURNED_WITHIN).await;
+    a.cleanup().await;
+    assert!(
+        took.is_some(),
+        "A still held the worker's permit {RETURNED_WITHIN:?} later"
+    );
 }
