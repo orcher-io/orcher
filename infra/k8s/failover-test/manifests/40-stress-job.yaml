@@ -20,6 +20,10 @@ spec:
         - name: stress
           image: orcher/stress:local
           imagePullPolicy: IfNotPresent
+          env:
+            - name: ORCHER_API_KEY
+              valueFrom:
+                secretKeyRef: { name: stress-api-key, key: api-key }
           args:
             - "--count"
             - "__COUNT__"
