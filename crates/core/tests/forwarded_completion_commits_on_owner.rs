@@ -779,12 +779,66 @@ async fn a_batch_that_cannot_reach_its_owner_is_refused_before_anything_is_appli
     cleanup(&pool, id, &names).await;
 }
 
-/// A completion with no commands — query or update results only, or a
-/// workflow parking — writes nothing the fence guards, and is handled where
-/// it lands, as before relaying existed.
+/// A completion with no commands, a workflow parking, goes to the owner too:
+/// the owner handed the activation out and holds the worker's permit, which
+/// only it can give back. Handled where it landed, the permit came back only
+/// when the claim expired, and a worker spread over engines ran out of them.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
-async fn a_completion_without_commands_is_handled_wherever_it_lands() {
+async fn a_completion_without_commands_is_relayed_to_the_owner() {
+    let pool = pool().await;
+    let names = Names::new();
+    let store = register(&pool, &names).await;
+
+    let b_view = names.view(&names.b, None);
+    let b_ownership = Arc::new(
+        ShardOwnership::new(
+            names.b.clone(),
+            store.clone(),
+            b_view.clone(),
+            STALE_AFTER_SECS,
+        )
+        .with_range_strict(b_view.clone()),
+    );
+    let b = engine(&pool, coordinator(&pool).await, b_ownership);
+    let seen = Seen::default();
+    let b_address = serve_owner(b, seen.clone()).await;
+
+    let a_view = names.view(&names.a, Some(b_address));
+    let a_ownership = Arc::new(
+        ShardOwnership::new(
+            names.a.clone(),
+            store.clone(),
+            a_view.clone(),
+            STALE_AFTER_SECS,
+        )
+        .with_range_strict(a_view.clone()),
+    );
+    let forwarder = OwnerForwarder::new(a_view.clone(), ForwardConfig::default())
+        .with_ownership(a_ownership.clone());
+    let a = engine(&pool, coordinator(&pool).await, a_ownership)
+        .with_owner_forwarder(Arc::new(forwarder));
+
+    let (id, execution_id) = workflow_owned_by(&pool, &a_view, &names.b).await;
+    let mut request = completion(id, &execution_id);
+    request.commands.clear();
+    a.complete_workflow_execution(Request::new(request))
+        .await
+        .expect("the owner handles it");
+
+    assert_eq!(status_of(&pool, id).await, "running", "parked, not ended");
+    let seen = seen.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "relayed to the owner, once");
+    assert_eq!(seen[0].0.as_deref(), Some(names.a.as_str()));
+
+    cleanup(&pool, id, &names).await;
+}
+
+/// A completion with no commands writes nothing the fence guards, so where
+/// its owner cannot be reached it is still handled where it lands.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_without_commands_is_handled_where_it_lands_when_the_owner_is_unreachable() {
     let pool = pool().await;
     let names = Names::new();
     let store = register(&pool, &names).await;
