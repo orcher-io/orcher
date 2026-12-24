@@ -2758,7 +2758,7 @@ checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
 
 [[package]]
 name = "orcher-cluster"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "async-trait",
  "orcher-storage",
@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-common"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-core"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2833,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-dispatch"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "async-trait",
  "dashmap 5.5.3",
@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-events"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-monitoring"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "metrics",
  "metrics-prometheus",
@@ -2884,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-orchestrator"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -2931,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-server"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "orcher-storage"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "async-trait",
  "chrono",
