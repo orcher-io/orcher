@@ -33,6 +33,7 @@ pub mod starvation;
 pub mod admission;
 pub mod fair_turns;
 pub mod handout_gate;
+pub mod namespace_settings;
 pub mod rate_limits;
 
 // Re-export commonly used base types

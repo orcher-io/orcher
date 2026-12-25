@@ -7,6 +7,20 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- A namespace update can merge settings into the namespace's data instead of
+  replacing it: gRPC `set_data` and `remove_data` (orcher-proto 0.41), and
+  `data` in REST `PUT /api/v1/namespaces/{name}` as a JSON merge patch (a
+  string sets a key, `null` removes it). The REST namespace now shows its
+  `data`. gRPC `data` still replaces the whole map and is deprecated.
+- A setting the engine reads (`rate_limit.<key>.requests_per_minute`,
+  `.tokens_per_minute`, `.max_in_flight`, the `fairness.` and `quota.`
+  settings) is checked when a namespace is created or updated: a value the
+  engine can't read, or a name under those prefixes it doesn't know, is
+  refused with INVALID_ARGUMENT. Before, it was stored and ignored, leaving
+  the limit off. Values already stored are still read as before.
+
 ## 0.7.18
 
 - A start with a cron expression names its schedule after the run's
