@@ -156,7 +156,7 @@ impl TaskRetryScheduler {
             }
             RetryDecision::MoveToDlq { reason } => {
                 warn!(
-                    "Moving task to DLQ: task_id={}, reason={}",
+                    "Task has no attempts left: task_id={}, reason={}",
                     failed_task.task_id, reason
                 );
                 self.move_to_dlq(failed_task, reason.clone()).await?;
@@ -412,7 +412,11 @@ impl TaskRetryScheduler {
         Ok(new_task)
     }
 
-    /// Move a task to the dead letter queue
+    /// Record on a task that has no attempts left why it failed for good
+    /// (`dlq_reason` and `dlq_timestamp` in its metadata). Nothing is written
+    /// to the `dead_letter_queue` table, which holds the engine's own queue
+    /// entries and timers: a task that failed for good is found through its
+    /// failed run.
     async fn move_to_dlq(&self, task: &TaskExecution, reason: DlqReason) -> OrcherResult<()> {
         Self::move_to_dlq_on(self.pool_for(task.workflow_id.as_uuid()), task, reason).await
     }
@@ -424,7 +428,7 @@ impl TaskRetryScheduler {
         reason: DlqReason,
     ) -> OrcherResult<()> {
         debug!(
-            "Moving task to DLQ: task_id={}, attempt={}, reason={}",
+            "Recording a task's final failure: task_id={}, attempt={}, reason={}",
             task.task_id, task.attempt_number, reason
         );
 
@@ -438,7 +442,7 @@ impl TaskRetryScheduler {
             );
         }
 
-        // Update task execution status to 'dead_letter'
+        // Kept on the task's own row.
         sqlx::query(
             r#"
             UPDATE task_executions
@@ -458,7 +462,7 @@ impl TaskRetryScheduler {
         })?;
 
         info!(
-            "Task moved to DLQ: task_id={}, attempt={}, reason={}",
+            "Task failed with no attempts left: task_id={}, attempt={}, reason={}",
             task.task_id, task.attempt_number, reason
         );
 

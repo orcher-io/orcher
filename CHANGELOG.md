@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.19](https://github.com/orcher-io/orcher/compare/v0.7.18...v0.7.19) (2026-12-25)
+
+
+### Features
+
+* **namespace:** set rate limits and other settings by key, over gRPC and REST ([#332](https://github.com/orcher-io/orcher/issues/332)) ([4a132d1](https://github.com/orcher-io/orcher/commit/4a132d15788b2f8431fbe99d104c9010666b9feb))
+* refuse an actor state write from an operation the instance's owner is not running ([#135](https://github.com/orcher-io/orcher/issues/135)) ([8806be1](https://github.com/orcher-io/orcher/commit/8806be1862d064bcd0acda603a6f149821d2be9e))
+
+
+### Bug Fixes
+
+* **metrics:** measure schedule-to-start from when work became ready ([#330](https://github.com/orcher-io/orcher/issues/330)) ([7c11cf1](https://github.com/orcher-io/orcher/commit/7c11cf154eb09666ab640befb15445a6895ff6f2))
+* **namespace:** bound a namespace's retention period ([#329](https://github.com/orcher-io/orcher/issues/329)) ([5556e2f](https://github.com/orcher-io/orcher/commit/5556e2f38d58fb34ff95a74ad0a908d1aa782000))
+* **retention:** a namespace's period covers its runs' journals and tasks ([#327](https://github.com/orcher-io/orcher/issues/327)) ([3ee7719](https://github.com/orcher-io/orcher/commit/3ee771925f8b85fef789ab0efa020ce4abce283b))
+* **retries:** say a task failed for good, not that it moved to the DLQ ([#333](https://github.com/orcher-io/orcher/issues/333)) ([c14e76c](https://github.com/orcher-io/orcher/commit/c14e76cc857902856ffd1e2889a0240f40436ab4))
+
 ## [0.7.18](https://github.com/orcher-io/orcher/compare/v0.7.17...v0.7.18) (2026-12-25)
 
 
