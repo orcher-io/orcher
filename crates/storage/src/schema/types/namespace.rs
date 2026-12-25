@@ -38,6 +38,13 @@ impl Namespace {
     /// The stored period of a namespace given none, as V019's default.
     pub const UNSET_RETENTION_DAYS: i32 = 7;
 
+    /// The longest period a namespace may keep ended runs, in days: about a
+    /// hundred years. Postgres can't subtract much more than two million
+    /// days from now, and the retention cleanup does that for every
+    /// namespace at once, so the API refuses more and the cleanup reads no
+    /// more than this whatever is stored.
+    pub const MAX_RETENTION_DAYS: i32 = 36_500;
+
     /// A namespace keeping ended runs `retention_period_days` days, or for
     /// the engine's own period when it is 0.
     pub fn new(name: String, retention_period_days: i32) -> Self {

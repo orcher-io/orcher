@@ -3,16 +3,20 @@
 use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_storage::repositories::domains::workflow_execution::STILL_LIVE;
+use orcher_storage::schema::types::Namespace;
 
 /// SQL list: every status a run ends in, as V003's check names them. Named,
 /// rather than everything `STILL_LIVE` leaves out, so the delete reads only
 /// ended runs through the status index.
 /// SQL: the days the run `{alias}` is kept once it has ended: its
 /// namespace's own period where one is set (V120), otherwise `{default}`, a
-/// bind parameter holding the engine's.
+/// bind parameter holding the engine's. A stored period is read as at most
+/// [`Namespace::MAX_RETENTION_DAYS`], so no value can push the cutoff out of
+/// Postgres' range and fail the delete for every namespace.
 fn retention_days_of(alias: &str, default: &str) -> String {
+    let max = Namespace::MAX_RETENTION_DAYS;
     format!(
-        "COALESCE((SELECT n.retention_period_days FROM namespaces n \
+        "COALESCE((SELECT LEAST(n.retention_period_days, {max}) FROM namespaces n \
                    WHERE n.retention_applies AND n.name = {alias}.namespace \
                      AND n.organization_id IS NOT DISTINCT FROM {alias}.organization_id \
                    ORDER BY n.deleted_at IS NULL DESC LIMIT 1), {default})"
