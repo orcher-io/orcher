@@ -21,6 +21,12 @@ is missing). The release pull request names that section with its version.
   (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
   `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
   is.
+- The Kubernetes bundle (`infra/k8s/deploy`) now requires API keys and no
+  longer sets `ORCHER_INSECURE`. Applied over a deployment that ran without
+  keys, its engines refuse every worker and client that sends none: issue
+  keys and give them to workers and clients first (and, over the cluster's
+  plain `http://`, set `ORCHER_ALLOW_PLAINTEXT_CREDENTIALS=true` on them), as
+  its README describes.
 - Migration runners take turns: each takes a Postgres advisory lock for its
   run, so replicas that start together, each migrating, no longer collide.
   One that finds another at work waits for it and then applies nothing.
