@@ -66,6 +66,39 @@ pub struct WorkerInfo {
     /// every worker was stored under the nil organisation and no tenant saw
     /// any of them.
     pub organization_id: Option<uuid::Uuid>,
+
+    /// How the worker reaches the engine: by polling, or over a worker
+    /// session (the worker stream, still experimental). `None` when not
+    /// known, as for a row an older engine wrote.
+    pub transport: Option<WorkerTransport>,
+}
+
+/// How a worker reaches the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerTransport {
+    /// It polls for work.
+    Poll,
+    /// It holds a worker session (`WorkerSession.Open`), the worker stream.
+    Stream,
+}
+
+impl WorkerTransport {
+    /// As it is stored and shown: `poll` or `stream`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Poll => "poll",
+            Self::Stream => "stream",
+        }
+    }
+
+    /// The transport `name` names, as [`as_str`](Self::as_str) writes it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "poll" => Some(Self::Poll),
+            "stream" => Some(Self::Stream),
+            _ => None,
+        }
+    }
 }
 
 impl WorkerInfo {
@@ -257,6 +290,7 @@ mod tests {
             metadata: HashMap::new(),
             metrics: None,
             organization_id: None,
+            transport: None,
         }
     }
 

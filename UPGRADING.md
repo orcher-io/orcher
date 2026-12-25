@@ -9,6 +9,11 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A worker in REST `GET /api/v1/workers` shows
+  `transport`: `poll`, or `stream` for a worker on the worker stream, which
+  is experimental. It is recorded when the worker registers, in the row's
+  `metadata`, so no column is added; a worker registered by an older engine
+  shows none until it registers again.
 - `orcher_schedule_to_start_seconds` measures how long each workflow
   activation waited for a worker: from when its run became ready for it
   (submitted, came due, or released for its next activation) to when it was

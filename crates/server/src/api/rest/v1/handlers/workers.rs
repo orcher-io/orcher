@@ -61,6 +61,11 @@ pub struct WorkerResponse {
     pub metadata: Option<serde_json::Value>,
     pub last_heartbeat: Option<String>,
     pub created_at: Option<String>,
+    /// How the worker reaches the engine: `poll`, or `stream` for the worker
+    /// stream (experimental). Absent when not known, as for a worker an
+    /// older engine recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 /// List of workers with pagination metadata
@@ -122,6 +127,13 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for WorkerRow {
 }
 
 fn row_to_response(row: WorkerRow) -> WorkerResponse {
+    let transport = row
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("transport"))
+        .and_then(|t| t.as_str())
+        .filter(|t| matches!(*t, "poll" | "stream"))
+        .map(str::to_string);
     WorkerResponse {
         id: row.id,
         worker_id: row.worker_id,
@@ -141,6 +153,7 @@ fn row_to_response(row: WorkerRow) -> WorkerResponse {
         metadata: row.metadata,
         last_heartbeat: row.last_heartbeat.map(|t| t.to_string()),
         created_at: row.created_at.map(|t| t.to_string()),
+        transport,
     }
 }
 
@@ -297,6 +310,52 @@ mod tests {
     #[test]
     fn test_default_limit() {
         assert_eq!(default_limit(), 500);
+    }
+
+    fn row_with_metadata(metadata: Option<serde_json::Value>) -> WorkerRow {
+        WorkerRow {
+            id: Uuid::nil(),
+            worker_id: "w".to_string(),
+            name: None,
+            worker_type: None,
+            status: None,
+            health_status: None,
+            max_concurrent_tasks: None,
+            current_task_count: None,
+            capabilities: None,
+            tags: None,
+            host_address: None,
+            port: None,
+            cpu_cores: None,
+            memory_mb: None,
+            disk_space_mb: None,
+            metadata,
+            last_heartbeat: None,
+            created_at: None,
+        }
+    }
+
+    /// A worker shows how it reaches the engine when its row records it, and
+    /// nothing when it doesn't (a row an older engine wrote).
+    #[test]
+    fn a_worker_shows_its_transport_when_known() {
+        let shown = |metadata| row_to_response(row_with_metadata(metadata)).transport;
+        assert_eq!(
+            shown(Some(serde_json::json!({"transport": "stream"}))).as_deref(),
+            Some("stream")
+        );
+        assert_eq!(
+            shown(Some(serde_json::json!({"transport": "poll"}))).as_deref(),
+            Some("poll")
+        );
+        assert_eq!(shown(Some(serde_json::json!({"transport": null}))), None);
+        assert_eq!(
+            shown(Some(serde_json::json!({"transport": "carrier pigeon"}))),
+            None
+        );
+        assert_eq!(shown(None), None);
+        let json = serde_json::to_value(row_to_response(row_with_metadata(None))).unwrap();
+        assert!(json.get("transport").is_none(), "{json}");
     }
 
     /// Needs Postgres: `TEST_DATABASE_URL=postgresql://... cargo test -p orcher-server -- --ignored`
