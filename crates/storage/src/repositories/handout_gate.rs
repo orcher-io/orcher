@@ -53,15 +53,18 @@ pub trait HandoutGate: Send + Sync + Debug {
         Vec::new()
     }
 
-    /// One task counting against the rate-limit `key`, expected to cost
-    /// `cost`, was handed out.
-    fn rate_limit_handed_out(
+    /// Whether a task claimed against the rate-limit `key`, expected to cost
+    /// `cost`, may be handed out; it is counted when the answer is yes. The
+    /// check and the count are one step, so of claims racing for a key's
+    /// last place only one is told yes; the others put their task back.
+    fn rate_limit_admit(
         &self,
         _organization_id: Option<Uuid>,
         _namespace: &str,
         _key: &str,
         _cost: u64,
-    ) {
+    ) -> bool {
+        true
     }
 }
 
@@ -104,18 +107,18 @@ impl GateSlot {
             .unwrap_or_default()
     }
 
-    /// Tell the gate, if there is one, of a task handed out against a rate
-    /// limit.
-    pub fn rate_limit_handed_out(
+    /// Whether the gate, if there is one, lets a task claimed against a rate
+    /// limit be handed out, counting it if so; yes without a gate.
+    pub fn rate_limit_admit(
         &self,
         organization_id: Option<Uuid>,
         namespace: &str,
         key: &str,
         cost: u64,
-    ) {
-        if let Some(gate) = self.0.get() {
-            gate.rate_limit_handed_out(organization_id, namespace, key, cost);
-        }
+    ) -> bool {
+        self.0
+            .get()
+            .is_none_or(|gate| gate.rate_limit_admit(organization_id, namespace, key, cost))
     }
 
     /// Tell the gate, if there is one, of a handout.

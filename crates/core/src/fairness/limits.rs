@@ -10,8 +10,12 @@
 //! its tasks wait on their queue. Tasks running at once are counted across
 //! engines the way the fairness gate counts a key's work in flight: from a
 //! shared count read a few times a second, each engine handing out its share
-//! of the room left. A key the service behind it refused is held back on
-//! every engine until the time it gave.
+//! of the room left. A claim takes its task's place in the key's room in the
+//! same step that checks there is one ([`RateLimitGate::try_admit`]), so polls
+//! racing for the key's last place cannot all have it; and the handouts made
+//! while a count is read are kept on top of it, since it may not include them
+//! ([`RateLimitGate::counting`]). A key the service behind it refused is held
+//! back on every engine until the time it gave.
 
 use dashmap::DashMap;
 use orcher_storage::repositories::rate_limits::{KeyLimits, KeyScope};
@@ -25,8 +29,13 @@ struct KeyState {
     limits: KeyLimits,
     /// Running across every engine at the last count.
     in_flight: u64,
-    /// Handed out by this engine since the last count.
+    /// Handed out by this engine, ever.
     handed_out: u64,
+    /// Of `handed_out`, those the last count may include: the ones made
+    /// before it began to be read.
+    counted: u64,
+    /// `handed_out` when the count being read now began.
+    counting_from: u64,
     requests: f64,
     tokens: f64,
     refilled: Instant,
@@ -39,6 +48,8 @@ impl KeyState {
             limits,
             in_flight: 0,
             handed_out: 0,
+            counted: 0,
+            counting_from: 0,
             requests: burst(limits.requests_per_minute, engines),
             tokens: burst(limits.tokens_per_minute, engines),
             refilled: Instant::now(),
@@ -73,7 +84,8 @@ impl KeyState {
             let room = (cap as f64 - self.in_flight as f64).max(0.0);
             // This engine's share of the room, rounded up, so a key with
             // room left is never shut out everywhere.
-            if self.handed_out as f64 >= (room / engines as f64).ceil() {
+            let since_count = self.handed_out - self.counted;
+            if since_count as f64 >= (room / engines as f64).ceil() {
                 return false;
             }
         }
@@ -174,8 +186,18 @@ impl RateLimitGate {
         self.any.store(!self.keys.is_empty(), Ordering::Relaxed);
     }
 
-    /// What every limited key has running now, across engines: each starts
-    /// counting this engine's handouts afresh from it.
+    /// A count of what every key has running is about to be read: the
+    /// handouts made from now on are kept on top of it, for it may have been
+    /// read before their tasks were.
+    pub fn counting(&self) {
+        for mut entry in self.keys.iter_mut() {
+            entry.counting_from = entry.handed_out;
+        }
+    }
+
+    /// What every limited key has running now, across engines, as read since
+    /// the last [`Self::counting`]: each counts this engine's handouts since
+    /// then on top of it.
     pub fn set_in_flight(&self, in_flight: Vec<(Option<Uuid>, String, String, i64)>) {
         let mut counts: HashMap<KeyScope, u64> = in_flight
             .into_iter()
@@ -183,7 +205,7 @@ impl RateLimitGate {
             .collect();
         for mut entry in self.keys.iter_mut() {
             entry.in_flight = counts.remove(entry.key()).unwrap_or(0);
-            entry.handed_out = 0;
+            entry.counted = entry.counting_from;
         }
     }
 
@@ -238,23 +260,9 @@ impl RateLimitGate {
         blocked
     }
 
-    /// A task of `key`, expected to cost `cost`, was handed out.
-    pub fn handed_out(&self, organization_id: Option<Uuid>, namespace: &str, key: &str, cost: u64) {
-        if !self.is_limiting() {
-            return;
-        }
-        let engines = self.engines();
-        if let Some(mut state) =
-            self.keys
-                .get_mut(&(organization_id, namespace.to_string(), key.to_string()))
-        {
-            state.spend(cost, engines);
-        }
-    }
-
-    /// Hands out a task of `key` at `cost` if the key is open, for a path
-    /// that may leave the task on its queue instead. Counts it when it says
-    /// yes.
+    /// Hands out a task of `key` at `cost` if the key is open, counting it,
+    /// in one step: of two claims checking the key at once, only one can take
+    /// its last place. A claim told no leaves the task on its queue.
     pub fn try_admit(
         &self,
         organization_id: Option<Uuid>,
@@ -371,6 +379,30 @@ mod tests {
         assert!(!gate.try_admit(None, "default", "m", 0));
         gate.set_in_flight(vec![]);
         assert!(gate.try_admit(None, "default", "m", 0));
+    }
+
+    #[test]
+    fn handouts_made_while_the_count_is_read_are_kept_on_top_of_it() {
+        let gate = limited(KeyLimits {
+            max_in_flight: Some(2),
+            ..Default::default()
+        });
+        assert!(gate.try_admit(None, "default", "m", 0));
+        gate.counting();
+        // Handed out after the read began: the count may not have it.
+        assert!(gate.try_admit(None, "default", "m", 0));
+        gate.set_in_flight(vec![(None, "default".into(), "m".into(), 1)]);
+        assert!(
+            !gate.try_admit(None, "default", "m", 0),
+            "1 counted, 1 kept"
+        );
+        // The next count has both.
+        gate.counting();
+        gate.set_in_flight(vec![(None, "default".into(), "m".into(), 2)]);
+        assert!(!gate.try_admit(None, "default", "m", 0));
+        gate.counting();
+        gate.set_in_flight(vec![(None, "default".into(), "m".into(), 1)]);
+        assert!(gate.try_admit(None, "default", "m", 0), "one finished");
     }
 
     #[test]
