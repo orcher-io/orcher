@@ -101,6 +101,7 @@ use crate::migrations::sql::postgres::{
     V118_ACTOR_NAMESPACES, V119_WORKER_INSTANCE_RELEASES,
 };
 use crate::OrcherResult;
+use orcher_common::error::OrcherError;
 use sqlx::migrate::MigrateDatabase;
 use sqlx::Executor;
 use tracing::{debug, error, info, warn};
@@ -1127,6 +1128,60 @@ fn runs_outside_a_transaction(sql: &str) -> bool {
 /// registered is skipped silently, which is what
 /// `every_migration_file_is_registered` exists to catch.
 pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
+    // One runner at a time. Replicas starting together each migrate, and
+    // several runners at once collided every time: duplicate keys in the
+    // migrations table, deadlocks between their schema changes. The lock is
+    // held by one connection for the whole run, and is let go if the process
+    // dies, as its connection closes with it. A runner that waited finds the
+    // migrations applied, and applies nothing.
+    // A connection of its own, not one of the pool's: the migrations take
+    // the pool's, and a pool of one would otherwise wait on itself.
+    let mut holder =
+        <sqlx::PgConnection as sqlx::Connection>::connect_with(&pool.connect_options())
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to connect to take the migration lock: {e}"))
+            })?;
+    // Asked for again and again rather than waited on: a runner waiting in
+    // `pg_advisory_lock` sits in an open statement, and the holder's
+    // `CREATE INDEX CONCURRENTLY` waits for every open statement to end, so
+    // the two waited on each other for ever.
+    let mut waited = false;
+    loop {
+        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .fetch_one(&mut holder)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to take the migration lock: {e}"))
+            })?;
+        if taken {
+            break;
+        }
+        if !waited {
+            info!("Another migration runner is at work; waiting for it to finish");
+            waited = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let result = apply_migrations(pool).await;
+    if let Err(e) = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(MIGRATION_LOCK)
+        .execute(&mut holder)
+        .await
+    {
+        // Closing the connection lets the lock go instead.
+        warn!(error = %e, "Could not let go of the migration lock; closing its connection");
+    }
+    let _ = sqlx::Connection::close(holder).await;
+    result
+}
+
+/// The advisory lock key every migration runner takes: "orchmigr" in ASCII,
+/// apart from any key an application would choose.
+const MIGRATION_LOCK: i64 = 0x6f72_6368_6d69_6772;
+
+async fn apply_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
     info!("Applying database migrations...");
 
     ensure_migrations_table(pool).await?;
