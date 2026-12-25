@@ -21,9 +21,6 @@ is missing). The release pull request names that section with its version.
   schedule made under the old name is renamed by the
   first start in its namespace with the same definition, so it is not
   doubled. V121 makes schedule names unique per namespace.
-
-## 0.7.17
-
 - On SIGTERM the engine drains instead of dropping its connections: it takes
   no new connection, answers every waiting poll with no work and hands out
   nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
