@@ -175,17 +175,49 @@ pub const OWED_FOR: Duration = Duration::from_secs(30);
 /// poll could be sent are more than the queue's workers could take anyway.
 pub const MAX_OWED: usize = 256;
 
-/// A relay owed for a queue: to `node`, for a poll of `organization` (`Some`),
-/// or of any organization (`None`, not known).
+/// The most relays owed for all queues together. Queues are named by
+/// clients, so announcements can name more of them than any engine polls;
+/// past this the oldest owed go first.
+pub const MAX_OWED_TOTAL: usize = 16_384;
+
+/// The queue a relay is owed for: (organization `Some`, or any organization
+/// `None` when the announcement did not say; task queue; namespace).
+type OwedKey = (Option<Option<uuid::Uuid>>, String, String);
+
+/// A relay owed for a queue, to `node`.
 struct Owed {
-    organization: Option<Option<uuid::Uuid>>,
     node: String,
     since: Instant,
 }
 
-impl Owed {
-    fn is_for(&self, organization_id: Option<uuid::Uuid>) -> bool {
-        self.organization.is_none_or(|owed| owed == organization_id)
+/// The relays owed, per queue and oldest first, and every one in the order
+/// owed, so the expired and the oldest past [`MAX_OWED_TOTAL`] go without
+/// waiting for a poll of their own queue.
+#[derive(Default)]
+struct OwedBook {
+    by_queue: HashMap<OwedKey, VecDeque<Owed>>,
+    /// May still name relays already taken; those are passed over.
+    order: VecDeque<(OwedKey, Instant)>,
+}
+
+impl OwedBook {
+    /// Let go of relays owed longer than [`OWED_FOR`], and the oldest past
+    /// [`MAX_OWED_TOTAL`].
+    fn expire(&mut self) {
+        while let Some((_, since)) = self.order.front() {
+            if since.elapsed() < OWED_FOR && self.order.len() <= MAX_OWED_TOTAL {
+                break;
+            }
+            let (key, since) = self.order.pop_front().expect("a front");
+            if let Some(queue) = self.by_queue.get_mut(&key) {
+                if queue.front().is_some_and(|relay| relay.since == since) {
+                    queue.pop_front();
+                }
+                if queue.is_empty() {
+                    self.by_queue.remove(&key);
+                }
+            }
+        }
     }
 }
 
@@ -195,7 +227,7 @@ impl Owed {
 #[derive(Default)]
 pub struct Handoffs {
     queues: Mutex<HashMap<QueueKey, Vec<Entry>>>,
-    owed: Mutex<HashMap<(String, String), VecDeque<Owed>>>,
+    owed: Mutex<OwedBook>,
     next_id: AtomicU64,
 }
 
@@ -351,17 +383,19 @@ impl Handoffs {
         node: &str,
     ) {
         let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = owed
-            .entry((task_queue.to_string(), namespace.to_string()))
-            .or_default();
+        owed.expire();
+        let key: OwedKey = (organization, task_queue.to_string(), namespace.to_string());
+        let since = Instant::now();
+        let queue = owed.by_queue.entry(key.clone()).or_default();
         while queue.len() >= MAX_OWED {
             queue.pop_front();
         }
         queue.push_back(Owed {
-            organization,
             node: node.to_string(),
-            since: Instant::now(),
+            since,
         });
+        owed.order.push_back((key, since));
+        owed.expire();
     }
 
     /// The engine the oldest relay owed for a poll of `organization_id`'s
@@ -373,18 +407,22 @@ impl Handoffs {
         namespace: &str,
     ) -> Option<String> {
         let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (task_queue.to_string(), namespace.to_string());
-        let queue = owed.get_mut(&key)?;
-        queue.retain(|relay| relay.since.elapsed() < OWED_FOR);
-        let taken = queue
-            .iter()
-            .position(|relay| relay.is_for(organization_id))
-            .and_then(|at| queue.remove(at))
-            .map(|relay| relay.node);
-        if queue.is_empty() {
-            owed.remove(&key);
+        owed.expire();
+        // Owed for this organization's queue, else for the queue of any.
+        for organization in [Some(organization_id), None] {
+            let key: OwedKey = (organization, task_queue.to_string(), namespace.to_string());
+            let Some(queue) = owed.by_queue.get_mut(&key) else {
+                continue;
+            };
+            let taken = queue.pop_front().map(|relay| relay.node);
+            if queue.is_empty() {
+                owed.by_queue.remove(&key);
+            }
+            if taken.is_some() {
+                return taken;
+            }
         }
-        taken
+        None
     }
 
     /// The queues with a poll waiting here that may be relayed, as
@@ -636,5 +674,86 @@ mod tests {
 
         let _again = handoffs.wait("q", "ns", claim_of(b, "b2"), true);
         assert!(handoffs.relay_one(None, "q", "ns", "node-3"));
+    }
+
+    /// Relays owed for queues nobody polls here go once they expire, and no
+    /// more than [`MAX_OWED_TOTAL`] are held at once, whatever queues the
+    /// announcements name.
+    #[tokio::test]
+    async fn relays_owed_for_queues_never_polled_are_bounded_and_expire() {
+        let handoffs = Handoffs::new();
+        let org = Some(Some(uuid::Uuid::from_u128(7)));
+        for i in 0..MAX_OWED_TOTAL * 2 {
+            handoffs.relay_or_owe(org, &format!("queue-{i}"), "default", "orcher-0");
+        }
+        {
+            let owed = handoffs.owed.lock().unwrap();
+            assert_eq!(owed.by_queue.len(), MAX_OWED_TOTAL);
+            assert!(owed.order.len() <= MAX_OWED_TOTAL);
+            // The newest are kept.
+            assert!(!owed.by_queue.contains_key(&(
+                org,
+                "queue-0".to_string(),
+                "default".to_string()
+            )));
+        }
+        // As if they were owed longer ago than OWED_FOR.
+        {
+            let mut owed = handoffs.owed.lock().unwrap();
+            let past = |t: Instant| t.checked_sub(OWED_FOR + Duration::from_secs(1)).unwrap();
+            for queue in owed.by_queue.values_mut() {
+                for relay in queue.iter_mut() {
+                    relay.since = past(relay.since);
+                }
+            }
+            for (_, since) in owed.order.iter_mut() {
+                *since = past(*since);
+            }
+        }
+        // Any owe or take lets the expired go, not only one of their queue.
+        handoffs.owe(org, "other", "default", "orcher-0");
+        let owed = handoffs.owed.lock().unwrap();
+        assert_eq!(owed.by_queue.len(), 1);
+        assert_eq!(owed.order.len(), 1);
+    }
+
+    /// Relays owed for one organization's queue are not pushed out by
+    /// another's announcements for the same names, nor taken by its polls.
+    #[tokio::test]
+    async fn one_organizations_announcements_leave_anothers_relays_owed() {
+        let handoffs = Handoffs::new();
+        let (a, b) = (Some(uuid::Uuid::new_v4()), Some(uuid::Uuid::new_v4()));
+        handoffs.relay_or_owe(Some(a), "default", "default", "orcher-a");
+        for _ in 0..MAX_OWED * 2 {
+            handoffs.relay_or_owe(Some(b), "default", "default", "orcher-b");
+        }
+        assert_eq!(
+            handoffs.take_owed(a, "default", "default").as_deref(),
+            Some("orcher-a")
+        );
+        assert!(handoffs.take_owed(a, "default", "default").is_none());
+        assert_eq!(
+            handoffs.take_owed(b, "default", "default").as_deref(),
+            Some("orcher-b")
+        );
+    }
+
+    /// A relay owed for a poll of any organization goes to the first that
+    /// comes, after that organization's own.
+    #[tokio::test]
+    async fn a_relay_owed_for_any_organization_goes_to_the_first_poll() {
+        let handoffs = Handoffs::new();
+        let (a, b) = (Some(uuid::Uuid::new_v4()), Some(uuid::Uuid::new_v4()));
+        handoffs.owe(None, "q", "ns", "orcher-any");
+        handoffs.owe(Some(a), "q", "ns", "orcher-a");
+        assert_eq!(
+            handoffs.take_owed(a, "q", "ns").as_deref(),
+            Some("orcher-a")
+        );
+        assert_eq!(
+            handoffs.take_owed(b, "q", "ns").as_deref(),
+            Some("orcher-any")
+        );
+        assert!(handoffs.take_owed(a, "q", "ns").is_none());
     }
 }

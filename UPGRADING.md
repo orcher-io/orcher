@@ -21,6 +21,11 @@ is missing). The release pull request names that section with its version.
   schedule made under the old name is renamed by the
   first start in its namespace with the same definition, so it is not
   doubled. V121 makes schedule names unique per namespace.
+- The engine runs its queries with JIT compilation off (`jit = off` on its
+  own connections, set once each connects), whatever the server's setting. Under a backlog of a few
+  thousand open runs, PostgreSQL's default JIT made each claim compile for
+  seconds, and handouts stopped. Nothing to change; other clients of the
+  database are not affected.
 - On SIGTERM the engine drains instead of dropping its connections: it takes
   no new connection, answers every waiting poll with no work and hands out
   nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
@@ -28,6 +33,12 @@ is missing). The release pull request names that section with its version.
   (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
   `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
   is.
+- The Kubernetes bundle (`infra/k8s/deploy`) now requires API keys and no
+  longer sets `ORCHER_INSECURE`. Applied over a deployment that ran without
+  keys, its engines refuse every worker and client that sends none: issue
+  keys and give them to workers and clients first (and, over the cluster's
+  plain `http://`, set `ORCHER_ALLOW_PLAINTEXT_CREDENTIALS=true` on them), as
+  its README describes.
 - Migration runners take turns: each takes a Postgres advisory lock for its
   run, so replicas that start together, each migrating, no longer collide.
   One that finds another at work waits for it and then applies nothing.
