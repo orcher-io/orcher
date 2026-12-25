@@ -59,6 +59,22 @@ fn check_settings<'a>(
     Ok(())
 }
 
+/// Refuse a retention period longer than [`Namespace::MAX_RETENTION_DAYS`],
+/// in either field: an update still applies the older one.
+#[allow(clippy::result_large_err)]
+fn refuse_past_max_retention(
+    retention_days: Option<i32>,
+    retention_period_days: i32,
+) -> Result<(), Status> {
+    let max = Namespace::MAX_RETENTION_DAYS;
+    if retention_days.is_some_and(|days| days > max) || retention_period_days > max {
+        return Err(Status::invalid_argument(format!(
+            "A retention period can be at most {max} days"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate a namespace name format
 #[allow(clippy::result_large_err)]
 fn validate_namespace_name(name: &str) -> Result<(), Status> {
@@ -123,6 +139,7 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
                 "Retention period must be a positive number of days",
             ));
         }
+        refuse_past_max_retention(req.retention_days, req.retention_period_days)?;
 
         // Unique within the organisation, not globally: two tenants may each
         // have a `development`.
@@ -246,6 +263,7 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
         if !req.owner_email.is_empty() {
             ns.owner_email = Some(req.owner_email);
         }
+        refuse_past_max_retention(req.retention_days, req.retention_period_days)?;
         match req.retention_days {
             Some(days) if days < 0 => {
                 return Err(Status::invalid_argument(

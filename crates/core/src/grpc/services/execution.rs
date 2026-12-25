@@ -576,6 +576,17 @@ fn claim_released_after_completion(
     workflow_completed || workflow_failed || workflow_cancelled
 }
 
+/// Record how long a task attempt waited for a worker, due since
+/// `due_since`; zero for one due a moment ahead of this engine's clock.
+fn record_task_wait(task_queue: &str, namespace: &str, due_since: Timestamptz) {
+    orcher_monitoring::metrics::polling::record_task_schedule_to_start_latency(
+        task_queue,
+        namespace,
+        std::time::Duration::try_from(Timestamptz::now().signed_duration_since(due_since))
+            .unwrap_or_default(),
+    );
+}
+
 /// Give back the capacity permit taken when this activation was handed out.
 ///
 /// The permit is acquired by the poll, under the identity that polled —
@@ -2584,6 +2595,12 @@ impl ExecutionService {
             "Returning task to worker from outbox queue"
         );
 
+        // Due since it was written, or since its retry's backoff ended.
+        let due_since = task
+            .next_retry_at
+            .map_or(task.created_at, |at| at.max(task.created_at));
+        record_task_wait(&req.task_queue, &req.namespace, due_since);
+
         let response = PollTaskExecutionResponse {
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
@@ -2645,6 +2662,10 @@ impl ExecutionService {
             .retry_policy
             .as_ref()
             .map(crate::retries::retry_policy::stored_to_proto);
+
+        // Started as it was scheduled: it waited only for the completion
+        // that carries it.
+        record_task_wait(&task.task_queue, &task.namespace, task.scheduled_at);
 
         PollTaskExecutionResponse {
             task_token: token.into_bytes(),
@@ -3908,6 +3929,21 @@ impl ExecutionServiceTrait for ExecutionService {
         // worker, which returns the permit kept above.
         let final_response = self.deliverable_activation(final_response, &caller).await;
         undelivered.armed = false;
+        // How long the activation waited for a worker: from when the run
+        // became ready for it to now, whichever path claimed it.
+        if let Some(ready_since) = poll_response.ready_since {
+            orcher_monitoring::metrics::polling::record_schedule_to_start_latency(
+                &poll_response.task_queue,
+                &poll_response.namespace,
+                // Zero for a run made ready by the database a moment ahead
+                // of this engine's clock.
+                std::time::Duration::try_from(
+                    orcher_common::types::time::Timestamptz::now()
+                        .signed_duration_since(ready_since),
+                )
+                .unwrap_or_default(),
+            );
+        }
         Ok(Response::new(final_response))
     }
 

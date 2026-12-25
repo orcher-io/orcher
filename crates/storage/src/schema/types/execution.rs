@@ -295,6 +295,11 @@ pub struct WorkflowExecution {
     /// outcome up to it in an earlier activation. `None`: not known.
     #[serde(default)]
     pub observed_through_entry: Option<i64>,
+    /// When the run last became ready to be handed out (V122): its claim was
+    /// released, or its delayed start came due. `None` for a run never
+    /// released; see [`ready_since`](Self::ready_since).
+    #[serde(default)]
+    pub ready_at: Option<Timestamptz>,
 }
 
 /// `{}`, a run's annotations when it has none.
@@ -303,6 +308,15 @@ fn empty_object() -> serde_json::Value {
 }
 
 impl WorkflowExecution {
+    /// When the run became ready for the activation it is handed out for:
+    /// its last release ([`ready_at`](Self::ready_at)), otherwise, never
+    /// released, when its delayed start came due or it was submitted.
+    pub fn ready_since(&self) -> Timestamptz {
+        self.ready_at
+            .or(self.start_after)
+            .map_or(self.submitted_at, |at| at.max(self.submitted_at))
+    }
+
     /// The run's history lineage: the bound one, or the run's own id while
     /// none is bound, which is what the first activation binds.
     pub fn lineage(&self) -> String {
@@ -400,6 +414,7 @@ impl WorkflowExecution {
             step_results_journaled: true,
             claimed_through_entry: None,
             observed_through_entry: None,
+            ready_at: None,
         }
     }
 
@@ -743,6 +758,7 @@ impl WorkflowExecutionBuilder {
             step_results_journaled: true,
             claimed_through_entry: None,
             observed_through_entry: None,
+            ready_at: None,
         }
     }
 }

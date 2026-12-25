@@ -15,6 +15,7 @@
 //! ```
 
 use orcher_core::jobs::{data_retention, RetentionDays};
+use orcher_storage::schema::types::Namespace;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -48,7 +49,8 @@ async fn run_in(
     retry_scheduled: bool,
 ) -> String {
     let id = Uuid::new_v4();
-    let execution_id = format!("retention-{id}");
+    // A UUID, as the engine makes them: a task names its run by it.
+    let execution_id = id.to_string();
     sqlx::query(
         r#"INSERT INTO workflow_executions
              (id, execution_id, workflow_id, workflow_name, workflow_type, workflow_version,
@@ -450,4 +452,218 @@ async fn a_namespace_sets_its_own_retention_only_through_retention_days() {
         .await
         .unwrap();
     assert_eq!(info(name("old")).await.retention_days, Some(21));
+
+    // A period past the longest allowed is refused in either field, on
+    // create and on update; the longest itself is taken.
+    let max = Namespace::MAX_RETENTION_DAYS;
+    for request in [
+        create(name("long"), 7, Some(max + 1)),
+        create(name("long"), max + 1, None),
+    ] {
+        let refused = service
+            .create_namespace(Request::new(request))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    }
+    for (days, old) in [(Some(max + 1), 0), (None, max + 1), (Some(i32::MAX), 0)] {
+        let refused = service
+            .update_namespace(Request::new(update(days, old)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    }
+    assert_eq!(info(name("old")).await.retention_days, Some(21));
+    service
+        .update_namespace(Request::new(update(Some(max), 0)))
+        .await
+        .unwrap();
+    assert_eq!(info(name("old")).await.retention_days, Some(max));
+}
+
+/// A period stored past the longest allowed, as before the API refused one,
+/// is read as the longest: the cleanup still runs for every other namespace.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn retention_reads_a_stored_period_as_at_most_the_longest_allowed() {
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (huge, short) = (format!("ret-huge-{suffix}"), format!("ret-ten-{suffix}"));
+    for (name, days) in [(&huge, i32::MAX), (&short, 10)] {
+        sqlx::query(
+            "INSERT INTO namespaces (id, name, retention_period_days, retention_applies) \
+             VALUES ($1, $2, $3, true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(name)
+        .bind(days)
+        .execute(&pool)
+        .await
+        .expect("seed a namespace");
+    }
+
+    let kept_huge = run_in(&pool, &huge, "completed", Some(250), false).await;
+    let gone_short = run_in(&pool, &short, "completed", Some(20), false).await;
+    let gone_default = run(&pool, "completed", Some(250), false).await;
+
+    data_retention::run(&pool, &RetentionDays::default())
+        .await
+        .expect("run retention");
+
+    assert!(
+        exists(&pool, &kept_huge).await,
+        "the huge period's run stays"
+    );
+    for execution_id in [&gone_short, &gone_default] {
+        assert!(
+            !exists(&pool, execution_id).await,
+            "a run past its period goes"
+        );
+        assert_eq!(entries(&pool, execution_id).await, 0, "and its journal");
+    }
+
+    for execution_id in [&kept_huge, &gone_short, &gone_default] {
+        for table in ["workflow_execution_journal", "workflow_executions"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
+                .bind(execution_id)
+                .execute(&pool)
+                .await
+                .expect("clean up");
+        }
+    }
+    sqlx::query("DELETE FROM namespaces WHERE name = ANY($1)")
+        .bind(vec![huge, short])
+        .execute(&pool)
+        .await
+        .expect("clean up the namespaces");
+}
+
+/// A task of the run `execution_id` that ended `ended_days_ago` days ago.
+async fn task(pool: &PgPool, namespace: &str, execution_id: &str, ended_days_ago: i32) {
+    sqlx::query(
+        "INSERT INTO task_executions (id, task_id, task_type, workflow_id, execution_id, \
+         task_queue, namespace, attempt_number, status, scheduled_at, started_at, completed_at) \
+         VALUES ($1, 't', 'Echo', $2::uuid, $2::uuid, 'retention-q', $3, 1, 'completed', \
+                 NOW() - $4::interval, NOW() - $4::interval, NOW() - $4::interval)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(execution_id)
+    .bind(namespace)
+    .bind(days_ago(ended_days_ago))
+    .execute(pool)
+    .await
+    .expect("seed a task");
+}
+
+async fn tasks(pool: &PgPool, execution_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM task_executions WHERE execution_id = $1::uuid")
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .expect("count tasks")
+}
+
+/// A namespace's own period holds for the whole run: its journal and tasks,
+/// which carry its inputs and results, go with it when the period is
+/// shorter than the engine's, and stay with it when it is longer. A run in a
+/// namespace without one leaves them to the engine's periods.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_namespaces_own_period_holds_for_a_runs_journal_and_tasks() {
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+    let defaults = RetentionDays::default();
+    assert!(defaults.task_executions < 250 && defaults.workflow_executions > 10);
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (short, long) = (format!("ret-3-{suffix}"), format!("ret-400-{suffix}"));
+    for (name, days) in [(&short, 3), (&long, 400)] {
+        sqlx::query(
+            "INSERT INTO namespaces (id, name, retention_period_days, retention_applies) \
+             VALUES ($1, $2, $3, true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(name)
+        .bind(days)
+        .execute(&pool)
+        .await
+        .expect("seed a namespace");
+    }
+
+    let gone_short = run_in(&pool, &short, "completed", Some(10), false).await;
+    task(&pool, &short, &gone_short, 10).await;
+    let kept_long = run_in(&pool, &long, "completed", Some(250), false).await;
+    task(&pool, &long, &kept_long, 250).await;
+    // In a namespace without its own period: the engine's periods, as
+    // before. Its journal is older than the engine's journal period, so the
+    // run being kept is what keeps it; its task is not.
+    let kept_default = run(&pool, "completed", Some(10), false).await;
+    task(&pool, "default", &kept_default, 10).await;
+
+    data_retention::run(&pool, &defaults)
+        .await
+        .expect("run retention");
+
+    for (what, execution_id, kept, kept_tasks) in [
+        (
+            "ended 10 days ago, in a namespace keeping 3",
+            &gone_short,
+            false,
+            0,
+        ),
+        (
+            "ended 250 days ago, in a namespace keeping 400",
+            &kept_long,
+            true,
+            1,
+        ),
+        (
+            "ended 10 days ago, in a namespace without a period",
+            &kept_default,
+            true,
+            1,
+        ),
+    ] {
+        assert_eq!(exists(&pool, execution_id).await, kept, "a run {what}");
+        assert_eq!(
+            entries(&pool, execution_id).await,
+            if kept { 3 } else { 0 },
+            "the journal of a run {what}"
+        );
+        assert_eq!(
+            tasks(&pool, execution_id).await,
+            kept_tasks,
+            "the tasks of a run {what}"
+        );
+    }
+
+    for execution_id in [&gone_short, &kept_long, &kept_default] {
+        sqlx::query("DELETE FROM task_executions WHERE execution_id = $1::uuid")
+            .bind(execution_id)
+            .execute(&pool)
+            .await
+            .expect("clean up");
+        for table in ["workflow_execution_journal", "workflow_executions"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
+                .bind(execution_id)
+                .execute(&pool)
+                .await
+                .expect("clean up");
+        }
+    }
+    sqlx::query("DELETE FROM namespaces WHERE name = ANY($1)")
+        .bind(vec![short, long])
+        .execute(&pool)
+        .await
+        .expect("clean up the namespaces");
 }

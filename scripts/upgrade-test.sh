@@ -20,6 +20,9 @@
 #   UPGRADE_NEW_BIN    directory with this build's (default: target/debug)
 #   UPGRADE_STRESS_BIN the stress harness, sdk-rust's `orcher-contract`
 #                      package, bin `stress` (required)
+#   UPGRADE_CRON_BIN   starts a workflow with a cron schedule, this repo's
+#                      `cron_start` example (default: in UPGRADE_NEW_BIN's
+#                      examples)
 #   UPGRADE_DATABASE_URL  a database to create afresh (dropped first)
 #
 # Ports are below Linux's ephemeral range and not the defaults, as in
@@ -31,6 +34,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OLD_BIN="${UPGRADE_OLD_BIN:?set UPGRADE_OLD_BIN to the binaries of the previous release}"
 NEW_BIN="${UPGRADE_NEW_BIN:-${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug}"
 STRESS="${UPGRADE_STRESS_BIN:?set UPGRADE_STRESS_BIN to the stress harness of sdk-rust}"
+CRON_START="${UPGRADE_CRON_BIN:-$NEW_BIN/examples/cron_start}"
 : "${UPGRADE_DATABASE_URL:=postgresql://${USER}@localhost:5432/orcher_upgrade}"
 COUNT="${UPGRADE_COUNT:-60}"
 FAN_OUT="${UPGRADE_FAN_OUT:-2}"
@@ -41,7 +45,7 @@ HTTP_BASE=8211
 METRICS_BASE=9471
 
 for bin in "$OLD_BIN/orchestrator" "$OLD_BIN/orcher-migrate" "$NEW_BIN/orchestrator" \
-  "$NEW_BIN/orcher-migrate" "$STRESS"; do
+  "$NEW_BIN/orcher-migrate" "$STRESS" "$CRON_START"; do
   [ -x "$bin" ] || { echo "upgrade-test: $bin is missing or not executable" >&2; exit 2; }
 done
 
@@ -143,6 +147,19 @@ finish_batch() { # finish_batch LABEL
   [ "$status" -eq 0 ] || fail "the batch \"$label\" did not finish (engines: ${VERSIONS[*]})"
 }
 
+# Start a workflow with a cron schedule through each engine. The batches
+# start none, and a schedule is stored by its own statements: a migration
+# that drops a constraint an older engine's start still names breaks only
+# this.
+cron_starts() { # cron_starts LABEL
+  local label=$1 i
+  for i in 0 1; do
+    "$CRON_START" "http://127.0.0.1:$((GRPC_BASE + i))" "upgrade-cron-$label-$i" \
+      >>"$LOG_DIR/cron.log" 2>&1 \
+      || fail "a cron start through engine $i (${VERSIONS[i]}) was refused at \"$label\": $(tail -n 1 "$LOG_DIR/cron.log")"
+  done
+}
+
 # Replace engine INDEX with BIN while a batch runs through the other one.
 replace() { # replace LABEL INDEX BIN
   local label=$1 i=$2 bin=$3 other=$((1 - $2))
@@ -152,6 +169,7 @@ replace() { # replace LABEL INDEX BIN
   stop_engine "$i"
   start_engine "$bin" "$i"
   finish_batch "$label"
+  cron_starts "$label"
 }
 
 say "previous release $(version_of "$OLD_BIN"), this build $(version_of "$NEW_BIN")"
@@ -162,6 +180,7 @@ start_engine "$OLD_BIN" 1
 say "baseline: both engines on the previous release"
 start_batch baseline 0
 finish_batch baseline
+cron_starts baseline
 
 # A rolling upgrade migrates first: the old engines must keep working on the
 # new schema until each is replaced.
@@ -169,6 +188,7 @@ say "migrating to this build's schema under the running engines"
 start_batch migrate 1
 migrate "$NEW_BIN"
 finish_batch migrate
+cron_starts migrate
 
 replace upgrade-0 0 "$NEW_BIN"
 replace upgrade-1 1 "$NEW_BIN"
@@ -176,6 +196,7 @@ replace upgrade-1 1 "$NEW_BIN"
 say "upgraded: both engines on this build"
 start_batch upgraded 0
 finish_batch upgraded
+cron_starts upgraded
 
 # A rollback puts the previous release back on the schema this build left.
 replace rollback-0 0 "$OLD_BIN"
@@ -184,10 +205,11 @@ replace rollback-1 1 "$OLD_BIN"
 say "rolled back: both engines on the previous release"
 start_batch rolled-back 1
 finish_batch rolled-back
+cron_starts rolled-back
 
 if grep -l "panicked at" "$LOG_DIR"/engine-*.log >/dev/null 2>&1; then
   grep -h -A3 "panicked at" "$LOG_DIR"/engine-*.log | head -n 40
   fail "an engine panicked"
 fi
 
-say "PASS: upgraded and rolled back under load, every batch finished exactly once"
+say "PASS: upgraded and rolled back under load, every batch finished exactly once, every cron start taken"

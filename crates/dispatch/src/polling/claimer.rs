@@ -253,16 +253,8 @@ impl Claimer {
                     "Claimed an execution"
                 );
 
-                // Record schedule-to-start latency metric
-                // This is the time from when the workflow was submitted to when a service claimed it
-                let now = orcher_common::types::time::Timestamptz::now();
-                let duration = now.signed_duration_since(execution.submitted_at);
-                let latency = duration.unsigned_abs();
-                {
-                    orcher_monitoring::metrics::polling::record_schedule_to_start_latency(
-                        task_queue, namespace, latency,
-                    );
-                }
+                // Schedule-to-start is recorded as the activation is handed
+                // to its worker, on every claim path, not here.
             }
             None => {
                 debug!(

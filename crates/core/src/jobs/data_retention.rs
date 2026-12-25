@@ -3,16 +3,20 @@
 use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_storage::repositories::domains::workflow_execution::STILL_LIVE;
+use orcher_storage::schema::types::Namespace;
 
 /// SQL list: every status a run ends in, as V003's check names them. Named,
 /// rather than everything `STILL_LIVE` leaves out, so the delete reads only
 /// ended runs through the status index.
 /// SQL: the days the run `{alias}` is kept once it has ended: its
 /// namespace's own period where one is set (V120), otherwise `{default}`, a
-/// bind parameter holding the engine's.
+/// bind parameter holding the engine's. A stored period is read as at most
+/// [`Namespace::MAX_RETENTION_DAYS`], so no value can push the cutoff out of
+/// Postgres' range and fail the delete for every namespace.
 fn retention_days_of(alias: &str, default: &str) -> String {
+    let max = Namespace::MAX_RETENTION_DAYS;
     format!(
-        "COALESCE((SELECT n.retention_period_days FROM namespaces n \
+        "COALESCE((SELECT LEAST(n.retention_period_days, {max}) FROM namespaces n \
                    WHERE n.retention_applies AND n.name = {alias}.namespace \
                      AND n.organization_id IS NOT DISTINCT FROM {alias}.organization_id \
                    ORDER BY n.deleted_at IS NULL DESC LIMIT 1), {default})"
@@ -168,6 +172,19 @@ pub async fn run(pool: &PgPool, config: &RetentionDays) -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// SQL: whether the run `{alias}` is in a namespace that sets its own
+/// retention period (V120), read as [`retention_days_of`] reads it.
+fn own_retention_of(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM namespaces n \
+                 WHERE n.retention_applies AND n.name = {alias}.namespace \
+                   AND n.organization_id IS NOT DISTINCT FROM {alias}.organization_id)"
+    )
+}
+
+/// SQL list: the statuses a task ends in, V017's final ones.
+const ENDED_TASK_STATUSES: &str = "('completed', 'failed', 'timed_out', 'cancelled')";
+
 /// Clean up old workflow executions
 ///
 /// Deletes workflow executions that:
@@ -179,33 +196,62 @@ pub async fn run(pool: &PgPool, config: &RetentionDays) -> Result<(), Box<dyn st
 ///   yet (`restarted_fresh` with `next_retry_at` still set), which the
 ///   stranded-retry sweep finishes
 ///
+/// A run in a namespace that sets its own period takes its journal and its
+/// ended tasks with it, in the same statement: the period is how long the
+/// namespace keeps the run's data, inputs and results included. Before, they
+/// were left to the engine's journal and task periods, which a shorter
+/// period then did not shorten. Other runs leave theirs to those periods, as
+/// before.
+///
 /// Running workflows are never deleted. A failure waiting for its retry was,
 /// once its failure was older than the period: the run the retry would start
 /// again was gone, and its journal with it. Only completed, failed and
 /// cancelled runs used to be deleted, so terminated, timed-out, reset and
 /// restarted runs were kept for ever, and their journals with them.
 async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(&format!(
+    // A task names its run by the run's execution id as a UUID; one that
+    // isn't one names no task.
+    let (runs, journal, tasks): (i64, i64, i64) = sqlx::query_as(&format!(
         r#"
-        DELETE FROM workflow_executions we
-        WHERE completed_at < NOW() - make_interval(days => {shortest})
-          AND completed_at < NOW() - make_interval(days => {kept})
-          AND status IN {ENDED_RUN_STATUSES}
-          AND NOT {STILL_LIVE}
-          AND NOT (status = 'restarted_fresh' AND next_retry_at IS NOT NULL)
+        WITH gone AS (
+            DELETE FROM workflow_executions we
+            WHERE completed_at < NOW() - make_interval(days => {shortest})
+              AND completed_at < NOW() - make_interval(days => {kept})
+              AND status IN {ENDED_RUN_STATUSES}
+              AND NOT {STILL_LIVE}
+              AND NOT (status = 'restarted_fresh' AND next_retry_at IS NOT NULL)
+            RETURNING we.execution_id, {own} AS own
+        ),
+        journal AS (
+            DELETE FROM workflow_execution_journal j
+            USING gone
+            WHERE gone.own AND j.execution_id = gone.execution_id
+            RETURNING 1
+        ),
+        tasks AS (
+            DELETE FROM task_executions t
+            WHERE t.status IN {ENDED_TASK_STATUSES}
+              AND t.execution_id IN (
+                  SELECT CASE WHEN gone.execution_id ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
+                              THEN gone.execution_id::uuid END
+                  FROM gone WHERE gone.own)
+            RETURNING 1
+        )
+        SELECT (SELECT COUNT(*) FROM gone), (SELECT COUNT(*) FROM journal),
+               (SELECT COUNT(*) FROM tasks)
         "#,
         shortest = shortest_retention_days("$1"),
         kept = retention_days_of("we", "$1"),
+        own = own_retention_of("we"),
     ))
     .bind(days)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
 
-    let deleted = result.rows_affected();
-    if deleted > 0 {
+    if runs > 0 {
         info!(
-            "Deleted {} workflow executions older than {} days",
-            deleted, days
+            "Deleted {} workflow executions older than {} days, with {} journal entries and {} task executions of runs in namespaces with their own period",
+            runs, days, journal, tasks
         );
     } else {
         info!(
@@ -214,7 +260,7 @@ async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sq
         );
     }
 
-    Ok(deleted)
+    Ok((runs + journal + tasks) as u64)
 }
 
 /// Clean up old execution logs
@@ -306,16 +352,24 @@ async fn cleanup_journal_entries(pool: &PgPool, days: i32) -> Result<u64, sqlx::
 /// - Have completed_at timestamp older than retention period
 /// - Have ended: completed, failed, timed out or cancelled (V017's final
 ///   statuses; timed-out and cancelled tasks used to be kept for ever)
+/// - Are not of a run that still exists in a namespace setting its own
+///   period (V120): those go with their run, by
+///   [`cleanup_workflow_executions`], however long the period
 async fn cleanup_task_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
     let cutoff = Timestamptz::now() - SignedDuration::from_hours(days as i64 * 24);
 
-    let result = sqlx::query(
+    let result = sqlx::query(&format!(
         r#"
-        DELETE FROM task_executions
-        WHERE completed_at < $1
-          AND status IN ('completed', 'failed', 'timed_out', 'cancelled')
+        DELETE FROM task_executions t
+        WHERE t.completed_at < $1
+          AND t.status IN {ENDED_TASK_STATUSES}
+          AND NOT EXISTS (
+              SELECT 1 FROM workflow_executions we
+              WHERE we.execution_id = t.execution_id::text AND {own}
+          )
         "#,
-    )
+        own = own_retention_of("we"),
+    ))
     .bind(cutoff)
     .execute(pool)
     .await?;

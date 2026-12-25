@@ -585,6 +585,9 @@ pub mod sql {
         /// start names its schedule after the run's workflow id.
         pub const V121_SCHEDULE_NAME_PER_NAMESPACE: &str =
             include_str!("sql/postgres/V121__schedule_name_per_namespace.sql");
+        /// V122 — when a run last became ready to be handed out, for the
+        /// schedule-to-start metric.
+        pub const V122_RUN_READY_AT: &str = include_str!("sql/postgres/V122__run_ready_at.sql");
     }
 }
 

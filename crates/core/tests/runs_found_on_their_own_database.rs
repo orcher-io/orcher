@@ -154,6 +154,24 @@ impl Engine {
     }
 }
 
+/// [`RUNS`] new runs, or a few more, so that every database holds at least
+/// one: a run's database follows from its random id, so 24 of them missed
+/// one of four databases now and then, and the test failed by chance.
+fn spread(engine: &Engine) -> Vec<WorkflowExecution> {
+    let mut runs = Vec::new();
+    let mut held = [0usize; DATABASES];
+    while runs.len() < RUNS || held.contains(&0) {
+        let run = new_run();
+        let db = engine.database_of(run.id.as_uuid());
+        if runs.len() >= RUNS && held[db] > 0 {
+            continue;
+        }
+        held[db] += 1;
+        runs.push(run);
+    }
+    runs
+}
+
 fn new_run() -> WorkflowExecution {
     let mut run = WorkflowExecution::builder()
         .workflow_name(NAME.to_string())
@@ -240,8 +258,7 @@ async fn each_database_scans_only_for_its_own_runs() {
     let engine = Engine::new().await;
     let mut runs = Vec::new();
     let mut held = [0i64; DATABASES];
-    for _ in 0..RUNS {
-        let run = new_run();
+    for run in spread(&engine) {
         let id = run.id.as_uuid();
         assert_eq!(
             id.to_string(),
@@ -255,7 +272,7 @@ async fn each_database_scans_only_for_its_own_runs() {
     }
     assert!(
         held.iter().all(|&n| n > 0),
-        "every database should hold a run, but {RUNS} runs landed {held:?}: rerun"
+        "every database should hold a run, but the runs landed {held:?}"
     );
     engine.close().await;
 
@@ -290,14 +307,13 @@ async fn a_poll_for_held_runs_reads_only_their_databases() {
 
     let engine = Engine::new().await;
     let mut held: Vec<Vec<String>> = vec![Vec::new(); DATABASES];
-    for _ in 0..RUNS {
-        let run = new_run();
+    for run in spread(&engine) {
         held[engine.database_of(run.id.as_uuid())].push(run.execution_id.clone());
         engine.create(&run).await;
     }
     assert!(
         held.iter().all(|runs| !runs.is_empty()),
-        "every database should hold a run: rerun"
+        "every database should hold a run"
     );
     engine.close().await;
 
@@ -354,8 +370,7 @@ async fn a_claim_of_a_run_already_taken_reads_only_its_database() {
     let engine = Engine::new().await;
     let mut runs = Vec::new();
     let mut held = [0i64; DATABASES];
-    for _ in 0..RUNS {
-        let run = new_run();
+    for run in spread(&engine) {
         let on = engine.database_of(run.id.as_uuid());
         held[on] += 1;
         engine.create(&run).await;
@@ -369,7 +384,7 @@ async fn a_claim_of_a_run_already_taken_reads_only_its_database() {
     }
     assert!(
         held.iter().all(|&n| n > 0),
-        "every database should hold a run, but {RUNS} runs landed {held:?}: rerun"
+        "every database should hold a run, but the runs landed {held:?}"
     );
     engine.close().await;
 

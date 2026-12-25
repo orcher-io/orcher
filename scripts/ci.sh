@@ -175,6 +175,7 @@ GUARDS=(
   "Fairness — every claim asks the gate, a blocked key's work waits, every handout is counted under its key|--test fairness_claims -- --include-ignored --test-threads=1"
   "Fairness — claims take turns between the keys of a queue with a backlog, in proportion to their weights|--test fair_turn_claims -- --include-ignored --test-threads=1"
   "Dispatch — priority holds on every handout path, and the starvation guard serves the oldest tier|--test dispatch_priority -- --include-ignored --test-threads=1"
+  "Dispatch — a run is ready from its last release, or the wake-up deferred to its activation, otherwise from when it came due or was submitted; every release of a run's claim says so|--test run_ready_since -- --include-ignored --test-threads=1"
   "Dispatch — a poll for the runs its worker holds takes only those|--test held_runs_poll -- --include-ignored --test-threads=1"
   "Dispatch — a run woken by its task goes straight to a poll waiting for it, and with none waiting is left to the scan of its database|--test woken_runs_go_to_waiting_polls -- --include-ignored --test-threads=1"
   "Dispatch — a completion's ScheduleTask commands are applied in one go|--test schedule_task_runs -- --include-ignored --test-threads=1"
@@ -295,6 +296,7 @@ run_upgrade() {
   local sdk_rust="${CONTRACT_SDK_RUST_DIR:-$PWD/../sdk-rust}"
   step "build the engine and the stress harness"
   cargo build --locked -q --bin orchestrator --bin orcher-migrate
+  cargo build --locked -q -p orcher-server --example cron_start
   cargo build -q --manifest-path "$sdk_rust/Cargo.toml" -p orcher-contract --bin stress
   if [ -z "${UPGRADE_OLD_BIN:-}" ]; then
     # The newest release whose image is published: a release's image follows

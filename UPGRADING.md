@@ -9,6 +9,26 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- `orcher_schedule_to_start_seconds` measures how long each workflow
+  activation waited for a worker: from when its run became ready for it
+  (submitted, came due, or released for its next activation) to when it was
+  handed out, on every claim path. Before, it measured from the run's
+  submission, and only on one path, so a run that slept counted its whole age
+  at its next activation; expect lower values, and alerts set on it to need a
+  second look. A new `orcher_task_schedule_to_start_seconds` does the same
+  for task attempts, from when each became due. V122 adds a nullable
+  `ready_at` column to `workflow_executions`, which rewrites nothing.
+- A namespace's own retention period (`retention_days`) now holds for a
+  run's journal and ended tasks too, which carry its inputs and results:
+  they are deleted with the run. Before, they stayed until the engine's
+  `[retention]` journal_entries and task_executions periods, so a period
+  shorter than those left the data in place, and a longer one still lost
+  the tasks after task_executions days. Runs in namespaces without their
+  own period are cleaned up as before.
+- A namespace's retention period (`retention_days`, and the older
+  `retention_period_days` an update still applies) can be at most 36,500
+  days; creating or updating a namespace with more is refused
+  (INVALID_ARGUMENT). A period stored before that is read as 36,500 days.
 - A namespace update can merge settings into the namespace's data instead of
   replacing it: gRPC `set_data` and `remove_data` (orcher-proto 0.41), and
   `data` in REST `PUT /api/v1/namespaces/{name}` as a JSON merge patch (a
@@ -23,6 +43,13 @@ is missing). The release pull request names that section with its version.
 
 ## 0.7.18
 
+- In a rolling upgrade from 0.7.17, and after a rollback to it, a 0.7.17
+  engine refuses every start with a cron schedule (INTERNAL, "there is no
+  unique or exclusion constraint matching the ON CONFLICT specification")
+  once V121 has run: V121 drops the unique schedule name per organization
+  that 0.7.17's start writes against. Schedules that exist keep firing, and
+  0.7.18 engines take cron starts. Replace every 0.7.17 engine before
+  relying on cron starts, and don't roll back to 0.7.17 if you need them.
 - A start with a cron expression names its schedule after the run's
   workflow id, in its namespace, and the start answers with that id. Before,
   it named it "{workflow type}:{cron}" within the organization and saved over

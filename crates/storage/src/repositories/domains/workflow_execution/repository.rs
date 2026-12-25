@@ -423,6 +423,10 @@ struct WorkflowExecutionRow {
     claimed_through_entry: Option<i64>,
     #[sqlx(default)]
     observed_through_entry: Option<i64>,
+    // When the run last became ready (V122). Absent from queries that name
+    // their columns.
+    #[sqlx(default)]
+    ready_at: Option<Timestamptz>,
 }
 
 impl From<WorkflowExecutionRow> for WorkflowExecution {
@@ -503,6 +507,7 @@ impl From<WorkflowExecutionRow> for WorkflowExecution {
             step_results_journaled: row.step_results_journaled,
             claimed_through_entry: row.claimed_through_entry,
             observed_through_entry: row.observed_through_entry,
+            ready_at: row.ready_at,
         }
     }
 }
@@ -1107,6 +1112,14 @@ pub async fn release_claim_to_resume_on<'e>(
             pending_requeue_at = CASE WHEN {in_flight} THEN NOW() ELSE pending_requeue_at END,
             claimed_by = CASE WHEN {in_flight} THEN claimed_by ELSE NULL END,
             claimed_at = CASE WHEN {in_flight} THEN claimed_at ELSE NULL END,
+            -- Released, it is ready from now, or from when a wake-up was
+            -- deferred to its last activation; one not claimed has been
+            -- ready since before (V122).
+            ready_at = CASE
+                WHEN {in_flight} OR claimed_at IS NULL THEN ready_at
+                WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW())
+                ELSE NOW()
+            END,
             claim_timeout_at = CASE WHEN {in_flight} THEN claim_timeout_at ELSE NULL END,
             claim_renewed_at = CASE WHEN {in_flight} THEN claim_renewed_at ELSE NULL END,
             claimed_on_node = CASE WHEN {in_flight} THEN claimed_on_node ELSE NULL END,
@@ -1367,6 +1380,9 @@ impl ActivationFence {
             UPDATE workflow_executions
             SET claimed_by = NULL,
                 claimed_at = NULL,
+                -- Ready from now, or from when its wake-up was deferred; one
+                -- not claimed has been ready since before (V122).
+                ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
                 claim_timeout_at = NULL,
                 claim_renewed_at = NULL,
                 claimed_on_node = NULL,
@@ -5870,6 +5886,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -5909,6 +5928,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -6388,6 +6410,9 @@ impl WorkflowExecutionRepository {
                         UPDATE workflow_executions we
                         SET claimed_by = NULL,
                             claimed_at = NULL,
+                            -- Ready from now, or from when its wake-up was deferred; one
+                            -- not claimed has been ready since before (V122).
+                            ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
                             claim_timeout_at = NULL,
                             claim_renewed_at = NULL,
                             claimed_on_node = NULL,
@@ -7731,6 +7756,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -7828,6 +7856,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions we
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -7957,6 +7988,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions we
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -8067,6 +8101,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions we
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -8285,7 +8322,7 @@ impl WorkflowExecutionRepository {
         for pool in self.scan_pools() {
             let released: Option<(String, String, String, Option<Uuid>)> = sqlx::query_as(
                 "UPDATE workflow_executions \
-                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
+                 SET claimed_by = NULL, claimed_at = NULL, ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END, claim_timeout_at = NULL, claim_renewed_at = NULL, \
                      claimed_on_node = NULL, claimed_by_instance = NULL, \
                      pending_requeue = FALSE, pending_requeue_at = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
@@ -8335,7 +8372,7 @@ impl WorkflowExecutionRepository {
         for pool in self.scan_pools() {
             let released = sqlx::query(
                 "UPDATE workflow_executions \
-                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
+                 SET claimed_by = NULL, claimed_at = NULL, ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END, claim_timeout_at = NULL, claim_renewed_at = NULL, \
                      claimed_on_node = NULL, claimed_by_instance = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
                    AND claimed_on_node = $4",
