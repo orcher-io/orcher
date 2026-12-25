@@ -7,6 +7,16 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- A namespace's own retention period (`retention_days`) now holds for a
+  run's journal and ended tasks too, which carry its inputs and results:
+  they are deleted with the run. Before, they stayed until the engine's
+  `[retention]` journal_entries and task_executions periods, so a period
+  shorter than those left the data in place, and a longer one still lost
+  the tasks after task_executions days. Runs in namespaces without their
+  own period are cleaned up as before.
+
 ## 0.7.18
 
 - A start with a cron expression names its schedule after the run's
