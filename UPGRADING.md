@@ -7,11 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-- While the database does not answer, gRPC calls are answered UNAVAILABLE at
-  once, which clients retry, instead of INTERNAL after the pool's 30-second
-  wait for a connection. The engine asks the database once a second, on a
-  connection of its own, so a busy pool never makes it look down.
-## 0.7.17
+## Unreleased
 
 - On SIGTERM the engine drains instead of dropping its connections: it takes
   no new connection, answers every waiting poll with no work and hands out
@@ -20,6 +16,13 @@ is missing). The release pull request names that section with its version.
   (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
   `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
   is.
+- While the database does not answer, gRPC calls are answered UNAVAILABLE at
+  once, which clients retry, instead of INTERNAL after the pool's 30-second
+  wait for a connection. The engine asks the database once a second, on a
+  connection of its own, so a busy pool never makes it look down.
+
+## 0.7.17
+
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such
