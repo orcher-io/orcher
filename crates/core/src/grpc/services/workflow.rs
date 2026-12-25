@@ -951,7 +951,12 @@ impl WorkflowServiceTrait for WorkflowService {
                 _ => OverlapPolicy::Skip,
             };
 
-            let max_instances = sc.as_ref().map(|c| c.max_instances).unwrap_or(1);
+            // Unset (0) is one at a time, as with no schedule config at all.
+            let max_instances = sc
+                .as_ref()
+                .map(|c| c.max_instances)
+                .filter(|n| *n > 0)
+                .unwrap_or(1);
             let max_runs = sc.as_ref().and_then(|c| {
                 if c.max_runs > 0 {
                     Some(c.max_runs)

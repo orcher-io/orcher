@@ -164,7 +164,14 @@ impl Engine {
             execution_service.delayed_start_wake(),
         );
         let workflows = WorkflowService::new(execution_service, executions.clone())
-            .with_event_support(journal_repo.clone(), polling.clone());
+            .with_event_support(journal_repo.clone(), polling.clone())
+            .with_schedule_queue(Arc::new(orcher_core::engine::queues::ScheduleQueue::new(
+                Arc::new(
+                    orcher_storage::repositories::domains::schedule::ScheduleRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+            )));
         let queries = QueryService::new(
             executions.clone(),
             journal_repo,
@@ -370,6 +377,7 @@ impl Engine {
             "DELETE FROM outbox_queue WHERE workflow_id IN \
              (SELECT id FROM workflow_executions WHERE task_queue LIKE $1 || '%')",
             "DELETE FROM workflow_executions WHERE task_queue LIKE $1 || '%'",
+            "DELETE FROM schedules WHERE task_template->>'task_queue' LIKE $1 || '%'",
         ] {
             let _ = sqlx::query(q)
                 .bind(&self.task_queue)
@@ -1136,6 +1144,61 @@ async fn a_delay_that_cannot_be_kept_is_refused() {
         .await
         .expect_err("a delayed start on a schedule");
     assert_eq!(scheduled.code(), Code::InvalidArgument, "{scheduled:?}");
+
+    engine.cleanup().await;
+}
+
+/// Two cron starts of the same workflow and cron, with different workflow
+/// ids, are two schedules, each answered with its own id and keeping its own
+/// input; a repeat is answered with its schedule, and a start of a taken id
+/// with other input is refused, not saved over the first.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn cron_starts_with_their_own_workflow_ids_keep_their_own_schedules() {
+    let engine = Engine::new().await;
+    let cron = |workflow_id: &str, input: &str| {
+        engine.request(
+            workflow_id,
+            StartWorkflowRequest {
+                input: format!(r#"{{"order": "{input}"}}"#).into_bytes(),
+                schedule_config: Some(ScheduleConfig {
+                    cron_expression: "0 0 9 * * *".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    let (a, b) = (
+        format!("w-a-{}", Uuid::new_v4()),
+        format!("w-b-{}", Uuid::new_v4()),
+    );
+
+    let first = engine.try_start(cron(&a, "A")).await.expect("start A");
+    let second = engine.try_start(cron(&b, "B")).await.expect("start B");
+    assert_eq!(first.workflow_id, a, "answered with its own workflow id");
+    assert_eq!(second.workflow_id, b);
+    assert_ne!(first.execution_id, second.execution_id, "two schedules");
+
+    let inputs: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT name, task_template->'input' FROM schedules \
+         WHERE task_template->>'task_queue' = $1 ORDER BY name",
+    )
+    .bind(&engine.task_queue)
+    .fetch_all(&engine.pool)
+    .await
+    .expect("read the schedules");
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert_ne!(inputs[0].1, inputs[1].1, "each keeps its input: {inputs:?}");
+
+    let again = engine.try_start(cron(&a, "A")).await.expect("a repeat");
+    assert_eq!(again.execution_id, first.execution_id, "the same schedule");
+
+    let taken = engine
+        .try_start(cron(&a, "C"))
+        .await
+        .expect_err("another input under a taken id");
+    assert_eq!(taken.code(), Code::AlreadyExists, "{taken:?}");
 
     engine.cleanup().await;
 }
