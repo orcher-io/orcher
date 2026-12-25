@@ -7,7 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## Unreleased
+## 0.7.18
 
 - A start with a cron expression names its schedule after the run's
   workflow id, in its namespace, and the start answers with that id. Before,
