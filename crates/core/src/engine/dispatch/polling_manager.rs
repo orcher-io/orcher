@@ -596,6 +596,38 @@ impl PollingManager {
             .relay_one(organization, task_queue, namespace, node)
     }
 
+    /// [`relay_a_waiting_poll`](Self::relay_a_waiting_poll), and when no poll
+    /// waits that may be relayed, owe the relay to the next poll of the queue
+    /// that would wait here.
+    pub fn relay_or_owe(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        node: &str,
+    ) {
+        self.handoffs
+            .relay_or_owe(organization, task_queue, namespace, node)
+    }
+
+    /// The queues with a poll waiting here that may be relayed, as
+    /// (organization, task queue, namespace).
+    pub fn relayable_queues(&self) -> Vec<(Option<uuid::Uuid>, String, String)> {
+        self.handoffs.relayable_queues()
+    }
+
+    /// Owe a relay to `node` for the next poll of the queue that would wait
+    /// here: one relayed there came back with a run, and it may have more.
+    pub fn owe_relay(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        node: &str,
+    ) {
+        self.handoffs.owe(organization, task_queue, namespace, node)
+    }
+
     /// Poll for work by claiming from PostgreSQL
     ///
     /// Used when no waiter or continuation already has the work.

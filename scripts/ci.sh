@@ -124,6 +124,7 @@ GUARDS=(
   "Starts — a workflow id is started once while open, per organization, as its reuse policy allows|--test workflow_id_reuse -- --include-ignored --test-threads=1"
   "Dispatch — a new run wakes a waiting workflow poll, also one that reads only the databases marked with new runs|--test start_wakes_polls -- --include-ignored --test-threads=1"
   "Results — a client waiting on another engine than the one that ends its run is answered when it ends, not at its next look|--test results_heard_across_engines -- --include-ignored --test-threads=1"
+  "Permits — a worker's permit goes back to the engine that handed its activation out, wherever it is completed|--test permits_returned_across_engines -- --include-ignored --test-threads=1"
   "Dispatch — a workflow poll waiting on an engine that cannot claim a ready run is relayed to the engine that owns it|--test polls_relayed_to_run_owner -- --include-ignored --test-threads=1"
   "Dispatch — a workflow poll that may not wait still claims what is ready|--test poll_without_waiting -- --include-ignored --test-threads=1"
   "Heartbeats — the heartbeats of several running tasks are found and recorded together|--test batched_heartbeats -- --include-ignored --test-threads=1"
@@ -132,11 +133,13 @@ GUARDS=(
   "Events — an event one workflow sends another is replayed by the target once, on any shard|--test workflow_sent_event -- --include-ignored --test-threads=1"
   "Events — an event a client sends with a request id is delivered once per run, however often or concurrently the request is repeated, by SendEvent and by an event-with-start finding the workflow running; another request id, or none, is another event|--test event_delivery_once -- --include-ignored --test-threads=1"
   "Upgrades — a column added under a live pool breaks no claim and no journal read or write|--test additive_migration -- --include-ignored --test-threads=1"
+  "Upgrades — migration runners that start together take turns, and each succeeds|--test concurrent_migrations -- --include-ignored --test-threads=1"
   "Upgrades — a migrated database, new or upgraded, holds none of the tables and functions of the features the engine never had or never used (alerts, notifications, plugins, integrations, a message queue, an event store)|--test dropped_tables -- --include-ignored --test-threads=1"
   "Failures — a run that fails with an error longer than a notification can carry is still recorded as failed|--test long_failure_error -- --include-ignored --test-threads=1"
   "Tenancy — an organization id is a key the engine never looks up: no engine table references the account tables, and a run or key is stored for an organization they do not hold|--test opaque_organizations -- --include-ignored --test-threads=1"
   "Payloads — a task result travels once, one over the limit fails what produced it, an activation too large for its worker fails the workflow rather than looping|--test payload_limits -- --include-ignored --test-threads=1"
   "Payloads — the gRPC server takes messages over 4 MiB and refuses a payload over the limit by name|--bin orchestrator the_grpc_server_takes_large_messages -- --test-threads=1"
+  "Outages — while the database does not answer, calls are answered UNAVAILABLE at once; a database that refuses a new connection still answers|--bin orchestrator database_down -- --include-ignored --test-threads=1"
   "Tasks — a first attempt is handed out as attempt 1 and its first retry as 2, eagerly, from the outbox, a session's queue or a matching partition; maximum_attempts counts the first attempt and 0 is unlimited|--test task_attempt_numbering -- --include-ignored --test-threads=1"
   "Runs — a first run's activations are attempt 1, replayed or not, and its workflow-level retry's are attempt 2|--test workflow_attempt_numbering -- --include-ignored --test-threads=1"
   "Polls — a workflow or task poll names its run by the id it was started with, or by its execution id when it had none; workflow_id stays the engine's own|--test poll_client_workflow_id -- --include-ignored --test-threads=1"
@@ -200,6 +203,8 @@ GUARDS=(
   "Rate limits — the gate reads a namespace's limits, what runs and what a provider paused, and holds a key back for any of them|--test rate_limits -- --include-ignored --test-threads=1"
   "Releases — a run bound to an older release moves to the current one at its next activation|--test run_migration -- --include-ignored --test-threads=1"
   "Sessions — the tasks a cancellation stops are read for many attempts in one statement|--test stopped_tasks_batch -- --include-ignored --test-threads=1"
+  "Sessions — the tasks a worker process was handed before its session opened are read for it to hand back|--test tasks_started_by_instance -- --include-ignored --test-threads=1"
+  "Sessions — the activations a resuming worker does not hold are handed out again, and only those|--test activations_unheld_by_instance -- --include-ignored --test-threads=1"
   "Sessions — a resuming worker session is told whether its process's claims outlived the session|--test worker_session_resume -- --include-ignored --test-threads=1"
   "Sharding — engines sharing a database split its sweeps by shard|--test sweeps_by_shard -- --include-ignored --test-threads=1"
   "Tasks — a header a workflow sets on a task reaches its worker|--test task_headers -- --include-ignored --test-threads=1"
@@ -281,10 +286,55 @@ run_contract() {
   VERIFY_DATABASE_URL="$DB_URL" bash scripts/contract-suite.sh
 }
 
+# A rolling upgrade from the previous release to this build, and a rollback
+# to it, under load — see scripts/upgrade-test.sh. The previous release's
+# binaries come from its published image, unless UPGRADE_OLD_BIN names them.
+run_upgrade() {
+  ensure_database
+  local sdk_rust="${CONTRACT_SDK_RUST_DIR:-$PWD/../sdk-rust}"
+  step "build the engine and the stress harness"
+  cargo build --locked -q --bin orchestrator --bin orcher-migrate
+  cargo build -q --manifest-path "$sdk_rust/Cargo.toml" -p orcher-contract --bin stress
+  if [ -z "${UPGRADE_OLD_BIN:-}" ]; then
+    # The newest release whose image is published: a release's image follows
+    # its tag by a few minutes.
+    local version image="" container
+    # Releases before it fail with more than one engine whatever this build
+    # does (worker permits and relayed polls across engines), so there is
+    # nothing to upgrade from until it is out.
+    local min_release="${UPGRADE_MIN_RELEASE:-0.7.18}" newest
+    newest=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' | sort -V | tail -n 1)
+    if [ "$(printf '%s\n%s\n' "$min_release" "$newest" | sort -V | head -n 1)" != "$min_release" ]; then
+      echo "upgrade: skipped until $min_release is released (newest: $newest)"
+      return 0
+    fi
+    for version in $(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' \
+      | sort -V -r | head -n 3); do
+      if docker pull -q "ghcr.io/orcher-io/orcher:$version" >/dev/null 2>&1; then
+        image="ghcr.io/orcher-io/orcher:$version"
+        break
+      fi
+    done
+    [ -n "$image" ] || { echo "no published engine image among the last three releases" >&2; return 1; }
+    UPGRADE_OLD_BIN="$(mktemp -d)"
+    container=$(docker create "$image")
+    docker cp "$container:/usr/local/bin/orchestrator" "$UPGRADE_OLD_BIN/"
+    docker cp "$container:/usr/local/bin/orcher-migrate" "$UPGRADE_OLD_BIN/"
+    docker rm "$container" >/dev/null
+  fi
+  step "rolling upgrade and rollback under load"
+  UPGRADE_OLD_BIN="$UPGRADE_OLD_BIN" \
+  UPGRADE_STRESS_BIN="$(cd "$sdk_rust" && cargo metadata --format-version 1 --no-deps \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/stress" \
+  UPGRADE_DATABASE_URL="${DB_URL%/*}/orcher_upgrade" \
+    bash scripts/upgrade-test.sh
+}
+
 case "${1:-all}" in
   check) run_check ;;
   guards) run_guards ;;
   contract) run_contract ;;
+  upgrade) run_upgrade ;;
   # One stage after another, not `run_check && run_guards && ...`: bash
   # ignores `set -e` inside a function called from an && list, so a failing
   # step there, rustfmt or clippy among them, would not stop the run.
@@ -292,9 +342,10 @@ case "${1:-all}" in
     run_check
     run_guards
     run_contract
+    run_upgrade
     ;;
   *)
-    echo "usage: scripts/ci.sh [all|check|guards|contract]" >&2
+    echo "usage: scripts/ci.sh [all|check|guards|contract|upgrade]" >&2
     exit 2
     ;;
 esac

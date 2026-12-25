@@ -60,6 +60,9 @@ pub async fn refresh_rate_limits(gate: &FairnessGate, sources: &GateSources) {
         return;
     }
     gate.set_engines((sources.live_engines)());
+    // Before the read, so the handouts made during it are kept on top of
+    // what it finds.
+    limits.counting();
     let (running, paused) = tokio::join!(
         sources.tasks.in_flight_by_rate_limit(),
         paused_keys(&sources.pool)

@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 
 mod admin;
 mod config;
+mod database_down;
 mod health;
 mod server;
 mod shutdown;
@@ -325,6 +326,14 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(metrics_addr) = &cli.metrics_addr {
         config.server.metrics_addr = metrics_addr.clone();
     }
+    if let Ok(secs) = std::env::var("ORCHER_SHUTDOWN_DRAIN_SECS") {
+        match secs.trim().parse::<u64>() {
+            Ok(secs) => config.server.drain_timeout_secs = secs,
+            Err(_) => {
+                warn!(value = %secs, "ORCHER_SHUTDOWN_DRAIN_SECS is not a number of seconds; ignored")
+            }
+        }
+    }
     if let Some(database_url) = &cli.database_url {
         config.storage.database_url = database_url.clone();
     }
@@ -422,15 +431,16 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // A connection opened before this process saw a statement refused as
     // prepared against an older schema is closed rather than handed out:
     // see orcher_storage::stale_plan.
-    let pool =
-        orcher_storage::stale_plan::recycle_stale_connections(sqlx::postgres::PgPoolOptions::new())
-            .max_connections(pg_max_connections)
-            .min_connections(pg_min_connections)
-            .acquire_timeout(Duration::from_secs(30))
-            .idle_timeout(Duration::from_secs(600))
-            .connect_with(connect_options)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
+    let pool = orcher_storage::backends::postgres::engine_pool_options(
+        sqlx::postgres::PgPoolOptions::new(),
+    )
+    .max_connections(pg_max_connections)
+    .min_connections(pg_min_connections)
+    .acquire_timeout(Duration::from_secs(30))
+    .idle_timeout(Duration::from_secs(600))
+    .connect_with(connect_options)
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
     info!(
         max_connections = pool.size(),
         "PostgreSQL connection pool created"
@@ -474,7 +484,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .parse::<sqlx::postgres::PgConnectOptions>()
             .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?
             .statement_cache_capacity(256);
-        let shard_pool = orcher_storage::stale_plan::recycle_stale_connections(
+        let shard_pool = orcher_storage::backends::postgres::engine_pool_options(
             sqlx::postgres::PgPoolOptions::new(),
         )
         .max_connections(pg_max_connections)
@@ -693,6 +703,18 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             ownership = ownership.with_range_strict(forwarder.peers());
         }
         let ownership = Arc::new(ownership);
+        // An earlier process under this name may have left shards recorded
+        // as this node's; this one holds none of them yet.
+        match ownership.release_earlier_life().await {
+            Ok(0) => {}
+            Ok(released) => info!(
+                released,
+                "cluster: released the shards an earlier process under this name held"
+            ),
+            Err(e) => {
+                warn!(error = %e, "cluster: could not release the shards an earlier process under this name held; maintenance retries")
+            }
+        }
 
         // Register before serving so we're in the live set from the start.
         match cluster.register(&address).await {
@@ -1523,7 +1545,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                         return;
                     };
                     if !shard_map.owns(orcher_cluster::ShardId(shard as u32)) {
-                        polling_manager.relay_a_waiting_poll(
+                        polling_manager.relay_or_owe(
                             organization,
                             task_queue,
                             namespace,
@@ -1532,6 +1554,49 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                     }
                 },
             ));
+        }
+        // And runs no announcement told this engine of, made ready while no
+        // poll here could be relayed or before their shard changed hands: a
+        // look each second, while polls that may be relayed wait here, finds
+        // them, and one such poll goes to their owner.
+        if let (Some(shard_map), true) = (shard_map.clone(), owner_forwarder.is_some()) {
+            let polling_manager = polling_manager.clone();
+            let runs = workflow_execution_repo.clone();
+            let handle = tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    every.tick().await;
+                    for (organization, task_queue, namespace) in polling_manager.relayable_queues()
+                    {
+                        let shards = match runs
+                            .ready_shards_elsewhere(&task_queue, &namespace, organization, 8)
+                            .await
+                        {
+                            Ok(shards) => shards,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "could not look for ready runs elsewhere");
+                                continue;
+                            }
+                        };
+                        for shard in shards {
+                            let shard = orcher_cluster::ShardId(shard as u32);
+                            if shard_map.owns(shard) {
+                                continue;
+                            }
+                            if let Some(owner) = shard_map.owner_of(shard) {
+                                polling_manager.relay_a_waiting_poll(
+                                    Some(organization),
+                                    &task_queue,
+                                    &namespace,
+                                    owner.as_str(),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            engine_loops.watch("ready runs elsewhere", handle.abort_handle());
         }
         signals.start();
         // And each database's outbox processor claims when its database is
@@ -1696,6 +1761,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     if let Some(signals) = workflow_execution_repo.work_signals() {
         signals.on_run_ended(workflow_service.answer_runs_ended_elsewhere());
     }
+    let stop_result_waits = workflow_service.result_waits_stopper();
 
     // Create ExecutionService for gRPC server with both polling managers
     let execution_service = ExecutionService::new(
@@ -1762,6 +1828,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // A worker's polls reach any replica, so each one listens for the workers
     // shut down through the others.
     let _worker_shutdown_listener = execution_service.start_worker_shutdown_listener();
+    let stop_every_poll = execution_service.poll_stopper();
 
     // The child reconciliation sweep: delivers every child outcome the
     // completion paths did not — cancellations, timeouts, terminations, and
@@ -1798,6 +1865,13 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         );
         None
     };
+
+    // An activation handed out here and completed on another engine: that
+    // engine, holding no permit for it, says so, and the permit taken here is
+    // returned at once.
+    if let Some(signals) = workflow_execution_repo.work_signals() {
+        signals.on_permit_returned(execution_service.return_permits_completed_elsewhere());
+    }
 
     // Return activation permits whose completion never came back here.
     //
@@ -2665,6 +2739,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         worker_service,
         namespace_service,
     )
+    .with_database(pool.clone())
     .with_release_service(
         orcher_core::grpc::services::release::ReleaseServiceImpl::new(
             workflow_execution_repo.clone(),
@@ -2821,6 +2896,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         signal = "shutdown",
         "Shutdown signal received, stopping services"
     );
+    // Waiting polls are answered now, with nothing, and none is handed more
+    // work, while the gRPC server lets the calls in flight finish.
+    stop_every_poll();
+    stop_result_waits();
 
     // Mark service as not ready
     health.set_ready(false).await;

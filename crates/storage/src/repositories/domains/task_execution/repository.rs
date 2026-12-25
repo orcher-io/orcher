@@ -726,11 +726,37 @@ impl TaskExecutionRepository {
     /// How many task attempts are running now, by organization, namespace
     /// and rate-limit key, on every pool. Read by the rate-limit gate's
     /// refresh through V112's partial index.
+    ///
+    /// A task a poll has claimed but not yet started counts too: it is on
+    /// its way to a worker, and a count without it lets another engine hand
+    /// out its place meanwhile. The claims are read first, on every pool,
+    /// and the started attempts after: a task that starts between the two
+    /// reads is counted twice, for a moment, rather than not at all.
     pub async fn in_flight_by_rate_limit(
         &self,
     ) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
         let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
             std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace, payload->>'rate_limit_key', COUNT(*)
+                FROM matching_partitions
+                WHERE status = 'claimed' AND payload->>'rate_limit_key' IS NOT NULL
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count the tasks claimed by rate limit: {e}"
+                ))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
         for pool in self.scan_pools() {
             let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
                 r#"
@@ -937,6 +963,8 @@ impl TaskExecutionRepository {
                 .bind(now)
                 .bind(eager_claim_expires_at)
                 .bind(auto_heartbeat_timeout_secs)
+                // The process is named only by the completion's own path.
+                .bind(None::<&str>)
                 .fetch_optional(pool)
                 .await
             {
@@ -979,6 +1007,7 @@ impl TaskExecutionRepository {
         started_at: Timestamptz,
         eager_claim_expires_at: Timestamptz,
         auto_heartbeat_timeout_secs: Option<i32>,
+        worker_instance_id: Option<&str>,
     ) -> OrcherResult<Option<TaskExecution>> {
         let row = sqlx::query_as::<_, TaskExecutionRow>(&Self::mark_started_eager_sql())
             .bind(id.as_uuid())
@@ -987,6 +1016,7 @@ impl TaskExecutionRepository {
             .bind(started_at)
             .bind(eager_claim_expires_at)
             .bind(auto_heartbeat_timeout_secs)
+            .bind(worker_instance_id)
             .fetch_optional(conn)
             .await
             .map_err(|e| {
@@ -1018,6 +1048,7 @@ impl TaskExecutionRepository {
                 auto_heartbeat_timeout_secs = CASE
                     WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
                 END,
+                worker_instance_id = $7,
                 updated_at = $4
             WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
               AND NOT {STOPPED_BY_CANCELLATION}
@@ -1428,6 +1459,41 @@ impl TaskExecutionRepository {
             }
         }
         Ok(None)
+    }
+
+    /// The task attempts started under worker process `worker_instance_id`
+    /// of `organization_id` (`None`: the attempts of no organization, as an
+    /// engine without authentication writes them) before `started_before`
+    /// and still started, each
+    /// as its task token and the routing id of its run. Read on every
+    /// database, as a process's attempts may be on any.
+    pub async fn started_by_instance_before(
+        &self,
+        organization_id: Option<Uuid>,
+        worker_instance_id: &str,
+        started_before: Timestamptz,
+    ) -> OrcherResult<Vec<(String, String)>> {
+        let mut attempts = Vec::new();
+        for pool in self.scan_pools() {
+            let found: Vec<(String, String)> = sqlx::query_as(
+                "SELECT task_token, workflow_id::text FROM task_executions \
+                 WHERE worker_instance_id = $1 AND status = 'started' \
+                   AND organization_id IS NOT DISTINCT FROM $2 AND started_at < $3 \
+                   AND task_token IS NOT NULL",
+            )
+            .bind(worker_instance_id)
+            .bind(organization_id)
+            .bind(started_before)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to read the tasks a worker process started: {e}"
+                ))
+            })?;
+            attempts.extend(found);
+        }
+        Ok(attempts)
     }
 
     /// Of the task attempts given, each as its task token and the routing id

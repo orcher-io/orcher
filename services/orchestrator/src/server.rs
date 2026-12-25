@@ -38,6 +38,8 @@ pub struct GrpcServerManager {
     loopback: Option<orcher_core::grpc::loopback::LoopbackIncoming>,
     /// Serve worker sessions, with these settings.
     worker_sessions: Option<orcher_core::grpc::services::worker_session::SessionSettings>,
+    /// Asked, when a call fails with INTERNAL, whether the database answers.
+    database_probe: Option<Arc<crate::database_down::DatabaseProbe>>,
 }
 
 impl GrpcServerManager {
@@ -70,7 +72,17 @@ impl GrpcServerManager {
             payload_service: None,
             loopback: None,
             worker_sessions: None,
+            database_probe: None,
         }
+    }
+
+    /// While the database on `pool` does not answer, answer calls with
+    /// UNAVAILABLE, which clients retry, at once.
+    pub fn with_database(mut self, pool: sqlx::PgPool) -> Self {
+        self.database_probe = Some(crate::database_down::DatabaseProbe::watch(
+            (*pool.connect_options()).clone(),
+        ));
+        self
     }
 
     /// Also serve the release service: current releases and release checks.
@@ -157,13 +169,16 @@ impl GrpcServerManager {
             );
         }
 
+        let database_down =
+            crate::database_down::DatabaseDownLayer::new(self.database_probe.clone());
         let loopback = self.loopback.map(|incoming| {
             let builder = Server::builder()
                 .max_concurrent_streams(Some(max_streams))
+                .layer(database_down.clone())
                 .layer(self.auth_layer.clone());
             (builder, incoming)
         });
-        let mut builder = builder.layer(self.auth_layer);
+        let mut builder = builder.layer(database_down).layer(self.auth_layer);
 
         // Build routes dynamically via RoutesBuilder — avoids combinatorial
         // match explosion as more services are added.
@@ -287,28 +302,57 @@ impl GrpcServerManager {
             },
         );
 
+        // Told to stop, both servers take no new connection and let the calls
+        // in flight finish, for at most the drain timeout; dropped at once,
+        // as they were, a call in flight died with the process.
+        let stopped = |mut stop: broadcast::Receiver<()>| async move {
+            let _ = stop.recv().await;
+        };
+        let external =
+            router.serve_with_incoming_shutdown(incoming, stopped(shutdown.resubscribe()));
+        let in_process_stop = shutdown.resubscribe();
         let in_process = async move {
             match loopback {
-                Some((router, incoming)) => router.serve_with_incoming(incoming).await,
-                None => std::future::pending().await,
+                Some((router, incoming)) => {
+                    router
+                        .serve_with_incoming_shutdown(incoming, stopped(in_process_stop))
+                        .await
+                }
+                None => {
+                    stopped(in_process_stop).await;
+                    Ok(())
+                }
             }
         };
+        let drain = std::time::Duration::from_secs(self.config.drain_timeout_secs);
 
         Ok(tokio::spawn(async move {
+            let serving = async move {
+                tokio::try_join!(
+                    async { external.await.context("gRPC server failed") },
+                    async { in_process.await.context("in-process gRPC server failed") },
+                )
+            };
+            tokio::pin!(serving);
             tokio::select! {
-                result = router.serve_with_incoming(incoming) => {
-                    result.context("gRPC server failed")?;
+                result = &mut serving => {
+                    result?;
                     anyhow::bail!("gRPC server stopped without a shutdown signal");
                 }
-                result = in_process => {
-                    result.context("in-process gRPC server failed")?;
-                    anyhow::bail!("in-process gRPC server stopped without a shutdown signal");
-                }
                 _ = shutdown.recv() => {
-                    info!("gRPC server received shutdown signal");
+                    info!(drain_secs = drain.as_secs(), "gRPC server received shutdown signal; letting the calls in flight finish");
                 }
             }
-            info!("gRPC server stopped");
+            match tokio::time::timeout(drain, &mut serving).await {
+                Ok(result) => {
+                    result?;
+                    info!("gRPC server stopped; every call in flight finished");
+                }
+                Err(_) => warn!(
+                    drain_secs = drain.as_secs(),
+                    "gRPC server stopped with calls still open after the drain timeout"
+                ),
+            }
             Ok(())
         }))
     }
@@ -735,6 +779,7 @@ mod tests {
             payload_service: None,
             loopback: None,
             worker_sessions: None,
+            database_probe: None,
         };
         manager
             .start(shutdown)

@@ -264,6 +264,9 @@ pub struct WorkerShutdowns {
     /// Whether `held` has any entry: read on every poll, so a replica with no
     /// shutdowns answers without touching the map.
     any: AtomicBool,
+    /// Whether this engine is stopping: every poll is then answered at once,
+    /// with nothing, as if its own worker had said it was shutting down.
+    stopping: AtomicBool,
     /// Serialises changes to `held` with the update of `any`, so a change
     /// racing another cannot leave `any` false while a shutdown is held.
     changing: Mutex<()>,
@@ -305,6 +308,7 @@ impl WorkerShutdowns {
         Self {
             held: DashMap::new(),
             any: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             changing: Mutex::new(()),
             bells: (0..WAKE_BUCKETS).map(|_| Notify::new()).collect(),
             repository: None,
@@ -453,8 +457,22 @@ impl WorkerShutdowns {
         Ok(())
     }
 
-    /// Whether `poll` belongs to a worker that is shutting down.
+    /// This engine is stopping: answer every waiting poll now, and every poll
+    /// from now on, with no work, so none is handed work it may not finish
+    /// before the engine exits, and none is left waiting for its timeout.
+    pub fn stop_every_poll(&self) {
+        self.stopping.store(true, Ordering::Release);
+        for bell in self.bells.iter() {
+            bell.notify_waiters();
+        }
+    }
+
+    /// Whether `poll` belongs to a worker that is shutting down, or this
+    /// engine is stopping.
     pub fn is_shut_down(&self, poll: &Poll<'_>) -> bool {
+        if self.stopping.load(Ordering::Acquire) {
+            return true;
+        }
         if !self.any.load(Ordering::Acquire) {
             return false;
         }
@@ -1019,6 +1037,31 @@ mod tests {
         assert!(!shutdowns.is_shut_down(&poll(None, "ns", "w@h")));
         assert!(shutdowns.held.is_empty(), "and is forgotten");
         assert!(!shutdowns.any.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_stopping_engine_answers_every_poll() {
+        let shutdowns = Arc::new(WorkerShutdowns::local());
+        let org = Some(Uuid::new_v4());
+        let waiting = {
+            let shutdowns = shutdowns.clone();
+            tokio::spawn(async move {
+                let watch = shutdowns.watch(poll(org, "ns", "w@h"));
+                watch.wait().await;
+                watch.is_shut_down()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "a poll waits while the engine runs");
+        shutdowns.stop_every_poll();
+        let woken = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the waiting poll is answered at once")
+            .unwrap();
+        assert!(woken);
+        for poll in [poll(None, "ns", "other@h"), poll(org, "elsewhere", "w@h")] {
+            assert!(shutdowns.is_shut_down(&poll), "and every poll after it");
+        }
     }
 
     #[tokio::test]

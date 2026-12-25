@@ -2096,6 +2096,78 @@ impl WorkflowExecutionRepository {
     /// This poll's shard filter, and the databases it reads: those holding
     /// this engine's shards, plus one other in turn on a sweep poll.
     /// Unfiltered over every database when there is no scope.
+    /// The shards outside this engine's own ranges that hold runs a poll of
+    /// `task_queue` in `namespace`, for `organization_id` when it names one,
+    /// could claim now, at most `limit` of them; empty when this engine's
+    /// ranges are not known, for then its polls claim everywhere.
+    ///
+    /// A poll waiting here claims only this engine's shards, and is relayed to
+    /// another engine when that one announces ready runs (#283). Runs made
+    /// ready while no poll here could be relayed, or before their shard
+    /// changed hands (an engine stopping, or joining), are announced to no
+    /// one again: their owner, with no worker of the queue polling it, would
+    /// leave them to the occasional sweep. Asked while polls wait here, this
+    /// finds them, so a poll is relayed to their owner.
+    pub async fn ready_shards_elsewhere(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+        limit: i64,
+    ) -> OrcherResult<Vec<i32>> {
+        let Some(bounds) =
+            crate::sharding::claim_scope::ClaimBounds::for_owned(self.claim_scope.get())
+        else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            r#"
+            SELECT DISTINCT shard_id FROM (
+                SELECT shard_id
+                FROM workflow_executions
+                WHERE task_queue = $1
+                  AND namespace = $2
+                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                  AND claimed_at IS NULL
+                  AND cancelled_at IS NULL
+                  AND {due}
+                  {organization}
+                  AND shard_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM unnest($3::int[], $4::int[]) AS _r(lo, hi)
+                                  WHERE shard_id BETWEEN _r.lo AND _r.hi)
+                LIMIT $5
+            ) AS ready
+            "#,
+            due = START_DUE,
+            organization = organization_predicate(organization_id, "$6"),
+        );
+        let pools = match self.shard_resolver.get() {
+            Some(resolver) => resolver.all_pools(),
+            None => vec![&self.pool],
+        };
+        let mut shards = Vec::new();
+        for pool in pools {
+            let mut query = sqlx::query_scalar::<_, i32>(&sql)
+                .bind(task_queue)
+                .bind(namespace)
+                .bind(&bounds.los)
+                .bind(&bounds.his)
+                .bind(limit);
+            if let Some(organization_id) = organization_id {
+                query = query.bind(organization_id);
+            }
+            let found = query.fetch_all(pool).await.map_err(|e| {
+                OrcherError::internal(format!("Failed to look for ready runs elsewhere: {e}"))
+            })?;
+            shards.extend(found);
+            if shards.len() as i64 >= limit {
+                shards.truncate(limit as usize);
+                break;
+            }
+        }
+        Ok(shards)
+    }
+
     fn poll_scope(&self) -> ScopedPools<'_> {
         scoped_pools::for_poll(
             self.shard_resolver.get().map(|r| r.as_ref()),
@@ -7706,6 +7778,93 @@ impl WorkflowExecutionRepository {
                 count = released.len(),
                 instances = ?instances,
                 "Released the claims of worker processes that stopped being seen"
+            );
+        }
+        Ok(released)
+    }
+
+    /// Release, uncounted, the activations worker process
+    /// `worker_instance_id` of `organization_id` (the nil UUID for none) in
+    /// `namespace` was handed before `claimed_before` and has not answered,
+    /// except those of the executions in `held`: what a resuming worker
+    /// session says it holds, so every other was lost on a stream that
+    /// dropped before the worker read it.
+    ///
+    /// Released as [`release_claims_of_lapsed_workers`](Self::release_claims_of_lapsed_workers)
+    /// releases a dead process's: the activation is voided, so a completion
+    /// of it that arrives after all is acknowledged without being applied,
+    /// and a row whose fence is held is left as it is. A claim made since
+    /// `claimed_before`, on the resumed session, is never released here.
+    pub async fn release_unheld_claims_of_instance(
+        &self,
+        organization_id: Uuid,
+        namespace: &str,
+        worker_instance_id: &str,
+        claimed_before: Timestamptz,
+        held: &[String],
+    ) -> OrcherResult<Vec<ReleasedClaim>> {
+        if worker_instance_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut released = Vec::new();
+        for pool in self.scan_pools() {
+            let rows = sqlx::query_as::<_, (String, String, String)>(&format!(
+                r#"
+                UPDATE workflow_executions we
+                SET claimed_by = NULL,
+                    claimed_at = NULL,
+                    claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
+                    claimed_on_node = NULL,
+                    claimed_by_instance = NULL,
+                    activation_seq = we.activation_seq + 1,
+                    pending_requeue = FALSE,
+                    pending_requeue_at = NULL,
+                    updated_at = NOW()
+                FROM (
+                    -- From the partial index over activations still out (V061).
+                    SELECT c.id
+                    FROM workflow_executions c
+                    WHERE c.claimed_by_instance = $3
+                      AND c.claimed_by IS NOT NULL
+                      AND c.activation_seq > COALESCE(c.completed_activation, 0)
+                      AND c.claimed_at < $4
+                      AND c.namespace = $2
+                      AND COALESCE(c.organization_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                          = $1
+                      AND c.execution_id <> ALL($5::text[])
+                    OFFSET 0
+                ) AS candidate
+                WHERE we.id = candidate.id
+                  AND we.claimed_by_instance = $3
+                  AND we.claimed_by IS NOT NULL
+                  AND we.claimed_at < $4
+                  AND we.activation_seq > COALESCE(we.completed_activation, 0)
+                  AND we.status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                  AND {fence_free}
+                RETURNING we.execution_id, we.task_queue, we.namespace
+                "#,
+                fence_free = fence_free("we"),
+            ))
+            .bind(organization_id)
+            .bind(namespace)
+            .bind(worker_instance_id)
+            .bind(claimed_before)
+            .bind(held)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to release the activations a worker did not receive: {e}"
+                ))
+            })?;
+            released.extend(
+                rows.into_iter()
+                    .map(|(execution_id, task_queue, namespace)| ReleasedClaim {
+                        execution_id,
+                        task_queue,
+                        namespace,
+                    }),
             );
         }
         Ok(released)

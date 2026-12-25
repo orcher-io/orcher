@@ -68,6 +68,7 @@ async fn task_running(pool: &PgPool, organization: Uuid, namespace: &str, key: &
 async fn clean(pool: &PgPool, organization: Uuid) {
     for q in [
         "DELETE FROM task_executions WHERE organization_id = $1",
+        "DELETE FROM matching_partitions WHERE organization_id = $1",
         "DELETE FROM rate_limit_pauses WHERE organization_id = $1",
         "DELETE FROM namespaces WHERE organization_id = $1",
     ] {
@@ -82,6 +83,59 @@ fn sources(pool: &PgPool) -> GateSources {
         tasks: Arc::new(TaskExecutionRepository::new(pool.clone())),
         live_engines: Arc::new(|| 1),
     }
+}
+
+/// A task of `key` claimed by a poll in `namespace`, not yet started.
+async fn task_claimed(pool: &PgPool, organization: Uuid, namespace: &str, key: &str) {
+    sqlx::query(
+        "INSERT INTO matching_partitions (task_id, namespace, task_queue, workflow_id, payload, \
+         status, lease_owner, lease_expires_at, organization_id) \
+         VALUES ($1, $2, 'limit-q', $3, $4, 'claimed', 'w', NOW() + interval '1 minute', $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(namespace)
+    .bind(Uuid::new_v4())
+    .bind(serde_json::json!({ "rate_limit_key": key }))
+    .bind(organization)
+    .execute(pool)
+    .await
+    .expect("insert a claimed task");
+}
+
+/// A task claimed and on its way to a worker holds its key's place, as a
+/// started one does: another engine reading the count hands out no more
+/// than the room left.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_claimed_task_and_one_handed_out_during_a_count_hold_their_places() {
+    let pool = pool().await;
+    let (organization, ns) = namespace(
+        &pool,
+        serde_json::json!({ "rate_limit.m.max_in_flight": "2" }),
+    )
+    .await;
+    task_claimed(&pool, organization, &ns, "m").await;
+    let gate = FairnessGate::new();
+    let sources = sources(&pool);
+    refresh_caps(&gate, &sources).await;
+    refresh_rate_limits(&gate, &sources).await;
+    let limits = gate.rate_limits();
+    assert!(
+        limits.try_admit(Some(organization), &ns, "m", 0),
+        "one place left"
+    );
+    assert!(!limits.try_admit(Some(organization), &ns, "m", 0), "taken");
+
+    // The task handed out is claimed, not started yet, when the count is
+    // read again: its place stays taken.
+    task_claimed(&pool, organization, &ns, "m").await;
+    refresh_rate_limits(&gate, &sources).await;
+    assert!(
+        !limits.try_admit(Some(organization), &ns, "m", 0),
+        "still taken"
+    );
+
+    clean(&pool, organization).await;
 }
 
 /// A key at its tasks-in-flight limit is held back until one finishes; the
@@ -159,8 +213,8 @@ async fn a_key_runs_out_of_its_requests_and_tokens_a_minute() {
     refresh_caps(&gate, &sources).await;
     let limits = gate.rate_limits();
 
+    assert!(gate.rate_limit_admit(Some(organization), &ns, "req", 0));
     assert!(limits.try_admit(Some(organization), &ns, "req", 0));
-    gate.rate_limit_handed_out(Some(organization), &ns, "req", 0);
     assert!(!limits.try_admit(Some(organization), &ns, "req", 0));
 
     // Expected to cost 100, it used 1500: the minute's tokens are spent,

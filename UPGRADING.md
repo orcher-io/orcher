@@ -4,8 +4,35 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
+A change adds its note under `## Unreleased` at the top (add the heading if it
+is missing). The release pull request names that section with its version.
+
 ## Unreleased
 
+- A start with a cron expression names its schedule after the run's
+  workflow id, in its namespace, and the start answers with that id. Before,
+  it named it "{workflow type}:{cron}" within the organization and saved over
+  any schedule of that name: a second start of the same workflow and cron,
+  with another id, input or namespace, replaced the first. Now a repeat of a
+  start is answered with its schedule, and a start whose workflow id has a
+  schedule with another cron, input or settings is refused (ALREADY_EXISTS);
+  change a schedule through the schedule API. A start that names neither a
+  workflow id nor a request id keeps the old name, and the same rules. A
+  schedule made under the old name is renamed by the
+  first start in its namespace with the same definition, so it is not
+  doubled. V121 makes schedule names unique per namespace.
+- The engine runs its queries with JIT compilation off (`jit = off` on its
+  own connections, set once each connects), whatever the server's setting. Under a backlog of a few
+  thousand open runs, PostgreSQL's default JIT made each claim compile for
+  seconds, and handouts stopped. Nothing to change; other clients of the
+  database are not affected.
+- On SIGTERM the engine drains instead of dropping its connections: it takes
+  no new connection, answers every waiting poll with no work and hands out
+  nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
+  which the SDKs retry), and lets calls in flight finish for up to 25 seconds
+  (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
+  `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
+  is.
 - Retention now deletes runs that ended in any way once they are older than
   `[retention] workflow_executions` (90 days by default): terminated,
   timed-out, reset and restarted runs, and their journals, were kept for
@@ -22,6 +49,22 @@ for every release between the one you run and the one you are moving to.
   read back, but on create it no longer sets anything, because clients filled
   it with a default nobody chose; an update that names it still applies it.
   CLIs before this release always send 7 on create, which is now ignored.
+- While the database does not answer, gRPC calls are answered UNAVAILABLE at
+  once, which clients retry, instead of INTERNAL after the pool's 30-second
+  wait for a connection. The engine asks the database once a second, on a
+  connection of its own, so a busy pool never makes it look down.
+- The Kubernetes bundle (`infra/k8s/deploy`) now requires API keys and no
+  longer sets `ORCHER_INSECURE`. Applied over a deployment that ran without
+  keys, its engines refuse every worker and client that sends none: issue
+  keys and give them to workers and clients first (and, over the cluster's
+  plain `http://`, set `ORCHER_ALLOW_PLAINTEXT_CREDENTIALS=true` on them), as
+  its README describes.
+- Migration runners take turns: each takes a Postgres advisory lock for its
+  run, so replicas that start together, each migrating, no longer collide.
+  One that finds another at work waits for it and then applies nothing.
+
+## 0.7.17
+
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such
@@ -37,6 +80,9 @@ for every release between the one you run and the one you are moving to.
   (each is counted at the schedule's next tick after its run ends). A
   schedule created, changed or resumed is picked up at once, not up to 30
   seconds later.
+
+## 0.7.16
+
 - Actors are kept apart by namespace, as workflows and tasks are. Every actor
   request names a namespace (orcher-proto 0.37); one naming none is in
   `default`. A worker is handed only operations invoked in its namespace, an

@@ -113,9 +113,14 @@ impl ScheduleQueue {
             .await
     }
 
-    /// Upsert a schedule by name (for SDK registration).
-    pub async fn upsert(&self, schedule: Schedule) -> OrcherResult<Schedule> {
-        self.repository.upsert_by_name(schedule).await
+    /// Register the schedule a cron start asks for; see
+    /// [`ScheduleRepository::register`].
+    pub async fn register(
+        &self,
+        schedule: Schedule,
+        legacy_name: Option<&str>,
+    ) -> OrcherResult<orcher_storage::repositories::domains::schedule::Registration> {
+        self.repository.register(schedule, legacy_name).await
     }
 
     /// Find a schedule by ID.

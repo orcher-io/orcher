@@ -179,6 +179,12 @@ log "wait for $REPLICAS clustered orchestrators"
 kc scale deploy/orchestrator --replicas="$REPLICAS" >/dev/null 2>&1
 kc rollout status deploy/orchestrator --timeout=240s || die "orchestrators not ready"
 PGPOD=$(kc get pod -l app=postgres -o jsonpath='{.items[0].metadata.name}')
+# The bundle authenticates with API keys, as it ships: issue the load harness
+# one the way the deploy README says, and hand it over in a Secret.
+log "issue the load harness an API key"
+API_KEY=$(kc exec deploy/orchestrator -- orchestrator api-key create --name stress --scope '*' 2>/dev/null | tail -n 1)
+[ -n "$API_KEY" ] || die "api-key create failed: kubectl -n $NS exec deploy/orchestrator -- orchestrator api-key create --scope '*'"
+kc create secret generic stress-api-key --from-literal=api-key="$API_KEY" --dry-run=client -o yaml | kc apply -f - >/dev/null
 log "cluster_members (expect $REPLICAS)"; kc exec "$PGPOD" -- psql -U orcher -d orcher -tAc "SELECT count(*) FROM cluster_members;" 2>/dev/null || true
 
 # ---- disruptions -------------------------------------------------------------

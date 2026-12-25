@@ -21,6 +21,11 @@ data:
     [storage]
     database_url = "${DATABASE_URL}"
 
+    # Every call names an API key. Issue the first one as the README's
+    # "Issue the first API key" says.
+    [security]
+    auth_mode = "api-key"
+
     [logging]
     level = "info"
     format = "json"

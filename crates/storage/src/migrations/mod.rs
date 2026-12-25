@@ -581,6 +581,10 @@ pub mod sql {
         /// V120 — a namespace's retention period applies only once it is set.
         pub const V120_NAMESPACE_RETENTION_APPLIES: &str =
             include_str!("sql/postgres/V120__namespace_retention_applies.sql");
+        /// V121 — a schedule's name is unique within its namespace: a cron
+        /// start names its schedule after the run's workflow id.
+        pub const V121_SCHEDULE_NAME_PER_NAMESPACE: &str =
+            include_str!("sql/postgres/V121__schedule_name_per_namespace.sql");
     }
 }
 
