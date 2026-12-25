@@ -46,6 +46,11 @@ run_check() {
   # in a rolling upgrade, every claim the old build makes.
   step "SQL names its columns"
   bash scripts/check-sql-columns.sh
+  # An upgrade runs the new migrations under engines of the previous release,
+  # and a rollback puts those engines back on the new schema without a
+  # restore: so a migration added since that release may only expand it.
+  step "migrations keep the previous release's schema"
+  python3 scripts/check-migrations-expand.py
   step "compile (offline, all targets, deny warnings)"
   # RUSTFLAGS turns rustc's warnings into errors but not Cargo's own (an unused
   # dependency, a redundant manifest field), so those are refused here: every
