@@ -1600,6 +1600,41 @@ impl ExecutionService {
         )
     }
 
+    /// Give back the permit taken when activation `activation` of
+    /// `execution_id` was handed out, wherever that was. Held here, it is
+    /// returned here. Otherwise another engine handed the activation out: a
+    /// sweep poll there, a run put back in its queue, or a call the balancer
+    /// sent to an engine other than the one polled. That engine holds the
+    /// permit and is told to return it now, rather than when the claim
+    /// expires. Every path that settles an activation, completed, handed back,
+    /// replayed or stale, returns its permit through here.
+    fn give_back_permit(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+        activation: i64,
+    ) {
+        if self.capacity_registry.release_activation(
+            organization_id,
+            task_queue,
+            namespace,
+            execution_id,
+            activation,
+        ) {
+            return;
+        }
+        debug!(
+            execution_id = %execution_id,
+            activation,
+            "No permit held here for this activation; telling the engine that handed it out"
+        );
+        if let Some(signals) = self.workflow_execution_repository.work_signals() {
+            signals.permit_returned(Uuid::parse_str(execution_id).ok(), execution_id, activation);
+        }
+    }
+
     /// [`return_permit`](Self::return_permit) for a run on `task_queue`
     /// claimed by `claimed_by`, without its row.
     fn return_permit_on(
@@ -1614,19 +1649,13 @@ impl ExecutionService {
     ) {
         match activation {
             Some(activation) => {
-                if !self.capacity_registry.release_activation(
+                self.give_back_permit(
                     organization_id,
                     task_queue,
                     namespace,
                     execution_id,
                     activation,
-                ) {
-                    debug!(
-                        execution_id = %execution_id,
-                        activation,
-                        "No permit held here for this activation; the replica that handed it out returns it"
-                    );
-                }
+                );
             }
             None if !identity.is_empty() => release_activation_permit(
                 &self.capacity_registry,
@@ -1723,7 +1752,7 @@ impl ExecutionService {
     ) {
         match settled.activation {
             Some(activation) => {
-                self.capacity_registry.release_activation(
+                self.give_back_permit(
                     organization_id,
                     &settled.task_queue,
                     namespace,
@@ -1985,7 +2014,7 @@ impl ExecutionService {
                         )
                         .await;
                 }
-                self.capacity_registry.release_activation(
+                self.give_back_permit(
                     organization_id,
                     &task_queue,
                     namespace,
@@ -2040,7 +2069,7 @@ impl ExecutionService {
         settled: &Settled,
     ) {
         if let Some(activation) = settled.activation {
-            self.capacity_registry.release_activation(
+            self.give_back_permit(
                 organization_id,
                 &settled.task_queue,
                 namespace,
@@ -2098,6 +2127,25 @@ impl ExecutionService {
     /// Get the capacity registry for external access
     pub fn capacity_registry(&self) -> Arc<orcher_dispatch::capacity::CapacityRegistry> {
         Arc::clone(&self.capacity_registry)
+    }
+
+    /// What this engine does when another says it completed an activation it
+    /// holds no permit for (`WorkSignals::on_permit_returned`): return the
+    /// permit, if this engine handed the activation out. Every engine hears
+    /// it; only the one holding that activation's permit has one to return.
+    pub fn return_permits_completed_elsewhere(
+        &self,
+    ) -> orcher_storage::sharding::work_signals::PermitReturnedHook {
+        let capacity = Arc::clone(&self.capacity_registry);
+        Arc::new(move |execution_id: &str, activation: i64| {
+            if capacity.release_activation_anywhere(execution_id, activation) {
+                debug!(
+                    execution_id = %execution_id,
+                    activation,
+                    "Returned the permit of an activation completed on another engine"
+                );
+            }
+        })
     }
 
     /// Create a gRPC server for this service
@@ -2637,12 +2685,14 @@ impl ExecutionService {
         // fenced write would go through and the rest be refused; the owner
         // applies all of it.
         //
-        // A completion with no commands writes nothing the fence guards — it
-        // carries query or update results, or parks the workflow — so it is
-        // handled wherever it lands, as it always was.
-        let forwarding = (!req.commands.is_empty())
-            .then_some(())
-            .and(self.owner_forwarder.as_ref().zip(metadata.as_ref()));
+        // A completion with no commands goes there too, though it writes
+        // nothing the fence guards: the owner handed the activation out, so it
+        // holds the worker's permit, and the queries and updates it answered.
+        // Handled where it landed, it returned no permit, and the owner's came
+        // back only when its claim expired: under a balancer spreading calls
+        // over engines, every worker's permits ran out and no run was handed
+        // out until they did.
+        let forwarding = self.owner_forwarder.as_ref().zip(metadata.as_ref());
         if let Some((forwarder, metadata)) = forwarding {
             use crate::grpc::forward::{Relayed, Route};
             if let Route::Owner { node, address } = forwarder.route(&req.workflow_id, metadata) {
@@ -2663,7 +2713,11 @@ impl ExecutionService {
                     Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
                 }
             }
-            forwarder.ensure_owned_here(&req.workflow_id).await?;
+            // One that writes nothing the fence guards may still be handled
+            // here when the owner cannot be reached, as before.
+            if !req.commands.is_empty() {
+                forwarder.ensure_owned_here(&req.workflow_id).await?;
+            }
         }
 
         // Only now, on the node that applies it, is the completion checked
@@ -7267,17 +7321,31 @@ impl ExecutionService {
         // claim released and the run claimed for the poll in one
         // transaction, so no scan takes it meanwhile (#276). Held for the
         // worker process that keeps its journal, that process's poll first.
+        //
+        // Only on the run's owner. Claims are the owner's alone (#283): a poll
+        // here handed a run another engine owns took its permit here, and the
+        // run's completions, relayed to the owner, never returned it, so under
+        // load every worker's permits ran out and no run was handed out at
+        // all. Elsewhere the run is released below, and the announcement of
+        // its release wakes a poll on the owner.
         let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
-        let handed = self
-            .polling_manager
-            .hand_to_waiting_poll(
-                organization_id,
-                task_queue,
-                namespace,
-                execution_id,
-                preferred_worker.as_deref(),
-            )
-            .await;
+        let handed = if self
+            .owner_forwarder
+            .as_ref()
+            .is_none_or(|forwarder| forwarder.hands_out_here(&workflow_id.to_string()))
+        {
+            self.polling_manager
+                .hand_to_waiting_poll(
+                    organization_id,
+                    task_queue,
+                    namespace,
+                    execution_id,
+                    preferred_worker.as_deref(),
+                )
+                .await
+        } else {
+            crate::engine::dispatch::polling_manager::Handed::NoPollWaiting
+        };
         match handed {
             crate::engine::dispatch::polling_manager::Handed::ToPoll => {
                 debug!(

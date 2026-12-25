@@ -263,6 +263,19 @@ impl CapacityRegistry {
             .any(|permits| permits.release_for_activation(execution_id, activation))
     }
 
+    /// [`release_activation`](Self::release_activation) under any queue:
+    /// for an activation completed on another engine, which says only which
+    /// run and activation it was. `false` when this replica holds none.
+    pub fn release_activation_anywhere(&self, execution_id: &str, activation: i64) -> bool {
+        self.workers.iter().any(|queue| {
+            queue.value().iter().any(|permits| {
+                permits
+                    .value()
+                    .release_for_activation(execution_id, activation)
+            })
+        })
+    }
+
     pub fn workers(
         &self,
         organization_id: Option<Uuid>,
@@ -482,6 +495,32 @@ mod tests {
         assert_eq!(stats.total_used, 30);
         assert_eq!(stats.total_available, 120);
         assert!((stats.utilization - 0.2).abs() < 0.001);
+    }
+
+    /// An activation completed on another engine names only its run and
+    /// activation; whichever queue and worker hold its permit return it, and
+    /// only that activation's.
+    #[test]
+    fn an_activation_completed_elsewhere_returns_its_permit_from_any_queue() {
+        let registry = CapacityRegistry::new();
+        let permits = registry.get_or_register(Some(Uuid::new_v4()), "queue", "ns", "worker-1", 2);
+        permits
+            .try_acquire_guard()
+            .expect("a permit")
+            .keep_activation("run", 2);
+        assert_eq!(permits.available(), 1);
+
+        assert!(
+            !registry.release_activation_anywhere("run", 1),
+            "not that activation"
+        );
+        assert!(!registry.release_activation_anywhere("other-run", 2));
+        assert!(registry.release_activation_anywhere("run", 2));
+        assert_eq!(permits.available(), 2);
+        assert!(
+            !registry.release_activation_anywhere("run", 2),
+            "returned once"
+        );
     }
 
     /// Namespace names are unique only within an organization, so two
