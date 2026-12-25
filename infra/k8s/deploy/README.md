@@ -82,6 +82,23 @@ key of their own, with `--scope workers:run`, and clients one with the
 scopes they need (`workflows:read`, `workflows:write`, ...). On a
 multi-tenant deployment, add `--organization <id>`.
 
+Give each worker and client its key as `ORCHER_API_KEY`, from a Secret. The
+SDKs (and the CLI from 0.2.0) send a key only over TLS, or to an engine on
+the same host:
+inside the cluster, where the Service is plain `http://`, set
+`ORCHER_ALLOW_PLAINTEXT_CREDENTIALS=true` on each worker and client too, or
+put TLS in front of the engine. Without either, they refuse to send the key
+and every call fails as unauthenticated.
+
+### Upgrading a deployment that ran without keys
+
+Earlier versions of this bundle set `ORCHER_INSECURE` and ran without keys.
+Applying this one over such a deployment makes the engines refuse every
+worker and client that sends none. Before applying it, issue the keys (the
+command above works against the running engines' database) and give them to
+every worker and client, with `ORCHER_ALLOW_PLAINTEXT_CREDENTIALS` as above;
+then apply the bundle.
+
 ## Schema migrations
 
 The orchestrator does **not** migrate on startup in production — it fails fast if
