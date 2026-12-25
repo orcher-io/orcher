@@ -7,13 +7,16 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## 0.7.19
+## Unreleased
 
 - A worker in REST `GET /api/v1/workers` shows
   `transport`: `poll`, or `stream` for a worker on the worker stream, which
   is experimental. It is recorded when the worker registers, in the row's
   `metadata`, so no column is added; a worker registered by an older engine
   shows none until it registers again.
+
+## 0.7.19
+
 - `SetState` and `DeleteState` decide a write that names its operation
   (`operation_id`, sent by sdk-core) by that operation: it is accepted only
   from an exclusive operation the instance's owner admitted and is still
