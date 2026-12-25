@@ -5428,7 +5428,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 );
             }
             RetryOutcome::MovedToDlq { reason } => {
-                warn!(task_id = %task_id, workflow_id = %workflow_id, reason = %reason, "Task moved to DLQ after exhausting retries");
+                warn!(task_id = %task_id, workflow_id = %workflow_id, reason = %reason, "Task failed with no attempts left; its run is told of the failure");
             }
         }
 
