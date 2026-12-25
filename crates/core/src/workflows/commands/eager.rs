@@ -38,6 +38,9 @@ pub struct EagerStart {
 /// worker's free task slots and the room left in the answer.
 pub struct EagerReturn {
     identity: String,
+    /// The worker process the completion came from, if it named one: the
+    /// tasks are recorded as handed to it, as a poll's are.
+    worker_instance_id: Option<String>,
     ttl: Duration,
     auto_heartbeat_timeout_secs: Option<i32>,
     gate: Arc<FairnessGate>,
@@ -71,6 +74,7 @@ impl EagerReturn {
     ) -> Self {
         Self {
             identity: identity.into(),
+            worker_instance_id: None,
             ttl,
             auto_heartbeat_timeout_secs,
             gate,
@@ -81,6 +85,16 @@ impl EagerReturn {
                 started: Vec::new(),
             }),
         }
+    }
+
+    /// For a completion from worker process `worker_instance_id` (empty for
+    /// one that names none): the tasks it is handed are recorded as that
+    /// process's, so they are timed out early should it stop being seen, and
+    /// a session it resumes can hand back those it never received.
+    pub fn for_instance(mut self, worker_instance_id: &str) -> Self {
+        self.worker_instance_id =
+            crate::worker::liveness::tracked_instance(worker_instance_id).map(str::to_string);
+        self
     }
 
     /// For a run on `task_queue` in `namespace`, as the completion's fence
@@ -200,6 +214,7 @@ impl EagerReturn {
             now,
             now + self.ttl,
             self.auto_heartbeat_timeout_secs,
+            self.worker_instance_id.as_deref(),
         )
         .await
         .inspect_err(|_| give_back(self))?;

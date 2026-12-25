@@ -2234,6 +2234,65 @@ impl ExecutionService {
         Ok(())
     }
 
+    /// The task attempts worker process `worker_instance_id` of the caller's
+    /// organization (`None` on an engine without authentication) was handed before `started_before` and that are still
+    /// started, as their task tokens: what a resuming worker session may
+    /// say it no longer holds.
+    pub async fn tasks_started_by_instance(
+        &self,
+        organization_id: Option<Uuid>,
+        worker_instance_id: &str,
+        started_before: orcher_common::types::time::Timestamptz,
+    ) -> Result<Vec<String>, Status> {
+        if worker_instance_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let attempts = self
+            .task_execution_repository
+            .started_by_instance_before(organization_id, worker_instance_id, started_before)
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not read the worker's tasks: {e}")))?;
+        Ok(attempts.into_iter().map(|(token, _)| token).collect())
+    }
+
+    /// Hand out again, uncounted, the activations worker process
+    /// `worker_instance_id` of `organization_id` (`None` on an engine without
+    /// authentication) in `namespace` was handed before `claimed_before`
+    /// and has not answered, but for those of the runs in `held`. How many
+    /// were released.
+    pub async fn release_unheld_activations(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+        claimed_before: orcher_common::types::time::Timestamptz,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        let released = self
+            .workflow_execution_repository
+            .release_unheld_claims_of_instance(
+                organization_id.unwrap_or_else(Uuid::nil),
+                namespace,
+                worker_instance_id,
+                claimed_before,
+                held,
+            )
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not release the activations: {e}")))?;
+        for claim in &released {
+            self.polling_manager.push_continuation(
+                &claim.task_queue,
+                &claim.namespace,
+                &claim.execution_id,
+                None,
+            );
+            self.polling_manager
+                .notify_work_available(&claim.task_queue, &claim.namespace)
+                .await;
+        }
+        Ok(released.len())
+    }
+
     /// This service, shared: to serve it and also hand it to another
     /// service that calls it, as worker sessions do.
     pub fn into_shared(self) -> Arc<Self> {
@@ -2838,7 +2897,8 @@ impl ExecutionService {
                 std::time::Duration::from_secs(10),
                 self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
                 self.fairness_gate.clone(),
-            );
+            )
+            .for_instance(&req.worker_instance_id);
             match admitted.as_ref() {
                 Some(run) => eager.on_run_queue(run.task_queue.clone(), run.namespace.clone()),
                 None => eager,

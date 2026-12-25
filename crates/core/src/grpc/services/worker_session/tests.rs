@@ -4,7 +4,8 @@
 use super::*;
 use orcher_proto::orcher::v1::{
     worker_session_client::WorkerSessionClient, CompleteTaskExecutionRequest,
-    CompleteTaskExecutionResponse, Credit, Drain, GrantCredits, HeldWork, Ping,
+    CompleteTaskExecutionResponse, CompleteWorkflowExecutionRequest, Credit, Drain, GrantCredits,
+    HeldActivations, HeldTasks, HeldWork, Ping,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -59,7 +60,20 @@ struct Fake {
     actor_heartbeats: Mutex<Vec<String>>,
     stopped: Arc<Stopped>,
     cancels: Arc<cancels::CancelWatch>,
+    /// The tasks the worker's process was handed before its session
+    /// opened, as the engine has them started.
+    started_before: Mutex<Vec<Vec<u8>>>,
+    /// The `started_before` of every read of them.
+    started_before_asked: Mutex<Vec<i64>>,
+    /// Every task handed back.
+    released: Mutex<Vec<Vec<u8>>>,
+    /// The `claimed_before` and held runs of every hand-back of activations.
+    activations_released: Mutex<Vec<(i64, Vec<String>)>>,
+    released_any: Notify,
 }
+
+/// When the fake's sessions open, in microseconds since the epoch.
+const OPENED_AT: i64 = 1_700_000_000_000_000;
 
 impl Default for Fake {
     fn default() -> Self {
@@ -82,6 +96,11 @@ impl Default for Fake {
             actor_heartbeats: Default::default(),
             cancels: cancels::CancelWatch::with(stopped.clone(), Duration::from_millis(10)),
             stopped,
+            started_before: Default::default(),
+            started_before_asked: Default::default(),
+            released: Default::default(),
+            released_any: Default::default(),
+            activations_released: Default::default(),
         }
     }
 }
@@ -234,7 +253,7 @@ impl Delivery for Fake {
 
     async fn open_session(&self, _caller: &Caller, hello: &SessionHello) -> (String, bool) {
         (
-            "session-1".to_string(),
+            session_id::new(OPENED_AT),
             hello.resume_session_id == "still-held",
         )
     }
@@ -282,6 +301,38 @@ impl Delivery for Fake {
         _kind: PollKind,
     ) -> Option<PollPresence> {
         None
+    }
+
+    async fn tasks_started_before(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        started_before: i64,
+    ) -> Result<Vec<Vec<u8>>, Status> {
+        self.started_before_asked
+            .lock()
+            .unwrap()
+            .push(started_before);
+        Ok(self.started_before.lock().unwrap().clone())
+    }
+
+    async fn release_unheld_activations(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        self.activations_released
+            .lock()
+            .unwrap()
+            .push((claimed_before, held.to_vec()));
+        Ok(1)
+    }
+
+    async fn release_task(&self, _caller: &Caller, task_token: Vec<u8>, _reason: &str) {
+        self.released.lock().unwrap().push(task_token);
+        self.released_any.notify_waiters();
     }
 }
 
@@ -982,5 +1033,170 @@ async fn a_cancellation_reaches_an_eagerly_handed_task_at_once() {
         Some(cancel_requested::Target::TaskToken(
             done.eager_tasks[0].task_token.clone()
         ))
+    );
+}
+
+/// A resuming worker that lists the tasks it holds has every other task its
+/// process was handed before the session opened handed back at once: one
+/// pushed on the stream that dropped, which it never read.
+#[tokio::test]
+async fn tasks_a_resuming_worker_does_not_hold_are_handed_back() {
+    let fake = Arc::new(Fake::default());
+    let (lost, running, reported) = (
+        task_token("lost"),
+        task_token("running"),
+        task_token("reported"),
+    );
+    *fake.started_before.lock().unwrap() = vec![lost.clone(), running.clone(), reported.clone()];
+    let (worker, accepted) = open(
+        &fake,
+        SessionHello {
+            resume_session_id: "still-held".into(),
+            ..hello()
+        },
+    )
+    .await;
+    assert!(accepted.resumed);
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                replace: true,
+                tasks_held: Some(HeldTasks {
+                    task_tokens: vec![running, reported],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    until("the lost task handed back", || {
+        !fake.released.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*fake.released.lock().unwrap(), vec![lost]);
+    assert_eq!(*fake.started_before_asked.lock().unwrap(), vec![OPENED_AT]);
+}
+
+/// A worker that says nothing of its tasks, as one on an older sdk-core,
+/// has none handed back, however many it was handed.
+#[tokio::test]
+async fn a_worker_that_lists_no_tasks_keeps_them_all() {
+    let fake = Arc::new(Fake::default());
+    *fake.started_before.lock().unwrap() = vec![task_token("running")];
+    let (worker, _) = open(
+        &fake,
+        SessionHello {
+            resume_session_id: "still-held".into(),
+            ..hello()
+        },
+    )
+    .await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                replace: true,
+                runs_held: vec!["run-1".into()],
+                ..Default::default()
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fake.released.lock().unwrap().is_empty());
+    assert!(fake.started_before_asked.lock().unwrap().is_empty());
+    assert!(fake.activations_released.lock().unwrap().is_empty());
+}
+
+/// A task pushed on this session is never handed back for not being
+/// listed, even if the engine's clock put its start before the session's.
+#[tokio::test]
+async fn a_task_pushed_on_this_session_is_not_handed_back() {
+    let fake = Arc::new(Fake::default());
+    let new = task_token("new");
+    fake.tasks
+        .lock()
+        .unwrap()
+        .push_back(PollTaskExecutionResponse {
+            task_token: new.clone(),
+            ..Default::default()
+        });
+    *fake.started_before.lock().unwrap() = vec![new];
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Task(_)
+    ));
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                replace: true,
+                tasks_held: Some(HeldTasks::default()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    until("the tasks read", || {
+        !fake.started_before_asked.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(fake.released.lock().unwrap().is_empty());
+}
+
+/// A workflow's completion on the stream is filled in with the session's
+/// process, so tasks started eagerly by it are known to be that process's.
+#[test]
+fn a_completion_carries_the_sessions_process() {
+    let mut message =
+        worker_message::Message::CompleteWorkflow(CompleteWorkflowExecutionRequest::default());
+    fill_from_session(&hello(), &mut message).unwrap();
+    let worker_message::Message::CompleteWorkflow(m) = message else {
+        unreachable!()
+    };
+    assert_eq!(m.worker_instance_id, "instance-1");
+
+    let mut other = worker_message::Message::CompleteWorkflow(CompleteWorkflowExecutionRequest {
+        worker_instance_id: "instance-2".into(),
+        ..Default::default()
+    });
+    assert!(fill_from_session(&hello(), &mut other).is_err());
+}
+
+/// A resuming worker that lists the runs whose activation it holds has every
+/// other activation its process was handed before the session opened handed
+/// out again, and only those.
+#[tokio::test]
+async fn activations_a_resuming_worker_does_not_hold_are_handed_out_again() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(
+        &fake,
+        SessionHello {
+            resume_session_id: "still-held".into(),
+            ..hello()
+        },
+    )
+    .await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                runs_held: vec!["cached".into(), "working".into()],
+                activations_held: Some(HeldActivations {
+                    execution_ids: vec!["working".into()],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    until("the activations handed out again", || {
+        !fake.activations_released.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        *fake.activations_released.lock().unwrap(),
+        vec![(OPENED_AT, vec!["working".to_string()])]
     );
 }
