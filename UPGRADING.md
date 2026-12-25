@@ -21,6 +21,10 @@ is missing). The release pull request names that section with its version.
   (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
   `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
   is.
+- While the database does not answer, gRPC calls are answered UNAVAILABLE at
+  once, which clients retry, instead of INTERNAL after the pool's 30-second
+  wait for a connection. The engine asks the database once a second, on a
+  connection of its own, so a busy pool never makes it look down.
 - The Kubernetes bundle (`infra/k8s/deploy`) now requires API keys and no
   longer sets `ORCHER_INSECURE`. Applied over a deployment that ran without
   keys, its engines refuse every worker and client that sends none: issue
