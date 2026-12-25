@@ -46,6 +46,32 @@ pub trait HandoutGate: Send + Sync + Debug {
     /// One piece of work of `key`, at `weight`, was handed out.
     fn handed_out(&self, organization_id: Option<Uuid>, namespace: &str, key: &str, weight: f32);
 
+    /// Whether a piece of work of `key`, at `weight`, claimed by a path that
+    /// can put it back, may be handed out; it is counted when the answer is
+    /// yes. The check and the count are one step, so of claims racing for a
+    /// key's last place only one is told yes; the others put their work back.
+    fn admit(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        key: &str,
+        weight: f32,
+    ) -> bool {
+        self.handed_out(organization_id, namespace, key, weight);
+        true
+    }
+
+    /// Takes back a yes from [`Self::admit`] for work put back after all.
+    fn take_back(&self, _organization_id: Option<Uuid>, _namespace: &str, _key: &str) {}
+
+    /// Whether `organization_id`'s `namespace` caps the work its keys may
+    /// have out at once (for `None`, whether any of the organization's
+    /// namespaces do, every organization's for `None`): a claim there must
+    /// [`admit`](Self::admit) what it takes before it keeps it.
+    fn holds_places(&self, _organization_id: Option<Uuid>, _namespace: Option<&str>) -> bool {
+        false
+    }
+
     /// The rate-limit keys in `organization_id`'s `namespace` whose tasks may
     /// be handed out no more now (a limit is spent, or the service behind the
     /// key refused it). Empty when no key is limited.
@@ -119,6 +145,40 @@ impl GateSlot {
         self.0
             .get()
             .is_none_or(|gate| gate.rate_limit_admit(organization_id, namespace, key, cost))
+    }
+
+    /// Whether the gate, if there is one, lets work claimed by a path that
+    /// can put it back be handed out, counting it if so; yes without a gate.
+    pub fn admit(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        key: &str,
+        weight: Option<f32>,
+    ) -> bool {
+        self.0.get().is_none_or(|gate| {
+            gate.admit(
+                organization_id,
+                namespace,
+                key,
+                weight.filter(|w| *w > 0.0).unwrap_or(1.0),
+            )
+        })
+    }
+
+    /// Whether claims in the namespace (any namespace, for `None`) must
+    /// admit what they take; never without a gate.
+    pub fn holds_places(&self, organization_id: Option<Uuid>, namespace: Option<&str>) -> bool {
+        self.0
+            .get()
+            .is_some_and(|gate| gate.holds_places(organization_id, namespace))
+    }
+
+    /// Takes back a yes from [`Self::admit`], if there is a gate.
+    pub fn take_back(&self, organization_id: Option<Uuid>, namespace: &str, key: &str) {
+        if let Some(gate) = self.0.get() {
+            gate.take_back(organization_id, namespace, key);
+        }
     }
 
     /// Tell the gate, if there is one, of a handout.

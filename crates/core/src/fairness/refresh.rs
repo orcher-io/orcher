@@ -95,6 +95,9 @@ pub async fn refresh_counts(gate: &FairnessGate, sources: &GateSources) {
         return;
     }
     gate.set_engines((sources.live_engines)());
+    // Before the read, so the handouts made during it are kept on top of
+    // what it finds.
+    gate.counting();
     let (runs, tasks) = tokio::join!(
         sources.executions.in_flight_by_key(),
         sources.tasks.in_flight_by_key()

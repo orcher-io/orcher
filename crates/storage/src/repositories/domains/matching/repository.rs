@@ -590,6 +590,14 @@ fn enqueue_query(
 /// rate-limit key filled meanwhile, before it answers with none.
 const CLAIMS_PAST_FILLED_KEYS: usize = 4;
 
+/// The fairness weight a task's payload carries, if any.
+fn fairness_weight(payload: &serde_json::Value) -> Option<f32> {
+    payload
+        .get("fairness_weight")
+        .and_then(|w| w.as_f64())
+        .map(|w| w as f32)
+}
+
 /// Returns a task this claim took, and may not hand out, to its queue as it
 /// was, for the next claim.
 async fn put_back(pool: &PgPool, task_id: Uuid, owner: &str) -> OrcherResult<()> {
@@ -672,17 +680,11 @@ impl PgMatchingStore {
         } else {
             String::new()
         };
-        // The keys whose in-flight cap or handout rate is spent: their tasks
-        // wait their turn. Empty when nothing is capped.
-        let blocked = self.handout_gate.blocked(organization_id, namespace);
         // On a key's turn, that key's tasks alone; otherwise any key's but
         // the blocked ones.
-        let (key_filter, keys) = match key {
-            Some(key) => (
-                format!("{MATCH_KEY} = ($7::text[])[1]"),
-                vec![key.to_string()],
-            ),
-            None => (format!("{MATCH_KEY} <> ALL($7::text[])"), blocked),
+        let key_filter = match key {
+            Some(_) => format!("{MATCH_KEY} = ($7::text[])[1]"),
+            None => format!("{MATCH_KEY} <> ALL($7::text[])"),
         };
         let sql = format!(
             r#"
@@ -707,11 +709,17 @@ impl PgMatchingStore {
                       m.organization_id
             "#
         );
-        // A task whose rate-limit key another claim filled meanwhile is put
-        // back and the claim made again, with that key now left out; a few
-        // times at most, for keys filling one after another.
+        // A task whose fairness or rate-limit key another claim filled
+        // meanwhile is put back and the claim made again, with that key now
+        // left out; a few times at most, for keys filling one after another.
         let mut task = None;
         for _ in 0..CLAIMS_PAST_FILLED_KEYS {
+            // The keys whose in-flight cap or handout rate is spent: their
+            // tasks wait their turn. Empty when nothing is capped.
+            let keys = match key {
+                Some(key) => vec![key.to_string()],
+                None => self.handout_gate.blocked(organization_id, namespace),
+            };
             // The rate-limit keys whose limit is spent or paused: their tasks
             // wait, whatever their fairness key. Empty when no key is limited,
             // which every row passes.
@@ -754,9 +762,27 @@ impl PgMatchingStore {
                 payload,
                 organization_id,
             };
-            // The key's place is taken here, in the step that finds it free:
-            // the list above was read before the claim, and a claim racing
-            // this one may have taken the last place since.
+            // The keys' places are taken here, in the step that finds them
+            // free: the lists above were read before the claim, and a claim
+            // racing this one may have taken a last place since.
+            let fair_key = crate::repositories::handout_gate::effective_key(
+                claimed.payload.get("fairness_key").and_then(|k| k.as_str()),
+                claimed.organization_id,
+            );
+            let weight = fairness_weight(&claimed.payload);
+            if !self.handout_gate.admit(
+                claimed.organization_id,
+                &claimed.namespace,
+                &fair_key,
+                weight,
+            ) {
+                put_back(pool, claimed.task_id, owner).await?;
+                if key.is_some() {
+                    // The key's turn is over: it is full.
+                    break;
+                }
+                continue;
+            }
             if let Some(limit) = claimed
                 .payload
                 .get("rate_limit_key")
@@ -773,6 +799,11 @@ impl PgMatchingStore {
                     limit,
                     cost,
                 ) {
+                    self.handout_gate.take_back(
+                        claimed.organization_id,
+                        &claimed.namespace,
+                        &fair_key,
+                    );
                     put_back(pool, claimed.task_id, owner).await?;
                     continue;
                 }
@@ -781,15 +812,11 @@ impl PgMatchingStore {
             break;
         }
         if let Some(task) = &task {
-            let key = task.payload.get("fairness_key").and_then(|k| k.as_str());
-            let weight = task
-                .payload
-                .get("fairness_weight")
-                .and_then(|w| w.as_f64())
-                .map(|w| w as f32);
-            let key = crate::repositories::handout_gate::effective_key(key, task.organization_id);
-            self.handout_gate
-                .handed_out(task.organization_id, &task.namespace, &key, weight);
+            let key = crate::repositories::handout_gate::effective_key(
+                task.payload.get("fairness_key").and_then(|k| k.as_str()),
+                task.organization_id,
+            );
+            let weight = fairness_weight(&task.payload);
             self.fair_turns
                 .served(organization_id, namespace, task_queue, &key, weight);
         }

@@ -18,7 +18,16 @@
 //! key's remaining room: the room divided by the live engines. Every engine
 //! starts each interval from the same count, so together they stay within the
 //! cap, give or take one piece per engine, and nothing is lost when an engine
-//! dies or work finishes elsewhere.
+//! dies or work finishes elsewhere. The count includes tasks claimed and not
+//! yet started, and what is handed out while it is read is kept on top of it
+//! ([`counting`](FairnessGate::counting)).
+//!
+//! On one engine the cap holds exactly. A claim in a namespace with an
+//! in-flight cap takes its run's or task's place in the same step that finds
+//! it free ([`HandoutGate::admit`]): of claims racing for a key's last place,
+//! one keeps its claim and the others undo theirs (a run's claim is made in a
+//! transaction, a task is put back on its queue), however stale the list of
+//! blocked keys each read before it claimed.
 //!
 //! The rate is a token bucket per key on each engine, refilled at the key's
 //! rate divided by the live engines.
@@ -43,8 +52,13 @@ struct KeyState {
     weight: f32,
     /// What it had out at the last refresh.
     in_flight: u64,
-    /// What this engine has handed out since.
+    /// What this engine has handed out, ever.
     handed_out: u64,
+    /// Of `handed_out`, what the last refresh may include: what was handed
+    /// out before it began to be read.
+    counted: u64,
+    /// `handed_out` when the refresh being read now began.
+    counting_from: u64,
     /// The rate's tokens, and when they were last refilled.
     tokens: f64,
     refilled: Instant,
@@ -56,6 +70,8 @@ impl KeyState {
             weight,
             in_flight: 0,
             handed_out: 0,
+            counted: 0,
+            counting_from: 0,
             tokens: burst(caps, weight, engines),
             refilled: Instant::now(),
         }
@@ -80,7 +96,7 @@ fn open(state: &mut KeyState, caps: &FairnessCaps, engines: usize) -> bool {
         // This engine's share of the room, rounded up, so a key with room
         // left is never shut out everywhere.
         let share = (room / engines as f64).ceil();
-        if state.handed_out as f64 >= share {
+        if state.handed_out.saturating_sub(state.counted) as f64 >= share {
             return false;
         }
     }
@@ -171,9 +187,18 @@ impl FairnessGate {
             .copied()
     }
 
+    /// A refresh is about to be read: the handouts made from now on are kept
+    /// on top of it, for it may have been read before their work was.
+    pub fn counting(&self) {
+        for mut entry in self.keys.iter_mut() {
+            entry.counting_from = entry.handed_out;
+        }
+    }
+
     /// What every key of a capped namespace has out now, as
-    /// `(organization, namespace, key, count)`: each key starts counting this
-    /// engine's handouts afresh from it. A key not listed has nothing out.
+    /// `(organization, namespace, key, count)`, read since the last
+    /// [`Self::counting`]: each key counts this engine's handouts since then
+    /// on top of it. A key not listed has nothing out.
     pub fn refresh(&self, in_flight: Vec<(Option<Uuid>, String, String, i64)>) {
         if !self.is_capping() {
             return;
@@ -188,7 +213,7 @@ impl FairnessGate {
         }
         for mut entry in self.keys.iter_mut() {
             entry.in_flight = counts.remove(entry.key()).unwrap_or(0);
-            entry.handed_out = 0;
+            entry.counted = entry.counting_from;
         }
         for (id, count) in counts {
             let scope_caps = caps[&(id.0, id.1.clone())];
@@ -283,6 +308,47 @@ impl HandoutGate for FairnessGate {
         state.tokens -= 1.0;
     }
 
+    fn admit(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        key: &str,
+        weight: f32,
+    ) -> bool {
+        self.try_admit(organization_id, namespace, key, weight)
+    }
+
+    fn holds_places(&self, organization_id: Option<Uuid>, namespace: Option<&str>) -> bool {
+        if !self.is_capping() {
+            return false;
+        }
+        let caps = self.caps.read().unwrap_or_else(|e| e.into_inner());
+        match namespace {
+            Some(namespace) => caps
+                .get(&(organization_id, namespace.to_string()))
+                .is_some_and(|c| c.max_in_flight.is_some()),
+            None => caps.iter().any(|((organization, _), c)| {
+                (organization_id.is_none() || *organization == organization_id)
+                    && c.max_in_flight.is_some()
+            }),
+        }
+    }
+
+    fn take_back(&self, organization_id: Option<Uuid>, namespace: &str, key: &str) {
+        let Some(caps) = self.caps_of(organization_id, namespace) else {
+            return;
+        };
+        if let Some(mut state) =
+            self.keys
+                .get_mut(&(organization_id, namespace.to_string(), key.to_string()))
+        {
+            state.handed_out = state.handed_out.saturating_sub(1);
+            if caps.max_per_second.is_some() {
+                state.tokens += 1.0;
+            }
+        }
+    }
+
     fn blocked_rate_limits(&self, organization_id: Option<Uuid>, namespace: &str) -> Vec<String> {
         self.limits.blocked(organization_id, namespace)
     }
@@ -336,6 +402,7 @@ mod tests {
         assert!(gate.try_admit(None, "default", "quiet", 1.0));
 
         // The database says two of them finished: room for two more.
+        gate.counting();
         gate.refresh(vec![(None, "default".into(), "busy".into(), 1)]);
         assert!(gate.try_admit(None, "default", "busy", 1.0));
         assert!(gate.try_admit(None, "default", "busy", 1.0));
@@ -355,12 +422,14 @@ mod tests {
     fn engines_share_the_room() {
         let gate = capped(Some(8), None);
         gate.set_engines(4);
+        gate.counting();
         gate.refresh(vec![(None, "default".into(), "k".into(), 0)]);
         // A quarter of the room each.
         assert!(gate.try_admit(None, "default", "k", 1.0));
         assert!(gate.try_admit(None, "default", "k", 1.0));
         assert!(!gate.try_admit(None, "default", "k", 1.0));
         // Room for one left, shared by four: each may take it.
+        gate.counting();
         gate.refresh(vec![(None, "default".into(), "k".into(), 7)]);
         assert!(gate.try_admit(None, "default", "k", 1.0));
         assert!(!gate.try_admit(None, "default", "k", 1.0));
