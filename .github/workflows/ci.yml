@@ -189,3 +189,11 @@ jobs:
         env:
           CONTRACT_SDK_RUST_DIR: ${{ github.workspace }}/sdk-rust
         run: scripts/ci.sh contract
+
+      # Two engines of the previous release, migrated under load, replaced by
+      # this build one at a time, then rolled back the same way. Its binaries
+      # come from the release's published image.
+      - name: Rolling upgrade and rollback
+        env:
+          CONTRACT_SDK_RUST_DIR: ${{ github.workspace }}/sdk-rust
+        run: scripts/ci.sh upgrade
