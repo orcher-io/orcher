@@ -39,6 +39,16 @@ is missing). The release pull request names that section with its version.
   ever. So were timed-out and cancelled task executions. The first clean-up
   after upgrading deletes all such rows older than the period at once; back
   them up first if you need them.
+- A namespace can now keep its runs for its own period, set with the new
+  optional `retention_days` field (gRPC) or `retentionDays` (REST), or
+  `orcher namespace create|update --retention-days`. Unset, the engine's
+  `[retention] workflow_executions` period applies; on update, 0 returns a
+  namespace to it. Every namespace carried a `retention_period_days` (7 days
+  by default) that was never applied, so V120 marks them all unset: set the
+  period again for it to apply. `retention_period_days` is still stored and
+  read back, but on create it no longer sets anything, because clients filled
+  it with a default nobody chose; an update that names it still applies it.
+  CLIs before this release always send 7 on create, which is now ignored.
 - While the database does not answer, gRPC calls are answered UNAVAILABLE at
   once, which clients retry, instead of INTERNAL after the pool's 30-second
   wait for a connection. The engine asks the database once a second, on a

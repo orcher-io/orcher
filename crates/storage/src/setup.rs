@@ -98,7 +98,8 @@ use crate::migrations::sql::postgres::{
     V108_KEYED_TASK_LOOKUPS, V109_CLAIM_BY_FAIRNESS_KEY, V110_ADMISSION_QUOTAS, V111_RUN_STREAMS,
     V112_TASK_RATE_LIMITS, V113_PAYLOAD_STORAGE, V114_ACTOR_STREAMS,
     V115_OUTBOX_CLAIM_READS_PENDING_ROWS, V116_SWEEPS_READ_OPEN_RUNS, V117_RUN_MIGRATION,
-    V118_ACTOR_NAMESPACES, V119_WORKER_INSTANCE_RELEASES, V121_SCHEDULE_NAME_PER_NAMESPACE,
+    V118_ACTOR_NAMESPACES, V119_WORKER_INSTANCE_RELEASES, V120_NAMESPACE_RETENTION_APPLIES,
+    V121_SCHEDULE_NAME_PER_NAMESPACE,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -968,6 +969,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 119,
             description: "worker_instance_releases",
             sql: V119_WORKER_INSTANCE_RELEASES,
+        },
+        MigrationDef {
+            version: 120,
+            description: "namespace_retention_applies",
+            sql: V120_NAMESPACE_RETENTION_APPLIES,
         },
         MigrationDef {
             version: 121,

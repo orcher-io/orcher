@@ -36,6 +36,17 @@ async fn run(
     ended_days_ago: Option<i32>,
     retry_scheduled: bool,
 ) -> String {
+    run_in(pool, "default", status, ended_days_ago, retry_scheduled).await
+}
+
+/// [`run`] in `namespace`.
+async fn run_in(
+    pool: &PgPool,
+    namespace: &str,
+    status: &str,
+    ended_days_ago: Option<i32>,
+    retry_scheduled: bool,
+) -> String {
     let id = Uuid::new_v4();
     let execution_id = format!("retention-{id}");
     sqlx::query(
@@ -43,7 +54,7 @@ async fn run(
              (id, execution_id, workflow_id, workflow_name, workflow_type, workflow_version,
               namespace, task_queue, status, trigger_type, submitted_at, created_at, updated_at,
               completed_at, retry_count, max_retries, next_retry_at)
-           VALUES ($1, $2, $1, 'retention', 'retention', '1.0.0', 'default', 'retention-q',
+           VALUES ($1, $2, $1, 'retention', 'retention', '1.0.0', $7, 'retention-q',
                    $3, 'api', NOW() - INTERVAL '400 days', NOW() - INTERVAL '400 days', NOW(),
                    NOW() - $4::interval, 0, $5,
                    CASE WHEN $6 THEN NOW() + INTERVAL '1 hour' END)"#,
@@ -54,6 +65,7 @@ async fn run(
     .bind(ended_days_ago.map(days_ago))
     .bind(if retry_scheduled { 3 } else { 0 })
     .bind(retry_scheduled)
+    .bind(namespace)
     .execute(pool)
     .await
     .expect("seed a run");
@@ -239,4 +251,203 @@ async fn retention_deletes_runs_that_ended_long_ago_in_every_ended_status() {
                 .expect("clean up");
         }
     }
+}
+
+/// A namespace that sets its own period keeps its ended runs that long,
+/// longer or shorter than the engine's; one left at the period every
+/// namespace was given (7 days) and never set keeps them for the engine's.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn retention_keeps_ended_runs_for_their_namespaces_own_period_where_set() {
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+    let period = RetentionDays::default().workflow_executions;
+    assert!(period > 30 && period < 250, "the ages below assume it");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (long, short, unset) = (
+        format!("ret-long-{suffix}"),
+        format!("ret-short-{suffix}"),
+        format!("ret-unset-{suffix}"),
+    );
+    for (name, days, applies) in [(&long, 400, true), (&short, 10, true), (&unset, 7, false)] {
+        sqlx::query(
+            "INSERT INTO namespaces (id, name, retention_period_days, retention_applies) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(name)
+        .bind(days)
+        .bind(applies)
+        .execute(&pool)
+        .await
+        .expect("seed a namespace");
+    }
+
+    let kept_long = run_in(&pool, &long, "completed", Some(250), false).await;
+    let gone_short = run_in(&pool, &short, "completed", Some(20), false).await;
+    let kept_short = run_in(&pool, &short, "completed", Some(5), false).await;
+    let kept_unset = run_in(&pool, &unset, "completed", Some(20), false).await;
+    let gone_unset = run_in(&pool, &unset, "completed", Some(250), false).await;
+
+    data_retention::run(&pool, &RetentionDays::default())
+        .await
+        .expect("run retention");
+
+    for (name, execution_id, kept) in [
+        (
+            "ended 250 days ago, in a namespace keeping 400",
+            &kept_long,
+            true,
+        ),
+        (
+            "ended 20 days ago, in a namespace keeping 10",
+            &gone_short,
+            false,
+        ),
+        (
+            "ended 5 days ago, in a namespace keeping 10",
+            &kept_short,
+            true,
+        ),
+        (
+            "ended 20 days ago, in a namespace that set no period",
+            &kept_unset,
+            true,
+        ),
+        (
+            "ended 250 days ago, in a namespace that set no period",
+            &gone_unset,
+            false,
+        ),
+    ] {
+        assert_eq!(exists(&pool, execution_id).await, kept, "a run {name}");
+        assert_eq!(
+            entries(&pool, execution_id).await,
+            if kept { 3 } else { 0 },
+            "the journal of a run {name}"
+        );
+    }
+
+    for execution_id in [
+        &kept_long,
+        &gone_short,
+        &kept_short,
+        &kept_unset,
+        &gone_unset,
+    ] {
+        for table in ["workflow_execution_journal", "workflow_executions"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
+                .bind(execution_id)
+                .execute(&pool)
+                .await
+                .expect("clean up");
+        }
+    }
+    sqlx::query("DELETE FROM namespaces WHERE name = ANY($1)")
+        .bind(vec![long, short, unset])
+        .execute(&pool)
+        .await
+        .expect("clean up the namespaces");
+}
+
+/// Only `retention_days` sets a namespace's own period. Released CLIs and the
+/// UI send `retention_period_days` with a default (7) nobody chose, so a
+/// namespace created with only that follows the engine's period; an update
+/// with `retention_days: 0` returns a namespace to it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_namespace_sets_its_own_retention_only_through_retention_days() {
+    use orcher_core::grpc::services::NamespaceServiceImpl;
+    use orcher_proto::orcher::v1::namespace_service_server::NamespaceService;
+    use orcher_proto::orcher::v1::{
+        CreateNamespaceRequest, GetNamespaceRequest, UpdateNamespaceRequest,
+    };
+    use std::sync::Arc;
+    use tonic::Request;
+
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect to test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+    let service = NamespaceServiceImpl::new(Arc::new(
+        orcher_storage::repositories::domains::NamespaceRepository::new(pool.clone()),
+    ));
+    let suffix = &Uuid::new_v4().simple().to_string()[..12];
+    let name = |what: &str| format!("ret-{what}-{suffix}");
+    let create = |name: String, old: i32, days: Option<i32>| CreateNamespaceRequest {
+        name,
+        retention_period_days: old,
+        retention_days: days,
+        ..Default::default()
+    };
+    let info = |name: String| {
+        let service = &service;
+        async move {
+            service
+                .get_namespace(Request::new(GetNamespaceRequest { name }))
+                .await
+                .unwrap()
+                .into_inner()
+                .namespace
+                .unwrap()
+        }
+    };
+
+    // The older field alone, as released clients send it: stored, not applied.
+    service
+        .create_namespace(Request::new(create(name("old"), 7, None)))
+        .await
+        .unwrap();
+    let ns = info(name("old")).await;
+    assert_eq!(ns.retention_days, None);
+    assert_eq!(ns.retention_period_days, 7);
+
+    // retention_days applies.
+    service
+        .create_namespace(Request::new(create(name("own"), 7, Some(30))))
+        .await
+        .unwrap();
+    assert_eq!(info(name("own")).await.retention_days, Some(30));
+
+    // 0 or less on create is refused: leave it unset instead.
+    let refused = service
+        .create_namespace(Request::new(create(name("zero"), 7, Some(0))))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+    // An update sets a period, then 0 returns to the engine's, keeping the
+    // stored number.
+    let update = |days: Option<i32>, old: i32| UpdateNamespaceRequest {
+        name: name("old"),
+        retention_period_days: old,
+        retention_days: days,
+        ..Default::default()
+    };
+    service
+        .update_namespace(Request::new(update(Some(14), 0)))
+        .await
+        .unwrap();
+    assert_eq!(info(name("old")).await.retention_days, Some(14));
+    service
+        .update_namespace(Request::new(update(Some(0), 0)))
+        .await
+        .unwrap();
+    let ns = info(name("old")).await;
+    assert_eq!(ns.retention_days, None);
+    assert_eq!(ns.retention_period_days, 14);
+
+    // An update naming the older field on purpose still applies it.
+    service
+        .update_namespace(Request::new(update(None, 21)))
+        .await
+        .unwrap();
+    assert_eq!(info(name("old")).await.retention_days, Some(21));
 }

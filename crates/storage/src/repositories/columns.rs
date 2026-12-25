@@ -319,7 +319,7 @@ macro_rules! namespaces {
     () => {
         concat!(
             "id, name, description, status, owner_email, retention_period_days, data, ",
-            "organization_id, created_at, updated_at, deleted_at",
+            "organization_id, created_at, updated_at, deleted_at, retention_applies",
         )
     };
 }
