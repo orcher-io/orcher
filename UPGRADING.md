@@ -31,6 +31,12 @@ is missing). The release pull request names that section with its version.
   (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
   `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
   is.
+- Migration runners take turns: each takes a Postgres advisory lock for its
+  run, so replicas that start together, each migrating, no longer collide.
+  One that finds another at work waits for it and then applies nothing.
+
+## 0.7.17
+
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such

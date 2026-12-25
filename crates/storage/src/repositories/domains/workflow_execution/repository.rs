@@ -7783,6 +7783,93 @@ impl WorkflowExecutionRepository {
         Ok(released)
     }
 
+    /// Release, uncounted, the activations worker process
+    /// `worker_instance_id` of `organization_id` (the nil UUID for none) in
+    /// `namespace` was handed before `claimed_before` and has not answered,
+    /// except those of the executions in `held`: what a resuming worker
+    /// session says it holds, so every other was lost on a stream that
+    /// dropped before the worker read it.
+    ///
+    /// Released as [`release_claims_of_lapsed_workers`](Self::release_claims_of_lapsed_workers)
+    /// releases a dead process's: the activation is voided, so a completion
+    /// of it that arrives after all is acknowledged without being applied,
+    /// and a row whose fence is held is left as it is. A claim made since
+    /// `claimed_before`, on the resumed session, is never released here.
+    pub async fn release_unheld_claims_of_instance(
+        &self,
+        organization_id: Uuid,
+        namespace: &str,
+        worker_instance_id: &str,
+        claimed_before: Timestamptz,
+        held: &[String],
+    ) -> OrcherResult<Vec<ReleasedClaim>> {
+        if worker_instance_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut released = Vec::new();
+        for pool in self.scan_pools() {
+            let rows = sqlx::query_as::<_, (String, String, String)>(&format!(
+                r#"
+                UPDATE workflow_executions we
+                SET claimed_by = NULL,
+                    claimed_at = NULL,
+                    claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
+                    claimed_on_node = NULL,
+                    claimed_by_instance = NULL,
+                    activation_seq = we.activation_seq + 1,
+                    pending_requeue = FALSE,
+                    pending_requeue_at = NULL,
+                    updated_at = NOW()
+                FROM (
+                    -- From the partial index over activations still out (V061).
+                    SELECT c.id
+                    FROM workflow_executions c
+                    WHERE c.claimed_by_instance = $3
+                      AND c.claimed_by IS NOT NULL
+                      AND c.activation_seq > COALESCE(c.completed_activation, 0)
+                      AND c.claimed_at < $4
+                      AND c.namespace = $2
+                      AND COALESCE(c.organization_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                          = $1
+                      AND c.execution_id <> ALL($5::text[])
+                    OFFSET 0
+                ) AS candidate
+                WHERE we.id = candidate.id
+                  AND we.claimed_by_instance = $3
+                  AND we.claimed_by IS NOT NULL
+                  AND we.claimed_at < $4
+                  AND we.activation_seq > COALESCE(we.completed_activation, 0)
+                  AND we.status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                  AND {fence_free}
+                RETURNING we.execution_id, we.task_queue, we.namespace
+                "#,
+                fence_free = fence_free("we"),
+            ))
+            .bind(organization_id)
+            .bind(namespace)
+            .bind(worker_instance_id)
+            .bind(claimed_before)
+            .bind(held)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to release the activations a worker did not receive: {e}"
+                ))
+            })?;
+            released.extend(
+                rows.into_iter()
+                    .map(|(execution_id, task_queue, namespace)| ReleasedClaim {
+                        execution_id,
+                        task_queue,
+                        namespace,
+                    }),
+            );
+        }
+        Ok(released)
+    }
+
     /// Wake the parked executions whose wake-up was lost: an outcome of
     /// something they wait on was recorded, and nothing released their claim.
     ///
