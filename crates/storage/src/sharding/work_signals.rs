@@ -84,6 +84,16 @@ pub enum WorkKey {
         /// The run that ended.
         execution_id: String,
     },
+    /// Activation `activation` of the run `execution_id` was completed on an
+    /// engine that held no permit for it: the engine that handed it out, and
+    /// holds the worker's permit, returns it now. Heard through
+    /// [`WorkSignals::on_permit_returned`], not as a mark.
+    PermitReturned {
+        /// The run whose activation was completed.
+        execution_id: String,
+        /// Which of its activations.
+        activation: i64,
+    },
 }
 
 impl WorkKey {
@@ -262,7 +272,12 @@ pub struct WorkSignals {
     full_look_every: Duration,
     runs_elsewhere: OnceLock<RunsElsewhereHook>,
     run_ended: OnceLock<RunEndedHook>,
+    permit_returned: OnceLock<PermitReturnedHook>,
 }
+
+/// What an engine does when it hears that an activation it may have handed
+/// out was completed elsewhere: see [`WorkSignals::on_permit_returned`].
+pub type PermitReturnedHook = Arc<dyn Fn(&str, i64) + Send + Sync>;
 
 /// What an engine does when it hears that a run another engine ended has
 /// ended: see [`WorkSignals::on_run_ended`].
@@ -306,6 +321,7 @@ impl WorkSignals {
             full_look_every,
             runs_elsewhere: OnceLock::new(),
             run_ended: OnceLock::new(),
+            permit_returned: OnceLock::new(),
         }
     }
 
@@ -475,6 +491,34 @@ impl WorkSignals {
     /// ended ([`Self::run_ended`]). Set once; a second hook is ignored.
     pub fn on_run_ended(&self, hook: RunEndedHook) {
         let _ = self.run_ended.set(hook);
+    }
+
+    /// Activation `activation` of the run `execution_id`, routed by
+    /// `routing_id` when it has one, was completed here, and this engine
+    /// holds no permit for it: tell the other engines, one of which handed it
+    /// out and holds the worker's permit. Whichever path claimed the run, the
+    /// permit goes back to the engine that took it, as soon as the activation
+    /// is completed rather than when its claim expires.
+    pub fn permit_returned(&self, routing_id: Option<Uuid>, execution_id: &str, activation: i64) {
+        let database = routing_id.map_or(0, |id| self.database_of_run(id));
+        if let Some(outgoing) = self.outgoing.get(database) {
+            outgoing.keys.lock().expect("work signals lock").insert((
+                WorkKey::PermitReturned {
+                    execution_id: execution_id.to_string(),
+                    activation,
+                },
+                None,
+                None,
+            ));
+            outgoing.ready.notify_one();
+        }
+    }
+
+    /// Call `hook` with the run and activation of each permit another engine
+    /// says to return ([`Self::permit_returned`]). Set once; a second hook is
+    /// ignored.
+    pub fn on_permit_returned(&self, hook: PermitReturnedHook) {
+        let _ = self.permit_returned.set(hook);
     }
 
     /// Work for `key` may be ready on any database: mark them all here, and
@@ -665,6 +709,18 @@ impl WorkSignals {
             }) => {
                 if let Some(hook) = self.run_ended.get() {
                     hook(&execution_id);
+                }
+            }
+            Ok(Announcement {
+                key:
+                    WorkKey::PermitReturned {
+                        execution_id,
+                        activation,
+                    },
+                ..
+            }) => {
+                if let Some(hook) = self.permit_returned.get() {
+                    hook(&execution_id, activation);
                 }
             }
             Ok(announcement) => {
@@ -1101,6 +1157,44 @@ mod tests {
         // And it marks nothing: no poll reads for it.
         read_empty(&four, &signals, class(1));
         assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
+    }
+
+    #[tokio::test]
+    async fn a_permit_another_engine_returns_is_handed_to_the_hook() {
+        let (four, signals) = signals(NEVER);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        signals.on_permit_returned({
+            let heard = heard.clone();
+            Arc::new(move |execution_id: &str, activation: i64| {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push((execution_id.to_string(), activation))
+            })
+        });
+        let returned = |from: Uuid, execution_id: &str, activation: i64| {
+            serde_json::to_string(&Announcement {
+                from,
+                key: WorkKey::PermitReturned {
+                    execution_id: execution_id.to_string(),
+                    activation,
+                },
+                shard: None,
+                organization: None,
+            })
+            .unwrap()
+        };
+        signals.heard(1, &returned(signals.instance, "own-run", 1));
+        signals.heard(1, &returned(Uuid::new_v4(), "their-run", 3));
+        assert_eq!(*heard.lock().unwrap(), vec![("their-run".to_string(), 3)]);
+        // And it marks nothing: no poll reads for it.
+        read_empty(&four, &signals, class(1));
+        assert_eq!(read_empty(&four, &signals, class(1)), Vec::<usize>::new());
+        // Two activations of one run are two announcements, not one.
+        signals.permit_returned(None, "run", 1);
+        signals.permit_returned(None, "run", 2);
+        signals.permit_returned(None, "run", 2);
+        assert_eq!(outgoing(&signals, 0), 2);
     }
 
     #[tokio::test]
