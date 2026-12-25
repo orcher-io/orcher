@@ -35,7 +35,7 @@ pub mod transactions;
 pub mod repository;
 
 // Re-export main types for convenience
-pub use connection::{engine_connect_options, PostgresConfig, PostgresConnection};
+pub use connection::{engine_pool_options, PostgresConfig, PostgresConnection};
 pub use health::{HealthCheckResult, HealthStatus};
 pub use repository::BaseRepository;
 pub use transactions::{begin_transaction, PgTransaction};

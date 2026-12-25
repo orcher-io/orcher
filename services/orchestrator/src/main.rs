@@ -420,27 +420,26 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Each connection caches prepared statements to avoid repeated query planning.
     // Default is 100, but we increase to 256 for high-throughput claim queries.
     // A repeated query then skips planning.
-    let connect_options = orcher_storage::backends::postgres::engine_connect_options(
-        config
-            .storage
-            .database_url
-            .parse::<sqlx::postgres::PgConnectOptions>()
-            .map_err(|e| anyhow::anyhow!("Failed to parse database URL: {}", e))?,
-    )
-    .statement_cache_capacity(256); // Increase from default 100 for high-throughput
+    let connect_options = config
+        .storage
+        .database_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .map_err(|e| anyhow::anyhow!("Failed to parse database URL: {}", e))?
+        .statement_cache_capacity(256); // Increase from default 100 for high-throughput
 
     // A connection opened before this process saw a statement refused as
     // prepared against an older schema is closed rather than handed out:
     // see orcher_storage::stale_plan.
-    let pool =
-        orcher_storage::stale_plan::recycle_stale_connections(sqlx::postgres::PgPoolOptions::new())
-            .max_connections(pg_max_connections)
-            .min_connections(pg_min_connections)
-            .acquire_timeout(Duration::from_secs(30))
-            .idle_timeout(Duration::from_secs(600))
-            .connect_with(connect_options)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
+    let pool = orcher_storage::backends::postgres::engine_pool_options(
+        sqlx::postgres::PgPoolOptions::new(),
+    )
+    .max_connections(pg_max_connections)
+    .min_connections(pg_min_connections)
+    .acquire_timeout(Duration::from_secs(30))
+    .idle_timeout(Duration::from_secs(600))
+    .connect_with(connect_options)
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
     info!(
         max_connections = pool.size(),
         "PostgreSQL connection pool created"
@@ -480,12 +479,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     let mut shard_pools: Vec<Arc<sqlx::PgPool>> = Vec::with_capacity(shard_database_urls.len());
     for url in &shard_database_urls {
-        let opts = orcher_storage::backends::postgres::engine_connect_options(
-            url.parse::<sqlx::postgres::PgConnectOptions>()
-                .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?,
-        )
-        .statement_cache_capacity(256);
-        let shard_pool = orcher_storage::stale_plan::recycle_stale_connections(
+        let opts = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?
+            .statement_cache_capacity(256);
+        let shard_pool = orcher_storage::backends::postgres::engine_pool_options(
             sqlx::postgres::PgPoolOptions::new(),
         )
         .max_connections(pg_max_connections)

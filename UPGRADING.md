@@ -10,7 +10,7 @@ is missing). The release pull request names that section with its version.
 ## Unreleased
 
 - The engine runs its queries with JIT compilation off (`jit = off` on its
-  own connections), whatever the server's setting. Under a backlog of a few
+  own connections, set once each connects), whatever the server's setting. Under a backlog of a few
   thousand open runs, PostgreSQL's default JIT made each claim compile for
   seconds, and handouts stopped. Nothing to change; other clients of the
   database are not affected.

@@ -3,7 +3,7 @@
 //! Connection pooling and management for PostgreSQL backend using orcher-common utilities.
 
 use orcher_common::OrcherResult;
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgPool, PgPoolOptions};
 use std::time::Duration;
 use tracing::{debug, info};
 
@@ -50,8 +50,9 @@ impl PostgresConnection {
     }
 }
 
-/// The settings every connection of the engine's own runs with, on top of
-/// what `options` names.
+/// The engine's pools: each connection is set up as below when it opens, and
+/// one opened before a schema change is recycled (see
+/// [`crate::stale_plan`]).
 ///
 /// JIT compilation is off. The engine's queries are short and run all the
 /// time; JIT pays off only for long analytic ones. Its threshold is a planner
@@ -60,8 +61,17 @@ impl PostgresConnection {
 /// never analyzed: then each claim spent 1.5 to 3 seconds compiling a query
 /// that ran in 35 ms, past the engine's wait for it, and abandoned claims
 /// piled up until handouts stopped.
-pub fn engine_connect_options(options: PgConnectOptions) -> PgConnectOptions {
-    options.options([("jit", "off")])
+///
+/// Set with SQL once connected rather than as a startup parameter, which a
+/// connection pooler such as PgBouncer refuses, or drops when told to ignore
+/// it.
+pub fn engine_pool_options(options: PgPoolOptions) -> PgPoolOptions {
+    crate::stale_plan::recycle_stale_connections(options).after_connect(|conn, _meta| {
+        Box::pin(async move {
+            sqlx::Executor::execute(&mut *conn, "SET jit = off").await?;
+            Ok(())
+        })
+    })
 }
 
 /// Create a new PostgreSQL connection pool with the given configuration
@@ -72,19 +82,13 @@ pub async fn create_pool(config: &PostgresConfig) -> OrcherResult<PgPool> {
         config.max_connections, config.min_connections, config.connect_timeout
     );
 
-    let pool = crate::stale_plan::recycle_stale_connections(PgPoolOptions::new())
+    let pool = engine_pool_options(PgPoolOptions::new())
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
         .acquire_timeout(config.connect_timeout)
         .max_lifetime(Some(config.max_lifetime))
         .idle_timeout(Some(config.idle_timeout))
-        .connect_with(engine_connect_options(
-            config.url.parse::<PgConnectOptions>().map_err(|e| {
-                orcher_common::error::OrcherError::internal(format!(
-                    "Failed to parse the database URL: {e}"
-                ))
-            })?,
-        ))
+        .connect(&config.url)
         .await
         .map_err(|e| {
             orcher_common::error::OrcherError::internal(format!(
