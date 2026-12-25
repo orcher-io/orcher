@@ -4,7 +4,10 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
-## Unreleased
+A change adds its note under `## Unreleased` at the top (add the heading if it
+is missing). The release pull request names that section with its version.
+
+## 0.7.17
 
 - On SIGTERM the engine drains instead of dropping its connections: it takes
   no new connection, answers every waiting poll with no work and hands out
@@ -28,6 +31,9 @@ for every release between the one you run and the one you are moving to.
   (each is counted at the schedule's next tick after its run ends). A
   schedule created, changed or resumed is picked up at once, not up to 30
   seconds later.
+
+## 0.7.16
+
 - Actors are kept apart by namespace, as workflows and tasks are. Every actor
   request names a namespace (orcher-proto 0.37); one naming none is in
   `default`. A worker is handed only operations invoked in its namespace, an

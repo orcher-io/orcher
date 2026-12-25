@@ -74,16 +74,20 @@ jobs:
       - name: Put the released version on every workspace member
         run: python3 .github/scripts/sync_lockfile_version.py
 
-      - name: Commit the lockfile if it moved
+      # Upgrade notes land under "## Unreleased"; the release names them.
+      - name: Name the Unreleased upgrade notes with the released version
+        run: python3 .github/scripts/name_upgrading_release.py
+
+      - name: Commit what moved
         run: |
-          if git diff --quiet Cargo.lock; then
-            echo "Cargo.lock already matches the release."
+          if git diff --quiet Cargo.lock UPGRADING.md; then
+            echo "Cargo.lock and UPGRADING.md already match the release."
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add Cargo.lock
-          git commit -m 'chore: sync Cargo.lock with the released version'
+          git add Cargo.lock UPGRADING.md
+          git commit -m 'chore: carry the released version into Cargo.lock and UPGRADING.md'
           git push
 
       # Prove the release resolves before anyone merges it.
