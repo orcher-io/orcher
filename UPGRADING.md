@@ -7,6 +7,14 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- The engine runs its queries with JIT compilation off (`jit = off` on its
+  own connections), whatever the server's setting. Under a backlog of a few
+  thousand open runs, PostgreSQL's default JIT made each claim compile for
+  seconds, and handouts stopped. Nothing to change; other clients of the
+  database are not affected.
+
 ## 0.7.17
 
 - On SIGTERM the engine drains instead of dropping its connections: it takes
