@@ -159,9 +159,8 @@ pub fn schedule_template(run: &RunStart) -> serde_json::Value {
         // A start on a schedule is refused a delay (`read_start_request`):
         // each firing is the time its run starts.
         start_delay: _,
-        // The schedule is upserted under its name, which is what makes a
-        // repeated cron start idempotent; each firing's run is the engine's,
-        // not a request's.
+        // A repeated cron start finds its schedule by name (the workflow
+        // id); each firing's run is the engine's, not a request's.
         request_id: _,
         priority,
         fairness,
