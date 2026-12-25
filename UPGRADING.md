@@ -7,6 +7,21 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- A start with a cron expression names its schedule after the run's
+  workflow id, in its namespace, and the start answers with that id. Before,
+  it named it "{workflow type}:{cron}" within the organization and saved over
+  any schedule of that name: a second start of the same workflow and cron,
+  with another id, input or namespace, replaced the first. Now a repeat of a
+  start is answered with its schedule, and a start whose workflow id has a
+  schedule with another cron, input or settings is refused (ALREADY_EXISTS);
+  change a schedule through the schedule API. A start that names neither a
+  workflow id nor a request id keeps the old name, and the same rules. A
+  schedule made under the old name is renamed by the
+  first start in its namespace with the same definition, so it is not
+  doubled. V121 makes schedule names unique per namespace.
+
 ## 0.7.17
 
 - On SIGTERM the engine drains instead of dropping its connections: it takes
