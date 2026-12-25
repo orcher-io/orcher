@@ -21,8 +21,11 @@ use tower::{Layer, Service};
 
 /// How often the database is asked whether it answers.
 const ASK_EVERY: Duration = Duration::from_secs(1);
-/// How long the database may take to answer before it counts as down.
+/// How long the database may take to answer before it counts as a miss.
 const ASK_FOR_AT_MOST: Duration = Duration::from_secs(2);
+/// How many misses in a row count the database as down: one slow answer
+/// under load is not an outage.
+const MISSES_FOR_DOWN: u32 = 2;
 
 const INTERNAL: &[u8] = b"13";
 const MESSAGE: &str = "the database does not answer; retry";
@@ -41,6 +44,7 @@ impl DatabaseProbe {
         let watched = Arc::downgrade(&probe);
         tokio::spawn(async move {
             let mut connection: Option<sqlx::PgConnection> = None;
+            let mut misses = 0u32;
             let mut tick = tokio::time::interval(ASK_EVERY);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -56,10 +60,19 @@ impl DatabaseProbe {
                     held.ping().await
                 })
                 .await;
-                let down = !matches!(answered, Ok(Ok(())));
-                if down {
+                let answers = match &answered {
+                    Ok(Ok(())) => true,
+                    // Refused by the database itself, such as with every
+                    // connection slot taken: it answers, and the pool's
+                    // connections may serve as ever.
+                    Ok(Err(sqlx::Error::Database(_))) => true,
+                    _ => false,
+                };
+                if !matches!(answered, Ok(Ok(()))) {
                     connection = None;
                 }
+                misses = if answers { 0 } else { misses + 1 };
+                let down = misses >= MISSES_FOR_DOWN;
                 if probe.down.swap(down, Ordering::AcqRel) != down {
                     if down {
                         tracing::warn!("The database does not answer; calls are answered UNAVAILABLE until it does");
@@ -205,6 +218,21 @@ mod tests {
         .expect("the probe sees the database down");
         assert_eq!(status_through(&layer, "0").await, "14", "answered at once");
         assert_eq!(status_through(&layer, "13").await, "14");
+    }
+
+    /// A database that refuses the probe's connection, as one with every
+    /// connection slot taken does, still answers: calls are not refused for
+    /// it. Here it refuses a user that does not exist.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn a_database_that_refuses_the_probe_is_not_down() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let probe = DatabaseProbe::watch(options.username("no_such_role").password("x"));
+        tokio::time::sleep(ASK_EVERY * (MISSES_FOR_DOWN + 2)).await;
+        assert!(!probe.is_down(), "a refusal is an answer");
     }
 
     #[tokio::test]

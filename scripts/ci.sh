@@ -138,6 +138,7 @@ GUARDS=(
   "Tenancy — an organization id is a key the engine never looks up: no engine table references the account tables, and a run or key is stored for an organization they do not hold|--test opaque_organizations -- --include-ignored --test-threads=1"
   "Payloads — a task result travels once, one over the limit fails what produced it, an activation too large for its worker fails the workflow rather than looping|--test payload_limits -- --include-ignored --test-threads=1"
   "Payloads — the gRPC server takes messages over 4 MiB and refuses a payload over the limit by name|--bin orchestrator the_grpc_server_takes_large_messages -- --test-threads=1"
+  "Outages — while the database does not answer, calls are answered UNAVAILABLE at once; a database that refuses a new connection still answers|--bin orchestrator database_down -- --include-ignored --test-threads=1"
   "Tasks — a first attempt is handed out as attempt 1 and its first retry as 2, eagerly, from the outbox, a session's queue or a matching partition; maximum_attempts counts the first attempt and 0 is unlimited|--test task_attempt_numbering -- --include-ignored --test-threads=1"
   "Runs — a first run's activations are attempt 1, replayed or not, and its workflow-level retry's are attempt 2|--test workflow_attempt_numbering -- --include-ignored --test-threads=1"
   "Polls — a workflow or task poll names its run by the id it was started with, or by its execution id when it had none; workflow_id stays the engine's own|--test poll_client_workflow_id -- --include-ignored --test-threads=1"
