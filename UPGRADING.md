@@ -20,6 +20,9 @@ is missing). The release pull request names that section with its version.
   once, which clients retry, instead of INTERNAL after the pool's 30-second
   wait for a connection. The engine asks the database once a second, on a
   connection of its own, so a busy pool never makes it look down.
+- Migration runners take turns: each takes a Postgres advisory lock for its
+  run, so replicas that start together, each migrating, no longer collide.
+  One that finds another at work waits for it and then applies nothing.
 
 ## 0.7.17
 
