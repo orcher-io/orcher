@@ -78,11 +78,32 @@ async fn cleanup(db: &PgPool, task_queue: &str) {
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn a_new_run_wakes_a_waiting_poll() {
+    a_new_run_wakes_a_waiting_poll_with(false).await;
+}
+
+/// With marks of where runs are ready (orcher-io/orcher#251), a waiting poll
+/// reads only marked databases, and no full look comes within the test: the
+/// start must mark the run's database and wake the poll.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_new_run_wakes_a_waiting_poll_that_reads_only_marked_databases() {
+    a_new_run_wakes_a_waiting_poll_with(true).await;
+}
+
+async fn a_new_run_wakes_a_waiting_poll_with(work_signals: bool) {
     let pool = pool().await;
     let task_queue = format!("start-wakes-{}", Uuid::new_v4().simple());
 
     let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
     let exec_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
+    if work_signals {
+        exec_repo.set_work_signals(Arc::new(
+            orcher_storage::sharding::work_signals::WorkSignals::single(
+                pool.clone(),
+                RETRY_INTERVAL * 4,
+            ),
+        ));
+    }
     let outbox_queue = Arc::new(OutboxQueue::new(Arc::new(OutboxRepository::new(Arc::new(
         pool.clone(),
     )))));
@@ -134,6 +155,8 @@ async fn a_new_run_wakes_a_waiting_poll() {
                 annotations: None,
                 start_delay: None,
                 request_id: None,
+                priority: 0,
+                fairness: Default::default(),
             },
             None,
             None,

@@ -1,4 +1,4 @@
-//! Polling performance metrics (latency, Redis/Postgres timing, capacity).
+//! Polling performance metrics (latency, claim timing, capacity).
 
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use std::future::Future;
@@ -11,17 +11,17 @@ pub mod names {
     pub const POLL_SUCCESS_TOTAL: &str = "orcher_poll_success_total";
     pub const POLL_TIMEOUT_TOTAL: &str = "orcher_poll_timeout_total";
     pub const POLL_ERROR_TOTAL: &str = "orcher_poll_error_total";
-    pub const REDIS_PUSH_DURATION_SECONDS: &str = "orcher_redis_push_duration_seconds";
-    pub const REDIS_POP_DURATION_SECONDS: &str = "orcher_redis_pop_duration_seconds";
     pub const CLAIM_DURATION_SECONDS: &str = "orcher_claim_duration_seconds";
     pub const POLL_QUEUE_DEPTH: &str = "orcher_poll_queue_depth";
-    pub const PUSH_TO_CLAIM_LATENCY_SECONDS: &str = "orcher_push_to_claim_latency_seconds";
-    pub const REDIS_RETRY_TOTAL: &str = "orcher_redis_retry_total";
-    pub const POSTGRES_FALLBACK_TOTAL: &str = "orcher_postgres_fallback_total";
     pub const BATCH_CLAIM_SIZE: &str = "orcher_batch_claim_size";
     pub const BATCH_CLAIM_SUCCESS_RATIO: &str = "orcher_batch_claim_success_ratio";
-    /// Time from task scheduled to service pickup.
+    /// How long a workflow activation waited for a worker: from when its run
+    /// became ready for it (submitted, came due, or released for its next
+    /// activation) to when it was handed out.
     pub const SCHEDULE_TO_START_SECONDS: &str = "orcher_schedule_to_start_seconds";
+    /// How long a task attempt waited for a worker: from when it became due
+    /// (scheduled, or its retry's backoff ended) to when it was handed out.
+    pub const TASK_SCHEDULE_TO_START_SECONDS: &str = "orcher_task_schedule_to_start_seconds";
     pub const WORKER_TASK_PERMITS_AVAILABLE: &str = "orcher_worker_task_permits_available";
     pub const WORKER_TASK_PERMITS_USED: &str = "orcher_worker_task_permits_used";
     pub const WORKER_TASK_PERMITS_TOTAL: &str = "orcher_worker_task_permits_total";
@@ -64,32 +64,12 @@ pub fn describe_polling_metrics() {
         "Number of polls that failed with an error"
     );
     describe_histogram!(
-        names::REDIS_PUSH_DURATION_SECONDS,
-        "Redis LPUSH latency in seconds (workflow dispatch to Redis)"
-    );
-    describe_histogram!(
-        names::REDIS_POP_DURATION_SECONDS,
-        "Redis BRPOP latency in seconds (waiting for work)"
-    );
-    describe_histogram!(
         names::CLAIM_DURATION_SECONDS,
         "PostgreSQL claim operation latency in seconds"
     );
     describe_gauge!(
         names::POLL_QUEUE_DEPTH,
         "Current number of pending/active polls per queue"
-    );
-    describe_histogram!(
-        names::PUSH_TO_CLAIM_LATENCY_SECONDS,
-        "Time from LPUSH to successful claim (end-to-end matching latency)"
-    );
-    describe_counter!(
-        names::REDIS_RETRY_TOTAL,
-        "Number of Redis retries before fallback to PostgreSQL"
-    );
-    describe_counter!(
-        names::POSTGRES_FALLBACK_TOTAL,
-        "Number of fallbacks to PostgreSQL polling"
     );
     describe_histogram!(
         names::BATCH_CLAIM_SIZE,
@@ -101,7 +81,11 @@ pub fn describe_polling_metrics() {
     );
     describe_histogram!(
         names::SCHEDULE_TO_START_SECONDS,
-        "Time from task scheduled to service pickup"
+        "How long a workflow activation waited for a worker, from when its run became ready for it"
+    );
+    describe_histogram!(
+        names::TASK_SCHEDULE_TO_START_SECONDS,
+        "How long a task attempt waited for a worker, from when it became due"
     );
     describe_gauge!(
         names::WORKER_TASK_PERMITS_AVAILABLE,
@@ -177,36 +161,6 @@ pub fn record_poll_latency(
     }
 }
 
-pub fn record_redis_push_latency(task_queue: &str, duration: Duration) {
-    histogram!(
-        names::REDIS_PUSH_DURATION_SECONDS,
-        "task_queue" => task_queue.to_string()
-    )
-    .record(duration.as_secs_f64());
-
-    debug!(
-        task_queue = %task_queue,
-        duration_ms = duration.as_millis(),
-        "Redis LPUSH completed"
-    );
-}
-
-pub fn record_redis_pop_latency(task_queue: &str, duration: Duration, got_work: bool) {
-    histogram!(
-        names::REDIS_POP_DURATION_SECONDS,
-        "task_queue" => task_queue.to_string(),
-        "got_work" => got_work.to_string()
-    )
-    .record(duration.as_secs_f64());
-
-    debug!(
-        task_queue = %task_queue,
-        duration_ms = duration.as_millis(),
-        got_work = got_work,
-        "Redis BRPOP completed"
-    );
-}
-
 pub fn record_claim_latency(task_queue: &str, duration: Duration, success: bool) {
     histogram!(
         names::CLAIM_DURATION_SECONDS,
@@ -214,77 +168,26 @@ pub fn record_claim_latency(task_queue: &str, duration: Duration, success: bool)
         "success" => success.to_string()
     )
     .record(duration.as_secs_f64());
-
-    if duration.as_millis() > 100 {
-        warn!(
-            task_queue = %task_queue,
-            duration_ms = duration.as_millis(),
-            success = success,
-            "Slow claim operation detected"
-        );
-    }
 }
 
-/// Time from Redis LPUSH to successful claim by a poller.
-pub fn record_push_to_claim_latency(task_queue: &str, duration: Duration) {
-    histogram!(
-        names::PUSH_TO_CLAIM_LATENCY_SECONDS,
-        "task_queue" => task_queue.to_string()
-    )
-    .record(duration.as_secs_f64());
-
-    if duration.as_secs() > 3 {
-        warn!(
-            task_queue = %task_queue,
-            duration_secs = duration.as_secs_f64(),
-            "High push-to-claim latency detected"
-        );
-    }
-}
-
-pub fn update_poll_queue_depth(task_queue: &str, namespace: &str, depth: u64) {
-    gauge!(
-        names::POLL_QUEUE_DEPTH,
-        "task_queue" => task_queue.to_string(),
-        "namespace" => namespace.to_string()
-    )
-    .set(depth as f64);
-}
-
+/// One more poll waiting on the queue.
 pub fn increment_poll_queue_depth(task_queue: &str, namespace: &str) {
     gauge!(
         names::POLL_QUEUE_DEPTH,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string()
     )
-    .set(1.0);
+    .increment(1.0);
 }
 
+/// One poll fewer waiting on the queue.
 pub fn decrement_poll_queue_depth(task_queue: &str, namespace: &str) {
     gauge!(
         names::POLL_QUEUE_DEPTH,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string()
     )
-    .set(-1.0);
-}
-
-pub fn record_redis_retry(task_queue: &str, retry_count: u32) {
-    counter!(
-        names::REDIS_RETRY_TOTAL,
-        "task_queue" => task_queue.to_string(),
-        "retry_count" => retry_count.to_string()
-    )
-    .increment(1);
-}
-
-pub fn record_postgres_fallback(task_queue: &str, reason: &str) {
-    counter!(
-        names::POSTGRES_FALLBACK_TOTAL,
-        "task_queue" => task_queue.to_string(),
-        "reason" => reason.to_string()
-    )
-    .increment(1);
+    .decrement(1.0);
 }
 
 pub fn record_batch_claim(task_queue: &str, requested: usize, claimed: usize) {
@@ -306,8 +209,12 @@ pub fn record_batch_claim(task_queue: &str, requested: usize, claimed: usize) {
     )
     .set(success_ratio);
 
+    // Fewer ready runs than a batch asks for is the normal case whenever the
+    // queue is not backed up, so this is no warning: it was logged thousands
+    // of times a minute by engines with nothing wrong. The gauge above is
+    // there to watch.
     if success_ratio < 0.5 && requested > 0 {
-        warn!(
+        debug!(
             task_queue = %task_queue,
             requested = requested,
             claimed = claimed,
@@ -317,7 +224,9 @@ pub fn record_batch_claim(task_queue: &str, requested: usize, claimed: usize) {
     }
 }
 
-/// Time from submitted_at to claimed_at. Target: <100ms P99.
+/// How long a workflow activation waited for a worker, from when its run
+/// became ready for it to when it was handed out
+/// ([`names::SCHEDULE_TO_START_SECONDS`]).
 pub fn record_schedule_to_start_latency(
     task_queue: &str,
     namespace: &str,
@@ -325,6 +234,21 @@ pub fn record_schedule_to_start_latency(
 ) {
     histogram!(
         names::SCHEDULE_TO_START_SECONDS,
+        "task_queue" => task_queue.to_string(),
+        "namespace" => namespace.to_string()
+    )
+    .record(latency.as_secs_f64());
+}
+
+/// How long a task attempt waited for a worker, from when it became due to
+/// when it was handed out ([`names::TASK_SCHEDULE_TO_START_SECONDS`]).
+pub fn record_task_schedule_to_start_latency(
+    task_queue: &str,
+    namespace: &str,
+    latency: std::time::Duration,
+) {
+    histogram!(
+        names::TASK_SCHEDULE_TO_START_SECONDS,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string()
     )
@@ -445,71 +369,37 @@ impl Drop for PollDurationGuard {
     }
 }
 
-/// RAII guard that records Redis BRPOP latency on drop.
-pub struct RedisPopGuard {
-    task_queue: String,
-    start: Instant,
-    got_work: bool,
-}
-
-impl RedisPopGuard {
-    pub fn new(task_queue: &str) -> Self {
-        Self {
-            task_queue: task_queue.to_string(),
-            start: Instant::now(),
-            got_work: false,
-        }
-    }
-
-    pub fn received_work(&mut self) {
-        self.got_work = true;
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.start.elapsed()
-    }
-}
-
-impl Drop for RedisPopGuard {
-    fn drop(&mut self) {
-        record_redis_pop_latency(&self.task_queue, self.start.elapsed(), self.got_work);
-    }
-}
-
-/// RAII guard that records claim latency on drop.
-pub struct ClaimGuard {
-    task_queue: String,
-    start: Instant,
-    success: bool,
-}
-
-impl ClaimGuard {
-    pub fn new(task_queue: &str) -> Self {
-        Self {
-            task_queue: task_queue.to_string(),
-            start: Instant::now(),
-            success: false,
-        }
-    }
-
-    pub fn success(&mut self) {
-        self.success = true;
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.start.elapsed()
-    }
-}
-
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        record_claim_latency(&self.task_queue, self.start.elapsed(), self.success);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::testing::Recorded;
+
+    #[test]
+    fn a_finished_poll_leaves_the_queue_depth_where_it_was() {
+        let recorded = Recorded::capture(|| {
+            let outer = PollDurationGuard::new("q", "ns");
+            {
+                let mut inner = PollDurationGuard::new("q", "ns");
+                inner.success();
+            }
+            drop(outer);
+        });
+        // Two polls came and went: the depth is back to none, not -1.
+        assert_eq!(recorded.gauge(names::POLL_QUEUE_DEPTH), Some(0.0));
+        assert_eq!(recorded.counter(names::POLL_TOTAL), 2);
+        assert_eq!(recorded.counter(names::POLL_SUCCESS_TOTAL), 1);
+    }
+
+    #[test]
+    fn claims_record_their_latency_and_batch_size() {
+        let recorded = Recorded::capture(|| {
+            record_claim_latency("q", Duration::from_millis(3), true);
+            record_batch_claim("q", 10, 4);
+        });
+        assert_eq!(recorded.histogram_count(names::CLAIM_DURATION_SECONDS), 1);
+        assert_eq!(recorded.histogram_count(names::BATCH_CLAIM_SIZE), 1);
+        assert_eq!(recorded.gauge(names::BATCH_CLAIM_SUCCESS_RATIO), Some(0.4));
+    }
 
     #[test]
     fn test_poll_outcome_as_str() {
@@ -536,26 +426,9 @@ mod tests {
     }
 
     #[test]
-    fn test_record_redis_push_latency() {
-        record_redis_push_latency("test-queue", Duration::from_millis(5));
-    }
-
-    #[test]
-    fn test_record_redis_pop_latency() {
-        record_redis_pop_latency("test-queue", Duration::from_millis(1000), true);
-        record_redis_pop_latency("test-queue", Duration::from_millis(5000), false);
-    }
-
-    #[test]
     fn test_record_claim_latency() {
         record_claim_latency("test-queue", Duration::from_millis(15), true);
         record_claim_latency("test-queue", Duration::from_millis(150), false);
-    }
-
-    #[test]
-    fn test_record_push_to_claim_latency() {
-        record_push_to_claim_latency("test-queue", Duration::from_millis(100));
-        record_push_to_claim_latency("test-queue", Duration::from_secs(5));
     }
 
     #[test]
@@ -571,20 +444,6 @@ mod tests {
         guard.success();
         assert!(guard.elapsed() >= Duration::ZERO);
         // Guard will record metrics on drop
-    }
-
-    #[test]
-    fn test_redis_pop_guard() {
-        let mut guard = RedisPopGuard::new("test-queue");
-        guard.received_work();
-        assert!(guard.elapsed() >= Duration::ZERO);
-    }
-
-    #[test]
-    fn test_claim_guard() {
-        let mut guard = ClaimGuard::new("test-queue");
-        guard.success();
-        assert!(guard.elapsed() >= Duration::ZERO);
     }
 
     #[tokio::test]

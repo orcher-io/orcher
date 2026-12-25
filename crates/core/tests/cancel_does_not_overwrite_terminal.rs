@@ -167,10 +167,10 @@ async fn cancelling_a_missing_execution_reports_no_cancellation() {
 
 /// Why the handler had to stop using `update_status`.
 ///
-/// The tests above pass against the old code too — `cancel` always had the
-/// terminal-state predicate. The defect was that the gRPC cancel path did not
-/// call it, and used `update_status`, which writes the status unconditionally.
-/// This pins that difference so the handler is not "simplified" back later.
+/// The tests above would pass with either write, because `cancel` carries the
+/// terminal-state predicate itself. `update_status` writes the status
+/// unconditionally, and this test shows that it overwrites a completed run, so
+/// the handler is not "simplified" to use it.
 #[tokio::test]
 #[ignore = "requires a live database"]
 async fn the_unconditional_status_write_would_overwrite_a_completed_run() {

@@ -9,14 +9,10 @@ pub mod repository;
 /// Entity persistence trait definitions
 pub mod persistable;
 
-/// Cache strategy trait definitions
-pub mod cacheable;
-
 /// Advanced querying trait definitions
 pub mod queryable;
 
 // Re-export commonly used traits for convenience
-pub use cacheable::{AdvancedCacheable, Cacheable, CacheableCollection};
 pub use persistable::{
     Auditable, Persistable, SerializablePersistable, SoftDeletable, Timestamped,
 };
@@ -46,7 +42,7 @@ mod tests {
 
         fn _assert_persistable_trait<T>()
         where
-            T: Persistable + Cacheable + Queryable,
+            T: Persistable + Queryable,
         {
         }
     }

@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use uuid::Uuid;
 
 use super::predictor::WorkflowPredictor;
 use crate::capacity::CapacityRegistry;
@@ -170,6 +171,7 @@ impl EagerTaskDispatcher {
         &self,
         scheduled_tasks: &[T],
         workflow_type: &str,
+        organization_id: Option<Uuid>,
         worker_identity: &str,
         worker_task_queue: &str,
         worker_namespace: &str,
@@ -179,8 +181,12 @@ impl EagerTaskDispatcher {
             .fetch_add(1, Ordering::Relaxed);
 
         // Check worker capacity
-        let available_capacity =
-            self.get_available_capacity(worker_task_queue, worker_namespace, worker_identity);
+        let available_capacity = self.get_available_capacity(
+            organization_id,
+            worker_task_queue,
+            worker_namespace,
+            worker_identity,
+        );
 
         if available_capacity == 0 {
             self.metrics
@@ -286,11 +292,21 @@ impl EagerTaskDispatcher {
             .collect()
     }
 
-    fn get_available_capacity(&self, task_queue: &str, namespace: &str, identity: &str) -> usize {
-        let permits = match self.capacity_registry.get(task_queue, namespace, identity) {
-            Some(p) => p,
-            None => return 0,
-        };
+    fn get_available_capacity(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+        identity: &str,
+    ) -> usize {
+        let permits =
+            match self
+                .capacity_registry
+                .get(organization_id, task_queue, namespace, identity)
+            {
+                Some(p) => p,
+                None => return 0,
+            };
 
         let total_available = permits.available();
 
@@ -379,7 +395,7 @@ mod tests {
         let capacity_registry = Arc::new(CapacityRegistry::new());
 
         // Register a worker with capacity
-        capacity_registry.get_or_register("test-queue", "default", "worker-1", 100);
+        capacity_registry.get_or_register(None, "test-queue", "default", "worker-1", 100);
 
         EagerTaskDispatcher::new(predictor, capacity_registry)
     }
@@ -416,8 +432,14 @@ mod tests {
             TestTask::new("process", "test-queue", "default"),
         ];
 
-        let selected =
-            dispatcher.select_tasks(&tasks, "OrderWorkflow", "worker-1", "test-queue", "default");
+        let selected = dispatcher.select_tasks(
+            &tasks,
+            "OrderWorkflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
 
         assert_eq!(selected.len(), 2);
         assert!(matches!(
@@ -435,8 +457,14 @@ mod tests {
             TestTask::new("task2", "other-queue", "default"),
         ];
 
-        let selected =
-            dispatcher.select_tasks(&tasks, "Workflow", "worker-1", "test-queue", "default");
+        let selected = dispatcher.select_tasks(
+            &tasks,
+            "Workflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
 
         // No tasks should be selected due to queue mismatch
         assert!(selected.is_empty());
@@ -464,7 +492,14 @@ mod tests {
 
         let tasks = vec![TestTask::new("task1", "test-queue", "default")];
 
-        dispatcher.select_tasks(&tasks, "Workflow", "worker-1", "test-queue", "default");
+        dispatcher.select_tasks(
+            &tasks,
+            "Workflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
 
         assert_eq!(
             dispatcher.metrics.dispatch_attempts.load(Ordering::Relaxed),
@@ -485,7 +520,14 @@ mod tests {
             TestTask::new("task2", "test-queue", "default"),
         ];
 
-        dispatcher.select_tasks(&tasks, "Workflow", "worker-1", "test-queue", "default");
+        dispatcher.select_tasks(
+            &tasks,
+            "Workflow",
+            None,
+            "worker-1",
+            "test-queue",
+            "default",
+        );
 
         let stats = dispatcher.stats();
         assert_eq!(stats.total_dispatched, 2);
@@ -534,6 +576,7 @@ mod tests {
         let selected = dispatcher.select_tasks(
             &tasks,
             "Workflow",
+            None,
             "unknown-worker",
             "test-queue",
             "default",

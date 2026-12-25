@@ -76,9 +76,7 @@ impl From<StorageError> for OrcherError {
             StorageError::Database { message, .. } => {
                 OrcherError::internal(format!("Database error: {}", message))
             }
-            StorageError::Conflict { message } => {
-                OrcherError::internal(format!("Conflict: {}", message))
-            }
+            StorageError::Conflict { message } => OrcherError::conflict(message),
         }
     }
 }

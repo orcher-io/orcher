@@ -12,15 +12,16 @@ use orcher_proto::orcher::v1::{
     FailWorkflowExecutionRequest, FailWorkflowExecutionResponse, PollTaskExecutionRequest,
     PollTaskExecutionResponse, PollTaskExecutionsRequest, PollTaskExecutionsResponse,
     PollWorkflowExecutionRequest, PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest,
-    PollWorkflowExecutionsResponse, RecordTaskHeartbeatRequest, RecordTaskHeartbeatResponse,
-    RecordTaskHeartbeatsRequest, RecordTaskHeartbeatsResponse, ReleaseWorkflowExecutionRequest,
+    PollWorkflowExecutionsResponse, RecordReplayVerdictRequest, RecordReplayVerdictResponse,
+    RecordTaskHeartbeatRequest, RecordTaskHeartbeatResponse, RecordTaskHeartbeatsRequest,
+    RecordTaskHeartbeatsResponse, ReleaseWorkflowExecutionRequest,
     ReleaseWorkflowExecutionResponse, RespondQueryTaskRequest, RespondQueryTaskResponse,
     RespondUpdateTaskRequest, RespondUpdateTaskResponse, ShutdownWorkerRequest,
     ShutdownWorkerResponse, TaskHeartbeatAnswer,
 };
 use orcher_proto::orcher::v1::{
-    ActivationCheckpointAnswer, CheckpointWorkflowExecutionRequest,
-    CheckpointWorkflowExecutionResponse,
+    ActivationCheckpointAnswer, AppendRunStreamRequest, AppendRunStreamResponse,
+    CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
 };
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
@@ -46,10 +47,13 @@ use orcher_storage::schema::types::execution::WorkflowExecution;
 
 // Import storage repositories
 use orcher_storage::repositories::domains::journal::JournalRepository;
-use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
+use orcher_storage::repositories::domains::worker::PollKind;
+use orcher_storage::repositories::domains::workflow_execution::{
+    Refusal, WorkflowExecutionRepository,
+};
 
 // Import PollingManager for efficient long-polling
-use crate::engine::dispatch::{PollingManager, TaskPollingManager};
+use crate::engine::dispatch::{Polled, PollingManager, TaskPollingManager};
 use orcher_common::types::dispatch::polling::PollExecutionRequest;
 
 // Import ExecutionLogRepository for step result loading
@@ -69,7 +73,7 @@ use orcher_storage::traits::domain::NamespaceRepositoryTrait;
 use orcher_monitoring::metrics::polling::PollDurationGuard;
 use uuid::Uuid;
 
-// Import Queue trait for Redis workflow re-queue support
+use super::task_completions::TaskCompletion;
 
 // Long-polling configuration constants
 // Reduced from 60s to 5s for better responsiveness and lower latency
@@ -100,6 +104,19 @@ fn items_per_poll(max_items: u32) -> usize {
 /// says otherwise.
 const DEFAULT_CLAIM_TIMEOUT_SECS: i64 = 300; // 5 minutes
 
+/// Marks a worker's task report — a completion, failure or cancellation —
+/// as already running on a task of its own.
+///
+/// The server drops a request's handler where it stands when its caller goes
+/// away. A worker killed just after it sent a task's result left the result
+/// committed and its workflow not woken, because the wake-up comes after the
+/// commit, and nothing else wakes a workflow whose activation is not out: it
+/// stood still until a sweep found it, some ten seconds later under load. So
+/// a report is handed to a task of its own, and applied in full whether or
+/// not anyone still waits for the answer, as a workflow completion is.
+#[derive(Clone, Copy)]
+struct AppliedApart;
+
 /// ExecutionService gRPC implementation
 ///
 /// Handles polling for workflow/task work and processing execution results.
@@ -110,6 +127,11 @@ pub struct ExecutionService {
     /// This service itself, once it is serving (see `into_server`): what a
     /// completion is applied through on a task of its own.
     this: std::sync::OnceLock<std::sync::Weak<ExecutionService>>,
+
+    /// Task completions of one execution, applied together.
+    task_completions: super::task_completions::TaskCompletions,
+    /// Wake-ups of each execution whose round is running.
+    wake_rounds: super::wake_rounds::WakeRounds,
 
     /// Command processor for handling workflow commands
     command_processor: Arc<CommandProcessor>,
@@ -155,6 +177,10 @@ pub struct ExecutionService {
     /// Eager dispatch integration for predictive task return optimization
     eager_dispatch: Arc<orcher_dispatch::EagerDispatchIntegration>,
 
+    /// The fairness gate direct handout asks before it hands a task back
+    /// with a completion; the queues' claims ask it in the repositories.
+    fairness_gate: Arc<crate::fairness::FairnessGate>,
+
     /// Shared completion channel map for get_workflow_result waiters.
     /// Keyed by execution_id. Sends the outcome when workflow completes/fails,
     /// allowing waiters to return results without re-querying the database.
@@ -180,6 +206,10 @@ pub struct ExecutionService {
     /// unless clustering and forwarding are on; every request is then handled
     /// here, as before.
     owner_forwarder: Option<Arc<crate::grpc::forward::OwnerForwarder>>,
+
+    /// Where an actor operation's stream appends go. Absent, an append that
+    /// names an actor operation is refused as unimplemented.
+    actor_streams: Option<Arc<crate::actor::ActorStreams>>,
 
     /// Refuse a workflow completion that carries no activation token, rather
     /// than applying it unfenced. Off by default: every SDK released so far
@@ -211,6 +241,10 @@ pub struct ExecutionService {
     /// The term a renewed claim is given when its run has no task timeout of
     /// its own: the engine's claim timeout, as a first claim is given.
     renewal_claim_timeout_secs: i64,
+    /// The claim term, in seconds, for what a poll takes from a worker that
+    /// says it renews its claims; see [`Self::with_renewing_claim_term`].
+    /// `None`: such a worker gets the claim timeout as any other.
+    renewing_claim_term_secs: Option<i64>,
 
     /// How long after it was claimed an activation's renewals are refused,
     /// so a workflow handler that never returns does not hold its run for
@@ -220,9 +254,13 @@ pub struct ExecutionService {
 
 /// The heartbeat timeout given by default to an attempt of a task that sets
 /// none, when its worker heartbeats on its own. A worker heartbeats at a third
-/// of it or less, so one that dies or never received the task is noticed a
-/// minute on, and a running task costs a heartbeat every twenty seconds.
-pub const DEFAULT_HEARTBEAT_TIMEOUT_SECS: i32 = 60;
+/// of it or less, so a running task costs a heartbeat every ten seconds. One
+/// that dies or never received the task is noticed thirty seconds on, or once
+/// its process has lapsed and its heartbeats have been silent for half of it
+/// (`TimeoutWatcher::time_out_tasks_of_lapsed_workers`): fifteen seconds, the
+/// same as the default lapse, so a crashed worker's tasks are retried with
+/// its workflows rather than a quarter of a minute after them.
+pub const DEFAULT_HEARTBEAT_TIMEOUT_SECS: i32 = 30;
 
 /// What admitting a workflow completion decided.
 // Returned once and matched at once, so the size of `Apply` costs nothing.
@@ -248,10 +286,6 @@ enum Admission {
     /// applied; see [`ExecutionService::finish_stale`].
     Stale(Settled),
 }
-
-/// Room set aside in a completion's answer for everything but a task's input:
-/// its identifiers, token, timeouts, headers and retry policy.
-const EAGER_ANSWER_HEADROOM: usize = 64 * 1024;
 
 /// Who sent a poll, kept for acting on their behalf once the poll has found
 /// work: what they can receive, and the credentials to act with.
@@ -306,6 +340,60 @@ pub(crate) fn strip_replayed_payloads(journal: &mut [orcher_proto::orcher::v1::J
     }
 }
 
+/// Rebuild the `StepCompleted` entries of a run whose journal does not
+/// hold them (one created before step results were journal entries) from
+/// its execution log, appended after the journal's own entries and
+/// numbered on from them. `StepCompleted` entries its journal does hold
+/// are sent without attributes, as they were then.
+///
+/// Every activation of such a run reads its whole execution log; a run
+/// created now reads neither.
+pub(crate) async fn rebuild_step_results(
+    journal: &mut Vec<orcher_proto::orcher::v1::JournalEntry>,
+    workflow_id: &str,
+    execution_log_repository: &dyn ExecutionLogRepository,
+) -> Result<(), Status> {
+    use orcher_proto::orcher::v1::{journal_entry::Attributes, EntryType, JournalEntry};
+
+    for entry in journal.iter_mut() {
+        if entry.entry_type == EntryType::StepCompleted as i32 {
+            entry.entry_type = EntryType::Unspecified as i32;
+            entry.attributes = None;
+        }
+    }
+
+    let workflow_uuid = Uuid::parse_str(workflow_id).map_err(|e| {
+        error!(error = %e, workflow_id = %workflow_id, "Invalid workflow_id UUID");
+        Status::internal(format!("Invalid workflow_id: {}", e))
+    })?;
+    let steps = execution_log_repository
+        .list_entries(workflow_uuid)
+        .await
+        .map_err(|e| {
+            error!(error = %e, workflow_id = %workflow_id, "Failed to load step results");
+            Status::internal(format!("Failed to load step results: {}", e))
+        })?;
+
+    let mut next_entry_id = journal.iter().map(|e| e.entry_id).max().unwrap_or(0) + 1;
+    for row in &steps {
+        let step = crate::workflows::journal::SettledStep::from(row);
+        if !step.is_readable() {
+            continue;
+        }
+        let attributes = step.attributes();
+        journal.push(JournalEntry {
+            entry_id: next_entry_id,
+            timestamp: attributes.completed_at,
+            entry_type: EntryType::StepCompleted as i32,
+            version: 1,
+            task_id: 0,
+            attributes: Some(Attributes::StepCompleted(attributes)),
+        });
+        next_entry_id += 1;
+    }
+    Ok(())
+}
+
 /// An activation claimed for a poll and not yet returned to it. Dropped
 /// while armed — the poll ended, or failed, before returning it — it is
 /// handed back for the next poll; left claimed, its workflow would wait until
@@ -345,6 +433,8 @@ struct Settled {
     claimed_by: Option<String>,
     task_queue: String,
     parent_execution_id: Option<String>,
+    /// The organization the run belongs to, whose polls may take it.
+    organization_id: Option<Uuid>,
 }
 
 impl Settled {
@@ -359,6 +449,7 @@ impl Settled {
             claimed_by: fence.claimed_by().map(str::to_string),
             task_queue: fence.task_queue().to_string(),
             parent_execution_id: fence.parent_execution_id().map(str::to_string),
+            organization_id: fence.organization_id(),
         }
     }
 }
@@ -468,12 +559,32 @@ fn older_worker_cancellation() -> orcher_proto::orcher::v1::Command {
 /// long as the event took to arrive. Holding the claim makes a parked workflow
 /// behave like one waiting on a timer, with the claim-timeout reclaimer as the
 /// same backstop.
+/// What a completion's fence read of its run, under the activation's lock,
+/// that does not change while the run is open.
+struct AdmittedRun {
+    task_queue: String,
+    namespace: String,
+    claimed_by: Option<String>,
+    client_workflow_id: String,
+}
+
 fn claim_released_after_completion(
     workflow_completed: bool,
     workflow_failed: bool,
     workflow_cancelled: bool,
 ) -> bool {
     workflow_completed || workflow_failed || workflow_cancelled
+}
+
+/// Record how long a task attempt waited for a worker, due since
+/// `due_since`; zero for one due a moment ahead of this engine's clock.
+fn record_task_wait(task_queue: &str, namespace: &str, due_since: Timestamptz) {
+    orcher_monitoring::metrics::polling::record_task_schedule_to_start_latency(
+        task_queue,
+        namespace,
+        std::time::Duration::try_from(Timestamptz::now().signed_duration_since(due_since))
+            .unwrap_or_default(),
+    );
 }
 
 /// Give back the capacity permit taken when this activation was handed out.
@@ -493,6 +604,7 @@ fn claim_released_after_completion(
 /// registered, say so: a silently dropped permit is the whole bug.
 fn release_activation_permit(
     registry: &orcher_dispatch::capacity::CapacityRegistry,
+    organization_id: Option<Uuid>,
     task_queue: &str,
     namespace: &str,
     claimed_by: Option<&str>,
@@ -505,7 +617,7 @@ fn release_activation_permit(
         .filter(|identity| !identity.is_empty());
 
     for identity in candidates {
-        if let Some(permits) = registry.get(task_queue, namespace, identity) {
+        if let Some(permits) = registry.get(organization_id, task_queue, namespace, identity) {
             if permits.release_for(execution_id) {
                 debug!(
                     identity = %identity,
@@ -549,6 +661,17 @@ fn dispatched_attempt(payload: &serde_json::Value) -> i32 {
         .unwrap_or(1)
 }
 
+/// The priority a task was dispatched with (V098): 0 for a dispatch written
+/// before dispatches carried one, or carrying anything but a whole number from
+/// 0 up.
+fn dispatched_priority(payload: &serde_json::Value) -> u32 {
+    payload
+        .get("priority")
+        .and_then(|v| v.as_u64())
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(0)
+}
+
 /// Whether a claim that numbered its activation `activation_seq` is the first
 /// to hand its run to a worker.
 ///
@@ -577,6 +700,93 @@ fn claim_belongs_to(holder: &str, identity: &str) -> bool {
 }
 
 impl ExecutionService {
+    /// The next verify activation for a worker of the release `req` names:
+    /// a run the release's open check covers, leased to this worker, with
+    /// its whole journal. A run that ended before its turn came is judged
+    /// `ended` and the next is tried. `None` when there is nothing to check.
+    async fn next_verify_activation(
+        &self,
+        req: &PollWorkflowExecutionRequest,
+        organization_id: Option<Uuid>,
+    ) -> Result<Option<PollWorkflowExecutionResponse>, Status> {
+        use orcher_storage::repositories::domains::workflow_execution::ReplayJudgement;
+        let internal = |e: OrcherError| {
+            error!(error = %e, "Failed to serve a verify activation");
+            Status::internal("failed to serve a verify activation")
+        };
+        // Bounded, so a check of many ended runs cannot hold a poll; the
+        // rest are judged on later polls.
+        for _ in 0..VERIFY_LEASES_PER_POLL {
+            let Some(lease) = self
+                .workflow_execution_repository
+                .lease_verify_activation(
+                    &req.task_queue,
+                    &req.namespace,
+                    &req.version_id,
+                    &req.identity,
+                    organization_id,
+                )
+                .await
+                .map_err(internal)?
+            else {
+                return Ok(None);
+            };
+            let exec = self
+                .workflow_execution_repository
+                .find_by_execution_id(&lease.execution_id)
+                .await
+                .map_err(internal)?;
+            let Some(exec) = exec.filter(|exec| !exec.has_ended()) else {
+                self.workflow_execution_repository
+                    .record_replay_verdict(&lease.lease_token, &ReplayJudgement::Ended)
+                    .await
+                    .map_err(internal)?;
+                continue;
+            };
+            let mut activation = match super::query::replay_activation(
+                &self.journal_repository,
+                Some(self.execution_log_repository.as_ref()),
+                &exec,
+            )
+            .await
+            {
+                Ok(activation) => activation,
+                Err(status) => {
+                    // Not the release's fault, and not the worker's to judge:
+                    // recorded as such, so the check does not wait on it.
+                    self.workflow_execution_repository
+                        .record_replay_verdict(
+                            &lease.lease_token,
+                            &ReplayJudgement::Failed {
+                                message: format!(
+                                    "the engine could not build the run's history: {}",
+                                    status.message()
+                                ),
+                            },
+                        )
+                        .await
+                        .map_err(internal)?;
+                    continue;
+                }
+            };
+            if let Some(last) = activation.journal.last() {
+                self.workflow_execution_repository
+                    .note_verify_position(&lease.lease_token, last.entry_id)
+                    .await
+                    .map_err(internal)?;
+            }
+            debug!(
+                execution_id = %lease.execution_id,
+                identity = %req.identity,
+                version_id = %req.version_id,
+                "Sending a verify activation"
+            );
+            activation.verify_token = lease.lease_token;
+            return Ok(Some(activation));
+        }
+        Ok(None)
+    }
+
     /// Create a new ExecutionService
     ///
     /// # Arguments
@@ -627,18 +837,23 @@ impl ExecutionService {
             capacity_registry,
             default_worker_capacity: 100, // Default to 100 concurrent tasks per worker
             eager_dispatch,
+            fairness_gate: Arc::new(crate::fairness::FairnessGate::new()),
             workflow_completion_notifier: None,
             pending_queries: None,
             pending_updates: None,
             namespace_repository: None,
             child_outcomes,
             owner_forwarder: None,
+            actor_streams: None,
             require_activation_token: false,
+            task_completions: Default::default(),
+            wake_rounds: Default::default(),
             worker_shutdowns,
             worker_liveness: Arc::new(crate::worker::WorkerLiveness::new()),
             default_heartbeat_timeout_secs: Some(DEFAULT_HEARTBEAT_TIMEOUT_SECS),
             payload_limits: PayloadLimits::default(),
             renewal_claim_timeout_secs: DEFAULT_CLAIM_TIMEOUT_SECS,
+            renewing_claim_term_secs: None,
             max_activation_secs: DEFAULT_MAX_ACTIVATION_SECS,
         };
 
@@ -735,6 +950,13 @@ impl ExecutionService {
         self
     }
 
+    /// Ask `gate` before handing a task back with a completion: one of a
+    /// key it blocks goes to the queue and waits its turn there.
+    pub fn with_fairness_gate(mut self, gate: Arc<crate::fairness::FairnessGate>) -> Self {
+        self.fairness_gate = gate;
+        self
+    }
+
     /// Set the eager dispatch integration with custom configuration
     ///
     /// # Arguments
@@ -771,6 +993,68 @@ impl ExecutionService {
         self
     }
 
+    /// Relay the rest of the poll `req`, `wait` long, to the engine `node`,
+    /// which owns shards with ready runs this one cannot claim (#283). The
+    /// owner's answer, or `None` when it could not be relayed: the poll then
+    /// ends here with no work, and the worker polls again.
+    async fn relay_poll(
+        &self,
+        relay: Option<(
+            Arc<crate::grpc::forward::OwnerForwarder>,
+            tonic::metadata::MetadataMap,
+        )>,
+        node: String,
+        req: &PollWorkflowExecutionRequest,
+        organization_id: Option<Uuid>,
+        wait: std::time::Duration,
+        received_at: std::time::Instant,
+    ) -> Option<Result<Response<PollWorkflowExecutionResponse>, Status>> {
+        use crate::grpc::forward::{Relayed, Route};
+        let (forwarder, metadata) = relay?;
+        if wait.is_zero() {
+            return None;
+        }
+        let Route::Owner { node, address } =
+            forwarder.route_to_node(orcher_cluster::NodeId::new(node), &metadata)
+        else {
+            return None;
+        };
+        let mut body = req.clone();
+        body.poll_timeout = Some(prost_types::Duration {
+            seconds: wait.as_secs() as i64,
+            nanos: wait.subsec_nanos() as i32,
+        });
+        debug!(
+            task_queue = %req.task_queue,
+            owner = %node.as_str(),
+            wait_ms = wait.as_millis(),
+            "Relaying a waiting poll to the engine whose shards have ready runs"
+        );
+        match forwarder
+            .poll_workflow_execution(&node, &address, &metadata, body, received_at)
+            .await
+        {
+            Relayed::Answered(answer) => {
+                // It came back with a run: the owner may have more, of which
+                // the one announcement told this engine once. The next poll
+                // that would wait here goes there too.
+                if answer
+                    .as_ref()
+                    .is_ok_and(|response| !response.get_ref().execution_id.is_empty())
+                {
+                    self.polling_manager.owe_relay(
+                        Some(organization_id),
+                        &req.task_queue,
+                        &req.namespace,
+                        node.as_str(),
+                    );
+                }
+                Some(answer)
+            }
+            Relayed::NotSent(_) | Relayed::Unsupported(_) => None,
+        }
+    }
+
     /// Relay each workflow completion to the node owning its workflow, when
     /// that is not this one. See [`crate::grpc::forward`].
     pub fn with_owner_forwarder(
@@ -781,11 +1065,27 @@ impl ExecutionService {
         self
     }
 
+    /// Take actor operations' stream appends (an `AppendRunStream` that names
+    /// an actor writer) into `streams`.
+    pub fn with_actor_streams(mut self, streams: Arc<crate::actor::ActorStreams>) -> Self {
+        self.actor_streams = Some(streams);
+        self
+    }
+
     /// Learn of workers shut down through any replica on this database, not
     /// only this one. Without it a `ShutdownWorker` is honoured only by the
     /// replica that took it (and by every replica once it restarts).
     pub fn start_worker_shutdown_listener(&self) -> tokio::task::JoinHandle<()> {
         self.worker_shutdowns.clone().start_listener()
+    }
+
+    /// Called when this engine is stopping: answers every waiting poll, and
+    /// every poll from then on, with no work, and claims nothing more for a
+    /// poll. Calls already holding work carry on, so their results are still
+    /// taken.
+    pub fn poll_stopper(&self) -> impl Fn() + Send + Sync + 'static {
+        let shutdowns = self.worker_shutdowns.clone();
+        move || shutdowns.stop_every_poll()
     }
 
     /// Wait until the listener started by
@@ -855,6 +1155,11 @@ impl ExecutionService {
             "Task result over the payload limit; failing the task"
         );
         let failure = FailTaskExecutionRequest {
+            // Failed by the engine, not refused by a provider; what the task
+            // reported using still counts against its rate limit, and is
+            // kept on its failed event.
+            rate_limited_for: None,
+            usage: req.usage,
             task_token: req.task_token,
             namespace: req.namespace,
             identity: req.identity,
@@ -865,6 +1170,7 @@ impl ExecutionService {
                 non_retryable: true,
                 ..Default::default()
             }),
+            rate_limit_used_cost: req.rate_limit_used_cost,
         };
         ExecutionServiceTrait::fail_task_execution(
             self,
@@ -942,6 +1248,10 @@ impl ExecutionService {
             "Task larger than the polling worker can receive; failing it"
         );
         let failure = FailTaskExecutionRequest {
+            // Failed by the engine, not by a provider: no rate limit was used.
+            rate_limit_used_cost: 0,
+            rate_limited_for: None,
+            usage: None,
             task_token: polled.task_token,
             namespace: caller.namespace.clone(),
             identity: caller.identity.clone(),
@@ -1069,6 +1379,18 @@ impl ExecutionService {
     ) -> Self {
         self.renewal_claim_timeout_secs = claim_timeout_secs.max(1);
         self.max_activation_secs = max_activation.as_secs().clamp(1, i64::MAX as u64) as i64;
+        self
+    }
+
+    /// Give what a poll takes a claim term of `term`, where its run sets no
+    /// task timeout, when the polling worker says it renews its claims
+    /// (`renews_claims`). It renews about every third of the term, so an
+    /// activation it is running keeps its run, and renewals keep that term;
+    /// one it never answers (its reply lost, a hand-back that did not land,
+    /// a process that stopped) is handed out again within `term` instead of
+    /// after the claim timeout. Unset, such a worker gets the claim timeout.
+    pub fn with_renewing_claim_term(mut self, term: std::time::Duration) -> Self {
+        self.renewing_claim_term_secs = Some(term.as_secs().clamp(1, i64::MAX as u64) as i64);
         self
     }
 
@@ -1289,6 +1611,65 @@ impl ExecutionService {
     fn return_permit(
         &self,
         workflow: &WorkflowExecution,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        identity: &str,
+        execution_id: &str,
+        activation: Option<i64>,
+    ) {
+        self.return_permit_on(
+            organization_id,
+            &workflow.task_queue,
+            workflow.claimed_by.as_deref(),
+            namespace,
+            identity,
+            execution_id,
+            activation,
+        )
+    }
+
+    /// Give back the permit taken when activation `activation` of
+    /// `execution_id` was handed out, wherever that was. Held here, it is
+    /// returned here. Otherwise another engine handed the activation out: a
+    /// sweep poll there, a run put back in its queue, or a call the balancer
+    /// sent to an engine other than the one polled. That engine holds the
+    /// permit and is told to return it now, rather than when the claim
+    /// expires. Every path that settles an activation, completed, handed back,
+    /// replayed or stale, returns its permit through here.
+    fn give_back_permit(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+        activation: i64,
+    ) {
+        if self.capacity_registry.release_activation(
+            organization_id,
+            task_queue,
+            namespace,
+            execution_id,
+            activation,
+        ) {
+            return;
+        }
+        debug!(
+            execution_id = %execution_id,
+            activation,
+            "No permit held here for this activation; telling the engine that handed it out"
+        );
+        if let Some(signals) = self.workflow_execution_repository.work_signals() {
+            signals.permit_returned(Uuid::parse_str(execution_id).ok(), execution_id, activation);
+        }
+    }
+
+    /// [`return_permit`](Self::return_permit) for a run on `task_queue`
+    /// claimed by `claimed_by`, without its row.
+    fn return_permit_on(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        claimed_by: Option<&str>,
         namespace: &str,
         identity: &str,
         execution_id: &str,
@@ -1296,24 +1677,20 @@ impl ExecutionService {
     ) {
         match activation {
             Some(activation) => {
-                if !self.capacity_registry.release_activation(
-                    &workflow.task_queue,
+                self.give_back_permit(
+                    organization_id,
+                    task_queue,
                     namespace,
                     execution_id,
                     activation,
-                ) {
-                    debug!(
-                        execution_id = %execution_id,
-                        activation,
-                        "No permit held here for this activation; the replica that handed it out returns it"
-                    );
-                }
+                );
             }
             None if !identity.is_empty() => release_activation_permit(
                 &self.capacity_registry,
-                &workflow.task_queue,
+                organization_id,
+                task_queue,
                 namespace,
-                workflow.claimed_by.as_deref(),
+                claimed_by,
                 identity,
                 execution_id,
             ),
@@ -1345,7 +1722,12 @@ impl ExecutionService {
                     preferred_worker,
                 );
                 self.polling_manager
-                    .notify_work_available(&resume.task_queue, &resume.namespace)
+                    .notify_run_ready(
+                        resume.organization_id,
+                        &resume.task_queue,
+                        &resume.namespace,
+                        execution_id,
+                    )
                     .await;
             }
             Ok(None) => {}
@@ -1366,7 +1748,14 @@ impl ExecutionService {
     /// applied. The permit this replica gave out with that activation, if it
     /// still holds one, is returned — it is keyed by the activation, so the
     /// newer activation's permit is not touched.
-    fn finish_stale(&self, namespace: &str, identity: &str, execution_id: &str, settled: &Settled) {
+    fn finish_stale(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        identity: &str,
+        execution_id: &str,
+        settled: &Settled,
+    ) {
         info!(
             execution_id = %execution_id,
             activation = ?settled.activation,
@@ -1375,7 +1764,7 @@ impl ExecutionService {
              nothing applied"
         );
         orcher_monitoring::metrics::lifecycle::stale_completion(namespace);
-        self.return_stale_permit(namespace, identity, execution_id, settled);
+        self.return_stale_permit(organization_id, namespace, identity, execution_id, settled);
     }
 
     /// Return the permit this replica gave out with an activation that has
@@ -1383,6 +1772,7 @@ impl ExecutionService {
     /// activation, so the newer activation's permit is not touched.
     fn return_stale_permit(
         &self,
+        organization_id: Option<Uuid>,
         namespace: &str,
         identity: &str,
         execution_id: &str,
@@ -1390,7 +1780,8 @@ impl ExecutionService {
     ) {
         match settled.activation {
             Some(activation) => {
-                self.capacity_registry.release_activation(
+                self.give_back_permit(
+                    organization_id,
                     &settled.task_queue,
                     namespace,
                     execution_id,
@@ -1402,9 +1793,9 @@ impl ExecutionService {
             // looked at — the claim, and the current activation's permit,
             // belong to another worker, whose are never touched.
             None if !identity.is_empty() => {
-                for permits in self
-                    .capacity_registry
-                    .workers(&settled.task_queue, namespace)
+                for permits in
+                    self.capacity_registry
+                        .workers(organization_id, &settled.task_queue, namespace)
                 {
                     if claim_belongs_to(permits.identity(), identity)
                         && permits.release_for(execution_id)
@@ -1431,6 +1822,7 @@ impl ExecutionService {
         workflow_id: &str,
         execution_id: &str,
         activation: i64,
+        finished_steps: &[orcher_proto::orcher::v1::Command],
         completer: Completer<'_>,
     ) -> Result<(Timestamptz, bool), (tonic::Code, String)> {
         use orcher_storage::repositories::domains::workflow_execution::Renewal;
@@ -1469,6 +1861,34 @@ impl ExecutionService {
             return Err(not_found());
         }
         let cancel_requested = fence.cancel_requested_at().is_some();
+        // The results of the steps the activation has finished, recorded
+        // under the fence and only while the activation still holds the claim,
+        // so one that was handed on records nothing; `renewed` below tells it
+        // so. A step already recorded keeps its first result, so the
+        // completion repeating them changes nothing. Not recorded, the
+        // renewal is not made either: the worker sends them again with its
+        // next one, well inside the term.
+        let holds_claim = fence.current() == activation
+            && fence.claimed_by().is_some()
+            && fence.completed().is_none_or(|done| activation > done);
+        if holds_claim && !finished_steps.is_empty() {
+            if let Err(e) = self
+                .command_processor
+                .record_finished_steps(workflow_id, execution_id, finished_steps)
+                .await
+            {
+                warn!(
+                    execution_id = %execution_id,
+                    activation,
+                    error = %e,
+                    "Could not record the step results a checkpoint carried; not renewed"
+                );
+                return Err((
+                    tonic::Code::Unavailable,
+                    format!("the step results could not be recorded now: {e}"),
+                ));
+            }
+        }
         match fence
             .renewed(
                 activation,
@@ -1552,8 +1972,13 @@ impl ExecutionService {
         execution_id: &str,
         token: Option<Result<crate::grpc::activation_token::ActivationToken, Status>>,
         completer: Completer<'_>,
+        refusal: Option<Refusal>,
     ) -> Result<(), Status> {
-        let (namespace, identity) = (completer.namespace, completer.identity);
+        let (organization_id, namespace, identity) = (
+            completer.organization_id,
+            completer.namespace,
+            completer.identity,
+        );
         let admission = self
             .admit_completion(
                 workflow_id,
@@ -1570,7 +1995,25 @@ impl ExecutionService {
                 ..
             } => {
                 let task_queue = fence.task_queue().to_string();
-                let released = fence.abandon(activation).await.map_err(|e| {
+                let released = match &refusal {
+                    // Recorded with the release, so the run shows as blocked
+                    // for as long as workers refuse it.
+                    Some(refusal) => {
+                        warn!(
+                            workflow_id = %workflow_id,
+                            execution_id = %execution_id,
+                            activation,
+                            identity = %identity,
+                            version_id = refusal.version_id.as_deref().unwrap_or_default(),
+                            kind = %refusal.kind,
+                            step_id = refusal.step_id.as_deref().unwrap_or_default(),
+                            "Worker refused the activation: its code does not replay the run's history"
+                        );
+                        fence.refused(activation, refusal).await
+                    }
+                    None => fence.abandon(activation).await,
+                }
+                .map_err(|e| {
                     Status::unavailable(format!("Failed to release the activation: {e}"))
                 })?;
                 if let Some(resume) = released {
@@ -1591,10 +2034,16 @@ impl ExecutionService {
                         None,
                     );
                     self.polling_manager
-                        .notify_work_available(&resume.task_queue, &resume.namespace)
+                        .notify_run_ready(
+                            resume.organization_id,
+                            &resume.task_queue,
+                            &resume.namespace,
+                            execution_id,
+                        )
                         .await;
                 }
-                self.capacity_registry.release_activation(
+                self.give_back_permit(
+                    organization_id,
                     &task_queue,
                     namespace,
                     execution_id,
@@ -1617,7 +2066,13 @@ impl ExecutionService {
                     current = settled.current,
                     "Release of an activation handed out again since; nothing to do"
                 );
-                self.return_stale_permit(namespace, identity, execution_id, &settled);
+                self.return_stale_permit(
+                    organization_id,
+                    namespace,
+                    identity,
+                    execution_id,
+                    &settled,
+                );
             }
         }
         Ok(())
@@ -1634,9 +2089,16 @@ impl ExecutionService {
     /// announced to pollers. The alternative — recording the activation only
     /// after all of that — cannot be done: those steps write the same row from
     /// other connections, and would wait on the lock the record holds.
-    async fn finish_replayed(&self, namespace: &str, execution_id: &str, settled: &Settled) {
+    async fn finish_replayed(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        execution_id: &str,
+        settled: &Settled,
+    ) {
         if let Some(activation) = settled.activation {
-            self.capacity_registry.release_activation(
+            self.give_back_permit(
+                organization_id,
                 &settled.task_queue,
                 namespace,
                 execution_id,
@@ -1658,7 +2120,12 @@ impl ExecutionService {
         }
         if !ended && settled.claimed_by.is_none() {
             self.polling_manager
-                .notify_work_available(&settled.task_queue, namespace)
+                .notify_run_ready(
+                    settled.organization_id,
+                    &settled.task_queue,
+                    namespace,
+                    execution_id,
+                )
                 .await;
         }
     }
@@ -1672,10 +2139,12 @@ impl ExecutionService {
     /// - Total available permits
     pub fn capacity_stats(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         namespace: &str,
     ) -> orcher_dispatch::capacity::QueueCapacityStats {
-        self.capacity_registry.queue_stats(task_queue, namespace)
+        self.capacity_registry
+            .queue_stats(organization_id, task_queue, namespace)
     }
 
     /// Get global capacity statistics across all queues
@@ -1688,11 +2157,159 @@ impl ExecutionService {
         Arc::clone(&self.capacity_registry)
     }
 
+    /// What this engine does when another says it completed an activation it
+    /// holds no permit for (`WorkSignals::on_permit_returned`): return the
+    /// permit, if this engine handed the activation out. Every engine hears
+    /// it; only the one holding that activation's permit has one to return.
+    pub fn return_permits_completed_elsewhere(
+        &self,
+    ) -> orcher_storage::sharding::work_signals::PermitReturnedHook {
+        let capacity = Arc::clone(&self.capacity_registry);
+        Arc::new(move |execution_id: &str, activation: i64| {
+            if capacity.release_activation_anywhere(execution_id, activation) {
+                debug!(
+                    execution_id = %execution_id,
+                    activation,
+                    "Returned the permit of an activation completed on another engine"
+                );
+            }
+        })
+    }
+
     /// Create a gRPC server for this service
     pub fn into_server(self) -> ExecutionServiceServer<Self> {
+        ExecutionServiceServer::from_arc(self.into_shared())
+    }
+
+    /// The task executions this service reads and writes.
+    pub(crate) fn task_executions(&self) -> Arc<TaskExecutionRepository> {
+        Arc::clone(&self.task_execution_repository)
+    }
+
+    /// Hand back the task attempt `request`'s token names, uncounted, for
+    /// another worker to be handed at once: its worker was handed it and
+    /// will not run it, as a worker session shutting down tells. An attempt
+    /// that has completed, failed or been handed elsewhere is left as it is,
+    /// and that is not an error.
+    pub async fn release_task_attempt(
+        &self,
+        request: Request<orcher_proto::orcher::v1::ReleaseTask>,
+    ) -> Result<(), Status> {
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let token = crate::grpc::task_token::decode(&request.get_ref().task_token)?;
+        let task = match self
+            .task_execution_repository
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
+            .await
+        {
+            Ok(Some(found)) if may_act_on_task(&found, caller, &token) => found,
+            // Another organization's, or no longer under this token: there
+            // is nothing of the caller's to hand back.
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                return Err(Status::unavailable(format!(
+                    "Could not read the task to hand back: {e}"
+                )))
+            }
+        };
+        authorize_op(
+            &request,
+            ServiceOperation::CompleteActivityTask,
+            &task.namespace,
+        )?;
+        let released = self
+            .task_execution_repository
+            .release_started_attempt(&token.raw, &token.workflow_id)
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not hand back the task: {e}")))?;
+        if let Some(released) = released {
+            info!(
+                task_id = %task.task_id,
+                attempt = task.attempt_number,
+                reason = %request.get_ref().reason,
+                "Task handed back by its worker, uncounted, for another worker"
+            );
+            if let Some(ref task_manager) = self.task_polling_manager {
+                // The task's organization: its dispatch row is stamped with
+                // it, or, written before rows were stamped, is claimed by it.
+                task_manager
+                    .notify_work_available(
+                        task.organization_id,
+                        &released.task_queue,
+                        &released.namespace,
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The task attempts worker process `worker_instance_id` of the caller's
+    /// organization (`None` on an engine without authentication) was handed before `started_before` and that are still
+    /// started, as their task tokens: what a resuming worker session may
+    /// say it no longer holds.
+    pub async fn tasks_started_by_instance(
+        &self,
+        organization_id: Option<Uuid>,
+        worker_instance_id: &str,
+        started_before: orcher_common::types::time::Timestamptz,
+    ) -> Result<Vec<String>, Status> {
+        if worker_instance_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let attempts = self
+            .task_execution_repository
+            .started_by_instance_before(organization_id, worker_instance_id, started_before)
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not read the worker's tasks: {e}")))?;
+        Ok(attempts.into_iter().map(|(token, _)| token).collect())
+    }
+
+    /// Hand out again, uncounted, the activations worker process
+    /// `worker_instance_id` of `organization_id` (`None` on an engine without
+    /// authentication) in `namespace` was handed before `claimed_before`
+    /// and has not answered, but for those of the runs in `held`. How many
+    /// were released.
+    pub async fn release_unheld_activations(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+        claimed_before: orcher_common::types::time::Timestamptz,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        let released = self
+            .workflow_execution_repository
+            .release_unheld_claims_of_instance(
+                organization_id.unwrap_or_else(Uuid::nil),
+                namespace,
+                worker_instance_id,
+                claimed_before,
+                held,
+            )
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not release the activations: {e}")))?;
+        for claim in &released {
+            self.polling_manager.push_continuation(
+                &claim.task_queue,
+                &claim.namespace,
+                &claim.execution_id,
+                None,
+            );
+            self.polling_manager
+                .notify_work_available(&claim.task_queue, &claim.namespace)
+                .await;
+        }
+        Ok(released.len())
+    }
+
+    /// This service, shared: to serve it and also hand it to another
+    /// service that calls it, as worker sessions do.
+    pub fn into_shared(self) -> Arc<Self> {
         let service = Arc::new(self);
         let _ = service.this.set(Arc::downgrade(&service));
-        ExecutionServiceServer::from_arc(service)
+        service
     }
 
     /// Helper: Create empty task response
@@ -1714,6 +2331,8 @@ impl ExecutionService {
             heartbeat_timeout: None,
             retry_policy: None,
             client_workflow_id: String::new(),
+            priority: 0,
+            rate_limit: None,
         }
     }
 
@@ -1976,6 +2595,12 @@ impl ExecutionService {
             "Returning task to worker from outbox queue"
         );
 
+        // Due since it was written, or since its retry's backoff ended.
+        let due_since = task
+            .next_retry_at
+            .map_or(task.created_at, |at| at.max(task.created_at));
+        record_task_wait(&req.task_queue, &req.namespace, due_since);
+
         let response = PollTaskExecutionResponse {
             task_token: task_token.into_bytes(),
             workflow_id: workflow_id.to_string(),
@@ -1985,7 +2610,7 @@ impl ExecutionService {
             task_queue: req.task_queue.clone(),
             namespace: req.namespace.clone(),
             input: input_bytes,
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(payload.get("headers")),
             scheduled_time: Some(orcher_proto::prost_types::Timestamp {
                 seconds: task.created_at.timestamp(),
                 nanos: task.created_at.timestamp_subsec_nanos() as i32,
@@ -1997,223 +2622,22 @@ impl ExecutionService {
             retry_policy,
             // Named by `deliverable_task`, which every polled task passes.
             client_workflow_id: String::new(),
+            priority: dispatched_priority(payload),
+            rate_limit: rate_limit_of_payload(payload),
         };
 
         Ok(Response::new(response))
     }
 
-    /// Build task response from a sync-matched task (no outbox claim DB reads).
-    ///
-    /// The task data comes directly from the dispatch side through the oneshot channel.
-    /// The only DB write is mark_started (for observability), which is non-blocking.
-    async fn build_task_response_from_sync_match(
-        &self,
-        sync_task: crate::engine::dispatch::task_manager::SyncMatchedTask,
-        req: PollTaskExecutionRequest,
-        organization_id: Option<Uuid>,
-    ) -> Result<Response<PollTaskExecutionResponse>, Status> {
-        let payload = &sync_task.payload;
-        let workflow_id = payload
-            .get("workflow_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let execution_id = payload
-            .get("execution_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let task_id = payload
-            .get("task_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let task_type = payload
-            .get("task_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let input_bytes = payload
-            .get("input")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as u8))
-                    .collect::<Vec<u8>>()
-            })
-            .unwrap_or_default();
-
-        let task_execution_id_str = payload
-            .get("task_execution_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        let auto_heartbeat_timeout = self.auto_heartbeat_timeout(req.task_capabilities.as_ref());
-
-        // Create task token
-        let started_at_ms = Timestamptz::now().timestamp_millis();
-        let task_token = crate::grpc::task_token::encode(&crate::grpc::task_token::NewTaskToken {
-            workflow_id,
-            execution_id,
-            task_id,
-            attempt: dispatched_attempt(payload),
-            started_at_ms,
-            organization_id,
-        });
-
-        if !self
-            .take_task_attempt(
-                task_execution_id_str,
-                &req.identity,
-                &task_token,
-                task_id,
-                auto_heartbeat_timeout,
-                &req.worker_instance_id,
-            )
-            .await
-        {
-            // One refused because its workflow's cancellation stops it is
-            // ended now rather than handed out again and again.
-            if !self.task_already_taken(task_execution_id_str).await {
-                self.cancel_interrupted_queued_tasks(workflow_id).await;
-            }
-            return Ok(Response::new(Self::empty_task_response(req)));
-        }
-
-        // Taking the attempt settled its outbox row in the same statement (see
-        // `TaskExecutionRepository::mark_started_as`). A row left open could
-        // not have redelivered a lost response anyway: the attempt is started,
-        // so a later poll could not take it. A lost response is recovered by
-        // the attempt's timeouts, as for any polled task.
-
-        // Convert timeouts from payload
-        let schedule_to_start_timeout = payload
-            .get("schedule_to_start_timeout_secs")
-            .and_then(|v| v.as_i64())
-            .map(|secs| orcher_proto::prost_types::Duration {
-                seconds: secs,
-                nanos: 0,
-            });
-        let start_to_close_timeout = payload
-            .get("start_to_close_timeout_secs")
-            .and_then(|v| v.as_i64())
-            .map(|secs| orcher_proto::prost_types::Duration {
-                seconds: secs,
-                nanos: 0,
-            });
-        // The timeout the attempt runs under: the task's own, or the default
-        // it was just given for a worker that heartbeats on its own.
-        let heartbeat_timeout = payload
-            .get("heartbeat_timeout_secs")
-            .and_then(|v| v.as_i64())
-            .or(auto_heartbeat_timeout.map(i64::from))
-            .map(|secs| orcher_proto::prost_types::Duration {
-                seconds: secs,
-                nanos: 0,
-            });
-
-        // The task's retry policy, as the engine enforces it.
-        let retry_policy = payload
-            .get("retry_policy")
-            .map(crate::retries::retry_policy::stored_to_proto);
-
-        debug!(
-            workflow_id = %workflow_id,
-            execution_id = %execution_id,
-            task_id = %task_id,
-            task_type = %task_type,
-            "⚡ Returning sync-matched task to worker (0 DB reads on poll side)"
-        );
-
-        let response = PollTaskExecutionResponse {
-            task_token: task_token.into_bytes(),
-            workflow_id: workflow_id.to_string(),
-            execution_id: execution_id.to_string(),
-            task_id: task_id.to_string(),
-            task_type: task_type.to_string(),
-            task_queue: req.task_queue.clone(),
-            namespace: req.namespace.clone(),
-            input: input_bytes,
-            headers: Default::default(),
-            scheduled_time: Some(orcher_proto::prost_types::Timestamp {
-                seconds: sync_task.created_at.timestamp(),
-                nanos: sync_task.created_at.timestamp_subsec_nanos() as i32,
-            }),
-            attempt: dispatched_attempt(payload),
-            schedule_to_start_timeout,
-            start_to_close_timeout,
-            heartbeat_timeout,
-            retry_policy,
-            // Named by `deliverable_task`, which every polled task passes.
-            client_workflow_id: String::new(),
-        };
-
-        Ok(Response::new(response))
-    }
-
-    /// Eagerly claim a single scheduled task and build its poll response.
-    ///
-    /// Calls `mark_started_eager` with a short TTL.  If the SDK drops the response
-    /// (crash, channel close), the reclaimer resets the task back to 'scheduled' once
-    /// the TTL expires — unless the task has a timeout of its own, which recovers it
-    /// instead, or has heartbeated; see `mark_started_eager`.  Returns `None` when the task was already claimed by a poller
-    /// (status != 'scheduled') — callers should treat this as a no-op and move on.
-    ///
-    /// `auto_heartbeat_timeout_secs` is the default heartbeat timeout for a task that
-    /// sets none, given when the worker the task goes to heartbeats on its own; see
-    /// [`Self::auto_heartbeat_timeout`]. Such a task gets no TTL: its heartbeat timeout
-    /// recovers a dropped response instead.
-    async fn build_eager_response_for_task(
-        &self,
-        task: &orcher_storage::schema::types::TaskExecution,
-        identity: &str,
-        eager_ttl: std::time::Duration,
-        auto_heartbeat_timeout_secs: Option<i32>,
-    ) -> Option<PollTaskExecutionResponse> {
+    /// The poll response of a task started for the completing worker as it
+    /// was scheduled; see [`crate::workflows::commands::EagerReturn`].
+    fn eager_task_response(
+        start: &crate::workflows::commands::EagerStart,
+    ) -> PollTaskExecutionResponse {
         use prost_types::Duration as ProstDuration;
-
-        let now = Timestamptz::now();
-        let expires_at = now + eager_ttl;
-        let started_at_ms = now.timestamp_millis();
-
-        // The row's own owner, which is the authority: this path never sees a
-        // request, so there is no caller to take it from.
-        let token = crate::grpc::task_token::encode(&crate::grpc::task_token::NewTaskToken {
-            workflow_id: &task.workflow_id.to_string(),
-            execution_id: &task.execution_id.to_string(),
-            task_id: &task.task_id,
-            attempt: task.attempt_number,
-            started_at_ms,
-            organization_id: task.organization_id,
-        });
-
-        match self
-            .task_execution_repository
-            .mark_started_eager(
-                task.id,
-                identity.to_string(),
-                token.clone(),
-                expires_at,
-                auto_heartbeat_timeout_secs,
-            )
-            .await
-        {
-            Ok(_) => {
-                info!(
-                    task_execution_id = %task.id,
-                    task_id = %task.task_id,
-                    identity = %identity,
-                    expires_at = %expires_at,
-                    "EAGER_DISPATCH: Eagerly claimed task for completing worker"
-                );
-            }
-            Err(e) => {
-                // Race with a normal poller — it won, skip gracefully
-                debug!(
-                    error = %e,
-                    task_execution_id = %task.id,
-                    task_id = %task.task_id,
-                    "Eager claim failed (likely race with poller) — skipping"
-                );
-                return None;
-            }
-        }
+        let task = &start.task;
+        let token = start.token.clone();
+        let auto_heartbeat_timeout_secs = start.auto_heartbeat_timeout_secs;
 
         let schedule_to_start_timeout =
             task.schedule_to_start_timeout_secs
@@ -2239,7 +2663,11 @@ impl ExecutionService {
             .as_ref()
             .map(crate::retries::retry_policy::stored_to_proto);
 
-        Some(PollTaskExecutionResponse {
+        // Started as it was scheduled: it waited only for the completion
+        // that carries it.
+        record_task_wait(&task.task_queue, &task.namespace, task.scheduled_at);
+
+        PollTaskExecutionResponse {
             task_token: token.into_bytes(),
             workflow_id: task.workflow_id.to_string(),
             execution_id: task.execution_id.to_string(),
@@ -2248,7 +2676,7 @@ impl ExecutionService {
             task_queue: task.task_queue.clone(),
             namespace: task.namespace.clone(),
             input: task.input.clone().unwrap_or_default(),
-            headers: Default::default(),
+            headers: crate::workflows::task_headers::from_stored(Some(&task.headers)),
             scheduled_time: Some(prost_types::Timestamp {
                 seconds: task.scheduled_at.timestamp(),
                 nanos: task.scheduled_at.timestamp_subsec_nanos() as i32,
@@ -2260,7 +2688,9 @@ impl ExecutionService {
             retry_policy,
             // Named by the completion that returns it, from the run it reads.
             client_workflow_id: String::new(),
-        })
+            priority: u32::try_from(task.priority).unwrap_or(0),
+            rate_limit: rate_limit_of_metadata(&task.metadata),
+        }
     }
 
     /// Validate that a namespace exists and is active in the database.
@@ -2352,12 +2782,14 @@ impl ExecutionService {
         // fenced write would go through and the rest be refused; the owner
         // applies all of it.
         //
-        // A completion with no commands writes nothing the fence guards — it
-        // carries query or update results, or parks the workflow — so it is
-        // handled wherever it lands, as it always was.
-        let forwarding = (!req.commands.is_empty())
-            .then_some(())
-            .and(self.owner_forwarder.as_ref().zip(metadata.as_ref()));
+        // A completion with no commands goes there too, though it writes
+        // nothing the fence guards: the owner handed the activation out, so it
+        // holds the worker's permit, and the queries and updates it answered.
+        // Handled where it landed, it returned no permit, and the owner's came
+        // back only when its claim expired: under a balancer spreading calls
+        // over engines, every worker's permits ran out and no run was handed
+        // out until they did.
+        let forwarding = self.owner_forwarder.as_ref().zip(metadata.as_ref());
         if let Some((forwarder, metadata)) = forwarding {
             use crate::grpc::forward::{Relayed, Route};
             if let Route::Owner { node, address } = forwarder.route(&req.workflow_id, metadata) {
@@ -2378,7 +2810,11 @@ impl ExecutionService {
                     Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
                 }
             }
-            forwarder.ensure_owned_here(&req.workflow_id).await?;
+            // One that writes nothing the fence guards may still be handled
+            // here when the owner cannot be reached, as before.
+            if !req.commands.is_empty() {
+                forwarder.ensure_owned_here(&req.workflow_id).await?;
+            }
         }
 
         // Only now, on the node that applies it, is the completion checked
@@ -2407,19 +2843,35 @@ impl ExecutionService {
                 token,
             } => (fence, activation, token),
             Admission::Replayed(settled) => {
-                self.finish_replayed(&req.namespace, &req.execution_id, &settled)
+                self.finish_replayed(caller, &req.namespace, &req.execution_id, &settled)
                     .await;
                 return Ok(Response::new(CompleteWorkflowExecutionResponse {
                     eager_tasks: vec![],
                 }));
             }
             Admission::Stale(settled) => {
-                self.finish_stale(&req.namespace, &req.identity, &req.execution_id, &settled);
+                self.finish_stale(
+                    caller,
+                    &req.namespace,
+                    &req.identity,
+                    &req.execution_id,
+                    &settled,
+                );
                 return Ok(Response::new(CompleteWorkflowExecutionResponse {
                     eager_tasks: vec![],
                 }));
             }
         };
+
+        // What the fence read of the run under its lock, and what stays so
+        // while the run is open: a completion that suspends the run needs no
+        // other read of the row (#266).
+        let admitted = fence.as_ref().map(|fence| AdmittedRun {
+            task_queue: fence.task_queue().to_string(),
+            namespace: fence.namespace().to_string(),
+            claimed_by: fence.claimed_by().map(str::to_string),
+            client_workflow_id: fence.client_workflow_id().to_string(),
+        });
 
         // A worker from before cancellation requests did not hand the request
         // to the workflow, so what it reports is the workflow carrying on as if
@@ -2447,17 +2899,42 @@ impl ExecutionService {
             execution_id = %req.execution_id,
             namespace = %req.namespace,
             command_count = commands_count,
-            "🔵 RPC_ENTRY: About to call CommandProcessor.process_commands_with_result (eager task return enabled)"
+            "About to call CommandProcessor.process_commands_with_result (eager task return enabled)"
         );
+
+        // Eager task return: tasks this step schedules on the queue the run's
+        // activation came from go back with the answer, as many as the worker
+        // says it has free task slots for (eager_task_slots), so it starts
+        // them without waiting for a poll. A worker that names no slots gets
+        // none: the engine does not guess a worker's room, which it could only
+        // learn from polls this replica may never have seen. They are chosen
+        // and started in the transactions that schedule them, so no poller is
+        // woken for, or handed, one of them (orcher-io/orcher#214).
+        let eager = (req.eager_task_slots > 0).then(|| {
+            let eager = crate::workflows::commands::EagerReturn::new(
+                req.identity.clone(),
+                req.eager_task_slots as usize,
+                receive_limit,
+                std::time::Duration::from_secs(10),
+                self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
+                self.fairness_gate.clone(),
+            )
+            .for_instance(&req.worker_instance_id);
+            match admitted.as_ref() {
+                Some(run) => eager.on_run_queue(run.task_queue.clone(), run.namespace.clone()),
+                None => eager,
+            }
+        });
 
         // Process commands through CommandProcessor with result for eager task return
         let processed = self
             .command_processor
-            .process_commands_with_result(
+            .process_commands_returning(
                 &req.workflow_id,
                 &req.execution_id,
                 &req.namespace,
                 req.commands,
+                eager.as_ref(),
             )
             .await;
         let processing_result = match processed {
@@ -2538,7 +3015,12 @@ impl ExecutionService {
                 preferred_worker,
             );
             self.polling_manager
-                .notify_work_available(&resume.task_queue, &resume.namespace)
+                .notify_run_ready(
+                    resume.organization_id,
+                    &resume.task_queue,
+                    &resume.namespace,
+                    &req.execution_id,
+                )
                 .await;
         }
 
@@ -2564,7 +3046,7 @@ impl ExecutionService {
 
         // Resolve any query results piggybacked on this completion
         if !req.query_results.is_empty() {
-            self.resolve_query_results(&req.query_results);
+            self.resolve_query_results(&req.execution_id, &req.query_results);
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
@@ -2575,7 +3057,8 @@ impl ExecutionService {
 
         // Resolve any update results piggybacked on this completion
         if !req.update_results.is_empty() {
-            self.resolve_update_results(&req.update_results).await;
+            self.resolve_update_results(&req.execution_id, &req.update_results)
+                .await;
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
@@ -2585,7 +3068,10 @@ impl ExecutionService {
         }
 
         // Single DB lookup shared by claim/permit release, the child→parent
-        // resume, and eager dispatch below.
+        // resume, and eager dispatch below. A completion that suspends the
+        // run, as most do, takes what those need from the fence's read and
+        // reads nothing more; one that ends it reads the row as the ending
+        // left it.
         //
         // It used to be skipped entirely when `identity` was empty, because the
         // round-trip was hoisted here for permit release — which does need an
@@ -2596,22 +3082,38 @@ impl ExecutionService {
         //
         // A lookup error is also not "no such row": `.ok().flatten()` made a
         // failing query indistinguishable from a workflow that has no parent.
-        let workflow_info = match self
-            .workflow_execution_repository
-            .find_by_execution_id(&req.execution_id)
-            .await
-        {
-            Ok(found) => found,
-            Err(e) => {
-                error!(
-                    execution_id = %req.execution_id,
-                    error = %e,
-                    "Could not load the completed execution: if it is a child, its \
-                     parent will not be resumed, and its permit is not returned"
-                );
-                None
+        let read_run = should_release_claim || admitted.is_none();
+        let workflow_info = if read_run {
+            match self
+                .workflow_execution_repository
+                .find_by_execution_id(&req.execution_id)
+                .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    error!(
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Could not load the completed execution: if it is a child, its \
+                         parent will not be resumed, and its permit is not returned"
+                    );
+                    None
+                }
             }
+        } else {
+            None
         };
+
+        // The run's queue and claim, for its permit: from the row when it was
+        // read, else from the fence.
+        let run_permit = workflow_info
+            .as_ref()
+            .map(|w| (w.task_queue.as_str(), w.claimed_by.as_deref()))
+            .or_else(|| {
+                admitted
+                    .as_ref()
+                    .map(|r| (r.task_queue.as_str(), r.claimed_by.as_deref()))
+            });
 
         // Only release claim if workflow is truly finished (CompleteWorkflow or FailWorkflow).
         // If the workflow is just suspending — on tasks, a timer, a child workflow,
@@ -2637,9 +3139,11 @@ impl ExecutionService {
                 .ok();
 
             // Release worker capacity permit
-            if let Some(ref workflow) = workflow_info {
-                self.return_permit(
-                    workflow,
+            if let Some((task_queue, claimed_by)) = run_permit {
+                self.return_permit_on(
+                    caller,
+                    task_queue,
+                    claimed_by,
                     &req.namespace,
                     &req.identity,
                     &req.execution_id,
@@ -2658,9 +3162,11 @@ impl ExecutionService {
             // The permit is released so the worker can poll for other work.
             // The claim is kept so this workflow won't be re-polled until its
             // resume path releases it.
-            if let Some(ref workflow) = workflow_info {
-                self.return_permit(
-                    workflow,
+            if let Some((task_queue, claimed_by)) = run_permit {
+                self.return_permit_on(
+                    caller,
+                    task_queue,
+                    claimed_by,
                     &req.namespace,
                     &req.identity,
                     &req.execution_id,
@@ -2723,72 +3229,39 @@ impl ExecutionService {
             }
         }
 
-        // Eager Task Return via predictive eager dispatch
-        // Uses EagerDispatchIntegration for capacity-aware, prediction-enhanced task selection
-        let eager_tasks =
-            if !processing_result.scheduled_tasks.is_empty() && !req.identity.is_empty() {
-                if let Some(ref workflow) = workflow_info {
-                    let selected = self.eager_dispatch.select_tasks(
-                        &processing_result.scheduled_tasks,
-                        &workflow.workflow_name,
-                        &req.identity,
-                        &workflow.task_queue,
-                        &req.namespace,
-                    );
-
-                    if !selected.is_empty() {
-                        info!(
-                            workflow_id = %req.workflow_id,
-                            execution_id = %req.execution_id,
-                            identity = %req.identity,
-                            eager_task_count = selected.len(),
-                            total_scheduled = processing_result.scheduled_tasks.len(),
-                            "EAGER_DISPATCH: Returning {} tasks via predictive dispatch",
-                            selected.len()
-                        );
-                    }
-
-                    let mut eager_responses = Vec::new();
-                    // Room left in the answer for tasks, with headroom for the
-                    // fields around each. A task that does not fit is not
-                    // claimed here; a poll hands it out instead.
-                    let mut room = receive_limit.saturating_sub(EAGER_ANSWER_HEADROOM);
-                    for eager_task in selected {
-                        let size = eager_task.task.input.as_ref().map_or(0, Vec::len)
-                            + EAGER_ANSWER_HEADROOM;
-                        if size > room {
-                            debug!(
-                                task_id = %eager_task.task.task_id,
-                                input_bytes = size,
-                                "Eager task left to a poll: no room for it in the answer"
-                            );
-                            continue;
-                        }
-                        room -= size;
-                        if let Some(resp) = self
-                            .build_eager_response_for_task(
-                                &eager_task.task,
-                                &req.identity,
-                                std::time::Duration::from_secs(10),
-                                self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
-                            )
-                            .await
-                        {
-                            // Named by the run's own row, already read: an
-                            // eager task skips the poll that names the others.
-                            eager_responses.push(PollTaskExecutionResponse {
-                                client_workflow_id: workflow.client_workflow_id().to_string(),
-                                ..resp
-                            });
-                        }
-                    }
-                    eager_responses
-                } else {
-                    vec![]
-                }
-            } else {
-                vec![]
-            };
+        // The tasks started for the worker as they were scheduled, named by
+        // the run's own row, already read: an eager task skips the poll that
+        // names the others.
+        let client_workflow_id = workflow_info
+            .as_ref()
+            .map(|w| w.client_workflow_id())
+            .or_else(|| admitted.as_ref().map(|r| r.client_workflow_id.as_str()));
+        let eager_tasks: Vec<PollTaskExecutionResponse> = match client_workflow_id {
+            Some(client_workflow_id) => processing_result
+                .eager_started
+                .iter()
+                .map(|start| PollTaskExecutionResponse {
+                    client_workflow_id: client_workflow_id.to_string(),
+                    ..Self::eager_task_response(start)
+                })
+                .collect(),
+            None => processing_result
+                .eager_started
+                .iter()
+                .map(Self::eager_task_response)
+                .collect(),
+        };
+        if !eager_tasks.is_empty() {
+            debug!(
+                workflow_id = %req.workflow_id,
+                execution_id = %req.execution_id,
+                identity = %req.identity,
+                eager_task_count = eager_tasks.len(),
+                eager_task_slots = req.eager_task_slots,
+                total_scheduled = processing_result.scheduled_tasks.len(),
+                "Returning tasks with the workflow completion"
+            );
+        }
 
         // A failure's fate is decided once, here, as it is recorded: retried
         // after a backoff, or final. Only a final failure is an outcome.
@@ -2850,6 +3323,36 @@ impl ExecutionService {
     }
 }
 
+/// How many runs one poll may lease looking for one still open to check.
+const VERIFY_LEASES_PER_POLL: usize = 8;
+
+/// The repository's form of a worker's verdict.
+fn replay_judgement(
+    verdict: Option<orcher_proto::orcher::v1::ReplayVerdict>,
+) -> Result<orcher_storage::repositories::domains::workflow_execution::ReplayJudgement, Status> {
+    use orcher_proto::orcher::v1::replay_verdict::Outcome;
+    use orcher_storage::repositories::domains::workflow_execution::ReplayJudgement;
+    Ok(match verdict.and_then(|verdict| verdict.outcome) {
+        Some(Outcome::Replays(clean)) => ReplayJudgement::Replays {
+            old_branch_patches: clean.old_branch_patches,
+        },
+        Some(Outcome::Diverged(diverged)) => ReplayJudgement::Diverged {
+            detail: serde_json::json!({
+                "kind": diverged.kind,
+                "stepId": diverged.step_id,
+                "entryId": diverged.entry_id,
+                "description": diverged.description,
+                "expected": diverged.expected,
+                "actual": diverged.actual,
+            }),
+        },
+        Some(Outcome::Failed(failed)) => ReplayJudgement::Failed {
+            message: failed.message,
+        },
+        None => return Err(Status::invalid_argument("verdict is required")),
+    })
+}
+
 #[tonic::async_trait]
 impl ExecutionServiceTrait for ExecutionService {
     /// Poll for workflow execution work
@@ -2891,6 +3394,21 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // The calling tenant, read before the request is consumed.
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let connection = request.remote_addr();
+        let received_at = std::time::Instant::now();
+        // A poll that has not been relayed already may be relayed to the
+        // engine whose shards have ready runs this one cannot claim (#283),
+        // with the caller's own credentials. One relayed here already is not
+        // relayed again: told to go elsewhere, it ends with no work.
+        let relay = self
+            .owner_forwarder
+            .clone()
+            .filter(|_| {
+                !request
+                    .metadata()
+                    .contains_key(crate::grpc::forward::FORWARDED_BY_HEADER)
+            })
+            .map(|forwarder| (forwarder, request.metadata().clone()));
         let req = request.into_inner();
         let mut poll_guard = PollDurationGuard::new(&req.task_queue, &req.namespace);
 
@@ -2918,8 +3436,11 @@ impl ExecutionServiceTrait for ExecutionService {
         let _presence = self.worker_liveness.polling(
             organization_id,
             &req.namespace,
+            &req.task_queue,
+            PollKind::Workflow,
             &req.worker_instance_id,
             &req.identity,
+            connection,
         );
 
         // A worker that has said it is shutting down gets no more work. Asked
@@ -2948,9 +3469,21 @@ impl ExecutionServiceTrait for ExecutionService {
         self.validate_namespace(&req.namespace, organization_id.as_ref())
             .await?;
 
+        // A worker running a release under check is first offered the runs
+        // the check covers, one verify activation each. Nothing is claimed
+        // and no permit is taken: the worker only replays the history and
+        // answers with a verdict (RecordReplayVerdict).
+        if req.verify_activations && !req.version_id.is_empty() {
+            if let Some(activation) = self.next_verify_activation(&req, organization_id).await? {
+                poll_guard.success();
+                return Ok(Response::new(activation));
+            }
+        }
+
         // Register worker in capacity registry and acquire permit
         // This enables intelligent dispatch based on worker capacity
         let worker_permits = self.capacity_registry.get_or_register(
+            organization_id,
             &req.task_queue,
             &req.namespace,
             &req.identity,
@@ -3009,7 +3542,40 @@ impl ExecutionServiceTrait for ExecutionService {
         .with_organization_id(organization_id)
         .with_worker_instance_id(Some(req.worker_instance_id.clone()))
         .with_step_ids(&req.supported_step_ids)
-        .with_history_cached(req.history_cached);
+        .with_history_cached(req.history_cached)
+        // A worker that answers candidate activations may be handed runs
+        // bound to an older release, to move them to its own (V117).
+        .with_candidates(req.candidate_activations)
+        // A worker that renews its claims can be given a short term: what it
+        // never answers is handed out again within it.
+        .with_claim_term_secs(self.renewing_claim_term_secs.filter(|_| req.renews_claims))
+        // A worker with every live-run place taken asks only for the runs it
+        // holds; the rest wait for a worker with room (orcher-io/orcher#208).
+        .with_only_held_runs(req.only_held_runs.as_ref().map(|held| {
+            orcher_common::types::dispatch::polling::HeldRuns {
+                execution_ids: held.execution_ids.clone(),
+                or_journal_up_to: held.or_journal_up_to,
+            }
+        }));
+
+        // A worker of the queue's current release that answers candidate
+        // activations is polling: runs on older releases wait for it rather
+        // than go to their own (V117). Recorded at most every few seconds;
+        // a failure costs only that wait, so it is logged and the poll goes on.
+        if req.candidate_activations && !req.version_id.trim().is_empty() {
+            if let Err(e) = self
+                .workflow_execution_repository
+                .saw_candidates(
+                    &req.task_queue,
+                    &req.namespace,
+                    &req.version_id,
+                    organization_id,
+                )
+                .await
+            {
+                warn!(error = %e, task_queue = %req.task_queue, "Failed to record candidate pollers");
+            }
+        }
 
         // Take a permit before polling, so work is only dispatched to a worker
         // with capacity. The guard holds it across the wait below and gives it
@@ -3037,11 +3603,16 @@ impl ExecutionServiceTrait for ExecutionService {
             let polling_manager = self.polling_manager.clone();
             let identity = req.identity.clone();
             let mut polled_tx = polled_tx;
+            // Any poll may be told that the runs are on another engine's
+            // shards (#283). One this engine may relay goes there; one it
+            // may not, such as a poll relayed here already, ends with no
+            // work, and the worker polls again through its balancer rather
+            // than wait here for runs this engine cannot claim.
             tokio::spawn(async move {
                 let result = polling_manager
-                    .poll_execution_until(poll_request, polled_tx.closed())
+                    .poll_execution_or_relay(poll_request, polled_tx.closed())
                     .await;
-                if let Err(Ok(Some(undelivered))) = polled_tx.send(result) {
+                if let Err(Ok(Polled::Activation(undelivered))) = polled_tx.send(result) {
                     polling_manager
                         .hand_back(
                             &undelivered.execution_id,
@@ -3057,6 +3628,25 @@ impl ExecutionServiceTrait for ExecutionService {
             .map_err(|_| Status::internal("The poll ended without an answer"))?
             // The permit goes back when `permit` drops on the way out.
             .map_err(|e| poll_failure("Failed to poll for execution", e))?;
+
+        let poll_response = match poll_response {
+            Polled::Activation(response) => Some(*response),
+            Polled::Nothing => None,
+            Polled::RelayTo(node) => {
+                // The permit taken here goes back as this request ends; the
+                // owner takes its own for any activation it hands out.
+                let wait = std::time::Duration::from_secs(poll_timeout_secs)
+                    .saturating_sub(received_at.elapsed());
+                if let Some(relayed) = self
+                    .relay_poll(relay, node, &req, organization_id, wait, received_at)
+                    .await
+                {
+                    poll_guard.success();
+                    return relayed;
+                }
+                None
+            }
+        };
 
         // No work: the permit goes back with the guard, and the worker is told
         // to poll again.
@@ -3114,6 +3704,7 @@ impl ExecutionServiceTrait for ExecutionService {
                         organization_id,
                         namespace: &req.namespace,
                     },
+                    None,
                 )
                 .await
             {
@@ -3182,27 +3773,6 @@ impl ExecutionServiceTrait for ExecutionService {
                     "Workflow start logged for real-time streaming"
                 );
             }
-
-            // Set started_at timestamp in workflow_executions table on first poll
-            if let Err(e) = self
-                .workflow_execution_repository
-                .update_started_at(&poll_response.execution_id, now)
-                .await
-            {
-                warn!(
-                    workflow_id = %poll_response.workflow_id,
-                    execution_id = %poll_response.execution_id,
-                    error = %e,
-                    "Failed to update started_at timestamp (non-fatal)"
-                );
-            } else {
-                debug!(
-                    workflow_id = %poll_response.workflow_id,
-                    execution_id = %poll_response.execution_id,
-                    started_at = %now,
-                    "Workflow started_at timestamp updated"
-                );
-            }
         }
 
         // Convert journal entries to proto format using JournalMapper
@@ -3262,18 +3832,17 @@ impl ExecutionServiceTrait for ExecutionService {
         // Build response
         // The activation token rides in `stream_entry_id`, the one field every
         // SDK hands back on completion exactly as it received it; see
-        // `activation_token`. The Redis stream id it was named for is no longer
-        // produced. An activation numbered 0 did not come from a claim, and is
+        // `activation_token`. The field keeps its old name on the wire. An
+        // activation numbered 0 did not come from a claim, and is
         // sent no token rather than one no completion could ever match.
-        let activation_token = (poll_response.activation_seq > 0)
-            .then(|| {
-                crate::grpc::activation_token::encode(
-                    &poll_response.execution_id,
-                    poll_response.activation_seq,
-                )
-            })
-            .or_else(|| poll_response.stream_entry_id.clone())
-            .unwrap_or_default();
+        let activation_token = if poll_response.activation_seq > 0 {
+            crate::grpc::activation_token::encode(
+                &poll_response.execution_id,
+                poll_response.activation_seq,
+            )
+        } else {
+            String::new()
+        };
 
         // The claim's term, which the worker renews within while the
         // activation runs (CheckpointWorkflowExecution). Sent only with an
@@ -3285,6 +3854,8 @@ impl ExecutionServiceTrait for ExecutionService {
         );
 
         let response = PollWorkflowExecutionResponse {
+            verify_token: String::new(),
+            candidate_from: poll_response.candidate_from.clone().unwrap_or_default(),
             stream_entry_id: activation_token,
             workflow_id: poll_response.workflow_id.clone(),
             execution_id: poll_response.execution_id.clone(),
@@ -3317,6 +3888,9 @@ impl ExecutionServiceTrait for ExecutionService {
             history_after_entry_id: poll_response.history_after_entry_id,
             client_workflow_id: poll_response.client_workflow_id.clone(),
             claim_term,
+            // Step results ride on a checkpoint, which only an activation with
+            // a token can send.
+            checkpoint_commands_accepted: poll_response.activation_seq > 0,
         };
 
         info!(
@@ -3355,6 +3929,21 @@ impl ExecutionServiceTrait for ExecutionService {
         // worker, which returns the permit kept above.
         let final_response = self.deliverable_activation(final_response, &caller).await;
         undelivered.armed = false;
+        // How long the activation waited for a worker: from when the run
+        // became ready for it to now, whichever path claimed it.
+        if let Some(ready_since) = poll_response.ready_since {
+            orcher_monitoring::metrics::polling::record_schedule_to_start_latency(
+                &poll_response.task_queue,
+                &poll_response.namespace,
+                // Zero for a run made ready by the database a moment ahead
+                // of this engine's clock.
+                std::time::Duration::try_from(
+                    orcher_common::types::time::Timestamptz::now()
+                        .signed_duration_since(ready_since),
+                )
+                .unwrap_or_default(),
+            );
+        }
         Ok(Response::new(final_response))
     }
 
@@ -3409,7 +3998,7 @@ impl ExecutionServiceTrait for ExecutionService {
             execution_id = %req.execution_id,
             command_count = req.commands.len(),
             namespace = %req.namespace,
-            "🔵 RPC_ENTRY: Received CompleteWorkflowExecution request"
+            "Received CompleteWorkflowExecution request"
         );
 
         // Log each command type for debugging
@@ -3422,7 +4011,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 execution_id = %req.execution_id,
                 command_index = idx,
                 command_type = %cmd_type,
-                "🔵 RPC_ENTRY: Command in request"
+                "Command in request"
             );
         }
 
@@ -3530,12 +4119,18 @@ impl ExecutionServiceTrait for ExecutionService {
                 token,
             } => (fence, activation, token),
             Admission::Replayed(settled) => {
-                self.finish_replayed(&req.namespace, &req.execution_id, &settled)
+                self.finish_replayed(caller, &req.namespace, &req.execution_id, &settled)
                     .await;
                 return Ok(Response::new(FailWorkflowExecutionResponse {}));
             }
             Admission::Stale(settled) => {
-                self.finish_stale(&req.namespace, &req.identity, &req.execution_id, &settled);
+                self.finish_stale(
+                    caller,
+                    &req.namespace,
+                    &req.identity,
+                    &req.execution_id,
+                    &settled,
+                );
                 return Ok(Response::new(FailWorkflowExecutionResponse {}));
             }
         };
@@ -3643,6 +4238,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 {
                     self.return_permit(
                         &workflow,
+                        caller,
                         &req.namespace,
                         &req.identity,
                         &req.execution_id,
@@ -3780,6 +4376,7 @@ impl ExecutionServiceTrait for ExecutionService {
             // being offered work at all.
             self.return_permit(
                 &workflow,
+                caller,
                 &req.namespace,
                 &req.identity,
                 &req.execution_id,
@@ -3938,6 +4535,7 @@ impl ExecutionServiceTrait for ExecutionService {
             .and_then(|ctx| ctx.organization_id);
         // The calling tenant, read before the request is consumed.
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let connection = request.remote_addr();
         let req = request.into_inner();
         let mut poll_guard = PollDurationGuard::new(&req.task_queue, &req.namespace);
 
@@ -3962,8 +4560,11 @@ impl ExecutionServiceTrait for ExecutionService {
         let _presence = self.worker_liveness.polling(
             org_id,
             &req.namespace,
+            &req.task_queue,
+            PollKind::Task,
             &req.worker_instance_id,
             &req.identity,
+            connection,
         );
 
         // A worker that has said it is shutting down gets no more tasks, on
@@ -4023,7 +4624,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 .map_err(|e| poll_failure("Failed to poll for a task", e))?;
 
             return match task_opt {
-                Some(crate::engine::dispatch::task_manager::PollTaskResult::Claimed(task)) => {
+                Some(task) => {
                     poll_guard.success();
                     orcher_monitoring::metrics::record_poll_served(
                         "claimed",
@@ -4031,20 +4632,6 @@ impl ExecutionServiceTrait for ExecutionService {
                         &req.namespace,
                     );
                     let built = self.build_task_response(task, req, organization_id).await;
-                    self.deliverable_task(built, &caller).await
-                }
-                Some(crate::engine::dispatch::task_manager::PollTaskResult::SyncMatched(
-                    sync_task,
-                )) => {
-                    poll_guard.success();
-                    orcher_monitoring::metrics::record_poll_served(
-                        "sync_match",
-                        &req.task_queue,
-                        &req.namespace,
-                    );
-                    let built = self
-                        .build_task_response_from_sync_match(sync_task, req, organization_id)
-                        .await;
                     self.deliverable_task(built, &caller).await
                 }
                 None => {
@@ -4064,7 +4651,7 @@ impl ExecutionServiceTrait for ExecutionService {
         warn!(
             task_queue = %req.task_queue,
             namespace = %req.namespace,
-            "⚠️  TaskPollingManager not configured, using legacy polling (CPU spinning!)"
+            "TaskPollingManager not configured, using legacy polling (CPU spinning!)"
         );
 
         let Some(ref coordinator) = self.workflow_coordinator else {
@@ -4135,6 +4722,19 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CompleteTaskExecutionRequest>,
     ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
+        // Applied on a task of its own: see `AppliedApart`.
+        if request.extensions().get::<AppliedApart>().is_none() {
+            if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
+                let mut request = request;
+                request.extensions_mut().insert(AppliedApart);
+                return tokio::spawn(async move { this.complete_task_execution(request).await })
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("The completion could not be applied: {e}"))
+                    })?;
+            }
+        }
+
         authorize_op(
             &request,
             ServiceOperation::CompleteActivityTask,
@@ -4160,6 +4760,11 @@ impl ExecutionServiceTrait for ExecutionService {
             identity = %req.identity,
             "Received CompleteTaskExecution request"
         );
+
+        if let Some(usage) = &req.usage {
+            crate::workflows::journal::agent_view::check_usage(usage)
+                .map_err(Status::invalid_argument)?;
+        }
 
         // Decode task token
         let token = crate::grpc::task_token::decode(&req.task_token)?;
@@ -4199,7 +4804,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // result the task table never recorded.
         let task_exec = match self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await
         {
             Ok(Some(found)) if may_act_on_task(&found, caller, &token) => found,
@@ -4230,6 +4835,23 @@ impl ExecutionServiceTrait for ExecutionService {
                 )));
             }
         };
+
+        // What the task used of its rate limit corrects the key's tokens.
+        if req.rate_limit_used_cost > 0 && task_exec.status == "started" {
+            if let Some(limit) =
+                orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(
+                    &task_exec.metadata,
+                )
+            {
+                self.fairness_gate.rate_limits().used(
+                    task_exec.organization_id,
+                    &task_exec.namespace,
+                    &limit.key,
+                    limit.cost,
+                    req.rate_limit_used_cost,
+                );
+            }
+        }
 
         // The task's type labels its metrics, never its id: an id carries a
         // sequence number, so labelling by it minted a series per loop
@@ -4263,6 +4885,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 task_id,
                 execution_attempt,
                 duration_ms,
+                req.usage.clone(),
             )
             .await
             .map_err(|e| {
@@ -4365,7 +4988,33 @@ impl ExecutionServiceTrait for ExecutionService {
             last_error: None,
         };
 
-        if let Err(e) = self.execution_log_repository.store_entry(&entry).await {
+        // Fetch workflow info once — shared by the row's write, the requeue
+        // and eager dispatch pattern learning, to avoid a second find_by_id
+        // call inside requeue_workflow_for_continuation.
+        let workflow_info = self
+            .workflow_execution_repository
+            .find_by_id(workflow_id_uuid)
+            .await
+            .ok()
+            .flatten();
+
+        // A run whose journal holds its step results replays from the
+        // journal, where this result was committed with the completion: its
+        // row goes in the next batch of rows, rather than in a commit of its
+        // own before the workflow is woken, and the workflow's completion
+        // restores it from the journal should the batch be lost. Any other
+        // run, or one not found, replays from this row: it is written now.
+        let stored = if workflow_info
+            .as_ref()
+            .is_some_and(|wf| wf.step_results_journaled)
+        {
+            self.execution_log_repository
+                .store_completed_soon(entry)
+                .await
+        } else {
+            self.execution_log_repository.store_entry(&entry).await
+        };
+        if let Err(e) = stored {
             error!(
                 error = %e,
                 workflow_id = %workflow_id,
@@ -4402,15 +5051,6 @@ impl ExecutionServiceTrait for ExecutionService {
         // AFTER the claim is released. Notifying before claim release is harmful — pollers wake,
         // find nothing (claim still held), and sleep for the full poll timeout.
 
-        // Fetch workflow info once — shared by both requeue and eager dispatch pattern learning
-        // to avoid a second find_by_id call inside requeue_workflow_for_continuation.
-        let workflow_info = self
-            .workflow_execution_repository
-            .find_by_id(workflow_id_uuid)
-            .await
-            .ok()
-            .flatten();
-
         // Workflow Resume Mechanism: Check if all tasks complete and re-queue workflow
         // This is the critical missing piece that enables workflow continuation after tasks finish
         match self
@@ -4423,6 +5063,7 @@ impl ExecutionServiceTrait for ExecutionService {
                     // Fast path: skip the internal find_by_id since we already have the data
                     self.requeue_workflow_for_continuation_inner(
                         workflow_id_uuid,
+                        wf.organization_id,
                         &wf.execution_id,
                         &wf.namespace,
                         &wf.task_queue,
@@ -4460,10 +5101,13 @@ impl ExecutionServiceTrait for ExecutionService {
             }
         }
 
-        // Record task execution for predictor pattern learning (reuses pre-fetched workflow_info)
+        // Record task execution for predictor pattern learning (reuses pre-fetched workflow_info).
+        // The predictor learns sequences of task types: a task id is unique, so
+        // recording it minted new patterns on every completion and the
+        // predictor grew without bound.
         if let (false, Some(workflow)) = (repeat, workflow_info.as_ref()) {
             self.eager_dispatch
-                .record_task_execution(&workflow.workflow_name, task_id);
+                .record_task_execution(&workflow.workflow_name, &task_type_label);
         }
 
         // Eager tasks for task completion: not returned here.
@@ -4487,6 +5131,19 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<FailTaskExecutionRequest>,
     ) -> Result<Response<FailTaskExecutionResponse>, Status> {
+        // Applied on a task of its own: see `AppliedApart`.
+        if request.extensions().get::<AppliedApart>().is_none() {
+            if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
+                let mut request = request;
+                request.extensions_mut().insert(AppliedApart);
+                return tokio::spawn(async move { this.fail_task_execution(request).await })
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("The failure could not be applied: {e}"))
+                    })?;
+            }
+        }
+
         authorize_op(
             &request,
             ServiceOperation::FailActivityTask,
@@ -4502,6 +5159,11 @@ impl ExecutionServiceTrait for ExecutionService {
             identity = %req.identity,
             "Task execution failed"
         );
+
+        if let Some(usage) = &req.usage {
+            crate::workflows::journal::agent_view::check_usage(usage)
+                .map_err(Status::invalid_argument)?;
+        }
 
         // Decode task token
         let token = crate::grpc::task_token::decode(&req.task_token)?;
@@ -4546,7 +5208,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // Find task execution record by task_token and mark as failed
         let task_execution_lookup_result = self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await;
 
         if let Ok(Some(found)) = task_execution_lookup_result.as_ref() {
@@ -4658,13 +5320,30 @@ impl ExecutionServiceTrait for ExecutionService {
         // or dead-letter mark, and appends TaskFailed. Any error returns an
         // error with the task still started, so its timeout recovers it; a
         // report of a task already recorded changes nothing.
-        let mut decision = self
-            .retry_scheduler
-            .decide(&task, error_type.as_deref(), non_retryable)
-            .map_err(|e| {
-                error!(error = %e, task_id = %task_id, "Failed to evaluate retry policy");
-                Status::internal(format!("Failed to evaluate retry policy: {}", e))
-            })?;
+        // A task that counts against a rate limit: what it used corrects
+        // the key's tokens, and a refusal by the service behind the key
+        // pauses the key on every engine and retries the task once the pause
+        // ends, without counting the attempt against its retry policy.
+        let refusal = self
+            .rate_limit_failure(
+                &task,
+                req.rate_limit_used_cost,
+                req.rate_limited_for.as_ref(),
+            )
+            .await;
+        let (task, mut decision) = match refusal {
+            Some((retried, decision)) => (retried, decision),
+            None => {
+                let decision = self
+                    .retry_scheduler
+                    .decide(&task, error_type.as_deref(), non_retryable)
+                    .map_err(|e| {
+                        error!(error = %e, task_id = %task_id, "Failed to evaluate retry policy");
+                        Status::internal(format!("Failed to evaluate retry policy: {}", e))
+                    })?;
+                (task, decision)
+            }
+        };
         // Work its workflow's cancellation interrupted is not retried: the
         // retry would only run it again. A task told to stop by its heartbeat
         // usually ends here, failing with the cancellation it raised.
@@ -4757,6 +5436,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &task,
             &error_message,
             error_details.as_ref(),
+            req.usage.as_ref(),
             now,
         );
         orcher_storage::repositories::domains::journal::JournalRepository::append_next_on(
@@ -4872,6 +5552,19 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CancelTaskExecutionRequest>,
     ) -> Result<Response<CancelTaskExecutionResponse>, Status> {
+        // Applied on a task of its own: see `AppliedApart`.
+        if request.extensions().get::<AppliedApart>().is_none() {
+            if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
+                let mut request = request;
+                request.extensions_mut().insert(AppliedApart);
+                return tokio::spawn(async move { this.cancel_task_execution(request).await })
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("The cancellation could not be applied: {e}"))
+                    })?;
+            }
+        }
+
         authorize_op(
             &request,
             ServiceOperation::CancelWorkflow,
@@ -4908,7 +5601,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // 2. Mark task execution as cancelled
         let task_exec = match self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await
         {
             // Another organisation's task reads as absent, so the reply cannot
@@ -5071,7 +5764,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // 2. Look up task execution by token
         let task = self
             .task_execution_repository
-            .find_by_task_token(&token.raw)
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
             .await
             .map_err(|e| {
                 // Unavailable, as the other task RPCs answer a failed lookup:
@@ -5148,6 +5841,138 @@ impl ExecutionServiceTrait for ExecutionService {
         }))
     }
 
+    /// Append chunks to the streams of a running task's run.
+    ///
+    /// Taken only from the attempt the task is running: a token of an
+    /// attempt that timed out, was retried or finished is refused, as is an
+    /// append to a run that has ended, and then nothing is stored.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        identity = %request.get_ref().identity,
+        appends = request.get_ref().appends.len()
+    ))]
+    async fn append_run_stream(
+        &self,
+        request: Request<AppendRunStreamRequest>,
+    ) -> Result<Response<AppendRunStreamResponse>, Status> {
+        use orcher_storage::repositories::domains::workflow_execution::{
+            AppendOutcome, StreamAppend, StreamWriter,
+        };
+
+        // An actor operation appends to its instance's streams. Actor calls
+        // carry no namespace: the instance is the caller's organization's.
+        if request.get_ref().actor.is_some() {
+            if !request.get_ref().task_token.is_empty() {
+                return Err(Status::invalid_argument(
+                    "set either task_token or actor, not both",
+                ));
+            }
+            if let Some(identity) = request.extensions().get::<ServiceIdentity>() {
+                crate::grpc::auth::check_operation(identity, ServiceOperation::PollActivityTasks)?;
+            }
+            let Some(streams) = self.actor_streams.clone() else {
+                return Err(Status::unimplemented(
+                    "This server does not take actor stream appends",
+                ));
+            };
+            let received_at = std::time::Instant::now();
+            let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+            let (metadata, _, req) = request.into_parts();
+            return streams
+                .append(caller, &metadata, req, received_at)
+                .await
+                .map(Response::new);
+        }
+
+        authorize_op(
+            &request,
+            ServiceOperation::PollActivityTasks,
+            &request.get_ref().namespace,
+        )?;
+
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+
+        if req.task_token.is_empty() {
+            return Err(Status::invalid_argument("task_token is required"));
+        }
+        let appends: Vec<StreamAppend> = crate::grpc::run_streams::check_appends(req.appends)?
+            .into_iter()
+            .map(|append| StreamAppend {
+                stream: append.stream,
+                sequence: append.sequence,
+                payload: append.payload,
+            })
+            .collect();
+
+        let token = crate::grpc::task_token::decode(&req.task_token)?;
+        let task = self
+            .task_execution_repository
+            .find_by_task_token_of(&token.raw, &token.workflow_id)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to look up task execution for a stream append");
+                Status::unavailable(format!("Could not load the task: {}", e))
+            })?
+            // Another organisation's task reads as an unknown token.
+            .filter(|task| may_act_on_task(task, caller, &token))
+            .ok_or_else(|| {
+                Status::not_found("Task execution not found for the given task token")
+            })?;
+        if task.status != "started" {
+            return Err(Status::failed_precondition(format!(
+                "Task is not running (status: {})",
+                task.status
+            )));
+        }
+
+        let offsets = if appends.is_empty() {
+            Vec::new()
+        } else {
+            let writer = StreamWriter {
+                task_row_id: task.id.as_uuid(),
+                task_token: &token.raw,
+                task_id: &task.task_id,
+                attempt: task.attempt_number,
+            };
+            let outcome = self
+                .workflow_execution_repository
+                .append_run_stream(
+                    task.workflow_id.as_uuid(),
+                    &token.execution_id,
+                    writer,
+                    &appends,
+                )
+                .await
+                .map_err(|e| {
+                    error!(error = %e, task_id = %task.task_id, "Failed to append to a run stream");
+                    Status::unavailable(format!("Could not append to the stream: {e}"))
+                })?;
+            match outcome {
+                AppendOutcome::Appended(offsets) => offsets,
+                AppendOutcome::AttemptNotCurrent => {
+                    return Err(Status::failed_precondition(
+                        "Task is not running: this attempt has ended",
+                    ))
+                }
+                AppendOutcome::RunEnded => {
+                    return Err(Status::failed_precondition(
+                        "The run has ended; its streams take no more chunks",
+                    ))
+                }
+            }
+        };
+
+        Ok(Response::new(AppendRunStreamResponse {
+            offsets: offsets
+                .into_iter()
+                .map(|offset| u64::try_from(offset).unwrap_or_default())
+                .collect(),
+            cancel_requested: self.task_should_stop(&task).await,
+        }))
+    }
+
     /// Record the heartbeats of several running tasks in one call, each as
     /// [`record_task_heartbeat`](Self::record_task_heartbeat) records one, in
     /// two statements per database however many there are: one to find the
@@ -5207,10 +6032,13 @@ impl ExecutionServiceTrait for ExecutionService {
             }
         }
 
-        let raw: Vec<String> = decoded.iter().map(|(_, token)| token.raw.clone()).collect();
+        let raw: Vec<(String, String)> = decoded
+            .iter()
+            .map(|(_, token)| (token.raw.clone(), token.workflow_id.clone()))
+            .collect();
         let tasks = match self
             .task_execution_repository
-            .find_by_task_tokens(&raw)
+            .find_by_task_tokens_of(&raw)
             .await
         {
             Ok(tasks) => tasks,
@@ -5322,6 +6150,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &request.get_ref().namespace,
         )?;
 
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
 
         debug!(
@@ -5339,8 +6168,12 @@ impl ExecutionServiceTrait for ExecutionService {
             return Ok(Response::new(RespondQueryTaskResponse {}));
         }
 
+        let execution_id = self
+            .run_answered_for(&req.task_token, caller, &req.namespace)
+            .await?;
+
         // Resolve pending queries — delivers results to waiting clients
-        self.resolve_query_results(&req.query_results);
+        self.resolve_query_results(&execution_id, &req.query_results);
 
         info!(
             query_count = req.query_results.len(),
@@ -5367,6 +6200,7 @@ impl ExecutionServiceTrait for ExecutionService {
             &request.get_ref().namespace,
         )?;
 
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let req = request.into_inner();
 
         debug!(
@@ -5384,8 +6218,13 @@ impl ExecutionServiceTrait for ExecutionService {
             return Ok(Response::new(RespondUpdateTaskResponse {}));
         }
 
+        let execution_id = self
+            .run_answered_for(&req.task_token, caller, &req.namespace)
+            .await?;
+
         // Resolve pending updates — journals results and delivers to waiting clients
-        self.resolve_update_results(&req.update_results).await;
+        self.resolve_update_results(&execution_id, &req.update_results)
+            .await;
 
         info!(
             update_count = req.update_results.len(),
@@ -5479,6 +6318,20 @@ impl ExecutionServiceTrait for ExecutionService {
         }
 
         let token = crate::grpc::activation_token::decode(&req.task_token);
+        let refusal = req.refused.take().map(|divergence| Refusal {
+            worker_identity: req.identity.clone(),
+            version_id: Some(std::mem::take(&mut req.version_id)).filter(|v| !v.is_empty()),
+            kind: if divergence.kind.is_empty() {
+                "non-determinism".to_string()
+            } else {
+                divergence.kind
+            },
+            step_id: Some(divergence.step_id).filter(|s| !s.is_empty()),
+            entry_id: Some(divergence.entry_id).filter(|e| *e > 0),
+            description: divergence.description,
+            expected: Some(divergence.expected).filter(|s| !s.is_empty()),
+            actual: Some(divergence.actual).filter(|s| !s.is_empty()),
+        });
         self.release_activation(
             &req.workflow_id,
             &req.execution_id,
@@ -5488,6 +6341,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 organization_id: caller,
                 namespace: &req.namespace,
             },
+            refusal,
         )
         .await?;
         Ok(Response::new(ReleaseWorkflowExecutionResponse {}))
@@ -5525,6 +6379,7 @@ impl ExecutionServiceTrait for ExecutionService {
             .map(|_| request.metadata().clone());
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let connection = request.remote_addr();
         let req = request.into_inner();
 
         if req.namespace.is_empty() {
@@ -5563,13 +6418,17 @@ impl ExecutionServiceTrait for ExecutionService {
                 );
                 continue;
             }
-            // Reserved for results recorded before the activation ends; none
-            // are recorded yet, so none may be sent, rather than dropped.
-            if !checkpoint.commands.is_empty() {
+            // The results of steps the activation has finished, recorded with
+            // the renewal; any other command is the completion's to send.
+            if checkpoint
+                .commands
+                .iter()
+                .any(|command| command.command_type != CommandType::RecordStepResult as i32)
+            {
                 refuse(
                     &mut answers[index],
                     tonic::Code::InvalidArgument,
-                    "a checkpoint may not carry commands",
+                    "a checkpoint may carry only RecordStepResult commands",
                 );
                 continue;
             }
@@ -5683,6 +6542,7 @@ impl ExecutionServiceTrait for ExecutionService {
                     &checkpoint.workflow_id,
                     &checkpoint.execution_id,
                     activation,
+                    &checkpoint.commands,
                     Completer {
                         identity: &req.identity,
                         organization_id: caller,
@@ -5710,12 +6570,66 @@ impl ExecutionServiceTrait for ExecutionService {
                 &req.namespace,
                 &req.worker_instance_id,
                 &req.identity,
+                connection,
             );
         }
 
         Ok(Response::new(CheckpointWorkflowExecutionResponse {
             answers,
         }))
+    }
+
+    /// Record a worker's verdict on a verify activation: whether the release
+    /// it runs replays the run's history, and if not, where it diverges.
+    ///
+    /// The verify token is the lease the activation was sent under. A
+    /// verdict under a lease that ran out and was taken over, or one already
+    /// recorded, changes nothing and is not an error: the worker has nothing
+    /// to do differently.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        identity = %request.get_ref().identity,
+        execution_id = %request.get_ref().execution_id
+    ))]
+    async fn record_replay_verdict(
+        &self,
+        request: Request<RecordReplayVerdictRequest>,
+    ) -> Result<Response<RecordReplayVerdictResponse>, Status> {
+        authorize_op(
+            &request,
+            ServiceOperation::CompleteWorkflowStep,
+            &request.get_ref().namespace,
+        )?;
+        let req = request.into_inner();
+        if req.namespace.is_empty() {
+            return Err(Status::invalid_argument("namespace is required"));
+        }
+        if req.verify_token.is_empty() {
+            return Err(Status::invalid_argument("verify_token is required"));
+        }
+        let judgement = replay_judgement(req.verdict)?;
+        let recorded = self
+            .workflow_execution_repository
+            .record_replay_verdict(&req.verify_token, &judgement)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to record a replay verdict");
+                Status::internal("failed to record the replay verdict")
+            })?;
+        if recorded {
+            info!(
+                execution_id = %req.execution_id,
+                identity = %req.identity,
+                verdict = ?judgement,
+                "Recorded a replay verdict"
+            );
+        } else {
+            debug!(
+                execution_id = %req.execution_id,
+                "Replay verdict under a lease no longer held; dropped"
+            );
+        }
+        Ok(Response::new(RecordReplayVerdictResponse {}))
     }
 
     /// Record that a worker is shutting down.
@@ -5802,7 +6716,7 @@ impl ExecutionServiceTrait for ExecutionService {
 
 /// What a task completion found when it came to record itself.
 #[derive(Debug)]
-enum CompletionOutcome {
+pub(crate) enum CompletionOutcome {
     /// This report completed the attempt and journaled TaskCompleted.
     Applied,
     /// The task's completion was already journaled. Carries the recorded
@@ -5870,12 +6784,17 @@ impl ExecutionService {
         }
     }
 
-    /// Batch task completion: mark_completed + outbox complete + journal append
-    /// in a single PostgreSQL transaction.
+    /// Record a task's completion: mark the attempt completed and journal its
+    /// `TaskCompleted` and `StepCompleted` entries, in one transaction.
     ///
-    /// This reduces 5 sequential DB round-trips (each with its own commit) to 1 transaction
-    /// with 1 commit. With synchronous_commit=on, this saves ~880ms per task (4 × 220ms fdatasync).
-    /// With synchronous_commit=off, saves ~4-8ms per task (4 × 1-2ms).
+    /// Each completion takes the execution's journal lock and holds it to its
+    /// commit, so the completions of one workflow's parallel tasks used to run
+    /// strictly one after another, each with a commit of its own: a hundred of
+    /// them took about 1.6s. Completions of one execution that arrive while
+    /// one is being applied now wait for it and are then applied together, in
+    /// one transaction that takes the lock once and commits once (see
+    /// [`TaskCompletions`]). Each request still gets its own outcome.
+    #[allow(clippy::too_many_arguments)]
     async fn complete_task_batch(
         &self,
         task_execution_id: uuid::Uuid,
@@ -5886,317 +6805,52 @@ impl ExecutionService {
         task_id: &str,
         execution_attempt: i32,
         duration_ms: Option<i64>,
+        usage: Option<orcher_proto::orcher::v1::TaskUsage>,
     ) -> OrcherResult<CompletionOutcome> {
-        use sqlx::Row;
-
         // Route the completion transaction to the workflow's shard so the task-status
-        // UPDATE, outbox complete, and TaskCompleted journal insert all land on the same
-        // pool that holds the workflow's rows (co-located; matches the create path).
+        // UPDATE and the journal entries land on the same pool that holds the
+        // workflow's rows (co-located; matches the create path).
         let wf_uuid = uuid::Uuid::parse_str(workflow_id).map_err(|e| {
             OrcherError::internal(format!("Invalid workflow_id UUID in completion: {}", e))
         })?;
-        let pool = self.task_execution_repository.pool_for_workflow(wf_uuid);
-        let mut tx = pool.begin().await.map_err(|e| {
-            OrcherError::internal(format!(
-                "Failed to begin task completion transaction: {}",
-                e
-            ))
-        })?;
-
-        let now = Timestamptz::now();
-
-        // Serialize journal work for this execution and make completion idempotent
-        // to at-least-once re-delivery: a task re-dispatched during failover re-drive
-        // can be completed more than once. The transaction-scoped advisory lock (held
-        // until commit) makes the dedup check + append below atomic against a
-        // concurrent completion, and shares the same key as get_next_event_id.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("{}:{}", workflow_id, execution_id))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| OrcherError::internal(format!("Failed to acquire journal lock: {}", e)))?;
-
-        // 1. Mark this attempt completed — only if it is still the one running.
-        //    The row is the attempt: a retry is a new row with its own token, so
-        //    a report from an attempt that was timed out or failed and then
-        //    retried finds its own row no longer started, whatever became of
-        //    the attempt that replaced it.
-        let rows_affected = sqlx::query(
-            r#"
-            UPDATE task_executions
-            SET status = 'completed',
-                result = $2,
-                completed_at = $3,
-                updated_at = $4
-            WHERE id = $1 AND status = 'started'
-            "#,
-        )
-        .bind(task_execution_id)
-        .bind(result)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| OrcherError::internal(format!("Failed to mark task as completed: {}", e)))?
-        .rows_affected();
-
-        if rows_affected == 0 {
-            // Say why, from the same transaction. A row already completed was
-            // completed by this very attempt, so this report repeats one that
-            // is recorded; any other status means the attempt ended some other
-            // way and its result must not be recorded now.
-            let row: Option<(String, Option<Vec<u8>>, i32)> = sqlx::query_as(
-                "SELECT status, result, attempt_number FROM task_executions WHERE id = $1",
+        let pool = self
+            .task_execution_repository
+            .pool_for_workflow(wf_uuid)
+            .clone();
+        let outcome = self
+            .task_completions
+            .apply(
+                pool,
+                TaskCompletion {
+                    task_execution_id,
+                    result: result.to_vec(),
+                    workflow_id: workflow_id.to_string(),
+                    execution_id: execution_id.to_string(),
+                    task_id: task_id.to_string(),
+                    execution_attempt,
+                    duration_ms,
+                    usage,
+                },
             )
-            .bind(task_execution_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("Failed to read the task's status: {}", e))
-            })?;
-            return Ok(match row {
-                Some((status, result, attempt)) if status == "completed" => {
-                    CompletionOutcome::AlreadyCompleted {
-                        result: result.unwrap_or_default(),
-                        attempt,
-                    }
-                }
-                Some((status, _, _)) => CompletionOutcome::NotStarted(status),
-                None => CompletionOutcome::Missing,
-            });
-        }
-
-        // A task re-dispatched during failover re-drive can be running as a
-        // second row while the first has already answered it. The journal is
-        // what the workflow replays, so it gets one TaskCompleted per task: if
-        // one is there, this report is a duplicate and its own result is not
-        // kept. Its row is still finished, though, and with the journaled
-        // result: left started, the timeout watcher would retry a task that
-        // has completed, and the workflow would count it as still running.
-        // (V049 keeps a repeated ScheduleTask from inserting such a row, but
-        // only for rows scheduled by command, so this stays reachable.)
-        // The result is the task's StepCompleted entry's; a TaskCompleted
-        // written before those entries carries it itself.
-        type Journaled = (Option<String>, Option<i32>, Option<serde_json::Value>);
-        let journaled: Option<Journaled> = sqlx::query_as(
-            r#"
-            SELECT tc.payload->>'result', (tc.payload->>'execution_attempt')::int,
-                   (SELECT sc.payload->'result'
-                    FROM workflow_execution_journal sc
-                    WHERE sc.workflow_id = $1 AND sc.execution_id = $2
-                      AND sc.event_type = 'StepCompleted'
-                      AND sc.payload->>'step_name' = $3
-                    LIMIT 1)
-            FROM workflow_execution_journal tc
-            WHERE tc.workflow_id = $1 AND tc.execution_id = $2
-              AND tc.event_type = 'TaskCompleted'
-              AND tc.payload->>'task_id' = $3
-            ORDER BY tc.event_id
-            LIMIT 1
-            "#,
-        )
-        .bind(workflow_id)
-        .bind(execution_id)
-        .bind(task_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
-            OrcherError::internal(format!("Failed to check completion idempotency: {}", e))
-        })?;
-        if let Some((journaled_result, journaled_attempt, step_result)) = journaled {
-            let from_step =
-                step_result.map(|result| serde_json::to_vec(&result).unwrap_or_default());
-            let recorded = journaled_result
-                .map(|encoded| {
-                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
-                        .map_err(|e| {
-                            OrcherError::internal(format!(
-                                "Journaled task result is not base64: {}",
-                                e
-                            ))
-                        })
-                })
-                .transpose()?
-                .or(from_step)
-                .unwrap_or_default();
-            sqlx::query("UPDATE task_executions SET result = $2 WHERE id = $1")
-                .bind(task_execution_id)
-                .bind(&recorded)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!("Failed to finish a duplicate task row: {}", e))
-                })?;
-            tx.commit().await.map_err(|e| {
-                OrcherError::internal(format!("Failed to commit a duplicate task row: {}", e))
-            })?;
+            .await?;
+        if matches!(outcome, CompletionOutcome::Applied) {
             info!(
+                task_execution_id = %task_execution_id_str,
                 task_id = %task_id,
-                workflow_id = %workflow_id,
-                "Duplicate task completion: row finished, journaled result kept"
+                "Task completion committed (mark_completed + journal)"
             );
-            return Ok(CompletionOutcome::AlreadyCompleted {
-                result: recorded,
-                attempt: journaled_attempt.unwrap_or(execution_attempt),
-            });
         }
-
-        // 2. The outbox row is already completed by this point, so nothing is done
-        //    here.
-        //
-        //    A dispatch_task's outbox entry records that the dispatch was
-        //    *emitted*, and the outbox processor completes it as soon as the
-        //    executor returns — long before the worker's result arrives here.
-        //    This step used to look the row up by `payload->>'task_execution_id'`
-        //    and complete it if still pending; measured over a live workload it
-        //    matched 0 of 540 times, because there is nothing left to find.
-        //
-        //    It was a fallback for the rare case where the processor's own
-        //    mark_completed fails and leaves a row in 'processing'. That case is
-        //    already handled by cleanup_stuck_tasks, which the outbox processor
-        //    runs on a timer — so the fallback bought nothing and cost an
-        //    unindexable JSON predicate on the hottest table, inside the
-        //    completion transaction.
-
-        // 3. Get next event ID and append TaskCompleted journal entry
-        let next_event_id: i64 = sqlx::query("SELECT get_next_event_id($1, $2) as next_id")
-            .bind(workflow_id)
-            .bind(execution_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("Failed to get next event ID in batch tx: {}", e))
-            })?
-            .try_get("next_id")
-            .map_err(|e| OrcherError::internal(format!("Failed to parse next event ID: {}", e)))?;
-
-        // The result goes in the task's StepCompleted entry, appended below,
-        // and only there: it is what the workflow reads.
-        let attributes = serde_json::json!({
-            "task_id": task_id,
-            "execution_attempt": execution_attempt,
-            "duration_ms": duration_ms,
-            "completed_at": Timestamptz::now().to_rfc3339(),
-        });
-
-        let journal_entry = orcher_storage::schema::types::journal::JournalEntry::new(
-            workflow_id.to_string(),
-            execution_id.to_string(),
-            next_event_id,
-            "TaskCompleted".to_string(),
-            attributes,
-        );
-
-        sqlx::query(
-            r#"
-            INSERT INTO workflow_execution_journal (
-                organization_id, workflow_id, execution_id, event_id, event_type,
-                timestamp, payload, version, task_id
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            -- Defense-in-depth: the advisory lock above already serializes event_id
-            -- allocation, but a residual duplicate append degrades to a no-op rather
-            -- than surfacing a uq_journal_event_id error to the client.
-            ON CONFLICT (workflow_id, execution_id, event_id) DO NOTHING
-            "#,
-        )
-        .bind(journal_entry.organization_id)
-        .bind(&journal_entry.workflow_id)
-        .bind(&journal_entry.execution_id)
-        .bind(journal_entry.event_id)
-        .bind(&journal_entry.event_type)
-        .bind(journal_entry.timestamp)
-        .bind(&journal_entry.payload)
-        .bind(journal_entry.version)
-        .bind(journal_entry.task_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            OrcherError::internal(format!("Failed to append journal entry in batch tx: {}", e))
-        })?;
-
-        // 4. The step's result, as its workflow reads it, with the rest.
-        crate::workflows::journal::SettledStep {
-            step_name: task_id.to_string(),
-            step_type: ExecutionStepType::Task,
-            status: ExecutionLogStatus::Completed,
-            execution_attempt,
-            result: Some(crate::workflows::journal::result_value(result)),
-            error_message: None,
-            error_details: None,
-            completed_at: Some(now),
-            duration_ms,
-        }
-        .append_on(&mut tx, workflow_id, execution_id)
-        .await?;
-
-        // Commit all 4 operations in one round-trip
-        tx.commit().await.map_err(|e| {
-            OrcherError::internal(format!("Failed to commit task completion batch: {}", e))
-        })?;
-
-        info!(
-            task_execution_id = %task_execution_id_str,
-            task_id = %task_id,
-            "Task completion batch committed (mark_completed + outbox + journal)"
-        );
-
-        Ok(CompletionOutcome::Applied)
+        Ok(outcome)
     }
 
     /// Rebuild the `StepCompleted` entries of a run whose journal does not
-    /// hold them (one created before step results were journal entries) from
-    /// its execution log, appended after the journal's own entries and
-    /// numbered on from them. `StepCompleted` entries its journal does hold
-    /// are sent without attributes, as they were then.
-    ///
-    /// Every activation of such a run reads its whole execution log; a run
-    /// created now reads neither.
+    /// hold them; see [`rebuild_step_results`].
     async fn rebuild_step_results(
         &self,
         journal: &mut Vec<orcher_proto::orcher::v1::JournalEntry>,
         workflow_id: &str,
     ) -> Result<(), Status> {
-        use orcher_proto::orcher::v1::{journal_entry::Attributes, EntryType, JournalEntry};
-
-        for entry in journal.iter_mut() {
-            if entry.entry_type == EntryType::StepCompleted as i32 {
-                entry.entry_type = EntryType::Unspecified as i32;
-                entry.attributes = None;
-            }
-        }
-
-        let workflow_uuid = Uuid::parse_str(workflow_id).map_err(|e| {
-            error!(error = %e, workflow_id = %workflow_id, "Invalid workflow_id UUID");
-            Status::internal(format!("Invalid workflow_id: {}", e))
-        })?;
-        let steps = self
-            .execution_log_repository
-            .list_entries(workflow_uuid)
-            .await
-            .map_err(|e| {
-                error!(error = %e, workflow_id = %workflow_id, "Failed to load step results");
-                Status::internal(format!("Failed to load step results: {}", e))
-            })?;
-
-        let mut next_entry_id = journal.iter().map(|e| e.entry_id).max().unwrap_or(0) + 1;
-        for row in &steps {
-            let step = crate::workflows::journal::SettledStep::from(row);
-            if !step.is_readable() {
-                continue;
-            }
-            let attributes = step.attributes();
-            journal.push(JournalEntry {
-                entry_id: next_entry_id,
-                timestamp: attributes.completed_at,
-                entry_type: EntryType::StepCompleted as i32,
-                version: 1,
-                task_id: 0,
-                attributes: Some(Attributes::StepCompleted(attributes)),
-            });
-            next_entry_id += 1;
-        }
-        Ok(())
+        rebuild_step_results(journal, workflow_id, self.execution_log_repository.as_ref()).await
     }
 
     /// Hand the run `execution_id`'s outcome to the clients waiting on its
@@ -6210,6 +6864,12 @@ impl ExecutionService {
     /// re-reads the chain on its own within a few seconds, so a lookup that
     /// fails costs latency, not an answer.
     async fn answer_result_waiters(&self, execution_id: &str) {
+        // The other engines' waiters too: a client often waits on another
+        // engine than the one that ended its run, which otherwise heard of
+        // the end only at its next look (#280).
+        if let Some(signals) = self.workflow_execution_repository.work_signals() {
+            signals.run_ended(Uuid::parse_str(execution_id).ok(), execution_id);
+        }
         let Some(ref notifier) = self.workflow_completion_notifier else {
             return;
         };
@@ -6417,6 +7077,51 @@ impl ExecutionService {
             .unwrap_or(false)
     }
 
+    /// The run whose queries or updates a `RespondQueryTask` or
+    /// `RespondUpdateTask` answers: the one its activation token names, which
+    /// must be a run the caller may act on, in the namespace it named, and an
+    /// activation of it that has been handed out.
+    ///
+    /// These requests name no run but in the token, and their answers used to
+    /// reach whichever run's question had the id they carried, whoever sent
+    /// them. Workers answer on the completion of the activation the questions
+    /// came with, which is fenced; no SDK calls these, so an answer here
+    /// without the activation token is refused rather than guessed at.
+    async fn run_answered_for(
+        &self,
+        task_token: &[u8],
+        caller: Option<uuid::Uuid>,
+        namespace: &str,
+    ) -> Result<String, Status> {
+        let token = crate::grpc::activation_token::decode(task_token).ok_or_else(|| {
+            Status::invalid_argument(
+                "task_token must be the activation token of the workflow activation \
+                     the answers are for",
+            )
+        })??;
+        let run = self
+            .workflow_execution_repository
+            .find_by_execution_id(&token.execution_id)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to find the workflow execution: {e}")))?
+            .filter(|run| {
+                crate::grpc::tenant::may_act_on(run.organization_id, caller)
+                    && run.namespace == namespace
+                    && token.activation_seq <= run.activation_seq
+            });
+        match run {
+            Some(run) => Ok(run.execution_id),
+            None => {
+                warn!(
+                    execution_id = %token.execution_id,
+                    "Refusing answers for a workflow execution outside the caller's \
+                     organization or namespace"
+                );
+                Err(execution_not_found(&token.execution_id))
+            }
+        }
+    }
+
     /// Collect pending queries for a given execution_id from the shared registry.
     ///
     /// Returns `QueryRequest` proto messages to attach to the poll response.
@@ -6429,12 +7134,7 @@ impl ExecutionService {
             return vec![];
         };
 
-        let mut queries = Vec::new();
-        for entry in registry.iter() {
-            if entry.value().execution_id == execution_id {
-                queries.push(entry.value().request.clone());
-            }
-        }
+        let queries = registry.questions_for(execution_id);
 
         if !queries.is_empty() {
             debug!(
@@ -6447,31 +7147,32 @@ impl ExecutionService {
         queries
     }
 
-    /// Resolve pending queries with results from a worker.
+    /// Resolve pending queries of the run `execution_id` with a worker's results.
     ///
     /// Called by both `respond_query_task` and `complete_workflow_execution`
-    /// when query_results are returned.
-    fn resolve_query_results(&self, query_results: &[orcher_proto::orcher::v1::QueryResult]) {
+    /// when query_results are returned, once each has shown that the caller
+    /// acts for that run: a result reaches only that run's queries.
+    fn resolve_query_results(
+        &self,
+        execution_id: &str,
+        query_results: &[orcher_proto::orcher::v1::QueryResult],
+    ) {
         let Some(ref registry) = self.pending_queries else {
             return;
         };
 
         for qr in query_results {
-            if let Some((_, pending)) = registry.remove(&qr.query_id) {
-                // Write the result and notify the waiting client
-                if let Ok(mut result) = pending.result.lock() {
-                    *result = Some(qr.clone());
-                }
-                pending.notify.notify_one();
-
+            if let Some(answering) = registry.answer(execution_id, &qr.query_id) {
+                answering.deliver(qr.clone());
                 debug!(
                     query_id = %qr.query_id,
                     "Query result delivered to waiting client"
                 );
             } else {
                 warn!(
+                    execution_id = %execution_id,
                     query_id = %qr.query_id,
-                    "Received query result for unknown/expired query ID"
+                    "Received a query result for no query of this run waiting"
                 );
             }
         }
@@ -6489,12 +7190,7 @@ impl ExecutionService {
             return vec![];
         };
 
-        let mut updates = Vec::new();
-        for entry in registry.iter() {
-            if entry.value().execution_id == execution_id {
-                updates.push(entry.value().request.clone());
-            }
-        }
+        let updates = registry.questions_for(execution_id);
 
         if !updates.is_empty() {
             debug!(
@@ -6507,13 +7203,16 @@ impl ExecutionService {
         updates
     }
 
-    /// Resolve pending updates with results from a worker.
+    /// Resolve pending updates of the run `execution_id` with a worker's results.
     ///
     /// Called by both `respond_update_task` and `complete_workflow_execution`
-    /// when update_results are returned. Unlike queries, updates are journaled
-    /// for replay durability before notifying the waiting client.
+    /// when update_results are returned, once each has shown that the caller
+    /// acts for that run: a result reaches only that run's updates. Unlike
+    /// queries, updates are journaled for replay durability before notifying
+    /// the waiting client.
     async fn resolve_update_results(
         &self,
+        execution_id: &str,
         update_results: &[orcher_proto::orcher::v1::UpdateResult],
     ) {
         let Some(ref registry) = self.pending_updates else {
@@ -6523,7 +7222,7 @@ impl ExecutionService {
         let journal_service = JournalService::new(self.journal_repository.clone());
 
         for ur in update_results {
-            if let Some((_, pending)) = registry.remove(&ur.update_id) {
+            if let Some(pending) = registry.answer(execution_id, &ur.update_id) {
                 // Journal UpdateAccepted entry
                 let accepted_attrs = serde_json::json!({
                     "update_id": ur.update_id,
@@ -6534,7 +7233,7 @@ impl ExecutionService {
                 if let Err(e) = journal_service
                     .append_entry(
                         &pending.workflow_id,
-                        &pending.execution_id,
+                        execution_id,
                         "UpdateAccepted",
                         accepted_attrs,
                     )
@@ -6573,7 +7272,7 @@ impl ExecutionService {
                 if let Err(e) = journal_service
                     .append_entry(
                         &pending.workflow_id,
-                        &pending.execution_id,
+                        execution_id,
                         "UpdateCompleted",
                         completed_attrs,
                     )
@@ -6586,11 +7285,8 @@ impl ExecutionService {
                     );
                 }
 
-                // Write the result and notify the waiting client
-                if let Ok(mut result) = pending.result.lock() {
-                    *result = Some(ur.clone());
-                }
-                pending.notify.notify_one();
+                // Hand the result to the waiting clients
+                pending.deliver(ur.clone());
 
                 debug!(
                     update_id = %ur.update_id,
@@ -6598,8 +7294,9 @@ impl ExecutionService {
                 );
             } else {
                 warn!(
+                    execution_id = %execution_id,
                     update_id = %ur.update_id,
-                    "Received update result for unknown/expired update ID"
+                    "Received an update result for no update of this run waiting"
                 );
             }
         }
@@ -6607,9 +7304,8 @@ impl ExecutionService {
 
     /// Re-queue workflow execution for continuation after task completion
     ///
-    /// This method pushes the workflow execution back to the Redis matching queue
-    /// so that the SDK can poll and resume the workflow. This is the critical
-    /// missing piece that enables workflow resume after tasks complete.
+    /// Releases the run's claim and hands it to a poller, so a worker picks it
+    /// up, replays its journal and carries on from the tasks that finished.
     ///
     /// # Arguments
     ///
@@ -6620,18 +7316,14 @@ impl ExecutionService {
     /// 1. Task completes → `complete_task_execution()`
     /// 2. Check if all tasks done → `check_should_requeue_workflow()`
     /// 3. If all done → `requeue_workflow_for_continuation()` ← this method
-    /// 4. Push execution_id to Redis matching queue
-    /// 5. Notify polling manager
+    /// 4. Release the claim and push the run onto the in-memory continuation queue
+    /// 5. Notify the polling manager
     /// 6. SDK polls → finds workflow → replays journal → continues execution
-    ///
-    /// # Redis Queue Key Format
-    ///
-    /// Uses same format as workflow start: `{task_queue}:{namespace}`
     ///
     /// # Fallback
     ///
-    /// If Redis is unavailable, the notification to polling manager still happens,
-    /// and PostgreSQL-based polling fallback will eventually pick up the workflow.
+    /// If the wake-up fails, the run's row is still claimable, and the next
+    /// poll of its queue claims it from PostgreSQL.
     async fn requeue_workflow_for_continuation(&self, workflow_id: Uuid) -> OrcherResult<()> {
         // Query workflow execution to get execution_id, namespace, and task_queue
         let workflow_execution = self
@@ -6642,6 +7334,7 @@ impl ExecutionService {
 
         self.requeue_workflow_for_continuation_inner(
             workflow_id,
+            workflow_execution.organization_id,
             &workflow_execution.execution_id,
             &workflow_execution.namespace,
             &workflow_execution.task_queue,
@@ -6653,9 +7346,72 @@ impl ExecutionService {
     ///
     /// Callers that already hold a `WorkflowExecution` can skip the extra DB round-trip by
     /// calling this directly. `requeue_workflow_for_continuation` delegates here after fetching.
+    ///
+    /// Wake-ups of one execution asked for together run in shared rounds
+    /// (see [`WakeRounds`](super::wake_rounds::WakeRounds)): each releases the
+    /// claim or records the wake-up from the row as it is then, so a round
+    /// that starts after a wake-up was asked for covers it. A fan-out's
+    /// completions used to queue on the workflow row's lock, one update each.
     async fn requeue_workflow_for_continuation_inner(
         &self,
         workflow_id: Uuid,
+        organization_id: Option<Uuid>,
+        execution_id: &str,
+        namespace: &str,
+        task_queue: &str,
+    ) -> OrcherResult<()> {
+        let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) else {
+            return self
+                .wake_for_continuation(
+                    workflow_id,
+                    organization_id,
+                    execution_id,
+                    namespace,
+                    task_queue,
+                )
+                .await;
+        };
+        let (execution, namespace, task_queue) = (
+            Arc::<str>::from(execution_id),
+            Arc::<str>::from(namespace),
+            Arc::<str>::from(task_queue),
+        );
+        let key = execution.clone();
+        self.wake_rounds
+            .wake(&key, move || {
+                let this = this.clone();
+                let (execution, namespace, task_queue) =
+                    (execution.clone(), namespace.clone(), task_queue.clone());
+                async move {
+                    if let Err(e) = this
+                        .wake_for_continuation(
+                            workflow_id,
+                            organization_id,
+                            &execution,
+                            &namespace,
+                            &task_queue,
+                        )
+                        .await
+                    {
+                        error!(
+                            workflow_id = %workflow_id,
+                            error = %e,
+                            "Failed to re-queue workflow for continuation (non-fatal, polling fallback will work)"
+                        );
+                    }
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    /// One wake-up of the execution, as
+    /// [`requeue_workflow_for_continuation_inner`](Self::requeue_workflow_for_continuation_inner)
+    /// runs it.
+    async fn wake_for_continuation(
+        &self,
+        workflow_id: Uuid,
+        organization_id: Option<Uuid>,
         execution_id: &str,
         namespace: &str,
         task_queue: &str,
@@ -6676,6 +7432,61 @@ impl ExecutionService {
             execution_id = %execution_id,
             "Releasing claim before re-queue"
         );
+
+        // A poll waiting here for a run of the queue is handed this one: its
+        // claim released and the run claimed for the poll in one
+        // transaction, so no scan takes it meanwhile (#276). Held for the
+        // worker process that keeps its journal, that process's poll first.
+        //
+        // Only on the run's owner. Claims are the owner's alone (#283): a poll
+        // here handed a run another engine owns took its permit here, and the
+        // run's completions, relayed to the owner, never returned it, so under
+        // load every worker's permits ran out and no run was handed out at
+        // all. Elsewhere the run is released below, and the announcement of
+        // its release wakes a poll on the owner.
+        let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
+        let handed = if self
+            .owner_forwarder
+            .as_ref()
+            .is_none_or(|forwarder| forwarder.hands_out_here(&workflow_id.to_string()))
+        {
+            self.polling_manager
+                .hand_to_waiting_poll(
+                    organization_id,
+                    task_queue,
+                    namespace,
+                    execution_id,
+                    preferred_worker.as_deref(),
+                )
+                .await
+        } else {
+            crate::engine::dispatch::polling_manager::Handed::NoPollWaiting
+        };
+        match handed {
+            crate::engine::dispatch::polling_manager::Handed::ToPoll => {
+                debug!(
+                    workflow_id = %workflow_id,
+                    execution_id = %execution_id,
+                    "Woken run handed to a waiting poll"
+                );
+                return Ok(());
+            }
+            crate::engine::dispatch::polling_manager::Handed::Deferred => return Ok(()),
+            crate::engine::dispatch::polling_manager::Handed::Released
+            | crate::engine::dispatch::polling_manager::Handed::NotFound => {
+                return self
+                    .queue_released_run(
+                        workflow_id,
+                        organization_id,
+                        execution_id,
+                        namespace,
+                        task_queue,
+                        preferred_worker,
+                    )
+                    .await;
+            }
+            crate::engine::dispatch::polling_manager::Handed::NoPollWaiting => {}
+        }
 
         // Not released while an activation is still out: that activation's
         // completion takes the wake-up instead, rather than a second worker
@@ -6706,29 +7517,43 @@ impl ExecutionService {
             }
         }
 
-        // Fast path: push to in-memory continuation queue for direct dispatch
-        // This skips Redis round-trip and the expensive claim scan query.
-        // Hold it for the worker process that keeps this run's journal (the
-        // journal holder), whose polls take it first.
-        let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
-        self.polling_manager.push_continuation(
-            task_queue,
-            namespace,
+        self.queue_released_run(
+            workflow_id,
+            organization_id,
             execution_id,
-            preferred_worker.clone(),
-        );
+            namespace,
+            task_queue,
+            preferred_worker,
+        )
+        .await
+    }
 
+    /// Tell polls of a run whose claim was released to resume it.
+    async fn queue_released_run(
+        &self,
+        workflow_id: Uuid,
+        organization_id: Option<Uuid>,
+        execution_id: &str,
+        namespace: &str,
+        task_queue: &str,
+        preferred_worker: Option<String>,
+    ) -> OrcherResult<()> {
+        // Not queued for a claim by id as well: a released run is claimable
+        // by any scan of its database, which most often took it before the
+        // poll that popped it, whose claim then found nothing (#276). Held a
+        // moment in the database for the worker process that keeps its
+        // journal, `preferred_worker`, as the release left it.
         debug!(
             workflow_id = %workflow_id,
             execution_id = %execution_id,
             task_queue = %task_queue,
             preferred_worker = ?preferred_worker,
-            "⚡ Requeue: pushed to continuation queue (skips Redis)"
+            "Requeue: released for the scan of its database"
         );
 
         // Notify polling manager to wake a waiting poller
         self.polling_manager
-            .notify_work_available(task_queue, namespace)
+            .notify_run_ready(organization_id, task_queue, namespace, execution_id)
             .await;
 
         trace!(
@@ -6800,6 +7625,114 @@ fn poll_failure(context: &str, e: OrcherError) -> Status {
     } else {
         error!(error = %e, "{context}");
         Status::internal(format!("{context}: {e}"))
+    }
+}
+
+/// The rate limit a task's dispatch carries, as the poll tells the worker.
+fn rate_limit_of_payload(
+    payload: &serde_json::Value,
+) -> Option<orcher_proto::orcher::v1::RateLimitUse> {
+    let key = payload.get("rate_limit_key")?.as_str()?;
+    Some(orcher_proto::orcher::v1::RateLimitUse {
+        key: key.to_string(),
+        cost: payload
+            .get("rate_limit_cost")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
+/// The rate limit a task's metadata carries, as the poll tells the worker.
+fn rate_limit_of_metadata(
+    metadata: &serde_json::Value,
+) -> Option<orcher_proto::orcher::v1::RateLimitUse> {
+    orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(metadata).map(|limit| {
+        orcher_proto::orcher::v1::RateLimitUse {
+            key: limit.key,
+            cost: limit.cost,
+        }
+    })
+}
+
+/// The most a refusal by the service behind a rate limit pauses its key.
+const MAX_RATE_LIMIT_PAUSE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How many retries of one task a refusal by the service behind its rate
+/// limit gives without counting them; past it, a refusal counts as any
+/// failure does.
+const MAX_UNCOUNTED_REFUSALS: u64 = 100;
+
+impl ExecutionService {
+    /// What a failed task's rate limit makes of its failure: corrects the
+    /// key's tokens by what it used, and for a refusal by the service behind
+    /// the key, pauses the key and returns the task as its retry will carry
+    /// it and the retry after the pause. `None` when the failure is the
+    /// task's own.
+    async fn rate_limit_failure(
+        &self,
+        task: &TaskExecution,
+        used_cost: u64,
+        refused_for: Option<&prost_types::Duration>,
+    ) -> Option<(TaskExecution, crate::retries::retry_policy::RetryDecision)> {
+        let limit =
+            orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(&task.metadata)?;
+        if used_cost > 0 {
+            self.fairness_gate.rate_limits().used(
+                task.organization_id,
+                &task.namespace,
+                &limit.key,
+                limit.cost,
+                used_cost,
+            );
+        }
+        let wait = refused_for
+            .and_then(|d| std::time::Duration::try_from(*d).ok())
+            .filter(|d| !d.is_zero())?
+            .min(MAX_RATE_LIMIT_PAUSE);
+        let refused = crate::retries::retry_scheduler::refused_attempts(task);
+        if refused >= MAX_UNCOUNTED_REFUSALS {
+            return None;
+        }
+        self.fairness_gate.rate_limits().pause_here(
+            (
+                task.organization_id,
+                task.namespace.clone(),
+                limit.key.clone(),
+            ),
+            wait,
+        );
+        if let Err(e) = orcher_storage::repositories::rate_limits::pause(
+            self.task_execution_repository.pool(),
+            task.organization_id,
+            &task.namespace,
+            &limit.key,
+            wait,
+        )
+        .await
+        {
+            // This engine holds the key back regardless; the others learn
+            // of the next refusal.
+            warn!(error = %e, key = %limit.key, "Could not record the rate limit's pause");
+        }
+        let mut retried = task.clone();
+        if let Some(metadata) = retried.metadata.as_object_mut() {
+            metadata.insert(
+                crate::retries::retry_scheduler::REFUSED_ATTEMPTS.to_string(),
+                serde_json::json!(refused + 1),
+            );
+        }
+        let scheduled_at = Timestamptz::from(
+            chrono::Utc::now()
+                + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::zero()),
+        );
+        Some((
+            retried,
+            crate::retries::retry_policy::RetryDecision::Retry {
+                backoff_duration: wait,
+                next_attempt: task.attempt_number + 1,
+                scheduled_at,
+            },
+        ))
     }
 }
 
@@ -6977,11 +7910,11 @@ mod tests {
     #[test]
     fn a_permit_taken_by_a_poller_is_released_by_the_worker() {
         let registry = CapacityRegistry::new();
-        let permits = registry.register(QUEUE, NS, POLLER, 2);
+        let permits = registry.register(None, QUEUE, NS, POLLER, 2);
         permits.try_acquire_guard().expect("a permit").keep(EXEC);
         assert_eq!(permits.available(), 1);
 
-        release_activation_permit(&registry, QUEUE, NS, Some(POLLER), WORKER, EXEC);
+        release_activation_permit(&registry, None, QUEUE, NS, Some(POLLER), WORKER, EXEC);
 
         assert_eq!(permits.available(), 2, "the poller got its permit back");
     }
@@ -6991,10 +7924,10 @@ mod tests {
     #[test]
     fn without_a_claim_holder_the_completing_worker_is_used() {
         let registry = CapacityRegistry::new();
-        let permits = registry.register(QUEUE, NS, WORKER, 1);
+        let permits = registry.register(None, QUEUE, NS, WORKER, 1);
         permits.try_acquire_guard().expect("a permit").keep(EXEC);
 
-        release_activation_permit(&registry, QUEUE, NS, None, WORKER, EXEC);
+        release_activation_permit(&registry, None, QUEUE, NS, None, WORKER, EXEC);
 
         assert_eq!(permits.available(), 1);
     }
@@ -7006,7 +7939,7 @@ mod tests {
     #[test]
     fn a_completion_for_another_replicas_activation_takes_nothing_here() {
         let registry = CapacityRegistry::new();
-        let permits = registry.register(QUEUE, NS, POLLER, 2);
+        let permits = registry.register(None, QUEUE, NS, POLLER, 2);
         permits
             .try_acquire_guard()
             .expect("a permit")
@@ -7014,6 +7947,7 @@ mod tests {
 
         release_activation_permit(
             &registry,
+            None,
             QUEUE,
             NS,
             Some(POLLER),
@@ -7029,7 +7963,15 @@ mod tests {
     #[test]
     fn an_unknown_worker_releases_nothing_and_survives() {
         let registry = CapacityRegistry::new();
-        release_activation_permit(&registry, QUEUE, NS, Some("ghost"), "also-ghost", EXEC);
+        release_activation_permit(
+            &registry,
+            None,
+            QUEUE,
+            NS,
+            Some("ghost"),
+            "also-ghost",
+            EXEC,
+        );
     }
 
     #[test]
@@ -7167,7 +8109,7 @@ mod tests {
         }
 
         let test_cases = vec![
-            // ✅ Should inject: normal task with object result
+            // Should inject: normal task with object result
             TestCase {
                 name: "Normal task with object result",
                 step_name: "charge_card_0".to_string(),
@@ -7175,7 +8117,7 @@ mod tests {
                 result: Some(serde_json::json!({"charge_id": "ch_123"})),
                 should_inject: true,
             },
-            // ✅ Should inject: task with null result (unit type)
+            // Should inject: task with null result (unit type)
             TestCase {
                 name: "Task with null result (unit type)",
                 step_name: "send_email_1".to_string(),
@@ -7183,7 +8125,7 @@ mod tests {
                 result: Some(serde_json::json!(null)),
                 should_inject: true,
             },
-            // ✅ Should inject: task with empty object
+            // Should inject: task with empty object
             TestCase {
                 name: "Task with empty object",
                 step_name: "update_state_2".to_string(),
@@ -7191,7 +8133,7 @@ mod tests {
                 result: Some(serde_json::json!({})),
                 should_inject: true,
             },
-            // ✅ Should inject: failed task with result
+            // Should inject: failed task with result
             TestCase {
                 name: "Failed task with result",
                 step_name: "validate_input_3".to_string(),
@@ -7199,7 +8141,7 @@ mod tests {
                 result: Some(serde_json::json!({"error": "validation_error"})),
                 should_inject: true,
             },
-            // ❌ Should NOT inject: internal event
+            // Should NOT inject: internal event
             TestCase {
                 name: "Internal event",
                 step_name: "event:task_scheduled:abc123".to_string(),
@@ -7207,7 +8149,7 @@ mod tests {
                 result: Some(serde_json::json!(null)),
                 should_inject: false,
             },
-            // ❌ Should NOT inject: missing result
+            // Should NOT inject: missing result
             TestCase {
                 name: "Task with no result",
                 step_name: "incomplete_task_4".to_string(),

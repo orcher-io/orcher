@@ -489,6 +489,105 @@ pub mod sql {
         /// engine can see them, for clustering.
         pub const V095_ACTOR_READY_OPERATIONS: &str =
             include_str!("sql/postgres/V095__actor_ready_operations.sql");
+        /// V096 — drop 21 indexes on workflow_executions, task_executions and
+        /// outbox_queue that no query can use, which every update paid for.
+        pub const V096_HOT_TABLE_INDEX_DIET: &str =
+            include_str!("sql/postgres/V096__hot_table_index_diet.sql");
+        /// V097 — let the once-only checks of the journal and the timer
+        /// queue read their own workflow's rows, not every row of their kind.
+        pub const V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW: &str =
+            include_str!("sql/postgres/V097__once_checks_read_their_own_workflow.sql");
+        /// V098 — record a task's dispatch priority, and hand a queue's
+        /// waiting tasks out by priority, then age.
+        pub const V098_TASK_DISPATCH_PRIORITY: &str =
+            include_str!("sql/postgres/V098__task_dispatch_priority.sql");
+        /// V099 — let a step's journal lookups (the next event id, a task's
+        /// earlier completion) read one entry, not every entry of the run.
+        pub const V099_LONG_JOURNALS_READ_ONE_ENTRY: &str =
+            include_str!("sql/postgres/V099__long_journals_read_one_entry.sql");
+        /// V100 — release checks: a check of a release on a queue, and the
+        /// verdict on each open run it replays.
+        pub const V100_RELEASE_CHECKS: &str = include_str!("sql/postgres/V100__release_checks.sql");
+        /// V101 — actor operations waiting for a worker are handed out by
+        /// priority, then age.
+        pub const V101_ACTOR_OPERATION_PRIORITY: &str =
+            include_str!("sql/postgres/V101__actor_operation_priority.sql");
+        /// V102 — activation refusals: the latest refusal of a run's
+        /// activation by workers whose code does not replay its history.
+        pub const V102_ACTIVATION_REFUSALS: &str =
+            include_str!("sql/postgres/V102__activation_refusals.sql");
+        /// V103 — which worker processes poll each task queue, and when last.
+        pub const V103_TASK_QUEUE_POLLERS: &str =
+            include_str!("sql/postgres/V103__task_queue_pollers.sql");
+        /// V104 — the key a run's work is shared out by, and its weight, on
+        /// runs and their tasks.
+        pub const V104_FAIRNESS_KEYS: &str = include_str!("sql/postgres/V104__fairness_keys.sql");
+        /// V105 — find a task's unfinished attempt by workflow and task, not
+        /// by walking every unfinished task in the deployment.
+        pub const V105_OPEN_TASK_LOOKUP_BY_TASK: &str =
+            include_str!("sql/postgres/V105__open_task_lookup_by_task.sql");
+        /// V106 — count the work out with workers by fairness key.
+        pub const V106_IN_FLIGHT_BY_KEY: &str =
+            include_str!("sql/postgres/V106__in_flight_by_key.sql");
+        /// V107 — a task's attempts indexed by workflow and task; six
+        /// indexes on task_executions that no query needs dropped.
+        pub const V107_TASK_EXECUTIONS_INDEX_DIET: &str =
+            include_str!("sql/postgres/V107__task_executions_index_diet.sql");
+        /// V108 — lookups by key no longer take a partial index; the index
+        /// of unfinished tasks by workflow and task, which nothing reads, dropped.
+        pub const V108_KEYED_TASK_LOOKUPS: &str =
+            include_str!("sql/postgres/V108__keyed_task_lookups.sql");
+        /// V109 — a queue's ready work indexed by fairness key, for claims
+        /// that take turns between keys.
+        pub const V109_CLAIM_BY_FAIRNESS_KEY: &str =
+            include_str!("sql/postgres/V109__claim_by_fairness_key.sql");
+        /// V110 — count a namespace's open runs and find its held starts,
+        /// for quotas at admission.
+        pub const V110_ADMISSION_QUOTAS: &str =
+            include_str!("sql/postgres/V110__admission_quotas.sql");
+        /// V111 — run streams: chunks a running task appends to its run, read
+        /// by clients from an offset.
+        pub const V111_RUN_STREAMS: &str = include_str!("sql/postgres/V111__run_streams.sql");
+        /// V112 — the rate limit a task counts against, the attempts each
+        /// key has running, and the keys a provider refused.
+        pub const V112_TASK_RATE_LIMITS: &str =
+            include_str!("sql/postgres/V112__task_rate_limits.sql");
+        /// V113 — external payload storage: stored payloads, and the runs and
+        /// actor states that refer to them.
+        pub const V113_PAYLOAD_STORAGE: &str =
+            include_str!("sql/postgres/V113__payload_storage.sql");
+        /// V114 — actor streams: chunks an actor operation appends to its
+        /// instance, read by clients from an offset across operations.
+        pub const V114_ACTOR_STREAMS: &str = include_str!("sql/postgres/V114__actor_streams.sql");
+        /// V115 — drop the outbox index over every row, so the claim reads
+        /// only pending rows.
+        pub const V115_OUTBOX_CLAIM_READS_PENDING_ROWS: &str =
+            include_str!("sql/postgres/V115__outbox_claim_reads_pending_rows.sql");
+        /// V116 — indexes over open runs, for the timeout watcher's workflow
+        /// sweeps.
+        pub const V116_SWEEPS_READ_OPEN_RUNS: &str =
+            include_str!("sql/postgres/V116__sweeps_read_open_runs.sql");
+        /// V117 — run migration: runs on older releases move to the current
+        /// release when its code replays them, per a move policy.
+        pub const V117_RUN_MIGRATION: &str = include_str!("sql/postgres/V117__run_migration.sql");
+        /// V118 — actors are kept apart by namespace, as workflows and tasks are.
+        pub const V118_ACTOR_NAMESPACES: &str =
+            include_str!("sql/postgres/V118__actor_namespaces.sql");
+        /// V119 — when a worker process's claims were last released, so a
+        /// resuming worker session can be told whether its claims outlived
+        /// the session it resumes.
+        pub const V119_WORKER_INSTANCE_RELEASES: &str =
+            include_str!("sql/postgres/V119__worker_instance_releases.sql");
+        /// V120 — a namespace's retention period applies only once it is set.
+        pub const V120_NAMESPACE_RETENTION_APPLIES: &str =
+            include_str!("sql/postgres/V120__namespace_retention_applies.sql");
+        /// V121 — a schedule's name is unique within its namespace: a cron
+        /// start names its schedule after the run's workflow id.
+        pub const V121_SCHEDULE_NAME_PER_NAMESPACE: &str =
+            include_str!("sql/postgres/V121__schedule_name_per_namespace.sql");
+        /// V122 — when a run last became ready to be handed out, for the
+        /// schedule-to-start metric.
+        pub const V122_RUN_READY_AT: &str = include_str!("sql/postgres/V122__run_ready_at.sql");
     }
 }
 

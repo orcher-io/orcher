@@ -5,7 +5,7 @@ against the current SDK:
 [github.com/orcher-io/sdk-rust/tree/main/examples](https://github.com/orcher-io/sdk-rust/tree/main/examples).
 
 This directory holds the TypeScript and Python versions of the durable
-execution example, which `scripts/benchmark.sh` runs as workers:
+execution example:
 
 | Directory | SDK |
 | --- | --- |
@@ -14,12 +14,16 @@ execution example, which `scripts/benchmark.sh` runs as workers:
 
 ## Benchmarking
 
-`scripts/benchmark.sh` compares the SDKs on the same payment workflow: three
-tasks (charge, reserve, email) on one task queue. The Rust worker is the
-`durable_execution` example from an `sdk-rust` checkout beside this repository,
-or wherever `SDK_RUST_DIR` points; the script builds it.
+Throughput and scaling are measured by the benchmark suite in
+[sdk-core's `bench/`](https://github.com/orcher-io/sdk-core/tree/main/bench),
+which starts an engine image and Postgres of its own and runs the same
+workloads on the Rust core, the Python SDK or the TypeScript SDK. Its
+`scaling-1`, `scaling-2` and `scaling-4` scenarios measure runs per second on
+1, 2 and 4 worker processes and the scaling efficiency between them, which
+`scripts/benchmark.sh` measured before:
 
 ```bash
-./scripts/benchmark.sh --sdk rust --workers 1,2,4
-./scripts/benchmark.sh --sdk all --quick
+# in an sdk-core checkout
+bench/run.sh my-change --only scaling-1,scaling-2,scaling-4
+bench/run.sh my-change --only scaling-1,scaling-2 --worker python
 ```

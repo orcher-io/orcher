@@ -46,7 +46,7 @@ impl Converter {
     ///
     /// When a cache is provided, the converter will use incremental journal
     /// loading - only fetching new entries since the last cached event_id.
-    /// This significantly reduces database load for frequently-polled executions.
+    /// A frequently polled execution then reads only its new entries.
     ///
     /// # Arguments
     ///
@@ -100,6 +100,14 @@ impl Converter {
         execution: &WorkflowExecution,
         after: i64,
     ) -> OrcherResult<PollExecutionResponse> {
+        // A candidate activation (V117) is always whole: the worker replays
+        // the run's history from the start to show its code agrees with it,
+        // whatever it was sent before.
+        let after = if execution.moving_to.is_some() {
+            0
+        } else {
+            after
+        };
         debug!(
             execution_id = %execution.execution_id,
             workflow_id = %execution.id,
@@ -233,13 +241,17 @@ impl Converter {
                 .claimed_by
                 .clone()
                 .expect("Claimed execution must have claimed_by"),
-            stream_entry_id: None,
             parent_execution_id: execution.parent_execution_id.clone(),
             activation_seq: execution.activation_seq,
             step_id_scheme: execution.step_id_scheme,
             history_lineage: execution.lineage(),
             step_results_journaled: execution.step_results_journaled,
             history_after_entry_id: after,
+            candidate_from: execution
+                .moving_to
+                .as_ref()
+                .and(execution.bound_version_id.clone()),
+            ready_since: Some(execution.ready_since()),
         };
 
         debug!(
@@ -362,6 +374,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_to_poll_response_success() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
         let converter = Converter::new(journal_repo.clone());
@@ -378,10 +392,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.claimed_by = Some("service-1".to_string());
         execution.claimed_at = Some(Timestamptz::now());
         execution.claim_timeout_at = Some(Timestamptz::now() + SignedDuration::from_secs(300));
+        // A run's journal is kept under its engine id, which a poll response
+        // also names it by.
+        let workflow_id = execution.id.as_uuid().to_string();
         execution.retry_count = 0;
 
         // Create journal entries
@@ -410,7 +427,7 @@ mod tests {
 
         assert_eq!(response.execution_id, exec_id);
         assert_eq!(response.workflow_id, workflow_id);
-        assert_eq!(response.task_queue, "test-queue");
+        assert_eq!(response.task_queue, queue);
         assert_eq!(response.namespace, "test");
         assert_eq!(response.journal.len(), 2);
         assert_eq!(response.started_event_id, 1);
@@ -421,6 +438,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_to_poll_response_from() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
         let converter = Converter::new(journal_repo.clone());
@@ -436,10 +455,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.claimed_by = Some("service-1".to_string());
         execution.claimed_at = Some(Timestamptz::now());
         execution.claim_timeout_at = Some(Timestamptz::now() + SignedDuration::from_secs(300));
+        // A run's journal is kept under its engine id, which a poll response
+        // also names it by.
+        let workflow_id = execution.id.as_uuid().to_string();
 
         // Create 5 journal entries
         for i in 1..=5 {
@@ -498,6 +520,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_journal_entry_conversion() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
         let converter = Converter::new(journal_repo.clone());
@@ -513,10 +537,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.claimed_by = Some("service-1".to_string());
         execution.claimed_at = Some(Timestamptz::now());
         execution.claim_timeout_at = Some(Timestamptz::now() + SignedDuration::from_secs(300));
+        // A run's journal is kept under its engine id, which a poll response
+        // also names it by.
+        let workflow_id = execution.id.as_uuid().to_string();
 
         // Create journal entry with specific attributes
         let entry = JournalEntry::new(

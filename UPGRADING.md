@@ -4,17 +4,224 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
+A change adds its note under `## Unreleased` at the top (add the heading if it
+is missing). The release pull request names that section with its version.
+
 ## Unreleased
 
-- A timer whose fire fails is retried after a backoff, 1s doubling to at
-  most 5 minutes, until it fires, rather than at once and three times at
-  most (#45). `timer_queue.max_retries` no longer limits a timer, and the
-  timer processor no longer moves timers to the dead letter queue. Migration
-  V091 drops the check that held `attempt_count` to `max_retries + 1`. It
-  holds an exclusive lock on `timer_queue` only for a moment, without reading
-  the table, and validates its new check without blocking reads or writes.
-  A timer that ended `failed` before the upgrade stays failed: to wake its
-  workflow, set it back to `pending` with `fire_at = NOW()`.
+- `SetState` and `DeleteState` decide a write that names its operation
+  (`operation_id`, sent by sdk-core) by that operation: it is accepted only
+  from an exclusive operation the instance's owner admitted and is still
+  running. A write from one admitted by an engine that owned the instance
+  before it moved is refused with `ABORTED`, so it no longer races the
+  operation the new owner admitted next (#121); one from a shared operation
+  with `FAILED_PRECONDITION`. A write naming none, as from an SDK that
+  predates the field, is decided as before.
+- `orcher_schedule_to_start_seconds` measures how long each workflow
+  activation waited for a worker: from when its run became ready for it
+  (submitted, came due, or released for its next activation) to when it was
+  handed out, on every claim path. Before, it measured from the run's
+  submission, and only on one path, so a run that slept counted its whole age
+  at its next activation; expect lower values, and alerts set on it to need a
+  second look. A new `orcher_task_schedule_to_start_seconds` does the same
+  for task attempts, from when each became due. V122 adds a nullable
+  `ready_at` column to `workflow_executions`, which rewrites nothing.
+- A namespace's own retention period (`retention_days`) now holds for a
+  run's journal and ended tasks too, which carry its inputs and results:
+  they are deleted with the run. Before, they stayed until the engine's
+  `[retention]` journal_entries and task_executions periods, so a period
+  shorter than those left the data in place, and a longer one still lost
+  the tasks after task_executions days. Runs in namespaces without their
+  own period are cleaned up as before.
+- A namespace's retention period (`retention_days`, and the older
+  `retention_period_days` an update still applies) can be at most 36,500
+  days; creating or updating a namespace with more is refused
+  (INVALID_ARGUMENT). A period stored before that is read as 36,500 days.
+
+## 0.7.18
+
+- In a rolling upgrade from 0.7.17, and after a rollback to it, a 0.7.17
+  engine refuses every start with a cron schedule (INTERNAL, "there is no
+  unique or exclusion constraint matching the ON CONFLICT specification")
+  once V121 has run: V121 drops the unique schedule name per organization
+  that 0.7.17's start writes against. Schedules that exist keep firing, and
+  0.7.18 engines take cron starts. Replace every 0.7.17 engine before
+  relying on cron starts, and don't roll back to 0.7.17 if you need them.
+- A start with a cron expression names its schedule after the run's
+  workflow id, in its namespace, and the start answers with that id. Before,
+  it named it "{workflow type}:{cron}" within the organization and saved over
+  any schedule of that name: a second start of the same workflow and cron,
+  with another id, input or namespace, replaced the first. Now a repeat of a
+  start is answered with its schedule, and a start whose workflow id has a
+  schedule with another cron, input or settings is refused (ALREADY_EXISTS);
+  change a schedule through the schedule API. A start that names neither a
+  workflow id nor a request id keeps the old name, and the same rules. A
+  schedule made under the old name is renamed by the
+  first start in its namespace with the same definition, so it is not
+  doubled. V121 makes schedule names unique per namespace.
+- The engine runs its queries with JIT compilation off (`jit = off` on its
+  own connections, set once each connects), whatever the server's setting. Under a backlog of a few
+  thousand open runs, PostgreSQL's default JIT made each claim compile for
+  seconds, and handouts stopped. Nothing to change; other clients of the
+  database are not affected.
+- On SIGTERM the engine drains instead of dropping its connections: it takes
+  no new connection, answers every waiting poll with no work and hands out
+  nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
+  which the SDKs retry), and lets calls in flight finish for up to 25 seconds
+  (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
+  `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
+  is.
+- Retention now deletes runs that ended in any way once they are older than
+  `[retention] workflow_executions` (90 days by default): terminated,
+  timed-out, reset and restarted runs, and their journals, were kept for
+  ever. So were timed-out and cancelled task executions. The first clean-up
+  after upgrading deletes all such rows older than the period at once; back
+  them up first if you need them.
+- A namespace can now keep its runs for its own period, set with the new
+  optional `retention_days` field (gRPC) or `retentionDays` (REST), or
+  `orcher namespace create|update --retention-days`. Unset, the engine's
+  `[retention] workflow_executions` period applies; on update, 0 returns a
+  namespace to it. Every namespace carried a `retention_period_days` (7 days
+  by default) that was never applied, so V120 marks them all unset: set the
+  period again for it to apply. `retention_period_days` is still stored and
+  read back, but on create it no longer sets anything, because clients filled
+  it with a default nobody chose; an update that names it still applies it.
+  CLIs before this release always send 7 on create, which is now ignored.
+- While the database does not answer, gRPC calls are answered UNAVAILABLE at
+  once, which clients retry, instead of INTERNAL after the pool's 30-second
+  wait for a connection. The engine asks the database once a second, on a
+  connection of its own, so a busy pool never makes it look down.
+- The Kubernetes bundle (`infra/k8s/deploy`) now requires API keys and no
+  longer sets `ORCHER_INSECURE`. Applied over a deployment that ran without
+  keys, its engines refuse every worker and client that sends none: issue
+  keys and give them to workers and clients first (and, over the cluster's
+  plain `http://`, set `ORCHER_ALLOW_PLAINTEXT_CREDENTIALS=true` on them), as
+  its README describes.
+- Migration runners take turns: each takes a Postgres advisory lock for its
+  run, so replicas that start together, each migrating, no longer collide.
+  One that finds another at work waits for it and then applies nothing.
+
+## 0.7.17
+
+- The engine checks at start that each database delivers notifications
+  (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
+  to start where it does not. A connection pooler in transaction mode, such
+  as PgBouncer with `pool_mode = transaction`, delivers none: connect the
+  engine to PostgreSQL directly, or through a pooler in session mode.
+- REST refusals now keep their status instead of a 500: a namespace or
+  schedule name that is taken is a 409, deleting `default` is a 400 with its
+  reason, and a `rateLimitPerSecond` outside 1 to 1000 is a 400. A batch
+  operation that names no rate runs at 50 a second. `GET /api/v1/version`
+  lists only `v1`, the one version served, and has no migration guides.
+  Runs started with `tags` show them in their status and in listings, and
+  a schedule's `successCount` and `failureCount` count its runs as they end
+  (each is counted at the schedule's next tick after its run ends). A
+  schedule created, changed or resumed is picked up at once, not up to 30
+  seconds later.
+
+## 0.7.16
+
+- Actors are kept apart by namespace, as workflows and tasks are. Every actor
+  request names a namespace (orcher-proto 0.37); one naming none is in
+  `default`. A worker is handed only operations invoked in its namespace, an
+  invoke counts only workers registered in it, and an instance's state and
+  streams belong to its namespace. Actor state, streams and registrations
+  kept before the upgrade are the `default` namespace's, unchanged. Clients
+  and workers that set a namespace other than `default` start from empty
+  actor state there: to keep state written before under such a namespace,
+  rewrite its keys from `org:<org>:actor:...` to
+  `org:<org>:ns:<namespace>:actor:...`.
+- Migration V118 only adds columns and indexes, so engines of this release
+  and the one before can run side by side while a deployment upgrades.
+  Until every engine is upgraded, an older engine still hands any of the
+  organization's operations to a worker polling it, as before, and puts
+  what it is invoked with in `default`. A worker's service id (its identity)
+  serves one namespace of its organization at a time: registering it in
+  another namespace moves it there. Give workers of different namespaces
+  different identities.
+- Actor workers and the clients or workflows that call them must agree on the
+  namespace. sdk-core 0.27.2 and later (and the SDKs built on it) name the
+  connection's namespace on every actor call and registration; older ones
+  name none, which now means `default`. Actors used only in `default` are not
+  affected. In any other namespace, a worker on 0.27.2 or later registers its
+  actors there, so callers on an older SDK, whose calls now land in `default`,
+  get `NO_HANDLER`; and a worker on an older SDK registers in `default`, so
+  callers on 0.27.2 or later miss it. Before you upgrade the engine, move both
+  the actor workers and everything that calls their actors in such a
+  namespace to sdk-core 0.27.2 or later: the engine before this release
+  ignores the namespace on actor calls, so they keep working there meanwhile.
+- Prometheus metrics (`/metrics`, `/metrics/orchestration`) moved off the HTTP
+  port to their own address, `server.metrics_addr` (`METRICS_BIND_ADDR`,
+  `--metrics-addr`), `127.0.0.1:9464` by default. Their labels name every
+  organization's namespaces and workflow types, and they ask for no
+  credential. Point scrapers at the new address. A scraper on another machine
+  or container needs it set to an address it reaches (for example
+  `0.0.0.0:9464`, on a network only the scraper reaches). To serve them
+  beside the API as before, set it to the same address as
+  `server.http_addr`. Several engines on one machine each need their own
+  metrics address, as they need their own HTTP address. The metrics address
+  answers only `localhost`, IP addresses and the names in
+  `ORCHER_ALLOWED_HOSTS`, so a scraper that reaches it by another name needs
+  that name listed.
+
+- Without sign-in (`security.auth_mode = "none"`), the REST API answers only
+  requests whose `Host` is `localhost`, an IP address, the name the HTTP
+  address is bound to, or a name in `ORCHER_ALLOWED_HOSTS` (comma-separated).
+  If you reach an engine without sign-in by another name, such as a container
+  name in a private network, add it there.
+- REST writes (`POST`, `PUT`, `PATCH`, `DELETE`) that carry an `Origin` are
+  refused unless it is the engine's own or one of `CORS_ALLOWED_ORIGINS`.
+  Clients that send no `Origin` (the CLI, the SDKs, scripts) are not affected.
+  If your own web app writes to the API, list its origin in
+  `CORS_ALLOWED_ORIGINS`, as its reads already needed.
+- `RespondQueryTask` and `RespondUpdateTask` need the activation token of the
+  workflow activation their answers are for, in `task_token`. The SDKs answer
+  on the workflow completion instead and are not affected.
+- A worker's `service_id` stays with the organization that registered it:
+  another organization registering the same id is refused.
+
+## 0.7.11
+
+- A worker process that dies has what it held released 2s after its
+  connections to the engine close, instead of after the 15s lapse (#136): its
+  unanswered activations are handed to other workers, and its task attempts
+  that have not heartbeated since are timed out and retried. A live worker
+  whose connection breaks keeps its work if it polls again, on any engine,
+  within that grace; one that cannot reach any engine for longer is treated
+  as dead, as it would be after a lapse. `worker_liveness.disconnect_grace_ms`
+  (`ORCHER_WORKER_DISCONNECT_GRACE_MS`) sets the grace; 0 turns this off.
+  Behind a proxy that holds its own connections to the engine, a worker's
+  connection closing is not seen, and its work waits for the lapse as before.
+- A worker that dies mid-task has the task retried about 20s after the
+  crash instead of about 35s (#136). Two defaults change: the heartbeat
+  timeout given to a task that sets none, when its worker heartbeats on its
+  own, is 30s instead of 60s (`timeout_watcher.default_heartbeat_timeout_secs`,
+  `ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS`), so such a task is heartbeated
+  every 10s instead of every 20s; and the timeout watcher looks for timed-out
+  tasks and workflows every 5s instead of every 30s
+  (`timeout_watcher.poll_interval_secs`,
+  `ORCHER_TIMEOUT_WATCHER_POLL_INTERVAL_SECS`), so a timeout fires at most 5s
+  (plus the grace period) after it expires. Both mean more small writes and
+  queries against the database; set the old values to keep the old load.
+- `[polling] affinity_enabled`, `affinity_lease_secs` and
+  `affinity_max_lease_secs` no longer do anything: a resumed run is held for
+  the worker process that keeps its journal (`journal_holder_hold_ms`)
+  instead (#27). A file that sets them still loads, and the engine names them
+  in a warning at startup; a later release will refuse them. Remove them.
+
+## 0.7.10
+
+- With clustering and owner forwarding on, `InvokeOperation`, `SetState` and
+  `DeleteState` are relayed to the engine owning the actor instance, placed
+  by its organization, actor name and key as a workflow is by its id (#51).
+  So one instance's exclusive operations run one after another, and its state
+  refuses writes while shared operations run, whichever engines the calls
+  reach. A relayed invoke waits up to the completion timeout plus the relay
+  timeout (`ORCHER_FORWARD_TIMEOUT_MS`, default 30s); when the owner is gone,
+  the call is handled where it arrived.
+
+## 0.7.9
+
 - With more than one database, a child can be started on another database
   than its parent, and log lines and schedule fires for runs off the primary
   database are kept (#47). Migration V092 drops the foreign keys from
@@ -53,27 +260,18 @@ for every release between the one you run and the one you are moving to.
   the admitting engine, `<node>.<uuid>`; workers treat them as opaque. An
   operation no worker took before its completion timeout is taken back on
   every engine, rather than staying on offer to a worker that comes later.
-- With clustering and owner forwarding on, `InvokeOperation`, `SetState` and
-  `DeleteState` are relayed to the engine owning the actor instance, placed
-  by its organization, actor name and key as a workflow is by its id (#51).
-  So one instance's exclusive operations run one after another, and its state
-  refuses writes while shared operations run, whichever engines the calls
-  reach. A relayed invoke waits up to the completion timeout plus the relay
-  timeout (`ORCHER_FORWARD_TIMEOUT_MS`, default 30s); when the owner is gone,
-  the call is handled where it arrived.
-- `SetState` and `DeleteState` take the `operation_id` of the operation
-  making the write (orcher-proto 0.18). A write naming one is accepted only
-  from an exclusive operation the instance's owner admitted and is still
-  running: one admitted by an engine that owned the instance before it moved
-  is refused with `ABORTED`, so it no longer races the operation the new
-  owner admitted next (#121), and one from a shared operation with
-  `FAILED_PRECONDITION`. A write naming none, as from an SDK that predates the
-  field, is decided as before.
-- `[polling] affinity_enabled`, `affinity_lease_secs` and
-  `affinity_max_lease_secs` no longer do anything: a resumed run is held for
-  the worker process that keeps its journal (`journal_holder_hold_ms`)
-  instead (#27). A file that sets them still loads, and the engine names them
-  in a warning at startup; a later release will refuse them. Remove them.
+
+## 0.7.8
+
+- A timer whose fire fails is retried after a backoff, 1s doubling to at
+  most 5 minutes, until it fires, rather than at once and three times at
+  most (#45). `timer_queue.max_retries` no longer limits a timer, and the
+  timer processor no longer moves timers to the dead letter queue. Migration
+  V091 drops the check that held `attempt_count` to `max_retries + 1`. It
+  holds an exclusive lock on `timer_queue` only for a moment, without reading
+  the table, and validates its new check without blocking reads or writes.
+  A timer that ended `failed` before the upgrade stays failed: to wake its
+  workflow, set it back to `pending` with `fire_at = NOW()`.
 
 ## 0.7.4
 
@@ -139,7 +337,10 @@ for every release between the one you run and the one you are moving to.
   yourself. The migration takes each table's lock briefly and fails rather
   than waits beyond five seconds; it is retried at the next start.
 
-## Unreleased (after 0.5.5)
+## 0.7.0, coming from 0.5.5
+
+These changes also arrive with 0.7.0, the first published release, for a
+deployment still on 0.5.5.
 
 ### Before you start
 

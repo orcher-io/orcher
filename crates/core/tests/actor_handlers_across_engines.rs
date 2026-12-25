@@ -146,6 +146,7 @@ impl Tenant {
                 service_id: service_id.to_string(),
                 max_operations: 10,
                 timeout_ms: 2_000,
+                ..Default::default()
             }))
             .await
             .expect("poll")
@@ -248,7 +249,7 @@ async fn a_heartbeat_on_another_engine_keeps_the_registration() {
         .await;
     assert_eq!(
         directory
-            .operation_mode(Some(tenant.organization), ACTOR, OPERATION)
+            .operation_mode(Some(tenant.organization), "default", ACTOR, OPERATION)
             .await
             .expect("mode"),
         Some(OperationMode::Exclusive),
@@ -309,7 +310,7 @@ async fn the_mode_is_decided_by_the_registrations_on_every_engine() {
     .expect("age the old worker");
     assert_eq!(
         directory
-            .operation_mode(Some(tenant.organization), ACTOR, OPERATION)
+            .operation_mode(Some(tenant.organization), "default", ACTOR, OPERATION)
             .await
             .expect("mode"),
         Some(OperationMode::Shared),
@@ -369,7 +370,7 @@ async fn registering_again_replaces_the_operations() {
     let org = Some(tenant.organization);
     assert_eq!(
         directory
-            .operation_mode(org, ACTOR, OPERATION)
+            .operation_mode(org, "default", ACTOR, OPERATION)
             .await
             .expect("mode"),
         None,
@@ -377,7 +378,7 @@ async fn registering_again_replaces_the_operations() {
     );
     assert_eq!(
         directory
-            .operations_of(org, "worker")
+            .operations_of(org, "default", "worker")
             .await
             .expect("operations"),
         [(ACTOR.to_string(), "refund".to_string())]
@@ -412,7 +413,7 @@ async fn registrations_belong_to_their_organization() {
         DbHandlerDirectory::with_heartbeat_timeout(ours.pool.clone(), HEARTBEAT_TIMEOUT);
     assert_eq!(
         directory
-            .operations_of(Some(theirs.organization), "worker")
+            .operations_of(Some(theirs.organization), "default", "worker")
             .await
             .expect("operations"),
         [(ACTOR.to_string(), OPERATION.to_string())],

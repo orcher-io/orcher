@@ -3,11 +3,13 @@
 use crate::config::{ServerConfig, TlsServerConfig};
 use crate::health::HealthManager;
 use anyhow::{Context, Result};
+use std::sync::Arc;
 
 use orcher_core::grpc::auth_layer::AuthLayer;
 use orcher_core::grpc::services::execution::ExecutionService;
 use orcher_core::grpc::services::namespace::NamespaceServiceImpl;
 use orcher_core::grpc::services::query::QueryService;
+use orcher_core::grpc::services::release::ReleaseServiceImpl;
 use orcher_core::grpc::services::workflow::WorkflowService;
 use orcher_core::grpc::services::ActorServiceImpl;
 use orcher_core::grpc::services::WorkerServiceImpl;
@@ -30,8 +32,14 @@ pub struct GrpcServerManager {
     actor_service: Option<ActorServiceImpl>,
     worker_service: Option<WorkerServiceImpl>,
     namespace_service: Option<NamespaceServiceImpl>,
+    release_service: Option<ReleaseServiceImpl>,
+    payload_service: Option<orcher_core::payloads::PayloadServiceImpl>,
     /// In-process connections to serve beside the socket's, for the REST API.
     loopback: Option<orcher_core::grpc::loopback::LoopbackIncoming>,
+    /// Serve worker sessions, with these settings.
+    worker_sessions: Option<orcher_core::grpc::services::worker_session::SessionSettings>,
+    /// Asked, when a call fails with INTERNAL, whether the database answers.
+    database_probe: Option<Arc<crate::database_down::DatabaseProbe>>,
 }
 
 impl GrpcServerManager {
@@ -60,8 +68,47 @@ impl GrpcServerManager {
             actor_service: Some(actor_service),
             worker_service: Some(worker_service),
             namespace_service: Some(namespace_service),
+            release_service: None,
+            payload_service: None,
             loopback: None,
+            worker_sessions: None,
+            database_probe: None,
         }
+    }
+
+    /// While the database on `pool` does not answer, answer calls with
+    /// UNAVAILABLE, which clients retry, at once.
+    pub fn with_database(mut self, pool: sqlx::PgPool) -> Self {
+        self.database_probe = Some(crate::database_down::DatabaseProbe::watch(
+            (*pool.connect_options()).clone(),
+        ));
+        self
+    }
+
+    /// Also serve the release service: current releases and release checks.
+    pub fn with_release_service(mut self, release_service: ReleaseServiceImpl) -> Self {
+        self.release_service = Some(release_service);
+        self
+    }
+
+    /// Also serve worker sessions (`WorkerSession`), the stream transport,
+    /// with `settings`; `None` leaves them unserved, so `Open` is answered
+    /// UNIMPLEMENTED and workers poll.
+    pub fn with_worker_sessions(
+        mut self,
+        settings: Option<orcher_core::grpc::services::worker_session::SessionSettings>,
+    ) -> Self {
+        self.worker_sessions = settings;
+        self
+    }
+
+    /// Also serve the payload service: payloads stored outside the journal.
+    pub fn with_payload_service(
+        mut self,
+        payload_service: orcher_core::payloads::PayloadServiceImpl,
+    ) -> Self {
+        self.payload_service = Some(payload_service);
+        self
     }
 
     /// Also serve the connections `incoming` receives: the engine's own REST
@@ -122,13 +169,16 @@ impl GrpcServerManager {
             );
         }
 
+        let database_down =
+            crate::database_down::DatabaseDownLayer::new(self.database_probe.clone());
         let loopback = self.loopback.map(|incoming| {
             let builder = Server::builder()
                 .max_concurrent_streams(Some(max_streams))
+                .layer(database_down.clone())
                 .layer(self.auth_layer.clone());
             (builder, incoming)
         });
-        let mut builder = builder.layer(self.auth_layer);
+        let mut builder = builder.layer(database_down).layer(self.auth_layer);
 
         // Build routes dynamically via RoutesBuilder — avoids combinatorial
         // match explosion as more services are added.
@@ -148,9 +198,31 @@ impl GrpcServerManager {
             };
         }
 
-        if let Some(exec) = self.execution_service {
-            routes_builder.add_service(sized!(exec.into_server()));
+        // Told when each worker connection closes; see `TrackedStream`.
+        let liveness = self
+            .execution_service
+            .as_ref()
+            .map(|exec| exec.worker_liveness());
+
+        let execution = self.execution_service.map(ExecutionService::into_shared);
+        if let Some(exec) = &execution {
+            routes_builder.add_service(sized!(
+                orcher_proto::orcher::v1::execution_service_server::ExecutionServiceServer::from_arc(
+                    Arc::clone(exec)
+                )
+            ));
             service_names.push("ExecutionService");
+        }
+        // Worker sessions hand work out through the same services as polls.
+        if let (Some(settings), Some(exec)) = (self.worker_sessions, &execution) {
+            let sessions = orcher_core::grpc::services::worker_session::WorkerSessionService::new(
+                Arc::clone(exec),
+                self.actor_service.clone(),
+                self.worker_service.clone(),
+                settings,
+            );
+            routes_builder.add_service(sized!(sessions.into_server()));
+            service_names.push("WorkerSession");
         }
         if let Some(wf) = self.workflow_service {
             routes_builder.add_service(sized!(wf.into_server()));
@@ -171,6 +243,14 @@ impl GrpcServerManager {
         if let Some(ns) = self.namespace_service {
             routes_builder.add_service(sized!(ns.into_server()));
             service_names.push("NamespaceService");
+        }
+        if let Some(release) = self.release_service {
+            routes_builder.add_service(sized!(release.into_server()));
+            service_names.push("ReleaseService");
+        }
+        if let Some(payloads) = self.payload_service {
+            routes_builder.add_service(sized!(payloads.into_server()));
+            service_names.push("PayloadService");
         }
 
         if service_names.is_empty() {
@@ -211,37 +291,68 @@ impl GrpcServerManager {
         // own setting applies only to listeners it opens itself.
         let incoming = tokio_stream::StreamExt::map(
             tokio_stream::wrappers::TcpListenerStream::new(listener),
-            |accepted| {
-                accepted.inspect(|stream| {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        warn!(error = %e, "Could not turn off Nagle's algorithm on a gRPC connection");
-                    }
-                })
+            move |accepted| {
+                accepted
+                    .inspect(|stream| {
+                        if let Err(e) = stream.set_nodelay(true) {
+                            warn!(error = %e, "Could not turn off Nagle's algorithm on a gRPC connection");
+                        }
+                    })
+                    .map(|stream| TrackedStream::new(stream, liveness.clone()))
             },
         );
 
+        // Told to stop, both servers take no new connection and let the calls
+        // in flight finish, for at most the drain timeout; dropped at once,
+        // as they were, a call in flight died with the process.
+        let stopped = |mut stop: broadcast::Receiver<()>| async move {
+            let _ = stop.recv().await;
+        };
+        let external =
+            router.serve_with_incoming_shutdown(incoming, stopped(shutdown.resubscribe()));
+        let in_process_stop = shutdown.resubscribe();
         let in_process = async move {
             match loopback {
-                Some((router, incoming)) => router.serve_with_incoming(incoming).await,
-                None => std::future::pending().await,
+                Some((router, incoming)) => {
+                    router
+                        .serve_with_incoming_shutdown(incoming, stopped(in_process_stop))
+                        .await
+                }
+                None => {
+                    stopped(in_process_stop).await;
+                    Ok(())
+                }
             }
         };
+        let drain = std::time::Duration::from_secs(self.config.drain_timeout_secs);
 
         Ok(tokio::spawn(async move {
+            let serving = async move {
+                tokio::try_join!(
+                    async { external.await.context("gRPC server failed") },
+                    async { in_process.await.context("in-process gRPC server failed") },
+                )
+            };
+            tokio::pin!(serving);
             tokio::select! {
-                result = router.serve_with_incoming(incoming) => {
-                    result.context("gRPC server failed")?;
+                result = &mut serving => {
+                    result?;
                     anyhow::bail!("gRPC server stopped without a shutdown signal");
                 }
-                result = in_process => {
-                    result.context("in-process gRPC server failed")?;
-                    anyhow::bail!("in-process gRPC server stopped without a shutdown signal");
-                }
                 _ = shutdown.recv() => {
-                    info!("gRPC server received shutdown signal");
+                    info!(drain_secs = drain.as_secs(), "gRPC server received shutdown signal; letting the calls in flight finish");
                 }
             }
-            info!("gRPC server stopped");
+            match tokio::time::timeout(drain, &mut serving).await {
+                Ok(result) => {
+                    result?;
+                    info!("gRPC server stopped; every call in flight finished");
+                }
+                Err(_) => warn!(
+                    drain_secs = drain.as_secs(),
+                    "gRPC server stopped with calls still open after the drain timeout"
+                ),
+            }
             Ok(())
         }))
     }
@@ -365,12 +476,42 @@ impl HttpServerManager {
             .http_addr
             .parse::<SocketAddr>()
             .context("Invalid HTTP address")?;
+        let metrics_addr = self
+            .config
+            .metrics_addr
+            .parse::<SocketAddr>()
+            .context("Invalid metrics address")?;
+        // On the HTTP address too only when told to by giving both the same.
+        let metrics_apart = metrics_addr != addr;
+        // Metrics ask for no credential, so a page of another site must not
+        // read them through a name rebound to this machine: their Host is
+        // checked as the REST API's is without sign-in.
+        let metrics_hosts = orcher_server::middleware::request_origin::RequestOrigins::from_env(
+            true,
+            &metrics_addr.ip().to_string(),
+        );
+        let metrics_router =
+            self.health
+                .clone()
+                .metrics_router()
+                .route_layer(axum::middleware::from_fn(move |request, next| {
+                    orcher_server::middleware::request_origin::guard(
+                        metrics_hosts.clone(),
+                        request,
+                        next,
+                    )
+                }));
 
         info!("Starting HTTP server on {}", addr);
 
         let router = match self.rest_api {
-            Some(rest_api) => self.health.router().merge(rest_api),
-            None => self.health.router(),
+            Some(rest_api) => self.health.clone().router().merge(rest_api),
+            None => self.health.clone().router(),
+        };
+        let router = if metrics_apart {
+            router
+        } else {
+            router.merge(metrics_router.clone())
         };
         let router = match &self.dashboard {
             Some(dir) => router.fallback_service(crate::ui::service(dir)),
@@ -380,15 +521,34 @@ impl HttpServerManager {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("Failed to bind HTTP server on {addr}"))?;
+        let metrics = if metrics_apart {
+            let listener = tokio::net::TcpListener::bind(metrics_addr)
+                .await
+                .with_context(|| format!("Failed to bind the metrics server on {metrics_addr}"))?;
+            info!("Serving metrics on {}", metrics_addr);
+            Some((listener, metrics_router))
+        } else {
+            None
+        };
+        let mut metrics_shutdown = shutdown.resubscribe();
 
         Ok(tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown.recv().await;
-                    info!("HTTP server received shutdown signal");
-                })
-                .await
-                .context("HTTP server failed")?;
+            let http = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown.recv().await;
+                info!("HTTP server received shutdown signal");
+            });
+            match metrics {
+                Some((listener, metrics_router)) => {
+                    let metrics =
+                        axum::serve(listener, metrics_router).with_graceful_shutdown(async move {
+                            let _ = metrics_shutdown.recv().await;
+                        });
+                    let (http, metrics) = tokio::join!(http, metrics);
+                    http.context("HTTP server failed")?;
+                    metrics.context("Metrics server failed")?;
+                }
+                None => http.await.context("HTTP server failed")?,
+            }
 
             info!("HTTP server stopped");
             Ok(())
@@ -396,10 +556,181 @@ impl HttpServerManager {
     }
 }
 
+/// A gRPC connection that tells the engine's worker liveness when it closes,
+/// so a worker process killed with its connections open is noticed at once
+/// rather than once it has gone unseen for a lapse; see
+/// `orcher_core::worker::liveness`. Handlers see the same connect info as on
+/// a plain TCP connection, so `Request::remote_addr` names the peer, which is
+/// what the liveness keys the connection by.
+struct TrackedStream {
+    inner: tokio::net::TcpStream,
+    peer: Option<SocketAddr>,
+    liveness: Option<std::sync::Arc<orcher_core::worker::WorkerLiveness>>,
+}
+
+impl TrackedStream {
+    fn new(
+        inner: tokio::net::TcpStream,
+        liveness: Option<std::sync::Arc<orcher_core::worker::WorkerLiveness>>,
+    ) -> Self {
+        let peer = inner.peer_addr().ok();
+        Self {
+            inner,
+            peer,
+            liveness,
+        }
+    }
+}
+
+impl Drop for TrackedStream {
+    fn drop(&mut self) {
+        if let (Some(peer), Some(liveness)) = (self.peer, &self.liveness) {
+            liveness.connection_closed(peer);
+        }
+    }
+}
+
+impl tonic::transport::server::Connected for TrackedStream {
+    type ConnectInfo = tonic::transport::server::TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+impl tokio::io::AsyncRead for TrackedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::OrchestratorConfig;
+
+    /// The status of `GET path` on `addr`, over a bare HTTP/1.1 exchange.
+    async fn status_of(addr: SocketAddr, path: &str) -> u16 {
+        status_with_host(addr, path, "localhost").await
+    }
+
+    /// The same, sent to the name `host`.
+    async fn status_with_host(addr: SocketAddr, path: &str, host: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("send");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.expect("read");
+        answer
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("a status line")
+    }
+
+    fn free_address() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("address")
+    }
+
+    /// Metrics name every organization's namespaces and workflow types, so
+    /// they are served on their own address, not beside the API.
+    #[tokio::test]
+    async fn metrics_are_served_on_their_own_address() {
+        let (http, metrics) = (free_address(), free_address());
+        let config = ServerConfig {
+            http_addr: http.to_string(),
+            metrics_addr: metrics.to_string(),
+            ..ServerConfig::default()
+        };
+        let (stop, _) = broadcast::channel(1);
+        let server = HttpServerManager::new(config, HealthManager::new())
+            .start(stop.subscribe())
+            .await
+            .expect("start");
+
+        assert_eq!(status_of(metrics, "/metrics").await, 200);
+        assert_eq!(status_of(http, "/metrics").await, 404);
+        assert_ne!(status_of(http, "/health/live").await, 404);
+        assert_eq!(status_of(metrics, "/health/live").await, 404);
+        assert_eq!(
+            status_with_host(metrics, "/metrics", "evil.example").await,
+            403,
+            "a name rebound to this machine"
+        );
+
+        let _ = stop.send(());
+        server.await.expect("join").expect("stopped");
+    }
+
+    /// Given the HTTP address, metrics are served beside the API, as before.
+    #[tokio::test]
+    async fn metrics_on_the_http_address_are_served_beside_the_api() {
+        let http = free_address();
+        let config = ServerConfig {
+            http_addr: http.to_string(),
+            metrics_addr: http.to_string(),
+            ..ServerConfig::default()
+        };
+        let (stop, _) = broadcast::channel(1);
+        let server = HttpServerManager::new(config, HealthManager::new())
+            .start(stop.subscribe())
+            .await
+            .expect("start");
+
+        assert_eq!(status_of(http, "/metrics").await, 200);
+
+        let _ = stop.send(());
+        server.await.expect("join").expect("stopped");
+    }
 
     #[tokio::test]
     async fn peers_are_not_dialed_over_tls_without_a_ca_to_verify_them() {
@@ -444,7 +775,11 @@ mod tests {
             actor_service: None,
             worker_service: None,
             namespace_service: None,
+            release_service: None,
+            payload_service: None,
             loopback: None,
+            worker_sessions: None,
+            database_probe: None,
         };
         manager
             .start(shutdown)

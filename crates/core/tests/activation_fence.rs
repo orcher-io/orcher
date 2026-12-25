@@ -652,7 +652,7 @@ async fn poll(service: &ExecutionService, task_queue: &str, worker: &str) -> Str
 fn permits_used(service: &ExecutionService, task_queue: &str, worker: &str) -> usize {
     service
         .capacity_registry()
-        .get(task_queue, NAMESPACE, worker)
+        .get(None, task_queue, NAMESPACE, worker)
         .map(|permits| permits.used())
         .unwrap_or(0)
 }
@@ -1359,6 +1359,101 @@ async fn a_tokenless_stale_completion_returns_only_its_senders_permit() {
     assert_eq!(status_of(&pool, id).await, "running");
     assert_eq!(permits_used(&service, &task_queue, &poller_a), 0);
     assert_eq!(permits_used(&service, &task_queue, &poller_b), 1);
+
+    cleanup(&pool, id, &execution_id).await;
+}
+
+/// A wake-up for a poll waiting for the run (#276) releases the claim and
+/// claims the run for that poll in one step, as a new activation: while an
+/// activation is out it is deferred as any wake-up, and a poll that may not
+/// take the run leaves it released for one that may.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_wake_up_for_a_waiting_poll_claims_the_run_for_it() {
+    use orcher_storage::repositories::domains::workflow_execution::{ClaimFor, HandOver};
+    let pool = pool().await;
+    let (service, repo) = engine(&pool).await;
+    let (id, execution_id, task_queue) = workflow(&pool).await;
+    let poll = |identity: &'static str, organization_id: Option<Uuid>| ClaimFor {
+        identity,
+        claim_timeout_secs: 300,
+        version_id: None,
+        organization_id,
+        worker_instance_id: None,
+        step_ids: &[],
+    };
+
+    let seq = claim(&repo, &task_queue, WORKER).await;
+    assert!(
+        matches!(
+            repo.resume_for(&execution_id, poll(OTHER_WORKER, None))
+                .await
+                .unwrap(),
+            HandOver::Deferred
+        ),
+        "the activation is still out"
+    );
+    assert_eq!(
+        claim_state(&pool, id).await,
+        (Some(WORKER.to_string()), true)
+    );
+
+    // It completes, parking the run, whose wake-up it took: claimed again.
+    service
+        .complete_workflow_execution(Request::new(completion(
+            id,
+            &execution_id,
+            Some(token(&execution_id, seq)),
+            vec![],
+        )))
+        .await
+        .expect("parks");
+    let seq = claim(&repo, &task_queue, WORKER).await;
+    service
+        .complete_workflow_execution(Request::new(completion(
+            id,
+            &execution_id,
+            Some(token(&execution_id, seq)),
+            vec![],
+        )))
+        .await
+        .expect("parks");
+
+    // A poll of another organization may not take it: released for others.
+    assert!(matches!(
+        repo.resume_for(&execution_id, poll(OTHER_WORKER, Some(Uuid::new_v4())))
+            .await
+            .unwrap(),
+        HandOver::Released
+    ));
+    assert_eq!(claim_state(&pool, id).await, (None, false));
+
+    // Parked again, it is claimed for a poll that may take it.
+    let seq = claim(&repo, &task_queue, WORKER).await;
+    service
+        .complete_workflow_execution(Request::new(completion(
+            id,
+            &execution_id,
+            Some(token(&execution_id, seq)),
+            vec![],
+        )))
+        .await
+        .expect("parks");
+    match repo
+        .resume_for(&execution_id, poll(OTHER_WORKER, None))
+        .await
+        .unwrap()
+    {
+        HandOver::Claimed(run) => {
+            assert_eq!(run.execution_id, execution_id);
+            assert_eq!(run.activation_seq, seq + 1, "as a new activation");
+        }
+        other => panic!("the run was not claimed for the poll: {other:?}"),
+    }
+    assert_eq!(
+        claim_state(&pool, id).await,
+        (Some(OTHER_WORKER.to_string()), false)
+    );
 
     cleanup(&pool, id, &execution_id).await;
 }

@@ -46,6 +46,8 @@ pub async fn cancel_queued_tasks(
             pool,
             Some(workflow_id),
             BATCH,
+            // Keyed by its workflow: no shard filter to apply.
+            &(None, None, None, None),
         )
         .await?;
         let mut ended_now = 0;
@@ -106,7 +108,7 @@ pub(crate) async fn cancel_task(
     }
     JournalRepository::append_next_on(
         &mut tx,
-        task_failure::task_failed_entry(&cancelled, MESSAGE, Some(&details), now),
+        task_failure::task_failed_entry(&cancelled, MESSAGE, Some(&details), None, now),
     )
     .await
     .map_err(|e| OrcherError::internal(format!("Failed to journal the task failure: {e}")))?;

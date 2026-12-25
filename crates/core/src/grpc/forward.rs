@@ -72,10 +72,12 @@ use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardMap, ShardOwnership
 use orcher_proto::orcher::v1::actor_service_client::ActorServiceClient;
 use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
 use orcher_proto::orcher::v1::{
-    CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse,
-    CompleteActorOperationRequest, CompleteActorOperationResponse,
-    CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse, DeleteStateRequest,
-    DeleteStateResponse, InvokeOperationRequest, InvokeOperationResponse,
+    AppendRunStreamRequest, AppendRunStreamResponse, CheckpointWorkflowExecutionRequest,
+    CheckpointWorkflowExecutionResponse, CompleteActorOperationRequest,
+    CompleteActorOperationResponse, CompleteWorkflowExecutionRequest,
+    CompleteWorkflowExecutionResponse, DeleteStateRequest, DeleteStateResponse,
+    InvokeOperationRequest, InvokeOperationResponse, PollWorkflowExecutionRequest,
+    PollWorkflowExecutionResponse, ReadActorStreamRequest, ReadActorStreamResponse,
     ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse, SetStateRequest,
     SetStateResponse,
 };
@@ -116,6 +118,12 @@ const RPC_COMPLETE_ACTOR_OPERATION: &str = "CompleteActorOperation";
 const RPC_INVOKE_OPERATION: &str = "InvokeOperation";
 const RPC_SET_STATE: &str = "SetState";
 const RPC_DELETE_STATE: &str = "DeleteState";
+const RPC_APPEND_ACTOR_STREAM: &str = "AppendRunStream";
+const RPC_READ_ACTOR_STREAM: &str = "ReadActorStream";
+const RPC_POLL_WORKFLOW_EXECUTION: &str = "PollWorkflowExecution";
+
+/// Beyond a relayed poll's own wait, for the owner to answer at its end.
+const POLL_RELAY_MARGIN: Duration = Duration::from_secs(5);
 
 /// Attempts at opening a connection to the owner before handling the request
 /// here instead. The second covers a connection refused while the owner was
@@ -385,6 +393,13 @@ impl OwnerForwarder {
         }
     }
 
+    /// Whether this node is where `workflow_id`'s work is handed out: it owns
+    /// the workflow, or no node it could relay to does. Only the owner claims
+    /// a run for a poll.
+    pub fn hands_out_here(&self, workflow_id: &str) -> bool {
+        matches!(self.route(workflow_id, &MetadataMap::new()), Route::Local)
+    }
+
     /// Refuse, as retryable, a request for a workflow this node may not write.
     ///
     /// The fence would refuse it anyway, but only at the first fenced write,
@@ -437,6 +452,40 @@ impl OwnerForwarder {
             |channel, limit, request| async move {
                 execution_client(channel, limit)
                     .complete_workflow_execution(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay the rest of a workflow poll to `owner` at `address`, whose
+    /// shards have ready runs this node may not claim (#283). `body` carries
+    /// what is left of the poll's wait; the relay may take that long, and a
+    /// little more for the owner to answer at its end.
+    pub async fn poll_workflow_execution(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: PollWorkflowExecutionRequest,
+        received_at: Instant,
+    ) -> Relayed<PollWorkflowExecutionRequest, PollWorkflowExecutionResponse> {
+        let wait = body
+            .poll_timeout
+            .as_ref()
+            .map(|t| Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32))
+            .unwrap_or_default();
+        self.relay(
+            RPC_POLL_WORKFLOW_EXECUTION,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            wait + POLL_RELAY_MARGIN,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .poll_workflow_execution(request)
                     .await
             },
         )
@@ -603,6 +652,63 @@ impl OwnerForwarder {
             |channel, limit, request| async move {
                 actor_client(channel, limit)
                     .complete_actor_operation(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay an actor operation's `AppendRunStream` to `owner` at `address`:
+    /// the node that admitted the operation, and alone knows whether it still
+    /// holds its instance.
+    pub async fn append_actor_stream(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: AppendRunStreamRequest,
+        received_at: Instant,
+    ) -> Relayed<AppendRunStreamRequest, AppendRunStreamResponse> {
+        self.relay(
+            RPC_APPEND_ACTOR_STREAM,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .append_run_stream(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay a `ReadActorStream` narrowed to one operation to `owner` at
+    /// `address`, the node that admitted the operation, which alone knows
+    /// when it ends. A read may wait, so the relay may take `relay_timeout`.
+    pub async fn read_actor_stream(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: ReadActorStreamRequest,
+        received_at: Instant,
+        relay_timeout: Duration,
+    ) -> Relayed<ReadActorStreamRequest, ReadActorStreamResponse> {
+        self.relay(
+            RPC_READ_ACTOR_STREAM,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            relay_timeout,
+            |channel, limit, request| async move {
+                actor_client(channel, limit)
+                    .read_actor_stream(request)
                     .await
             },
         )

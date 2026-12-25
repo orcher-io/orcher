@@ -33,7 +33,7 @@ use orcher_proto::orcher::v1::execution_service_server::ExecutionService as Exec
 use orcher_proto::orcher::v1::{
     command, Command, CommandType, CompleteWorkflowExecutionRequest, FailTaskExecutionRequest,
     Failure, PollTaskExecutionRequest, PollTaskExecutionResponse, PollWorkflowExecutionRequest,
-    RetryPolicy, ScheduleTaskCommandAttributes,
+    ReleaseTask, RetryPolicy, ScheduleTaskCommandAttributes,
 };
 use orcher_storage::repositories::domains::matching::{MatchTask, MatchingStore, PgMatchingStore};
 use orcher_storage::repositories::domains::{
@@ -244,6 +244,7 @@ async fn fail(service: &ExecutionService, task: &PollTaskExecutionResponse) {
                 non_retryable: false,
                 ..Default::default()
             }),
+            ..Default::default()
         }))
         .await
         .expect("fail the attempt");
@@ -278,13 +279,25 @@ async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
 }
 
 /// The tasks `commands` schedule from an activation of a new workflow on
-/// `task_queue`, completed by the worker it was handed to: those returned
-/// eagerly with the answer, and the workflow's row id.
+/// `task_queue`, completed by the worker it was handed to, which has room for
+/// them all: those returned eagerly with the answer, and the workflow's row
+/// id.
 async fn scheduled(
     pool: &PgPool,
     service: &ExecutionService,
     task_queue: &str,
     commands: Vec<Command>,
+) -> (Vec<PollTaskExecutionResponse>, Uuid) {
+    scheduled_with_slots(pool, service, task_queue, commands, 100).await
+}
+
+/// As [`scheduled`], by a worker with `slots` task slots free.
+async fn scheduled_with_slots(
+    pool: &PgPool,
+    service: &ExecutionService,
+    task_queue: &str,
+    commands: Vec<Command>,
+    slots: u32,
 ) -> (Vec<PollTaskExecutionResponse>, Uuid) {
     let (id, _) = workflow(pool, task_queue).await;
     let activation = service
@@ -313,6 +326,7 @@ async fn scheduled(
             identity: WORKER.to_string(),
             stream_entry_id: activation.stream_entry_id.clone(),
             commands,
+            eager_task_slots: slots,
             ..Default::default()
         }))
         .await
@@ -401,6 +415,69 @@ async fn a_first_attempt_is_handed_out_as_1_and_its_first_retry_as_2() {
 
     retries.abort();
     cleanup(&pool, &[eager_workflow, polled_workflow]).await;
+}
+
+/// A task its worker hands back is handed to the next worker as the same
+/// attempt, as if it had never been handed out, and handing it back again
+/// under the token it no longer runs under changes nothing.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_handed_back_goes_out_again_as_the_same_attempt() {
+    let pool = pool().await;
+    let (service, _coordinator) = engine(&pool, None).await;
+    let session_queue = format!("{}__session__{WORKER}", queue("released"));
+    let (none, id) = scheduled(
+        &pool,
+        &service,
+        &queue("released"),
+        vec![schedule("released_0", &session_queue)],
+    )
+    .await;
+    assert!(none.is_empty(), "a task on another queue came back eagerly");
+    let first = polled(&service, &session_queue).await;
+    assert_eq!(handed_out_as(&first), (1, 1));
+
+    let release = |token: &[u8]| {
+        Request::new(ReleaseTask {
+            task_token: token.to_vec(),
+            reason: "shutting down".to_string(),
+        })
+    };
+    service
+        .release_task_attempt(release(&first.task_token))
+        .await
+        .expect("hand the task back");
+    let again = polled(&service, &session_queue).await;
+    assert_eq!(again.task_id, "released_0");
+    assert_eq!(
+        handed_out_as(&again),
+        (1, 1),
+        "a task handed back went out again as another attempt"
+    );
+    assert_ne!(
+        again.task_token, first.task_token,
+        "handed out under the old token"
+    );
+
+    service
+        .release_task_attempt(release(&first.task_token))
+        .await
+        .expect("a stale release is acknowledged");
+    let (status, attempts): (String, i64) = sqlx::query_as(
+        "SELECT MIN(status), COUNT(*) FROM task_executions \
+          WHERE workflow_id = $1 AND task_id = 'released_0'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the task");
+    assert_eq!(
+        (status.as_str(), attempts),
+        ("started", 1),
+        "a stale release touched the attempt now running"
+    );
+
+    cleanup(&pool, &[id]).await;
 }
 
 /// A task delivered from a matching partition, whose row carries the outbox
@@ -540,4 +617,288 @@ async fn a_tasks_maximum_attempts_counts_its_attempts_and_0_is_unlimited() {
 
     retries.abort();
     cleanup(&pool, &ids).await;
+}
+
+/// With dispatches put into matching when they are scheduled, a scheduled
+/// task is in its partition as soon as the activation that scheduled it is
+/// answered, with no outbox processor running to transfer it: its outbox row
+/// is written completed, and a poll hands it out at once. Its retry, which
+/// the retry dispatcher dispatches, goes the same way.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_dispatch_is_in_its_partition_when_it_is_scheduled() {
+    let pool = pool().await;
+    let store = Arc::new(PgMatchingStore::new(pool.clone()));
+    let (service, coordinator) = engine(&pool, Some(store)).await;
+    coordinator.set_dispatch_into_matching();
+    let retries = TaskRetryDispatcher::new(TaskRetryScheduler::new(pool.clone()), coordinator)
+        .with_interval(Duration::from_millis(100))
+        .start();
+
+    // On a session's queue, so it is not returned eagerly.
+    let session_queue = format!("{}__session__{WORKER}", queue("direct-matching"));
+    let (eager, id) = scheduled(
+        &pool,
+        &service,
+        &queue("direct-matching"),
+        vec![schedule("direct_0", &session_queue)],
+    )
+    .await;
+    assert!(eager.is_empty());
+
+    let (ready, outbox_completed): (i64, bool) = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM matching_partitions \
+             WHERE workflow_id = $1 AND task_queue = $2 AND status = 'ready'), \
+           (SELECT bool_and(status = 'completed' AND completed_at IS NOT NULL) \
+              FROM outbox_queue WHERE workflow_id = $1 AND task_type = 'dispatch_task')",
+    )
+    .bind(id)
+    .bind(&session_queue)
+    .fetch_one(&pool)
+    .await
+    .expect("read the dispatch");
+    assert_eq!(ready, 1, "the dispatch is not in its partition");
+    assert!(
+        outbox_completed,
+        "the dispatch's outbox row was left to transfer"
+    );
+
+    let first = polled(&service, &session_queue).await;
+    assert_eq!(first.task_id, "direct_0");
+    assert_eq!(handed_out_as(&first), (1, 1));
+
+    fail(&service, &first).await;
+    let retry = polled(&service, &session_queue).await;
+    assert_eq!(retry.task_id, "direct_0");
+    assert_eq!(
+        handed_out_as(&retry),
+        (2, 2),
+        "the retry went into matching too"
+    );
+
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM matching_partitions WHERE workflow_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("count partition rows");
+    assert_eq!(left, 0, "a delivered task's partition row was left behind");
+
+    retries.abort();
+    cleanup(&pool, &[id]).await;
+}
+
+/// A worker is handed back at most as many of the tasks an activation
+/// schedules as it has slots free, and none from a service that reports no
+/// slots, as every one before the field does. With dispatches put into
+/// matching, a task handed back leaves no row in its partition for a poll to
+/// claim, and the tasks past the slots wait there for one. A task whose
+/// worker died before it started is put back by the reclaimer and delivered
+/// again.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_is_handed_back_as_many_tasks_as_it_has_slots() {
+    let pool = pool().await;
+    let store = Arc::new(PgMatchingStore::new(pool.clone()));
+    let (service, coordinator) = engine(&pool, Some(store.clone())).await;
+    coordinator.set_dispatch_into_matching();
+
+    let silent_queue = queue("no-slots");
+    let (none, silent) = scheduled_with_slots(
+        &pool,
+        &service,
+        &silent_queue,
+        vec![schedule("silent_0", &silent_queue)],
+        0,
+    )
+    .await;
+    assert!(
+        none.is_empty(),
+        "a task came back to a worker with no slots"
+    );
+
+    let task_queue = queue("slots");
+    let (eager, id) = scheduled_with_slots(
+        &pool,
+        &service,
+        &task_queue,
+        (0..3)
+            .map(|i| schedule(&format!("slot_{i}"), &task_queue))
+            .collect(),
+        2,
+    )
+    .await;
+    assert_eq!(
+        eager.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+        ["slot_0", "slot_1"],
+        "not the first tasks, as many as the slots"
+    );
+    let ready: Vec<String> = sqlx::query_scalar(
+        "SELECT payload->>'task_id' FROM matching_partitions \
+          WHERE workflow_id = $1 AND status = 'ready'",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .expect("read the partition");
+    assert_eq!(
+        ready,
+        ["slot_2"],
+        "a task handed back was left in its partition, or one past the slots was not put there"
+    );
+    assert_eq!(polled(&service, &task_queue).await.task_id, "slot_2");
+    assert_eq!(polled(&service, &silent_queue).await.task_id, "silent_0");
+
+    // The worker dies holding slot_0: its claim lapses, and the reclaimer
+    // opens its dispatch again, for the outbox processor to put back in the
+    // partition.
+    sqlx::query(
+        "UPDATE task_executions SET eager_claim_expires_at = NOW() - INTERVAL '1 second' \
+          WHERE workflow_id = $1 AND task_id = 'slot_0'",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("lapse the claim");
+    TaskExecutionRepository::new(pool.clone())
+        .reclaim_expired_eager_tasks()
+        .await
+        .expect("run the eager reclaimer");
+    let (task_id, payload): (Uuid, serde_json::Value) = sqlx::query_as(
+        "SELECT task_id, payload FROM outbox_queue \
+          WHERE workflow_id = $1 AND status = 'pending' AND payload->>'task_id' = 'slot_0'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("the reclaimer left slot_0's dispatch settled");
+    store
+        .enqueue(&MatchTask {
+            task_id,
+            namespace: NAMESPACE.to_string(),
+            task_queue: task_queue.clone(),
+            workflow_id: id,
+            payload,
+            organization_id: None,
+        })
+        .await
+        .expect("transfer the dispatch");
+    let again = polled(&service, &task_queue).await;
+    assert_eq!(
+        again.task_id, "slot_0",
+        "the reclaimed task was not delivered"
+    );
+    assert_eq!(
+        handed_out_as(&again),
+        (1, 1),
+        "redelivered as another attempt"
+    );
+
+    cleanup(&pool, &[id, silent]).await;
+}
+
+/// A task its provider refused, with a time to wait, is retried after that
+/// wait without the refusal counting against its attempts: a task allowed one
+/// attempt runs again after two refusals, carries its rate limit to each
+/// retry, and is not retried after an ordinary failure. Its key is paused for
+/// every engine to read.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_provider_refusal_is_retried_without_counting_as_an_attempt() {
+    let pool = pool().await;
+    let (service, coordinator) = engine(&pool, None).await;
+    let retries = TaskRetryDispatcher::new(TaskRetryScheduler::new(pool.clone()), coordinator)
+        .with_interval(Duration::from_millis(50))
+        .start();
+    let task_queue = queue("refused");
+    let key = format!("provider/{}", Uuid::new_v4().simple());
+    let mut command = schedule("call_model_0", &task_queue);
+    if let Some(command::Attributes::ScheduleTask(ref mut attrs)) = command.attributes {
+        attrs.retry_policy = Some(RetryPolicy {
+            maximum_attempts: 1,
+            ..retried()
+        });
+        attrs.rate_limit = Some(orcher_proto::orcher::v1::RateLimitUse {
+            key: format!("  {key} "),
+            cost: 500,
+        });
+    }
+    let (eager, id) = scheduled(&pool, &service, &task_queue, vec![command]).await;
+    let mut task = eager.into_iter().next().expect("returned eagerly");
+
+    let refuse = |task: PollTaskExecutionResponse| {
+        let service = &service;
+        async move {
+            service
+                .fail_task_execution(Request::new(FailTaskExecutionRequest {
+                    task_token: task.task_token.clone(),
+                    namespace: NAMESPACE.to_string(),
+                    identity: WORKER.to_string(),
+                    failure: Some(Failure {
+                        message: "429 Too Many Requests".to_string(),
+                        failure_type: "RateLimited".to_string(),
+                        non_retryable: false,
+                        ..Default::default()
+                    }),
+                    rate_limited_for: Some(orcher_proto::prost_types::Duration {
+                        seconds: 0,
+                        nanos: 100_000_000,
+                    }),
+                    ..Default::default()
+                }))
+                .await
+                .expect("refuse the attempt");
+        }
+    };
+    for attempt in 1..=2 {
+        let rate_limit = task.rate_limit.clone().expect("the task's rate limit");
+        assert_eq!(
+            (rate_limit.key.as_str(), rate_limit.cost),
+            (key.as_str(), 500)
+        );
+        assert_eq!(handed_out_as(&task), (attempt, attempt));
+        refuse(task).await;
+        task = polled(&service, &task_queue).await;
+    }
+    assert_eq!(handed_out_as(&task), (3, 3));
+    assert_eq!(
+        task.rate_limit.as_ref().map(|r| r.key.as_str()),
+        Some(key.as_str())
+    );
+    let keyed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_executions WHERE workflow_id = $1 \
+         AND rate_limit_key = $2 AND rate_limit_cost = 500",
+    )
+    .bind(id)
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("count the keyed attempts");
+    assert_eq!(keyed, 3, "every attempt counts against the key");
+    let paused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rate_limit_pauses WHERE rate_limit_key = $1")
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .expect("read the pause");
+    assert_eq!(paused, 1, "the key was paused for every engine");
+
+    // An ordinary failure is the one attempt it was allowed.
+    fail(&service, &task).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_executions WHERE workflow_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("count the attempts");
+    assert_eq!(attempts, 3, "no retry after an ordinary failure");
+
+    retries.abort();
+    let _ = sqlx::query("DELETE FROM rate_limit_pauses WHERE rate_limit_key = $1")
+        .bind(&key)
+        .execute(&pool)
+        .await;
+    cleanup(&pool, &[id]).await;
 }

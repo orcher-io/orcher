@@ -48,9 +48,10 @@ use orcher_proto::orcher::v1::query_service_server::QueryService as QueryService
 use orcher_proto::orcher::v1::workflow_service_server::WorkflowService as WorkflowServiceTrait;
 use orcher_proto::orcher::v1::{
     command, BatchStartWorkflowRequest, Command, CommandType, CompleteWorkflowExecutionRequest,
-    DescribeWorkflowExecutionRequest, RetryPolicy, ScheduleConfig,
-    SendEventWithStartWorkflowRequest, StartChildWorkflowCommandAttributes, StartWorkflowRequest,
-    StartWorkflowResponse, WorkflowExecutionInfo, WorkflowIdReusePolicy,
+    DescribeWorkflowExecutionRequest, GetReplayActivationRequest, PollWorkflowExecutionRequest,
+    RetryPolicy, ScheduleConfig, SendEventWithStartWorkflowRequest,
+    StartChildWorkflowCommandAttributes, StartWorkflowRequest, StartWorkflowResponse, StepIdScheme,
+    WorkflowExecutionInfo, WorkflowIdReusePolicy,
 };
 use orcher_proto::prost_types;
 use orcher_storage::repositories::domains::{
@@ -163,14 +164,22 @@ impl Engine {
             execution_service.delayed_start_wake(),
         );
         let workflows = WorkflowService::new(execution_service, executions.clone())
-            .with_event_support(journal_repo.clone(), polling.clone());
+            .with_event_support(journal_repo.clone(), polling.clone())
+            .with_schedule_queue(Arc::new(orcher_core::engine::queues::ScheduleQueue::new(
+                Arc::new(
+                    orcher_storage::repositories::domains::schedule::ScheduleRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+            )));
         let queries = QueryService::new(
             executions.clone(),
             journal_repo,
             Arc::new(WorkflowExecutionLogsRepository::new(pool.clone())),
             task_execution_repo,
             Arc::new(CoordinationRepository::new(Arc::new(pool.clone()))),
-        );
+        )
+        .with_execution_log_repository(Arc::new(PostgresExecutionLogRepository::new(pool.clone())));
         Self {
             pool,
             task_queue,
@@ -368,6 +377,7 @@ impl Engine {
             "DELETE FROM outbox_queue WHERE workflow_id IN \
              (SELECT id FROM workflow_executions WHERE task_queue LIKE $1 || '%')",
             "DELETE FROM workflow_executions WHERE task_queue LIKE $1 || '%'",
+            "DELETE FROM schedules WHERE task_template->>'task_queue' LIKE $1 || '%'",
         ] {
             let _ = sqlx::query(q)
                 .bind(&self.task_queue)
@@ -851,6 +861,75 @@ async fn describe_reports_the_runs_attempt() {
     engine.cleanup().await;
 }
 
+/// The activation a replay fetches is the one the run's poll handed a worker:
+/// the same journal, input, scheme and lineage, with no claim to complete it
+/// by, and fetching it claims nothing.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_replay_activation_is_the_activation_a_poll_hands_out() {
+    let engine = Engine::new().await;
+    let workflow_id = format!("replayed-{}", Uuid::new_v4());
+    let run = engine
+        .start(engine.request(&workflow_id, StartWorkflowRequest::default()))
+        .await;
+
+    let fetch = || async {
+        engine
+            .queries
+            .get_replay_activation(Request::new(GetReplayActivationRequest {
+                namespace: NAMESPACE.to_string(),
+                workflow_id: workflow_id.clone(),
+                execution_id: String::new(),
+            }))
+            .await
+            .expect("replay activation")
+            .into_inner()
+            .activation
+            .expect("an activation")
+    };
+
+    // Fetched before any worker took it: the run stays waiting for one.
+    let before = fetch().await;
+    assert!(before.stream_entry_id.is_empty());
+    assert!(before.claim_term.is_none());
+
+    let polled = engine
+        .service
+        .poll_workflow_execution(Request::new(PollWorkflowExecutionRequest {
+            task_queue: engine.task_queue.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity: WORKER.to_string(),
+            poll_timeout: secs(1),
+            supported_step_ids: vec![StepIdScheme::Kernel as i32],
+            ..Default::default()
+        }))
+        .await
+        .expect("poll")
+        .into_inner();
+    assert_eq!(polled.execution_id, run.execution_id, "still there to poll");
+    assert!(!polled.stream_entry_id.is_empty());
+
+    let replay = fetch().await;
+    assert_eq!(replay.workflow_id, polled.workflow_id);
+    assert_eq!(replay.execution_id, polled.execution_id);
+    assert_eq!(replay.client_workflow_id, polled.client_workflow_id);
+    assert_eq!(replay.workflow_type, polled.workflow_type);
+    assert_eq!(replay.task_queue, polled.task_queue);
+    assert_eq!(replay.attempt, polled.attempt);
+    assert_eq!(replay.input, polled.input);
+    assert_eq!(replay.journal, polled.journal);
+    assert_eq!(replay.started_event_id, polled.started_event_id);
+    assert_eq!(replay.workflow_start_time, polled.workflow_start_time);
+    // Bound by the poll, and read back as bound.
+    assert_eq!(replay.step_ids, polled.step_ids);
+    assert_ne!(replay.step_ids, 0, "the poll bound a scheme");
+    assert_eq!(replay.history_lineage, polled.history_lineage);
+    assert!(replay.stream_entry_id.is_empty());
+    assert!(replay.claim_term.is_none());
+
+    engine.cleanup().await;
+}
+
 /// A delayed start is stored alike by a single start and a batch, column for
 /// column: due its delay after its submission, waiting for it, and with its
 /// execution deadline counted from when it is due.
@@ -1065,6 +1144,61 @@ async fn a_delay_that_cannot_be_kept_is_refused() {
         .await
         .expect_err("a delayed start on a schedule");
     assert_eq!(scheduled.code(), Code::InvalidArgument, "{scheduled:?}");
+
+    engine.cleanup().await;
+}
+
+/// Two cron starts of the same workflow and cron, with different workflow
+/// ids, are two schedules, each answered with its own id and keeping its own
+/// input; a repeat is answered with its schedule, and a start of a taken id
+/// with other input is refused, not saved over the first.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn cron_starts_with_their_own_workflow_ids_keep_their_own_schedules() {
+    let engine = Engine::new().await;
+    let cron = |workflow_id: &str, input: &str| {
+        engine.request(
+            workflow_id,
+            StartWorkflowRequest {
+                input: format!(r#"{{"order": "{input}"}}"#).into_bytes(),
+                schedule_config: Some(ScheduleConfig {
+                    cron_expression: "0 0 9 * * *".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    let (a, b) = (
+        format!("w-a-{}", Uuid::new_v4()),
+        format!("w-b-{}", Uuid::new_v4()),
+    );
+
+    let first = engine.try_start(cron(&a, "A")).await.expect("start A");
+    let second = engine.try_start(cron(&b, "B")).await.expect("start B");
+    assert_eq!(first.workflow_id, a, "answered with its own workflow id");
+    assert_eq!(second.workflow_id, b);
+    assert_ne!(first.execution_id, second.execution_id, "two schedules");
+
+    let inputs: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT name, task_template->'input' FROM schedules \
+         WHERE task_template->>'task_queue' = $1 ORDER BY name",
+    )
+    .bind(&engine.task_queue)
+    .fetch_all(&engine.pool)
+    .await
+    .expect("read the schedules");
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert_ne!(inputs[0].1, inputs[1].1, "each keeps its input: {inputs:?}");
+
+    let again = engine.try_start(cron(&a, "A")).await.expect("a repeat");
+    assert_eq!(again.execution_id, first.execution_id, "the same schedule");
+
+    let taken = engine
+        .try_start(cron(&a, "C"))
+        .await
+        .expect_err("another input under a taken id");
+    assert_eq!(taken.code(), Code::AlreadyExists, "{taken:?}");
 
     engine.cleanup().await;
 }
@@ -1295,6 +1429,84 @@ async fn a_repeated_event_with_start_seeds_its_event_once() {
     let run = engine.run(&answers[0].execution_id).await;
     assert_eq!(engine.events_received(&run).await, 1);
     assert_eq!(engine.runs_of(&request.workflow_id).await.len(), 1);
+
+    engine.cleanup().await;
+}
+
+/// A run's start is stamped by the claim that first hands it out, whichever
+/// path that is, and a later claim leaves it as it was.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn the_first_claim_stamps_the_start() {
+    let engine = Engine::new().await;
+    let start = |name: &str| {
+        engine.request(
+            &format!("{name}-{}", Uuid::new_v4()),
+            StartWorkflowRequest::default(),
+        )
+    };
+
+    // Each run is started and claimed before the next is started, so each
+    // claim can only take the run meant for it.
+    let polled = engine.start(start("polled")).await;
+    assert_eq!(polled.started_at, None, "not started before it is claimed");
+    assert_eq!(
+        engine.poll().await.as_deref(),
+        Some(polled.execution_id.as_str())
+    );
+    assert!(engine.run(&polled.execution_id).await.started_at.is_some());
+
+    let batched = engine.start(start("batched")).await;
+    let claimed = engine
+        .executions
+        .claim_batch(&engine.task_queue, NAMESPACE, WORKER, 30, 10, None, None)
+        .await
+        .expect("batch claim");
+    assert_eq!(claimed.len(), 1);
+    assert!(
+        claimed[0].started_at.is_some(),
+        "the claim returns its stamp"
+    );
+    assert_eq!(
+        engine.run(&batched.execution_id).await.started_at,
+        claimed[0].started_at
+    );
+
+    let by_id = engine.start(start("by-id")).await;
+    let claimed = engine
+        .executions
+        .claim_execution_by_id(&by_id.execution_id, WORKER, 30, None, None)
+        .await
+        .expect("claim by id")
+        .expect("the run is claimable");
+    assert!(claimed.started_at.is_some());
+
+    // A run already stamped keeps its stamp when claimed again.
+    let again = engine.start(start("again")).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET started_at = TIMESTAMPTZ '2020-01-01 00:00:00+00' \
+         WHERE execution_id = $1",
+    )
+    .bind(&again.execution_id)
+    .execute(&engine.pool)
+    .await
+    .expect("stamp the run");
+    let claimed = engine
+        .executions
+        .claim_execution_by_id(&again.execution_id, WORKER, 30, None, None)
+        .await
+        .expect("claim by id")
+        .expect("the run is claimable");
+    assert!(claimed.started_at.is_some());
+    let stamped: bool = sqlx::query_scalar(
+        "SELECT started_at = TIMESTAMPTZ '2020-01-01 00:00:00+00' \
+         FROM workflow_executions WHERE execution_id = $1",
+    )
+    .bind(&again.execution_id)
+    .fetch_one(&engine.pool)
+    .await
+    .expect("read the stamp");
+    assert!(stamped, "a later claim keeps the first start");
 
     engine.cleanup().await;
 }

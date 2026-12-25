@@ -3,11 +3,16 @@
 use orcher_common::error::{OrcherError, OrcherResult};
 use orcher_common::types::identifiers::{ExecutionId, TaskExecutionId, WorkflowId};
 use orcher_common::types::time::Timestamptz;
-use orcher_storage::repositories::domains::workflow_execution::repository::EXECUTION_EXPIRES_AT;
+use orcher_storage::repositories::domains::workflow_execution::repository::{
+    EXECUTION_EXPIRES_AT, OPEN_RUN_STATUSES,
+};
 use orcher_storage::schema::types::execution::{
     TaskExecution, EXECUTION_TIMED_OUT_FAILURE_TYPE, RUN_TIMED_OUT_FAILURE_TYPE,
 };
 use orcher_storage::sharding::pool_routing::ShardPoolResolver;
+use orcher_storage::sharding::{
+    shard_predicate, workflow_shard_predicate, ClaimScope, ScopedPools,
+};
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,6 +42,11 @@ fn is_session_queue(task_queue: &str) -> bool {
 // ================================================================================================
 // CONFIGURATION
 // ================================================================================================
+
+/// How often the timeout watcher looks for timed-out tasks and workflows, by
+/// default. A timeout fires up to this long (plus the grace period) after it
+/// expires, so it bounds how late a step whose worker crashed is retried.
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 
 /// Configuration for the timeout watcher
 #[derive(Debug, Clone)]
@@ -68,7 +78,7 @@ pub struct TimeoutWatcherConfig {
 impl Default for TimeoutWatcherConfig {
     fn default() -> Self {
         Self {
-            poll_interval_secs: 30,
+            poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             batch_size: 100,
             enable_schedule_to_start: true,
             enable_start_to_close: true,
@@ -98,6 +108,9 @@ pub struct TimeoutWatcher {
     /// every shard (a task/workflow row lives on its own shard); per-row handling routes
     /// by the workflow id. Unset ⇒ the single `pool` is used, byte-identical to before.
     shard_resolver: Arc<std::sync::OnceLock<Arc<dyn ShardPoolResolver>>>,
+    /// The shards this engine owns: its periodic sweeps read only their
+    /// databases. Unset ⇒ every database.
+    claim_scope: Arc<std::sync::OnceLock<Arc<dyn ClaimScope>>>,
     /// How long after its claim an activation counts as in flight when a
     /// timed-out task wakes its workflow; see `release_claim_to_resume_on`.
     in_flight_bound_secs: Arc<std::sync::atomic::AtomicI64>,
@@ -113,6 +126,7 @@ impl TimeoutWatcher {
             running: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(tokio::sync::Notify::new()),
             shard_resolver: Arc::new(std::sync::OnceLock::new()),
+            claim_scope: Arc::new(std::sync::OnceLock::new()),
             in_flight_bound_secs: Arc::new(std::sync::atomic::AtomicI64::new(
                 orcher_storage::repositories::domains::workflow_execution::DEFAULT_IN_FLIGHT_BOUND_SECS,
             )),
@@ -143,6 +157,27 @@ impl TimeoutWatcher {
             Some(resolver) => resolver.pool_for_workflow(None, workflow_id),
             None => &self.pool,
         }
+    }
+
+    /// Restrict the periodic sweeps to the databases holding the shards
+    /// `scope` reports: every engine sweeps its own, so between them they
+    /// sweep every one. Set once at startup when clustering is on. Passed on to the inner
+    /// retry scheduler.
+    pub fn set_claim_scope(&self, scope: Arc<dyn ClaimScope>) {
+        let _ = self.claim_scope.set(scope.clone());
+        self.retry_scheduler.set_claim_scope(scope);
+    }
+
+    /// What a periodic sweep reads: the rows on this engine's shards, in the
+    /// databases holding them. Every row in every database without a scope
+    /// or while ownership is unknown. Engines sharing a database so split
+    /// its sweeps between them rather than each running all of them.
+    fn owned_scope(&self) -> ScopedPools<'_> {
+        orcher_storage::sharding::scoped_pools::for_owned(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+        )
     }
 
     /// Pools to scan for a sweep keyed by status/time (not the routing id): every shard
@@ -322,11 +357,13 @@ impl TimeoutWatcher {
         let execution_log = PostgresExecutionLogRepository::new(self.pool.clone());
         let mut ended = 0;
         let mut woken = std::collections::HashSet::new();
-        for pool in self.scan_pools() {
+        let scope = self.owned_scope();
+        for &pool in &scope.pools {
             let queued = TaskExecutionRepository::scheduled_stopped_by_cancellation_on(
                 pool,
                 None,
                 self.config.batch_size as i64,
+                &scope.params,
             )
             .await?;
             for task in &queued {
@@ -356,10 +393,12 @@ impl TimeoutWatcher {
     async fn cancel_scheduled_of_ended_runs(&self) -> OrcherResult<u64> {
         use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
         let mut ended = 0;
-        for pool in self.scan_pools() {
+        let scope = self.owned_scope();
+        for &pool in &scope.pools {
             ended += TaskExecutionRepository::cancel_scheduled_of_ended_runs_on(
                 pool,
                 self.config.batch_size as i64,
+                &scope.params,
             )
             .await?;
         }
@@ -375,27 +414,39 @@ impl TimeoutWatcher {
 
         // Keyed by status/time, not the routing id — scan every shard (a task lives on
         // its workflow's shard). With no resolver this is a single pool, unchanged.
-        let sql = r#"
+        let sql = format!(
+            r#"
             SELECT id, organization_id, task_id, task_type, workflow_id, execution_id,
                    task_queue, namespace, service_identity, attempt_number, status,
                    scheduled_at, started_at, completed_at, task_token,
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = 'scheduled'
               AND schedule_to_start_timeout_secs IS NOT NULL
               AND scheduled_at + (schedule_to_start_timeout_secs || ' seconds')::interval + ($1 || ' seconds')::interval < $2
+              AND {shard}
             ORDER BY scheduled_at ASC
             LIMIT $3
-            "#;
+            "#,
+            shard = workflow_shard_predicate("task_executions.workflow_id", 4),
+        );
         let mut timed_out_tasks: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
                 .bind(grace_period_secs)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -425,28 +476,40 @@ impl TimeoutWatcher {
         let grace_period_secs = SignedDuration::from_secs(self.config.grace_period_secs).as_secs();
 
         // Scan every shard (task rows are shard-resident); single pool when unpartitioned.
-        let sql = r#"
+        let sql = format!(
+            r#"
             SELECT id, organization_id, task_id, task_type, workflow_id, execution_id,
                    task_queue, namespace, service_identity, attempt_number, status,
                    scheduled_at, started_at, completed_at, task_token,
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = 'started'
               AND start_to_close_timeout_secs IS NOT NULL
               AND started_at IS NOT NULL
               AND started_at + (start_to_close_timeout_secs || ' seconds')::interval + ($1 || ' seconds')::interval < $2
+              AND {shard}
             ORDER BY started_at ASC
             LIMIT $3
-            "#;
+            "#,
+            shard = workflow_shard_predicate("task_executions.workflow_id", 4),
+        );
         let mut timed_out_tasks: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
                 .bind(grace_period_secs)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -480,14 +543,15 @@ impl TimeoutWatcher {
         let grace_period_secs = SignedDuration::from_secs(self.config.grace_period_secs).as_secs();
 
         // Scan every shard (task rows are shard-resident); single pool when unpartitioned.
-        let sql = r#"
+        let sql = format!(
+            r#"
             SELECT id, organization_id, task_id, task_type, workflow_id, execution_id,
                    task_queue, namespace, service_identity, attempt_number, status,
                    scheduled_at, started_at, completed_at, task_token,
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = 'started'
               AND COALESCE(heartbeat_timeout_secs, auto_heartbeat_timeout_secs) IS NOT NULL
@@ -495,15 +559,26 @@ impl TimeoutWatcher {
               AND COALESCE(last_heartbeat_at, started_at)
                   + (COALESCE(heartbeat_timeout_secs, auto_heartbeat_timeout_secs) || ' seconds')::interval
                   + ($1 || ' seconds')::interval < $2
+              AND {shard}
             ORDER BY COALESCE(last_heartbeat_at, started_at) ASC
             LIMIT $3
-            "#;
+            "#,
+            shard = workflow_shard_predicate("task_executions.workflow_id", 4),
+        );
         let mut timed_out_tasks: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
                 .bind(grace_period_secs)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -581,36 +656,141 @@ impl TimeoutWatcher {
             ORDER BY COALESCE(t.last_heartbeat_at, t.started_at)
             LIMIT $5
             "#;
-        let mut stale: Vec<TaskExecutionRow> = Vec::new();
+        let mut count = 0;
         for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
-                .bind(&organizations)
-                .bind(&namespaces)
-                .bind(&instances)
-                .bind(lapse_secs as f64)
-                .bind(self.config.batch_size as i64)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!(
-                        "Failed to read the tasks of lapsed worker processes: {e}"
-                    ))
-                })?;
-            stale.extend(batch);
+            // A process can be running more attempts than one batch holds,
+            // and once released it is not looked at again: take them all.
+            loop {
+                let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+                    .bind(&organizations)
+                    .bind(&namespaces)
+                    .bind(&instances)
+                    .bind(lapse_secs as f64)
+                    .bind(self.config.batch_size as i64)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to read the tasks of lapsed worker processes: {e}"
+                        ))
+                    })?;
+                let full = batch.len() >= self.config.batch_size;
+                let mut timed_out = 0;
+                for row in batch {
+                    let task = TaskExecution::from(row);
+                    info!(
+                        task_id = %task.task_id,
+                        attempt = task.attempt_number,
+                        "Timing out a task whose worker process stopped being seen"
+                    );
+                    match self.handle_timeout(task, "Heartbeat").await {
+                        Ok(()) => timed_out += 1,
+                        Err(e) => error!(
+                            "Failed to time out a task of a lapsed worker process: {}",
+                            e
+                        ),
+                    }
+                }
+                count += timed_out;
+                // A batch that timed nothing out would be read again as it is.
+                if !full || timed_out == 0 {
+                    break;
+                }
+            }
         }
-        let count = stale.len();
-        for row in stale {
-            let task = TaskExecution::from(row);
-            info!(
-                task_id = %task.task_id,
-                attempt = task.attempt_number,
-                "Timing out a task whose worker process stopped being seen"
-            );
-            if let Err(e) = self.handle_timeout(task, "Heartbeat").await {
-                error!(
-                    "Failed to time out a task of a lapsed worker process: {}",
-                    e
-                );
+        Ok(count)
+    }
+
+    /// Time out, now, the running attempts of worker processes whose every
+    /// connection to this engine closed `silent_secs` ago and that have not
+    /// been seen since, here or (by the database) on any other engine.
+    /// Returns how many were found to time out; each is handled as in
+    /// [`time_out_tasks_of_lapsed_workers`](Self::time_out_tasks_of_lapsed_workers).
+    ///
+    /// A closed connection is the evidence a busy process cannot give by
+    /// polling: a live worker keeps its connection open, heartbeats and
+    /// completions included, and one whose connection broke opens another and
+    /// is seen on it. So an attempt is timed out here whatever its heartbeat
+    /// timeout, but only if it has not heartbeated since its process's
+    /// connection closed.
+    pub async fn time_out_tasks_of_disconnected_workers(
+        &self,
+        gone: &[(
+            orcher_storage::repositories::domains::worker::LapsedInstance,
+            f64,
+        )],
+    ) -> OrcherResult<usize> {
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let organizations: Vec<Uuid> = gone.iter().map(|(l, _)| l.organization_id).collect();
+        let namespaces: Vec<&str> = gone.iter().map(|(l, _)| l.namespace.as_str()).collect();
+        let instances: Vec<&str> = gone
+            .iter()
+            .map(|(l, _)| l.worker_instance_id.as_str())
+            .collect();
+        let silent: Vec<f64> = gone.iter().map(|(_, secs)| *secs).collect();
+        let sql = r#"
+            SELECT t.id, t.organization_id, t.task_id, t.task_type, t.workflow_id, t.execution_id,
+                   t.task_queue, t.namespace, t.service_identity, t.attempt_number, t.status,
+                   t.scheduled_at, t.started_at, t.completed_at, t.task_token,
+                   t.schedule_to_start_timeout_secs, t.start_to_close_timeout_secs,
+                   t.heartbeat_timeout_secs, t.input, t.result, t.error_message, t.error_type,
+                   t.error_details, t.retry_policy, t.headers, t.metadata,
+                   t.last_heartbeat_at, t.heartbeat_details, t.created_at, t.updated_at
+            FROM unnest($1::uuid[], $2::text[], $3::text[], $4::double precision[])
+                 AS gone(organization_id, namespace, instance, silent_secs)
+            JOIN task_executions t
+              ON t.worker_instance_id = gone.instance
+             AND t.status = 'started'
+             AND t.worker_instance_id IS NOT NULL
+             AND t.namespace = gone.namespace
+             AND COALESCE(t.organization_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                 = gone.organization_id
+            WHERE t.started_at IS NOT NULL
+              AND COALESCE(t.last_heartbeat_at, t.started_at)
+                  < NOW() - make_interval(secs => gone.silent_secs)
+            ORDER BY COALESCE(t.last_heartbeat_at, t.started_at)
+            LIMIT $5
+            "#;
+        let mut count = 0;
+        for pool in self.scan_pools() {
+            // As for a lapsed process: every attempt, not just one batch.
+            loop {
+                let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+                    .bind(&organizations)
+                    .bind(&namespaces)
+                    .bind(&instances)
+                    .bind(&silent)
+                    .bind(self.config.batch_size as i64)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to read the tasks of disconnected worker processes: {e}"
+                        ))
+                    })?;
+                let full = batch.len() >= self.config.batch_size;
+                let mut timed_out = 0;
+                for row in batch {
+                    let task = TaskExecution::from(row);
+                    info!(
+                        task_id = %task.task_id,
+                        attempt = task.attempt_number,
+                        "Timing out a task whose worker process dropped its connection"
+                    );
+                    match self.handle_timeout(task, "Heartbeat").await {
+                        Ok(()) => timed_out += 1,
+                        Err(e) => error!(
+                            "Failed to time out a task of a disconnected worker process: {}",
+                            e
+                        ),
+                    }
+                }
+                count += timed_out;
+                if !full || timed_out == 0 {
+                    break;
+                }
             }
         }
         Ok(count)
@@ -640,24 +820,34 @@ impl TimeoutWatcher {
                    NOT COALESCE({expires} + ($1 || ' seconds')::interval < $2, FALSE)
                        AS run_deadline
             FROM workflow_executions
-            WHERE status NOT IN ('completed', 'failed', 'cancelled', 'terminated', 'timed_out',
-                                 'restarted_fresh', 'reset')
+            WHERE status IN {open}
               AND ({expires} + ($1 || ' seconds')::interval < $2
                    OR (run_timeout_secs IS NOT NULL
                        AND COALESCE(start_after, submitted_at)
                            + (run_timeout_secs || ' seconds')::interval
                            + ($1 || ' seconds')::interval < $2))
+              AND {shard}
             ORDER BY submitted_at ASC
             LIMIT $3
             "#,
             expires = EXECUTION_EXPIRES_AT,
+            open = OPEN_RUN_STATUSES,
+            shard = shard_predicate("workflow_executions", 4),
         );
         let mut timed_out: Vec<WorkflowExecutionTimeoutRow> = Vec::new();
-        for pool in self.scan_pools() {
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
             let batch = sqlx::query_as::<_, WorkflowExecutionTimeoutRow>(&sql)
                 .bind(grace_period_secs)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -687,7 +877,8 @@ impl TimeoutWatcher {
     /// run that ended meanwhile keeps its ending, and a failure waiting for its
     /// retry is ended with the retry, as a client's termination does.
     async fn terminate_past_cancel_deadline(&self) -> OrcherResult<usize> {
-        let sql = r#"
+        let sql = format!(
+            r#"
             UPDATE workflow_executions
             SET status = 'terminated',
                 completed_at = COALESCE(completed_at, NOW()),
@@ -697,22 +888,33 @@ impl TimeoutWatcher {
                 SELECT id FROM workflow_executions
                 WHERE cancel_deadline IS NOT NULL
                   AND cancel_deadline < $1
-                  AND (status NOT IN ('completed', 'failed', 'cancelled', 'terminated',
-                                      'timed_out', 'restarted_fresh', 'reset')
+                  AND (status IN {open}
                        OR (status IN ('failed', 'timed_out') AND retries_settled_at IS NULL
                            AND retry_count < max_retries AND next_retry_at IS NOT NULL))
+                  AND {shard}
                 ORDER BY cancel_deadline
                 LIMIT $2
                 FOR UPDATE SKIP LOCKED
             )
             RETURNING execution_id
-            "#;
+            "#,
+            open = OPEN_RUN_STATUSES,
+            shard = shard_predicate("workflow_executions", 3),
+        );
         let now = Timestamptz::now();
         let mut terminated = 0;
-        for pool in self.scan_pools() {
-            let ended: Vec<String> = sqlx::query_scalar(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let ended: Vec<String> = sqlx::query_scalar(&sql)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -878,7 +1080,7 @@ impl TimeoutWatcher {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE task_queue = $1 AND status IN ('scheduled', 'started') AND id <> $2
             "#;
@@ -1018,7 +1220,7 @@ impl TimeoutWatcher {
                 started_at = COALESCE(started_at, $2),
                 completed_at = $2,
                 updated_at = $3
-            WHERE id = $4 AND status = $6
+            WHERE id = $4 AND (status = $6) IS TRUE
             "#,
         )
         .bind(timed_out_task.error_message.as_ref())
@@ -1048,7 +1250,7 @@ impl TimeoutWatcher {
             .await?;
         orcher_storage::repositories::domains::journal::JournalRepository::append_next_on(
             &mut tx,
-            task_failure::task_failed_entry(&timed_out_task, &message, details.as_ref(), now),
+            task_failure::task_failed_entry(&timed_out_task, &message, details.as_ref(), None, now),
         )
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to journal the task failure: {e}")))?;
@@ -1269,6 +1471,8 @@ struct TaskExecutionRow {
     heartbeat_details: Option<Vec<u8>>,
     created_at: Timestamptz,
     updated_at: Timestamptz,
+    #[sqlx(default)]
+    priority: i32,
 }
 
 impl From<TaskExecutionRow> for TaskExecution {
@@ -1304,6 +1508,9 @@ impl From<TaskExecutionRow> for TaskExecution {
             heartbeat_details: row.heartbeat_details,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            priority: row.priority,
+            fairness_key: None,
+            fairness_weight: None,
         }
     }
 }
@@ -1313,14 +1520,6 @@ impl From<TaskExecutionRow> for TaskExecution {
 struct WorkflowExecutionTimeoutRow {
     id: uuid::Uuid,
     execution_id: String,
-    #[allow(dead_code)]
-    workflow_id: Option<String>,
-    #[allow(dead_code)]
-    task_queue: String,
-    #[allow(dead_code)]
-    namespace: String,
-    #[allow(dead_code)]
-    submitted_at: Timestamptz,
     timeout_secs: Option<i32>,
     run_timeout_secs: Option<i32>,
     retry_count: i32,
@@ -1532,6 +1731,49 @@ mod tests {
     /// the failed step its replay reads, one TaskFailed, and the wake-up.
     /// Recording nothing but the timeout left the woken workflow waiting on
     /// the task forever. Driven through the sweep, so it covers the call.
+    /// The engine owning the lower half of the shard space.
+    #[derive(Debug)]
+    struct LowerHalf;
+    impl ClaimScope for LowerHalf {
+        fn owned_ranges(&self) -> Vec<(i32, i32)> {
+            vec![(0, 2047)]
+        }
+    }
+
+    /// Engines sharing a database split its sweeps: each times out the
+    /// tasks of runs on its own shards, and leaves the others' alone.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn a_sweep_takes_only_the_tasks_of_runs_on_owned_shards() {
+        let pool = test_pool().await;
+        let watcher = TimeoutWatcher::new(pool.clone(), TimeoutWatcherConfig::default());
+        watcher.set_claim_scope(Arc::new(LowerHalf));
+        let mine = seed_overdue_last_attempt(&pool).await;
+        let theirs = seed_overdue_last_attempt(&pool).await;
+        for (workflow, shard) in [(mine, 10), (theirs, 3000)] {
+            sqlx::query("UPDATE workflow_executions SET shard_id = $2 WHERE id = $1")
+                .bind(workflow)
+                .bind(shard)
+                .execute(&pool)
+                .await
+                .expect("place the run");
+        }
+
+        watcher
+            .check_start_to_close_timeouts()
+            .await
+            .expect("sweep");
+
+        assert_eq!(task_status(&pool, mine).await, "timed_out");
+        assert_eq!(
+            task_status(&pool, theirs).await,
+            "started",
+            "another engine's to time out"
+        );
+        remove_workflow(&pool, mine).await;
+        remove_workflow(&pool, theirs).await;
+    }
+
     #[tokio::test]
     #[ignore] // Requires PostgreSQL
     async fn a_terminal_timeout_reaches_the_workflow() {
@@ -1836,7 +2078,7 @@ mod tests {
     #[test]
     fn test_timeout_watcher_config_default() {
         let config = TimeoutWatcherConfig::default();
-        assert_eq!(config.poll_interval_secs, 30);
+        assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.batch_size, 100);
         assert!(config.enable_schedule_to_start);
         assert!(config.enable_start_to_close);

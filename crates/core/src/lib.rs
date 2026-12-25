@@ -13,12 +13,9 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub use orcher_common::error::{OrcherError, OrcherResult};
-pub use orcher_config::prelude::OrcherConfig;
 pub use orcher_monitoring;
 pub use orcher_storage;
 
-/// Configuration management.
-pub mod config;
 /// Core error types.
 pub mod error;
 mod types;
@@ -27,18 +24,21 @@ mod types;
 pub mod actor;
 /// Who a caller is: the one authentication seam for every API.
 pub mod auth;
-/// Workflow chronicle — search and query layer for execution history.
-pub mod chronicle;
 /// Coordination engine (outbox, timers, dispatch, state).
 pub mod engine;
 /// Event sourcing infrastructure.
 pub mod events;
-/// Runtime feature flags.
-pub mod feature_flags;
+
+/// Fairness between keys competing for the same workers
+pub mod admission;
+pub mod fairness;
 /// gRPC service implementations.
 pub mod grpc;
 /// Periodic background jobs (metrics aggregation, data retention).
 pub mod jobs;
+
+/// External payload storage: payloads stored outside the journal.
+pub mod payloads;
 /// In-memory state projections.
 pub mod projections;
 /// Retry policies and timeout detection.
@@ -51,9 +51,6 @@ pub mod utils;
 pub mod worker;
 /// Workflow execution, journal, commands, and retry services.
 pub mod workflows;
-
-/// Multi-tenant isolation and resource management.
-pub mod tenancy;
 
 /// Common re-exports.
 pub mod prelude {
@@ -69,7 +66,6 @@ pub mod prelude {
     };
 
     pub use orcher_common::prelude::*;
-    pub use orcher_config::prelude::*;
 }
 
 /// Library version.

@@ -24,7 +24,7 @@ impl WorkflowId {
 
 impl Identifier for WorkflowId {
     fn generate() -> Self {
-        Self::new_v4()
+        Self(super::new_record_id())
     }
 
     fn is_valid(&self) -> bool {
@@ -138,7 +138,7 @@ impl ExecutionId {
 
 impl Identifier for ExecutionId {
     fn generate() -> Self {
-        Self::new_v4()
+        Self(super::new_record_id())
     }
 
     fn is_valid(&self) -> bool {

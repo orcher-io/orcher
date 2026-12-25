@@ -249,7 +249,7 @@ async fn a_batch_updates_non_terminal_executions() {
     cleanup(&pool, &ns).await;
 }
 
-/// The test that actually distinguishes this fix from the old code.
+/// The test that catches the race.
 ///
 /// The three above pass either way: with no contention, the subquery guard
 /// already excludes terminal rows. The defect only appears when a workflow

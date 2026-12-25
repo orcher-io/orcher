@@ -249,6 +249,33 @@ pub trait ExecutionLogRepository: Send + Sync {
 
     /// Get execution statistics for a workflow
     async fn get_workflow_stats(&self, workflow_id: Uuid) -> StorageResult<WorkflowExecutionStats>;
+
+    /// Store a completed step's row, as [`store_entry`](Self::store_entry)
+    /// does, but where the process has a step-log writer
+    /// ([`init_step_log_writer`]), in its next multi-row write rather than
+    /// a commit of its own. Only for a step whose result its run's journal
+    /// holds: nothing replays from this row, and should it be lost with the
+    /// process, [`store_missing`](Self::store_missing) puts it back.
+    async fn store_completed_soon(&self, entry: ExecutionLogEntry) -> StorageResult<()> {
+        self.store_entry(&entry).await
+    }
+
+    /// Store each of `entries` whose step has no row yet, leaving the rows
+    /// there as they are. Returns how many were written.
+    async fn store_missing(&self, entries: &[ExecutionLogEntry]) -> StorageResult<u64> {
+        let mut written = 0;
+        for entry in entries {
+            if self
+                .get_entry(entry.workflow_id, &entry.step_name)
+                .await?
+                .is_none()
+            {
+                self.store_entry(entry).await?;
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
 }
 
 /// Execution statistics for a workflow
@@ -294,8 +321,187 @@ impl PostgresExecutionLogRepository {
     }
 }
 
+/// The columns every insert of a row writes, in order.
+const ENTRY_COLUMNS: &str = "INSERT INTO execution_log (workflow_id, step_name, step_type, \
+     execution_attempt, status, input, result, error_message, error_details, created_at, \
+     started_at, completed_at, duration_ms, retry_count, last_error) ";
+
+/// A multi-row insert of `entries`, each step once.
+fn push_entries<'a>(
+    builder: &mut sqlx::QueryBuilder<'a, sqlx::Postgres>,
+    entries: impl IntoIterator<Item = &'a ExecutionLogEntry>,
+) {
+    builder.push_values(entries, |mut b, entry| {
+        b.push_bind(entry.workflow_id)
+            .push_bind(&entry.step_name)
+            .push_bind(entry.step_type)
+            .push_bind(entry.execution_attempt)
+            .push_bind(entry.status)
+            .push_bind(&entry.input)
+            .push_bind(&entry.result)
+            .push_bind(&entry.error_message)
+            .push_bind(&entry.error_details)
+            .push_bind(entry.created_at)
+            .push_bind(entry.started_at)
+            .push_bind(entry.completed_at)
+            .push_bind(entry.duration_ms)
+            .push_bind(entry.retry_count)
+            .push_bind(&entry.last_error);
+    });
+}
+
+/// The last of `entries` for each step (one statement may not write a row
+/// twice), ordered by workflow and step.
+///
+/// Every multi-row write of the table goes through here, so each takes its
+/// rows' locks in that one order. In the order the rows came, the step-log
+/// writer and a run's completion restoring its rows could each hold a row
+/// the other was waiting for, and one of the two was cancelled as a
+/// deadlock.
+fn last_per_step(entries: &[ExecutionLogEntry]) -> Vec<&ExecutionLogEntry> {
+    let mut last = std::collections::BTreeMap::new();
+    for entry in entries {
+        last.insert((entry.workflow_id, entry.step_name.as_str()), entry);
+    }
+    last.into_values().collect()
+}
+
+impl PostgresExecutionLogRepository {
+    /// [`store_entry`](ExecutionLogRepository::store_entry) for each of
+    /// `entries`, in one statement; where a step comes more than once, its
+    /// last entry is the one kept.
+    pub async fn store_entries(&self, entries: &[ExecutionLogEntry]) -> StorageResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut builder = sqlx::QueryBuilder::new(ENTRY_COLUMNS);
+        push_entries(&mut builder, last_per_step(entries));
+        builder.push(
+            r#" ON CONFLICT (workflow_id, step_name) DO UPDATE SET
+                step_type = EXCLUDED.step_type,
+                execution_attempt = EXCLUDED.execution_attempt,
+                status = EXCLUDED.status,
+                input = EXCLUDED.input,
+                result = EXCLUDED.result,
+                error_message = EXCLUDED.error_message,
+                error_details = EXCLUDED.error_details,
+                started_at = EXCLUDED.started_at,
+                completed_at = EXCLUDED.completed_at,
+                duration_ms = EXCLUDED.duration_ms,
+                retry_count = EXCLUDED.retry_count,
+                last_error = EXCLUDED.last_error"#,
+        );
+        builder
+            .build()
+            .persistent(false)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Step-log writer
+// ============================================================================
+
+/// Rows a step-log writer takes before it writes them, at most.
+const STEP_LOG_BATCH: usize = 256;
+/// How long a row waits for others before it is written, at most.
+const STEP_LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+/// Rows queued for the writer, at most; past it a row is written on its own.
+const STEP_LOG_QUEUE: usize = 16_384;
+
+static STEP_LOG_WRITER: std::sync::OnceLock<tokio::sync::mpsc::Sender<ExecutionLogEntry>> =
+    std::sync::OnceLock::new();
+
+/// Start this process's step-log writer: completed steps' rows handed to
+/// [`store_completed_soon`](ExecutionLogRepository::store_completed_soon)
+/// are written together, every [`STEP_LOG_WAIT`] or [`STEP_LOG_BATCH`] rows,
+/// one statement and one commit each time. Only the first call starts one.
+///
+/// A row is acknowledged before it is written. It is not lost by that: the
+/// step's result is in its run's journal, committed with its completion, and
+/// [`store_missing`](ExecutionLogRepository::store_missing) restores a row
+/// from it.
+pub fn init_step_log_writer(pool: PgPool) {
+    STEP_LOG_WRITER.get_or_init(|| {
+        let (tx, rx) = tokio::sync::mpsc::channel(STEP_LOG_QUEUE);
+        tokio::spawn(write_step_logs(
+            PostgresExecutionLogRepository::new(pool),
+            rx,
+        ));
+        tx
+    });
+}
+
+async fn write_step_logs(
+    repo: PostgresExecutionLogRepository,
+    mut rx: tokio::sync::mpsc::Receiver<ExecutionLogEntry>,
+) {
+    let mut batch = Vec::with_capacity(STEP_LOG_BATCH);
+    while let Some(first) = rx.recv().await {
+        batch.push(first);
+        let deadline = tokio::time::Instant::now() + STEP_LOG_WAIT;
+        while batch.len() < STEP_LOG_BATCH {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(entry)) => batch.push(entry),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        if let Err(e) = repo.store_entries(&batch).await {
+            // One bad row must not cost the others theirs.
+            tracing::warn!(
+                rows = batch.len(),
+                error = %e,
+                "Writing step log rows together failed; writing each on its own"
+            );
+            for entry in &batch {
+                if let Err(e) = repo.store_entry(entry).await {
+                    tracing::warn!(
+                        workflow_id = %entry.workflow_id,
+                        step_name = %entry.step_name,
+                        error = %e,
+                        "Failed to write a step log row; the workflow's completion restores it"
+                    );
+                }
+            }
+        }
+        batch.clear();
+    }
+}
+
 #[async_trait]
 impl ExecutionLogRepository for PostgresExecutionLogRepository {
+    async fn store_completed_soon(&self, entry: ExecutionLogEntry) -> StorageResult<()> {
+        let entry = match STEP_LOG_WRITER.get() {
+            Some(writer) => match writer.try_send(entry) {
+                Ok(()) => return Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(entry))
+                | Err(tokio::sync::mpsc::error::TrySendError::Closed(entry)) => entry,
+            },
+            None => entry,
+        };
+        self.store_entry(&entry).await
+    }
+
+    async fn store_missing(&self, entries: &[ExecutionLogEntry]) -> StorageResult<u64> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut builder = sqlx::QueryBuilder::new(ENTRY_COLUMNS);
+        push_entries(&mut builder, last_per_step(entries));
+        builder.push(" ON CONFLICT (workflow_id, step_name) DO NOTHING");
+        let written = builder
+            .build()
+            .persistent(false)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+            .rows_affected();
+        Ok(written)
+    }
+
     async fn get_entry(
         &self,
         workflow_id: Uuid,
@@ -726,6 +932,39 @@ mod tests {
         assert_eq!(entry.status, ExecutionLogStatus::Pending);
         assert_eq!(entry.retry_count, 0);
         assert!(entry.result.is_none());
+    }
+
+    /// Rows written together keep each step's last entry and come in one
+    /// order, by workflow and step, whatever order they were handed over in,
+    /// so that two batches sharing rows lock them in the same order.
+    #[test]
+    fn rows_written_together_are_ordered_by_workflow_and_step() {
+        let row = |workflow: u128, step: &str, attempt: i32| ExecutionLogEntry {
+            workflow_id: Uuid::from_u128(workflow),
+            step_name: step.to_string(),
+            execution_attempt: attempt,
+            ..ExecutionLogEntry::default()
+        };
+        let entries = vec![
+            row(2, "b", 1),
+            row(1, "z", 1),
+            row(2, "a", 1),
+            row(1, "z", 2),
+            row(1, "c", 1),
+        ];
+        let written: Vec<(Uuid, &str, i32)> = last_per_step(&entries)
+            .into_iter()
+            .map(|e| (e.workflow_id, e.step_name.as_str(), e.execution_attempt))
+            .collect();
+        assert_eq!(
+            written,
+            vec![
+                (Uuid::from_u128(1), "c", 1),
+                (Uuid::from_u128(1), "z", 2),
+                (Uuid::from_u128(2), "a", 1),
+                (Uuid::from_u128(2), "b", 1),
+            ]
+        );
     }
 
     #[test]

@@ -38,12 +38,13 @@
 //! ```
 
 use orcher_common::error::{OrcherError, OrcherResult};
+use orcher_proto::orcher::v1::query_service_client::QueryServiceClient as ProtoQueryServiceClient;
 use orcher_proto::orcher::v1::workflow_service_client::WorkflowServiceClient as ProtoWorkflowServiceClient;
 use orcher_proto::orcher::v1::{
-    CancelWorkflowRequest, GetWorkflowResultRequest, GetWorkflowStatusRequest,
-    QueryWorkflowRequest, ResetWorkflowRequest, ResetWorkflowResponse, SendEventRequest,
-    SendEventWithStartWorkflowRequest, StartWorkflowRequest, StartWorkflowResponse,
-    TerminateWorkflowRequest, WorkflowStatus,
+    CancelWorkflowRequest, GetTaskExecutionsRequest, GetWorkflowResultRequest,
+    GetWorkflowStatusRequest, QueryWorkflowRequest, ResetWorkflowRequest, ResetWorkflowResponse,
+    SendEventRequest, SendEventWithStartWorkflowRequest, StartWorkflowRequest,
+    StartWorkflowResponse, TerminateWorkflowRequest, WorkflowStatus,
 };
 use serde_json::Value as JsonValue;
 use std::time::Duration;
@@ -65,6 +66,8 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct WorkflowServiceClient {
     /// Inner gRPC client
     client: ProtoWorkflowServiceClient<super::AuthenticatedChannel>,
+    /// The engine's query API, over the same channel
+    query: ProtoQueryServiceClient<super::AuthenticatedChannel>,
     /// Server endpoint URL
     endpoint: String,
 }
@@ -129,12 +132,16 @@ impl WorkflowServiceClient {
         // The engine's message limit, not tonic's 4 MiB default: a workflow's
         // input and result pass through here whole.
         let max = orcher_core::grpc::payload_limits::max_message_bytes_from_env();
-        let client = ProtoWorkflowServiceClient::with_interceptor(channel, interceptor)
+        let client = ProtoWorkflowServiceClient::with_interceptor(channel.clone(), interceptor)
+            .max_decoding_message_size(max)
+            .max_encoding_message_size(max);
+        let query = ProtoQueryServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(max)
             .max_encoding_message_size(max);
 
         Self {
             client,
+            query,
             endpoint: endpoint.into(),
         }
     }
@@ -328,6 +335,24 @@ impl WorkflowServiceClient {
         };
         let mut client = self.client.clone();
         Ok(client.reset_workflow(request).await?.into_inner())
+    }
+
+    /// The tasks of an execution, every attempt, from whichever database
+    /// holds them. Returns the engine's status as it is.
+    // The engine's `Status` as is, so the handler can map its code to an HTTP status.
+    #[allow(clippy::result_large_err)]
+    pub async fn task_executions(
+        &self,
+        execution_id: &str,
+        namespace: &str,
+    ) -> Result<Vec<orcher_proto::orcher::v1::TaskExecutionInfo>, tonic::Status> {
+        let request = GetTaskExecutionsRequest {
+            execution_id: execution_id.to_string(),
+            namespace: namespace.to_string(),
+            ..Default::default()
+        };
+        let mut query = self.query.clone();
+        Ok(query.get_task_executions(request).await?.into_inner().tasks)
     }
 
     pub async fn cancel_workflow(
@@ -544,6 +569,9 @@ impl WorkflowServiceClient {
             annotations: std::collections::HashMap::new(),
             labels: std::collections::HashMap::new(),
             request_id: Uuid::new_v4().to_string(),
+            priority: 0,
+            fairness_key: String::new(),
+            fairness_weight: 0.0,
         };
 
         let mut client = self.client.clone();

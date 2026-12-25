@@ -27,8 +27,11 @@ BIN_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug"
 # Beside this repository by default; CI checks it out inside the workspace.
 SDK_RUST="$(cd "${CONTRACT_SDK_RUST_DIR:-$REPO_ROOT/../sdk-rust}" 2>/dev/null && pwd || true)"
 
-GRPC_PORT="${CONTRACT_GRPC_PORT:-50251}"
+# Below Linux's ephemeral range (32768-60999): a port there can already be
+# the local end of one of the suite's own connections, and the bind fails.
+GRPC_PORT="${CONTRACT_GRPC_PORT:-7251}"
 HTTP_PORT="${CONTRACT_HTTP_PORT:-8201}"
+METRICS_PORT="${CONTRACT_METRICS_PORT:-9465}"
 NAMESPACE="${CONTRACT_NAMESPACE:-contract}"
 : "${VERIFY_DATABASE_URL:=postgresql://${USER}@localhost:5432/orcher_verify}"
 LOG="${CONTRACT_ENGINE_LOG:-/tmp/orcher-contract-engine.log}"
@@ -57,9 +60,9 @@ DATABASE_URL="$VERIFY_DATABASE_URL" cargo run -q --bin orcher-migrate -- run >/d
 # The ports must be free. If an engine left over from an earlier run holds
 # them, the new one cannot bind, and the health check below is answered by the
 # old one — so the suite passes against a binary that is not this build.
-for port in "$GRPC_PORT" "$HTTP_PORT"; do
+for port in "$GRPC_PORT" "$HTTP_PORT" "$METRICS_PORT"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-    echo "contract-suite: port $port is already in use — stop whatever holds it, or set CONTRACT_GRPC_PORT / CONTRACT_HTTP_PORT." >&2
+    echo "contract-suite: port $port is already in use — stop whatever holds it, or set CONTRACT_GRPC_PORT / CONTRACT_HTTP_PORT / CONTRACT_METRICS_PORT." >&2
     exit 1
   fi
 done
@@ -68,13 +71,16 @@ echo "contract-suite: starting engine on :$GRPC_PORT (log: $LOG)"
 # A task nothing heartbeats is timed out within seconds rather than a minute,
 # so the worker-liveness scenarios — a task outliving its heartbeat timeout
 # on the worker's own heartbeats, a task retried after its worker dies — run
-# in the suite's time and can fail.
+# in the suite's time and can fail. Worker sessions are served, so the suite
+# can run on the stream as well as on polls (below).
 ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS=3 \
 ORCHER_TIMEOUT_WATCHER_POLL_INTERVAL_SECS=1 \
 ORCHER_TIMEOUT_WATCHER_GRACE_SECS=1 \
+ORCHER_WORKER_SESSIONS_ENABLED=true \
 DATABASE_URL="$VERIFY_DATABASE_URL" \
 GRPC_BIND_ADDR="127.0.0.1:$GRPC_PORT" \
 HTTP_BIND_ADDR="127.0.0.1:$HTTP_PORT" \
+METRICS_BIND_ADDR="127.0.0.1:$METRICS_PORT" \
 LOG_LEVEL="${CONTRACT_ENGINE_LOG_LEVEL:-warn}" \
 LOG_FORMAT=compact \
   "$BIN_DIR/orchestrator" >"$LOG" 2>&1 &
@@ -109,19 +115,36 @@ fi
 # `default` the wrong answer and the right one are the same string. The
 # harness creates it if it is missing, so the suite needs no CLI.
 
-echo "contract-suite: running scenarios in namespace '$NAMESPACE'"
-(
-  cd "$SDK_RUST" && \
-  RUSTFLAGS="${CONTRACT_SDK_RUSTFLAGS:-}" \
-  ORCHER_SERVER_URL="http://127.0.0.1:$GRPC_PORT" \
-  ORCHER_NAMESPACE="$NAMESPACE" \
-    ./contract/run.sh
-)
-SUITE_EXIT=$?
-
-if [ "$SUITE_EXIT" -ne 0 ]; then
-  echo "contract-suite: scenarios failed — engine log at $LOG" >&2
-fi
+# The scenarios run once per worker transport, one after the other: polling,
+# and the worker session's stream, where the engine pushes the work and the
+# worker reports on the stream. Each is a path every SDK on sdk-core can take,
+# so each must pass the same scenarios. CONTRACT_TRANSPORTS picks fewer.
+TRANSPORTS="${CONTRACT_TRANSPORTS:-poll stream}"
+SUITE_EXIT=0
+for transport in $TRANSPORTS; do
+  echo "contract-suite: running scenarios in namespace '$NAMESPACE' on the $transport transport"
+  RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/orcher-contract-$transport.XXXXXX")"
+  (
+    cd "$SDK_RUST" && \
+    RUSTFLAGS="${CONTRACT_SDK_RUSTFLAGS:-}" \
+    ORCHER_SERVER_URL="http://127.0.0.1:$GRPC_PORT" \
+    ORCHER_NAMESPACE="$NAMESPACE" \
+    ORCHER_CONTRACT_TRANSPORT="$transport" \
+      ./contract/run.sh
+  ) 2>&1 | tee "$RUN_LOG"
+  RUN_EXIT=${PIPESTATUS[0]}
+  # A harness older than the transport switch ignores it and polls: that is
+  # not a pass on the stream.
+  if [ "$RUN_EXIT" -eq 0 ] && ! grep -q "transport $transport" "$RUN_LOG"; then
+    echo "contract-suite: the harness did not say it ran on the $transport transport — is sdk-rust older than its transport switch?" >&2
+    RUN_EXIT=1
+  fi
+  rm -f "$RUN_LOG"
+  if [ "$RUN_EXIT" -ne 0 ]; then
+    echo "contract-suite: scenarios failed on the $transport transport — engine log at $LOG" >&2
+    SUITE_EXIT=$RUN_EXIT
+  fi
+done
 
 # A passing suite is not enough if the engine panicked on the way. For months
 # the workflow-completion RPC panicked on every completion wherever the
@@ -147,6 +170,7 @@ fi
 # other's work. Everything it creates is removed afterwards.
 T_GRPC_PORT="${CONTRACT_TENANCY_GRPC_PORT:-$((GRPC_PORT + 1))}"
 T_HTTP_PORT="${CONTRACT_TENANCY_HTTP_PORT:-$((HTTP_PORT + 1))}"
+T_METRICS_PORT="${CONTRACT_TENANCY_METRICS_PORT:-$((METRICS_PORT + 1))}"
 T_LOG="${CONTRACT_TENANCY_ENGINE_LOG:-/tmp/orcher-contract-tenancy-engine.log}"
 # A directory, so the file can end in .toml: BSD `mktemp -t` takes a bare
 # prefix but GNU's wants trailing X's, and without them the config landed in
@@ -156,9 +180,9 @@ T_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orcher-tenancy.XXXXXX")" || {
   exit 1
 }
 T_CONFIG="$T_DIR/config.toml"
-for port in "$T_GRPC_PORT" "$T_HTTP_PORT"; do
+for port in "$T_GRPC_PORT" "$T_HTTP_PORT" "$T_METRICS_PORT"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-    echo "contract-suite: port $port is already in use — set CONTRACT_TENANCY_GRPC_PORT / CONTRACT_TENANCY_HTTP_PORT." >&2
+    echo "contract-suite: port $port is already in use — set CONTRACT_TENANCY_GRPC_PORT / CONTRACT_TENANCY_HTTP_PORT / CONTRACT_TENANCY_METRICS_PORT." >&2
     exit 1
   fi
 done
@@ -199,6 +223,7 @@ cat > "$T_CONFIG" <<TOML
 [server]
 grpc_addr = "127.0.0.1:$T_GRPC_PORT"
 http_addr = "127.0.0.1:$T_HTTP_PORT"
+metrics_addr = "127.0.0.1:$T_METRICS_PORT"
 max_concurrent_streams = 1000
 [orchestrator]
 max_workers = 100

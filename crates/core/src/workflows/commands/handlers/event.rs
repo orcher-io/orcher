@@ -109,8 +109,13 @@ pub async fn handle_send_event(
                         "Failed to release the target's claim after delivering an event (non-fatal)"
                     );
                 }
-                pm.notify_work_available(&target_wf.task_queue, &target_wf.namespace)
-                    .await;
+                pm.notify_run_ready(
+                    target_wf.organization_id,
+                    &target_wf.task_queue,
+                    &target_wf.namespace,
+                    &target_wf.execution_id,
+                )
+                .await;
             }
             info!(
                 source_workflow_id = %workflow_id,

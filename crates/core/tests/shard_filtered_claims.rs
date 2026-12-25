@@ -272,7 +272,66 @@ async fn without_a_scope_every_shard_is_claimable() {
     );
 }
 
+/// A database holding none of this node's shards is read only on a sweep
+/// poll; one holding some of them on every poll (#246).
+///
+/// Both "databases" are pools on the test database, told apart by the router
+/// as two databases: shards 0..=31 on the first, 32..=63 on the second, and
+/// this node owns the first's. A pending row with no shard is claimable by
+/// any poll that reads, filtered or not, so whether a poll claims it says
+/// whether the poll read the database at all.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_database_without_owned_shards_is_read_only_on_a_sweep() {
+    use orcher_storage::sharding::pool_routing::ShardPoolResolver;
+
+    let pool = pool().await;
+    let org = Uuid::new_v4();
+    create_org(&pool, org).await;
+    let router: Arc<dyn ShardPoolResolver> = Arc::new(
+        orcher_cluster::MultiPoolRouter::with_vshards(vec![(*pool).clone(), (*pool).clone()], 64),
+    );
+    const SWEEP_EVERY: u32 = 20;
+
+    // The database without this node's shards: nothing is read until the
+    // sweep poll.
+    let other = OutboxRepository::new(pool.clone());
+    other.set_claim_scope(FixedScope::sweeping_every(vec![(0, 31)], SWEEP_EVERY));
+    other.set_database(router.clone(), 1);
+    seed(&pool, org, None).await;
+    for poll in 1..SWEEP_EVERY {
+        let claimed = other
+            .claim_tasks_excluding_types(Some(org), 10, &[])
+            .await
+            .expect("claim");
+        assert!(
+            claimed.is_empty(),
+            "poll {poll} read a database holding none of this node's shards"
+        );
+    }
+    let swept = other
+        .claim_tasks_excluding_types(Some(org), 10, &[])
+        .await
+        .expect("claim");
+    assert_eq!(swept.len(), 1, "the sweep poll reads the database");
+
+    // The database with this node's shards: read on the first poll.
+    let own = OutboxRepository::new(pool.clone());
+    own.set_claim_scope(FixedScope::sweeping_every(vec![(0, 31)], SWEEP_EVERY));
+    own.set_database(router.clone(), 0);
+    seed(&pool, org, None).await;
+    let claimed = own
+        .claim_tasks_excluding_types(Some(org), 10, &[])
+        .await
+        .expect("claim");
+    cleanup(&pool, org).await;
+    assert_eq!(
+        claimed.len(),
+        1,
+        "a database with owned shards is read on every poll"
+    );
+}
+
 // Keeps the unused-import warning honest if OutboxTask/OutboxTaskType stop being
 // needed by the seeding helper.
-#[allow(dead_code)]
 fn _type_anchor(_: OutboxTask, _: OutboxTaskType) {}

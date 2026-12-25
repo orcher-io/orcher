@@ -37,28 +37,89 @@ pub trait ReadyOperations: Send + Sync {
     /// An id for an operation admitted here.
     fn new_operation_id(&self) -> String;
 
-    /// Offer an admitted operation, invoked by `organization_id`, to workers.
+    /// Offer an admitted operation, invoked by `organization_id` in
+    /// `namespace`, to workers.
     async fn offer(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         operation: ActorOperation,
     ) -> OrcherResult<()>;
 
     /// Take, oldest first, up to `max` operations a worker of
-    /// `organization_id` handling `handlers` may be handed, waiting up to
+    /// `organization_id` in `namespace` handling `handlers` may be handed,
+    /// waiting up to
     /// `timeout` for one to be offered.
+    ///
+    /// Takes nothing, and stops waiting, once `poll` is abandoned or no
+    /// longer wanted. Operations taken just as that happens are put back.
     async fn take(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &Handlers,
         max: usize,
         timeout: Duration,
-    ) -> OrcherResult<Vec<ActorOperation>>;
+        poll: &dyn Poll,
+    ) -> OrcherResult<Vec<Taken>>;
+
+    /// Put back operations taken for a poll that was not handed them, where
+    /// they were taken from, for another poll to take.
+    async fn put_back(&self, taken: Vec<Taken>);
+
+    /// Wake every waiting poll, on every engine, so each asks again whether
+    /// it is still wanted.
+    async fn wake_polls(&self);
 
     /// Take back an operation no worker has taken: its invoker has stopped
     /// waiting.
     async fn withdraw(&self, operation_id: &str);
 }
+
+/// A poll waiting in [`ReadyOperations::take`].
+#[async_trait]
+pub trait Poll: Send + Sync {
+    /// Resolves once the poll's client has gone; never before.
+    async fn abandoned(&self);
+
+    /// Whether the poll may still be handed operations: false once its
+    /// client has gone, or the registration it was made under has ended.
+    async fn wanted(&self) -> bool;
+}
+
+/// A poll that is wanted until it times out.
+pub struct UntilTimeout;
+
+#[async_trait]
+impl Poll for UntilTimeout {
+    async fn abandoned(&self) {
+        std::future::pending::<()>().await
+    }
+
+    async fn wanted(&self) -> bool {
+        true
+    }
+}
+
+/// An operation taken for a poll, with what putting it back takes.
+#[derive(Debug, Clone)]
+pub struct Taken {
+    /// The operation, as the worker is handed it.
+    pub operation: ActorOperation,
+    /// The organization that invoked it.
+    organization_id: Option<Uuid>,
+    /// The namespace it was invoked in.
+    namespace: String,
+    /// Where it was in the database's queue, and the engine that admitted
+    /// it; `None` for one kept in memory.
+    queued: Option<(i64, String)>,
+}
+
+/// The attempt every operation is handed out as. An operation is handed out
+/// once: the claim deletes its ready row, and one that is never completed
+/// fails its invoker at the completion timeout rather than going out again.
+/// A worker passes it on with what it appends to the instance's streams.
+pub const OPERATION_ATTEMPT: i32 = 1;
 
 /// The engine that admitted the operation `operation_id`, when the id names
 /// one: those [`DbReadyOperations`] gives out, `<node>.<uuid>`.
@@ -67,23 +128,31 @@ pub fn owner_of_operation(operation_id: &str) -> Option<NodeId> {
     (!node.is_empty() && Uuid::parse_str(id).is_ok()).then(|| NodeId::new(node))
 }
 
-/// Whether a worker of `organization_id` handling `handlers` may be handed
-/// `operation`, invoked by `invoker`.
+/// Whether a worker of `organization_id` in `namespace` handling `handlers`
+/// may be handed `operation`, invoked by `invoker` in `invoked_in`.
 fn may_take(
-    invoker: Option<Uuid>,
+    (invoker, invoked_in): (Option<Uuid>, &str),
     operation: &ActorOperation,
-    organization_id: Option<Uuid>,
+    (organization_id, namespace): (Option<Uuid>, &str),
     handlers: &Handlers,
 ) -> bool {
-    crate::grpc::tenant::may_act_on(invoker, organization_id)
+    invoked_in == namespace
+        && crate::grpc::tenant::may_act_on(invoker, organization_id)
         && handlers.contains(&(operation.actor_name.clone(), operation.operation.clone()))
 }
+
+/// An operation waiting in memory: the organization and namespace it was
+/// invoked in, and the operation.
+type Queued = (Option<Uuid>, String, ActorOperation);
 
 /// Admitted operations kept in this engine's memory.
 #[derive(Default)]
 pub struct InMemoryReadyOperations {
-    queue: Mutex<Vec<(Option<Uuid>, ActorOperation)>>,
+    /// In the order offered.
+    queue: Mutex<Vec<Queued>>,
     offered: Notify,
+    /// Which takes hand out the oldest operations whatever their priority.
+    guard: orcher_storage::repositories::starvation::StarvationGuard,
 }
 
 impl InMemoryReadyOperations {
@@ -102,9 +171,13 @@ impl ReadyOperations for InMemoryReadyOperations {
     async fn offer(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         operation: ActorOperation,
     ) -> OrcherResult<()> {
-        self.queue.lock().await.push((organization_id, operation));
+        self.queue
+            .lock()
+            .await
+            .push((organization_id, namespace.to_string(), operation));
         // Every waiting poll looks: the first to wake may not handle it.
         self.offered.notify_waiters();
         Ok(())
@@ -113,10 +186,12 @@ impl ReadyOperations for InMemoryReadyOperations {
     async fn take(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &Handlers,
         max: usize,
         timeout: Duration,
-    ) -> OrcherResult<Vec<ActorOperation>> {
+        poll: &dyn Poll,
+    ) -> OrcherResult<Vec<Taken>> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             // Listening before looking, so an offer made in between is not
@@ -124,36 +199,122 @@ impl ReadyOperations for InMemoryReadyOperations {
             let offered = self.offered.notified();
             tokio::pin!(offered);
             offered.as_mut().enable();
-            {
+            if !poll.wanted().await {
+                return Ok(Vec::new());
+            }
+            let taken = {
                 let mut queue = self.queue.lock().await;
                 let mut taken = Vec::new();
-                let mut i = 0;
-                // In queue order; what this worker does not handle stays for
-                // one that does.
-                while i < queue.len() && taken.len() < max {
-                    let (invoker, operation) = &queue[i];
-                    if may_take(*invoker, operation, organization_id, handlers) {
-                        taken.push(queue.remove(i).1);
-                    } else {
-                        i += 1;
+                // Highest priority first, oldest first within one; one take
+                // in N oldest first whatever the priority, so lower
+                // priorities are never starved. What this worker does not
+                // handle stays for one that does.
+                let oldest_first = self.guard.oldest_first();
+                while taken.len() < max {
+                    let next = queue
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (invoker, invoked_in, operation))| {
+                            may_take(
+                                (*invoker, invoked_in),
+                                operation,
+                                (organization_id, namespace),
+                                handlers,
+                            )
+                        })
+                        .min_by_key(|(i, (_, _, operation))| {
+                            let rank = if oldest_first { 0 } else { operation.priority };
+                            (std::cmp::Reverse(rank), *i)
+                        })
+                        .map(|(i, _)| i);
+                    match next {
+                        Some(i) => {
+                            let (organization_id, namespace, operation) = queue.remove(i);
+                            taken.push(Taken {
+                                operation,
+                                organization_id,
+                                namespace,
+                                queued: None,
+                            });
+                        }
+                        None => break,
                     }
                 }
-                if !taken.is_empty() {
-                    return Ok(taken);
-                }
+                taken
+            };
+            if let Some(taken) = keep_if_wanted(self, taken, poll).await {
+                return Ok(taken);
             }
             tokio::select! {
                 _ = &mut offered => {}
+                _ = poll.abandoned() => return Ok(Vec::new()),
                 _ = tokio::time::sleep_until(deadline) => return Ok(Vec::new()),
             }
         }
+    }
+
+    async fn put_back(&self, taken: Vec<Taken>) {
+        if taken.is_empty() {
+            return;
+        }
+        // They were the first to be taken, so they are the first to go out
+        // again.
+        self.queue.lock().await.splice(
+            0..0,
+            taken
+                .into_iter()
+                .map(|taken| (taken.organization_id, taken.namespace, taken.operation)),
+        );
+        self.offered.notify_waiters();
+    }
+
+    async fn wake_polls(&self) {
+        self.offered.notify_waiters();
     }
 
     async fn withdraw(&self, operation_id: &str) {
         self.queue
             .lock()
             .await
-            .retain(|(_, operation)| operation.operation_id != operation_id);
+            .retain(|(_, _, operation)| operation.operation_id != operation_id);
+    }
+}
+
+/// `taken`, if any was taken and `poll` is still wanted. Taken for a poll no
+/// longer wanted, they are put back, and the poll is handed nothing.
+async fn keep_if_wanted(
+    ready: &dyn ReadyOperations,
+    taken: Vec<Taken>,
+    poll: &dyn Poll,
+) -> Option<Vec<Taken>> {
+    if taken.is_empty() {
+        return None;
+    }
+    if poll.wanted().await {
+        return Some(taken);
+    }
+    ready.put_back(taken).await;
+    Some(Vec::new())
+}
+
+/// An operation claimed from the database, as a worker is handed it.
+fn taken_from_row(row: ReadyOperationRow) -> Taken {
+    Taken {
+        queued: row.seq.map(|seq| (seq, row.owner_node.clone())),
+        organization_id: row.organization_id,
+        namespace: row.namespace,
+        operation: ActorOperation {
+            operation_id: row.operation_id,
+            actor_name: row.actor_name,
+            key: row.key,
+            operation: row.operation,
+            payload: row.payload,
+            mode: row.mode,
+            execution_id: row.execution_id,
+            metadata: row.metadata,
+            priority: u32::try_from(row.priority).unwrap_or(0),
+            attempt: OPERATION_ATTEMPT,
+        },
     }
 }
 
@@ -232,6 +393,7 @@ impl ReadyOperations for DbReadyOperations {
     async fn offer(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         operation: ActorOperation,
     ) -> OrcherResult<()> {
         self.repository
@@ -239,6 +401,7 @@ impl ReadyOperations for DbReadyOperations {
                 operation_id: operation.operation_id,
                 owner_node: self.membership.this_node().as_str().to_string(),
                 organization_id,
+                namespace: namespace.to_string(),
                 actor_name: operation.actor_name,
                 operation: operation.operation,
                 key: operation.key,
@@ -246,6 +409,8 @@ impl ReadyOperations for DbReadyOperations {
                 mode: operation.mode,
                 execution_id: operation.execution_id,
                 metadata: operation.metadata,
+                priority: i32::try_from(operation.priority).unwrap_or(i32::MAX),
+                seq: None,
             })
             .await
     }
@@ -253,39 +418,39 @@ impl ReadyOperations for DbReadyOperations {
     async fn take(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &Handlers,
         max: usize,
         timeout: Duration,
-    ) -> OrcherResult<Vec<ActorOperation>> {
-        if handlers.is_empty() {
-            // Nothing could be claimed; wait as a poll does.
-            tokio::time::sleep(timeout).await;
-            return Ok(Vec::new());
-        }
+        poll: &dyn Poll,
+    ) -> OrcherResult<Vec<Taken>> {
         let handlers: Vec<(String, String)> = handlers.iter().cloned().collect();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let offered = self.offered.notified();
             tokio::pin!(offered);
             offered.as_mut().enable();
-            let claimed = self
-                .repository
-                .claim(organization_id, &handlers, &self.live_owners(), max as i64)
-                .await?;
-            if !claimed.is_empty() {
-                return Ok(claimed
-                    .into_iter()
-                    .map(|row| ActorOperation {
-                        operation_id: row.operation_id,
-                        actor_name: row.actor_name,
-                        key: row.key,
-                        operation: row.operation,
-                        payload: row.payload,
-                        mode: row.mode,
-                        execution_id: row.execution_id,
-                        metadata: row.metadata,
-                    })
-                    .collect());
+            if !poll.wanted().await {
+                return Ok(Vec::new());
+            }
+            // A worker that handles nothing can be handed nothing; it waits
+            // as a poll does.
+            let claimed = if handlers.is_empty() {
+                Vec::new()
+            } else {
+                self.repository
+                    .claim(
+                        organization_id,
+                        namespace,
+                        &handlers,
+                        &self.live_owners(),
+                        max as i64,
+                    )
+                    .await?
+            };
+            let taken = claimed.into_iter().map(taken_from_row).collect();
+            if let Some(taken) = keep_if_wanted(self, taken, poll).await {
+                return Ok(taken);
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -293,8 +458,58 @@ impl ReadyOperations for DbReadyOperations {
             }
             tokio::select! {
                 _ = &mut offered => {}
+                _ = poll.abandoned() => return Ok(Vec::new()),
                 _ = tokio::time::sleep_until(deadline.min(now + LOOK_AGAIN_EVERY)) => {}
             }
+        }
+    }
+
+    async fn put_back(&self, taken: Vec<Taken>) {
+        if taken.is_empty() {
+            return;
+        }
+        let this_node = self.membership.this_node().as_str().to_string();
+        let rows: Vec<ReadyOperationRow> = taken
+            .into_iter()
+            .map(|taken| {
+                let (seq, owner_node) = taken
+                    .queued
+                    .map(|(seq, owner)| (Some(seq), owner))
+                    .unwrap_or_else(|| (None, this_node.clone()));
+                let operation = taken.operation;
+                ReadyOperationRow {
+                    operation_id: operation.operation_id,
+                    owner_node,
+                    organization_id: taken.organization_id,
+                    namespace: taken.namespace,
+                    actor_name: operation.actor_name,
+                    operation: operation.operation,
+                    key: operation.key,
+                    payload: operation.payload,
+                    mode: operation.mode,
+                    execution_id: operation.execution_id,
+                    metadata: operation.metadata,
+                    priority: i32::try_from(operation.priority).unwrap_or(i32::MAX),
+                    seq,
+                }
+            })
+            .collect();
+        if let Err(e) = self.repository.put_back(&rows).await {
+            // Their invokers fail at the completion timeout, as for an
+            // operation a worker took and never completed.
+            warn!(
+                count = rows.len(),
+                error = %e,
+                "Could not put back actor operations no worker was handed"
+            );
+        }
+    }
+
+    async fn wake_polls(&self) {
+        // Every engine's polls, this one's among them, through the feed.
+        if let Err(e) = self.repository.wake_polls().await {
+            warn!(error = %e, "Could not wake other engines' actor polls");
+            self.offered.notify_waiters();
         }
     }
 
@@ -350,5 +565,52 @@ mod tests {
         assert_eq!(owner_of_operation(&Uuid::new_v4().to_string()), None);
         assert_eq!(owner_of_operation("node.not-a-uuid"), None);
         assert_eq!(owner_of_operation(&format!(".{}", Uuid::new_v4())), None);
+    }
+
+    /// Operations kept in memory are taken highest priority first, oldest
+    /// first within one, and one take in N takes the oldest whatever its
+    /// priority.
+    #[tokio::test]
+    async fn in_memory_operations_are_taken_by_priority_with_a_guard() {
+        use orcher_storage::repositories::starvation::OLDEST_FIRST_EVERY;
+        let ready = InMemoryReadyOperations::new();
+        let handlers: Handlers = [("cart".to_string(), "add".to_string())].into();
+        let operation = |id: &str, priority: u32| ActorOperation {
+            operation_id: id.to_string(),
+            actor_name: "cart".to_string(),
+            operation: "add".to_string(),
+            priority,
+            ..Default::default()
+        };
+        ready
+            .offer(None, "default", operation("low", 0))
+            .await
+            .unwrap();
+        for i in 0..2 * OLDEST_FIRST_EVERY {
+            ready
+                .offer(None, "default", operation(&format!("high-{i}"), 5))
+                .await
+                .unwrap();
+        }
+        let mut taken = Vec::new();
+        for _ in 0..OLDEST_FIRST_EVERY {
+            let [operation] = ready
+                .take(
+                    None,
+                    "default",
+                    &handlers,
+                    1,
+                    Duration::from_millis(10),
+                    &UntilTimeout,
+                )
+                .await
+                .unwrap()
+                .try_into()
+                .expect("one operation");
+            taken.push(operation.operation.operation_id);
+        }
+        assert_eq!(taken[0], "high-0", "not the highest, oldest first");
+        assert_eq!(taken[1], "high-1");
+        assert_eq!(taken[OLDEST_FIRST_EVERY as usize - 1], "low");
     }
 }

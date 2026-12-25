@@ -82,17 +82,20 @@ impl WorkerServiceImpl {
 
         let worker = worker_info_to_entity(info);
 
-        if let Err(e) = repo.upsert(&worker).await {
-            warn!(
+        match repo.upsert(&worker).await {
+            Ok(true) => debug!(
+                service_id = %info.service_id,
+                "Worker registration persisted to DB"
+            ),
+            Ok(false) => warn!(
+                service_id = %info.service_id,
+                "Worker registration not persisted: another organisation's worker holds the id"
+            ),
+            Err(e) => warn!(
                 service_id = %info.service_id,
                 error = %e,
                 "Failed to persist worker registration to DB (non-fatal)"
-            );
-        } else {
-            debug!(
-                service_id = %info.service_id,
-                "Worker registration persisted to DB"
-            );
+            ),
         }
     }
 
@@ -155,6 +158,32 @@ impl WorkerServiceImpl {
         let owner = worker.organization_id.filter(|id| !id.is_nil());
 
         crate::grpc::tenant::may_act_on(owner, caller)
+    }
+
+    /// Whether `caller` may register the service id `service_id` over its
+    /// persisted row: when there is none, or it is the caller's. The row may
+    /// be from another replica, or from before this one started, so the
+    /// in-memory check alone does not cover it. A row that cannot be read
+    /// does not refuse: the write is guarded again by its owner.
+    async fn may_take_persisted_worker(
+        &self,
+        service_id: &str,
+        caller: Option<uuid::Uuid>,
+    ) -> bool {
+        let Some(repo) = &self.worker_repo else {
+            return true;
+        };
+        match repo.find_by_worker_id(service_id).await {
+            Ok(Some(worker)) => {
+                let owner = Some(worker.organization_id.as_uuid()).filter(|id| !id.is_nil());
+                crate::grpc::tenant::may_act_on(owner, caller)
+            }
+            Ok(None) => true,
+            Err(e) => {
+                warn!(service_id = %service_id, error = %e, "Could not look up a persisted worker registration");
+                true
+            }
+        }
     }
 
     /// Take on a worker another replica registered, from its persisted row.
@@ -240,6 +269,29 @@ impl WorkerService for WorkerServiceImpl {
             namespace = %req.namespace,
             "RegisterWorker request"
         );
+
+        // A service id is one organization's worker. Registering one that
+        // another organization's worker holds used to replace that worker's
+        // registration, and its own heartbeats were then told to re-register.
+        if !self
+            .may_act_on_worker(&req.service_id, organization_id)
+            .await
+            || !self
+                .may_take_persisted_worker(&req.service_id, organization_id)
+                .await
+        {
+            warn!(
+                service_id = %req.service_id,
+                "Refusing to register a service id that another organisation's worker holds"
+            );
+            return Ok(Response::new(RegisterWorkerResponse {
+                success: false,
+                registration_id: String::new(),
+                error_message: "Failed to register worker: the service id is in use; \
+                                register with a service id of its own"
+                    .to_string(),
+            }));
+        }
 
         let capabilities = req.capabilities.unwrap_or_default();
 
@@ -472,17 +524,6 @@ fn heartbeat_status(status: i32, in_progress: i32) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
-fn proto_status_to_db_status(status: i32) -> &'static str {
-    match status {
-        s if s == WorkerRegistrationStatus::Healthy as i32 => "idle",
-        s if s == WorkerRegistrationStatus::Degraded as i32 => "busy",
-        s if s == WorkerRegistrationStatus::Draining as i32 => "draining",
-        s if s == WorkerRegistrationStatus::Unhealthy as i32 => "error",
-        _ => "idle",
-    }
-}
-
 /// Convert in-memory WorkerInfo to storage Worker entity for DB persistence
 /// The registration a replica needs, rebuilt from a persisted worker row —
 /// the inverse of [`worker_info_to_entity`].
@@ -680,6 +721,98 @@ mod tests {
             after.re_register,
             "a deregistered worker is asked to register again"
         );
+
+        let _ = sqlx::query("DELETE FROM workers WHERE worker_id = $1")
+            .bind(&service_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// Another organisation's registration of a worker's service id is
+    /// refused, on the replica the worker registered with and on another, and
+    /// the worker keeps its registration. Before, it replaced the worker's row
+    /// and the worker's own heartbeats were told to re-register.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn another_organisation_cannot_register_a_workers_service_id() {
+        use orcher_proto::orcher::v1::worker_service_server::WorkerService as _;
+        use orcher_proto::orcher::v1::{RegisterWorkerRequest, WorkerHeartbeatRequest};
+
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect to the test database");
+        let replica = || {
+            WorkerServiceImpl::new(Arc::new(WorkerRegistry::new()))
+                .with_worker_repository(WorkerRepository::new(pool.clone()))
+        };
+        let (first, second) = (replica(), replica());
+        let service_id = format!("svc@{}", uuid::Uuid::new_v4());
+        let (ours, theirs) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let as_org = |organization: uuid::Uuid, identity: &str| {
+            let mut request = Request::new(RegisterWorkerRequest {
+                service_id: service_id.clone(),
+                identity: identity.to_string(),
+                task_queue: "transfers".to_string(),
+                namespace: "default".to_string(),
+                ..Default::default()
+            });
+            request.metadata_mut().insert(
+                crate::grpc::tenant::ORGANIZATION_METADATA_KEY,
+                organization.to_string().parse().unwrap(),
+            );
+            request
+        };
+
+        let registered = first
+            .register_worker(as_org(ours, "ours"))
+            .await
+            .expect("register ours")
+            .into_inner();
+        assert!(registered.success, "{registered:?}");
+
+        for replica in [&first, &second] {
+            let refused = replica
+                .register_worker(as_org(theirs, "theirs"))
+                .await
+                .expect("register theirs")
+                .into_inner();
+            assert!(!refused.success, "{refused:?}");
+            assert!(refused.registration_id.is_empty());
+        }
+
+        let name: String = sqlx::query_scalar("SELECT name FROM workers WHERE worker_id = $1")
+            .bind(&service_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the worker row");
+        assert_eq!(name, "ours", "the row is still our worker's");
+
+        let mut heartbeat = Request::new(WorkerHeartbeatRequest {
+            service_id: service_id.clone(),
+            registration_id: registered.registration_id.clone(),
+            ..Default::default()
+        });
+        heartbeat.metadata_mut().insert(
+            crate::grpc::tenant::ORGANIZATION_METADATA_KEY,
+            ours.to_string().parse().unwrap(),
+        );
+        let heartbeat = first
+            .worker_heartbeat(heartbeat)
+            .await
+            .expect("heartbeat")
+            .into_inner();
+        assert!(heartbeat.success && !heartbeat.re_register, "{heartbeat:?}");
+
+        // Our own worker registering again, as after a restart, is let in.
+        let again = second
+            .register_worker(as_org(ours, "ours"))
+            .await
+            .expect("register ours again")
+            .into_inner();
+        assert!(again.success, "{again:?}");
 
         let _ = sqlx::query("DELETE FROM workers WHERE worker_id = $1")
             .bind(&service_id)

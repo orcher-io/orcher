@@ -129,6 +129,9 @@ impl JournalMapper {
             "UpdateAccepted" => EntryType::UpdateAccepted,
             "UpdateCompleted" => EntryType::UpdateCompleted,
 
+            // Patch markers.
+            super::PATCH_RECORDED => EntryType::PatchRecorded,
+
             // Unknown entry type
             unknown => {
                 warn!(entry_type = %unknown, "Unknown journal entry type, using Unspecified");
@@ -182,6 +185,12 @@ impl JournalMapper {
             "EventReceived" => self.map_event_received(payload)?,
 
             super::STEP_COMPLETED => Self::map_step_completed(payload),
+
+            super::PATCH_RECORDED => Some(Attributes::PatchRecorded(
+                orcher_proto::orcher::v1::PatchRecordedEventAttributes {
+                    patch_id: payload["patch_id"].as_str().unwrap_or_default().to_string(),
+                },
+            )),
 
             _ => {
                 debug!(entry_type = %event_type, "No attribute mapping for entry type");
@@ -329,7 +338,14 @@ impl JournalMapper {
             .as_str()
             .unwrap_or("default")
             .to_string();
-        let input = attrs["input"].to_string().into_bytes();
+        // The input as it was scheduled; an entry from before inputs were
+        // kept holds only their size.
+        let input = match attrs["input"].get("value") {
+            Some(Value::Null) => Vec::new(),
+            Some(Value::String(text)) => text.clone().into_bytes(),
+            Some(value) => value.to_string().into_bytes(),
+            None => attrs["input"].to_string().into_bytes(),
+        };
 
         Ok(Some(Attributes::TaskScheduled(
             TaskScheduledEventAttributes {
@@ -342,7 +358,7 @@ impl JournalMapper {
                 heartbeat_timeout: None,
                 retry_policy: None,
                 execution_step_completed_event_id: 0,
-                headers: Default::default(),
+                headers: super::agent_view::headers_from_attributes(attrs),
             },
         )))
     }
@@ -392,6 +408,7 @@ impl JournalMapper {
                 started_event_id,
                 result,
                 identity: String::new(),
+                usage: super::agent_view::usage_from_attributes(attrs),
             },
         )))
     }
@@ -444,6 +461,7 @@ impl JournalMapper {
             failure,
             identity: String::new(),
             retry_policy: None,
+            usage: super::agent_view::usage_from_attributes(attrs),
         })))
     }
 
@@ -825,12 +843,12 @@ mod tests {
     }
 
     // ========================================================================
-    // Task #9: Comprehensive Tests for All Entry Types
+    // Comprehensive Tests for All Entry Types
     // ========================================================================
 
     #[test]
     fn test_map_all_workflow_entry_types() {
-        // Task #9: Test mapping of all workflow lifecycle entry types
+        // Test mapping of all workflow lifecycle entry types
         let mapper = JournalMapper::new();
 
         let workflow_types = vec![
@@ -876,7 +894,7 @@ mod tests {
 
     #[test]
     fn test_map_all_task_entry_types() {
-        // Task #9: Test mapping of all task entry types
+        // Test mapping of all task entry types
         let mapper = JournalMapper::new();
 
         let task_types = vec![
@@ -897,7 +915,7 @@ mod tests {
 
     #[test]
     fn test_map_all_timer_entry_types() {
-        // Task #9: Test mapping of all timer entry types
+        // Test mapping of all timer entry types
         let mapper = JournalMapper::new();
 
         let timer_types = vec![
@@ -914,7 +932,7 @@ mod tests {
 
     #[test]
     fn test_map_all_child_workflow_entry_types() {
-        // Task #9: Test mapping of all child workflow entry types
+        // Test mapping of all child workflow entry types
         let mapper = JournalMapper::new();
 
         let child_types = vec![
@@ -952,7 +970,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_workflow_completed() {
-        // Task #9: Test WorkflowExecutionCompleted mapping
+        // Test WorkflowExecutionCompleted mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -990,7 +1008,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_workflow_failed() {
-        // Task #9: Test WorkflowExecutionFailed mapping
+        // Test WorkflowExecutionFailed mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1030,9 +1048,43 @@ mod tests {
         }
     }
 
+    /// A TaskScheduled entry's kept input comes back as the bytes the
+    /// workflow scheduled: JSON as JSON, a string as its text.
+    #[test]
+    fn a_task_scheduled_entry_gives_back_its_input() {
+        let mapper = JournalMapper::new();
+        let entry = |input: Value| StorageJournalEntry {
+            id: 1,
+            workflow_id: "wf-1".to_string(),
+            execution_id: "exec-1".to_string(),
+            event_id: 3,
+            event_type: "TaskScheduled".to_string(),
+            timestamp: Timestamptz::now(),
+            payload: json!({"task_id": "ask_0", "task_type": "ask", "input": input}),
+            version: 1,
+            task_id: 1,
+            created_at: Timestamptz::now(),
+            shard_id: None,
+            organization_id: None,
+        };
+        let input_of = |input: Value| match mapper.to_proto(&entry(input)).unwrap().attributes {
+            Some(Attributes::TaskScheduled(attrs)) => attrs.input,
+            other => panic!("expected TaskScheduled attributes, got {other:?}"),
+        };
+        assert_eq!(
+            input_of(json!({"input": "13 bytes", "value": {"prompt": "hi"}})),
+            br#"{"prompt":"hi"}"#.to_vec()
+        );
+        assert_eq!(
+            input_of(json!({"input": "5 bytes", "value": "plain"})),
+            b"plain".to_vec()
+        );
+        assert!(input_of(json!({"input": "0 bytes", "value": null})).is_empty());
+    }
+
     #[test]
     fn test_to_proto_task_scheduled() {
-        // Task #9: Test TaskScheduled mapping
+        // Test TaskScheduled mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1072,7 +1124,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_task_started() {
-        // Task #9: Test TaskStarted mapping
+        // Test TaskStarted mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1107,7 +1159,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_task_completed() {
-        // Task #9: Test TaskCompleted mapping
+        // Test TaskCompleted mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1144,7 +1196,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_task_failed() {
-        // Task #9: Test TaskFailed mapping
+        // Test TaskFailed mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1186,7 +1238,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_timer_started() {
-        // Task #9: Test TimerStarted mapping
+        // Test TimerStarted mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1221,7 +1273,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_timer_fired() {
-        // Task #9: Test TimerFired mapping
+        // Test TimerFired mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1256,7 +1308,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_timer_canceled() {
-        // Task #9: Test TimerCanceled mapping
+        // Test TimerCanceled mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1291,7 +1343,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_child_workflow_started() {
-        // Task #9: Test ChildWorkflowExecutionStarted mapping
+        // Test ChildWorkflowExecutionStarted mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1431,7 +1483,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_child_workflow_failed() {
-        // Task #9: Test ChildWorkflowExecutionFailed mapping
+        // Test ChildWorkflowExecutionFailed mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1476,7 +1528,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_child_workflow_timed_out() {
-        // Task #9: Test ChildWorkflowExecutionTimedOut mapping
+        // Test ChildWorkflowExecutionTimedOut mapping
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1517,7 +1569,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_vec_multiple_entries() {
-        // Task #9: Test converting multiple entries at once
+        // Test converting multiple entries at once
         let mapper = JournalMapper::new();
 
         let entries = vec![
@@ -1575,7 +1627,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_preserves_timestamp() {
-        // Task #9: Test that timestamps are correctly converted
+        // Test that timestamps are correctly converted
         let mapper = JournalMapper::new();
 
         let timestamp = Timestamptz::now();
@@ -1603,7 +1655,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_preserves_task_id() {
-        // Task #9: Test that task_id is correctly preserved
+        // Test that task_id is correctly preserved
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1628,7 +1680,7 @@ mod tests {
 
     #[test]
     fn test_to_proto_preserves_version() {
-        // Task #9: Test that version is correctly preserved
+        // Test that version is correctly preserved
         let mapper = JournalMapper::new();
 
         let storage_entry = StorageJournalEntry {
@@ -1653,7 +1705,7 @@ mod tests {
 
     #[test]
     fn test_mapper_is_reusable() {
-        // Task #9: Test that the same mapper can be used multiple times
+        // Test that the same mapper can be used multiple times
         let mapper = JournalMapper::new();
 
         let entry1 = StorageJournalEntry {

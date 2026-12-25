@@ -19,10 +19,8 @@ pub struct OrchestratorConfig {
     #[serde(default)]
     pub health: HealthConfig,
     // Every section has a default, so a file that leaves sections out means
-    // "the defaults", the same as an empty one.
-    // Without this a file had to name each section merely to say nothing
-    // about it, and the shipped config.toml failed to parse the first time
-    // it was read.
+    // "the defaults", the same as an empty one, and need not name a section
+    // merely to say nothing about it.
     #[serde(default)]
     pub polling: PollingConfig,
     #[serde(default)]
@@ -34,6 +32,8 @@ pub struct OrchestratorConfig {
     #[serde(default)]
     pub worker_liveness: WorkerLivenessConfig,
     #[serde(default)]
+    pub worker_sessions: WorkerSessionsConfig,
+    #[serde(default)]
     pub background_jobs: BackgroundJobsConfig,
     #[serde(default)]
     pub security: SecurityConfig,
@@ -43,6 +43,58 @@ pub struct OrchestratorConfig {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    /// External payload storage; off unless `backend` is set. The
+    /// `ORCHER_PAYLOAD_STORAGE_*` variables override it.
+    #[serde(default)]
+    pub payload_storage: orcher_core::payloads::PayloadStorageSettings,
+    #[serde(default)]
+    pub actor_streams: ActorStreamsConfig,
+}
+
+/// How long actor stream chunks are kept. An actor instance never ends, so
+/// its streams are trimmed instead: a chunk older than `keep_for_secs`
+/// goes, and a stream keeps at most its last `keep_chunks` chunks.
+/// `ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS` and `ORCHER_ACTOR_STREAMS_KEEP_CHUNKS`
+/// override them. A read from below the trimmed point starts at the first
+/// chunk still held, and says so.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorStreamsConfig {
+    /// Default 7 days.
+    #[serde(default = "default_actor_stream_keep_for_secs")]
+    pub keep_for_secs: u64,
+    /// Default 10000.
+    #[serde(default = "default_actor_stream_keep_chunks")]
+    pub keep_chunks: u64,
+}
+
+fn default_actor_stream_keep_for_secs() -> u64 {
+    orcher_core::actor::ActorStreamSettings::default()
+        .keep_for
+        .as_secs()
+}
+
+fn default_actor_stream_keep_chunks() -> u64 {
+    orcher_core::actor::ActorStreamSettings::default().keep_chunks
+}
+
+impl Default for ActorStreamsConfig {
+    fn default() -> Self {
+        Self {
+            keep_for_secs: default_actor_stream_keep_for_secs(),
+            keep_chunks: default_actor_stream_keep_chunks(),
+        }
+    }
+}
+
+impl ActorStreamsConfig {
+    /// The settings as the engine takes them.
+    pub fn settings(&self) -> orcher_core::actor::ActorStreamSettings {
+        orcher_core::actor::ActorStreamSettings {
+            keep_for: std::time::Duration::from_secs(self.keep_for_secs),
+            keep_chunks: self.keep_chunks,
+            ..Default::default()
+        }
+    }
 }
 
 /// The dashboard: static files the engine serves on its HTTP port, after the
@@ -217,8 +269,21 @@ pub struct ServerConfig {
     pub grpc_addr: String,
     #[serde(default = "default_http_addr")]
     pub http_addr: String,
+    /// Where Prometheus metrics (`/metrics`) are served. Their labels name
+    /// every organization's namespaces and workflow types, and they ask for
+    /// no credential, so they listen apart from the API, on this machine
+    /// only unless set otherwise. The same address as `http_addr` serves
+    /// them beside the API, as before.
+    #[serde(default = "default_metrics_addr")]
+    pub metrics_addr: String,
     #[serde(default = "default_max_concurrent_streams")]
     pub max_concurrent_streams: u32,
+    /// How long, once told to stop, the gRPC server lets calls already in
+    /// flight finish before it closes them. Below Kubernetes' default grace
+    /// period of 30 seconds, so the engine exits before it is killed.
+    /// `ORCHER_SHUTDOWN_DRAIN_SECS` overrides it.
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
 }
 
 // This machine only: a deployment that serves others says so,
@@ -233,8 +298,18 @@ fn default_http_addr() -> String {
     "127.0.0.1:8080".to_string()
 }
 
+// This machine only: metrics name every tenant's namespaces and workflow
+// types, and a scraper elsewhere is configured to reach them on purpose.
+fn default_metrics_addr() -> String {
+    "127.0.0.1:9464".to_string()
+}
+
 fn default_max_concurrent_streams() -> u32 {
     1000
+}
+
+fn default_drain_timeout_secs() -> u64 {
+    25
 }
 
 impl Default for ServerConfig {
@@ -242,7 +317,9 @@ impl Default for ServerConfig {
         Self {
             grpc_addr: default_grpc_addr(),
             http_addr: default_http_addr(),
+            metrics_addr: default_metrics_addr(),
             max_concurrent_streams: default_max_concurrent_streams(),
+            drain_timeout_secs: default_drain_timeout_secs(),
         }
     }
 }
@@ -368,7 +445,7 @@ pub struct PollingConfig {
 
     /// Enable notification-based wake-ups for efficient polling
     /// When enabled, Services are notified immediately when work becomes
-    /// available, reducing latency from poll_timeout_secs to <100ms.
+    /// available, instead of when their poll times out (poll_timeout_secs).
     #[serde(default = "default_enable_notifications")]
     pub enable_notifications: bool,
 
@@ -379,11 +456,9 @@ pub struct PollingConfig {
     #[serde(default = "default_use_sync_match")]
     pub use_sync_match: bool,
 
-    /// Maximum waiters per queue (sync-match)
-    /// Limits memory usage by capping the number of workers that can
-    /// register as waiting for work on a single queue.
-    /// Recommended: 10,000 (~2MB per queue at ~200 bytes per waiter)
-    /// Default: 10,000
+    /// The most task polls of one organization's queue that wait to be woken
+    /// by new work. Polls past it wait on the queue's shared notifier
+    /// instead. Must be above 0. Default: 10,000
     #[serde(default = "default_max_waiters_per_queue")]
     pub max_waiters_per_queue: usize,
 
@@ -405,6 +480,17 @@ pub struct PollingConfig {
     #[serde(default = "default_max_activation_secs")]
     pub max_activation_secs: u64,
 
+    /// The claim term, in seconds, of an activation handed to a worker that
+    /// says it renews its claims (`renews_claims` on its polls), when the run
+    /// sets no task timeout. Such a worker renews about every third of the
+    /// term, so an activation it is running keeps its run; one it never
+    /// answers (its reply lost, a hand-back that did not land, a process that
+    /// stopped) is handed out again within this term rather than after
+    /// `claim_timeout_secs`. Never longer than `claim_timeout_secs`.
+    /// Default: 30, or `ORCHER_RENEWING_CLAIM_TIMEOUT_SECS`.
+    #[serde(default = "default_renewing_claim_timeout_secs")]
+    pub renewing_claim_timeout_secs: u64,
+
     /// Ignored. Worker affinity, which this turned on, was replaced by holding
     /// a resumed run for the worker process that keeps its journal
     /// (`journal_holder_hold_ms`). Still read, so that a file setting it
@@ -422,21 +508,19 @@ pub struct PollingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_max_lease_secs: Option<u64>,
 
-    /// Cleanup interval for expired waiters in seconds (sync-match)
-    /// How often the background cleanup task runs.
-    /// Default: 30 seconds
+    /// No longer used: a waiting poll leaves its queue when its wait ends, so
+    /// there is nothing left to sweep. Kept so that configurations setting it
+    /// still load. Default: 30 seconds
     #[serde(default = "default_routing_cleanup_interval_secs")]
     pub routing_cleanup_interval_secs: u64,
 
     /// Batch claim size for workflow execution polling
     /// When enabled (> 1), claims multiple workflow executions in a single
-    /// database query, dramatically reducing contention when multiple workers
-    /// are polling for work.
+    /// database query, so workers polling together contend less for rows.
     ///
     /// Benefits:
     /// - Reduces database round-trips: 1 query claims N workflows vs N queries
     /// - Reduces lock contention: fewer concurrent SELECT FOR UPDATE operations
-    /// - Better scaling: 4-8x improvement in multi-worker scenarios
     ///
     /// Recommended values:
     /// - 1: Disabled (legacy single-claim behavior)
@@ -446,6 +530,21 @@ pub struct PollingConfig {
     /// Default: 10
     #[serde(default = "default_batch_claim_size")]
     pub batch_claim_size: i32,
+
+    /// How often a waiting workflow poll reads every database it claims
+    /// from, in milliseconds. Between those reads it reads only the
+    /// databases where runs were made ready for its queue, by this engine or,
+    /// announced with `NOTIFY`, by another (orcher-io/orcher#251). This bounds
+    /// how late a poll finds a run whose announcement was lost. 0 turns the
+    /// marks off: every poll reads every database, as before.
+    ///
+    /// Default: 1000
+    #[serde(default = "default_full_look_every_ms")]
+    pub full_look_every_ms: u64,
+}
+
+fn default_full_look_every_ms() -> u64 {
+    orcher_storage::sharding::work_signals::DEFAULT_FULL_LOOK_EVERY.as_millis() as u64
 }
 
 fn default_claim_timeout_secs() -> u64 {
@@ -489,6 +588,14 @@ fn default_use_sync_match() -> bool {
 
 fn default_max_waiters_per_queue() -> usize {
     10_000
+}
+
+fn default_renewing_claim_timeout_secs() -> u64 {
+    std::env::var("ORCHER_RENEWING_CLAIM_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(30)
 }
 
 fn default_max_activation_secs() -> u64 {
@@ -564,7 +671,7 @@ fn default_enabled() -> bool {
 }
 
 fn default_timeout_poll_interval_secs() -> u64 {
-    30
+    orcher_core::retries::timeout_watcher::DEFAULT_POLL_INTERVAL_SECS
 }
 
 fn default_batch_size() -> usize {
@@ -810,6 +917,31 @@ pub struct WorkerLivenessConfig {
     /// late record is never taken for a death.
     #[serde(default = "default_worker_liveness_missed_refreshes")]
     pub missed_refreshes: u32,
+
+    /// Milliseconds a process whose every connection to this engine has
+    /// closed has to poll again, here or on another engine, before what it
+    /// held is released, rather than after a whole lapse. A killed worker's
+    /// connections close at once, so this is how soon its work is picked up
+    /// again; a live worker whose connection breaks reconnects well within
+    /// it. 0 turns this off. 2000 by default.
+    #[serde(default = "default_worker_disconnect_grace_ms")]
+    pub disconnect_grace_ms: u64,
+}
+
+/// Worker sessions: the stream transport (`WorkerSession.Open`), over which
+/// a worker holds one connection and the engine pushes work against the
+/// credits it grants. Polling is served either way and stays supported.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerSessionsConfig {
+    /// Serve `WorkerSession`. Off by default: `Open` is then answered
+    /// UNIMPLEMENTED, and a worker that asks for the stream polls instead.
+    /// `ORCHER_WORKER_SESSIONS_ENABLED` sets it.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+fn default_worker_disconnect_grace_ms() -> u64 {
+    orcher_core::engine::dispatch::lapsed_worker_claims::DEFAULT_DISCONNECT_GRACE.as_millis() as u64
 }
 
 fn default_worker_liveness_refresh_interval_secs() -> u64 {
@@ -826,6 +958,7 @@ impl Default for WorkerLivenessConfig {
             enabled: default_enabled(),
             refresh_interval_secs: default_worker_liveness_refresh_interval_secs(),
             missed_refreshes: default_worker_liveness_missed_refreshes(),
+            disconnect_grace_ms: default_worker_disconnect_grace_ms(),
         }
     }
 }
@@ -895,11 +1028,13 @@ impl Default for PollingConfig {
             max_waiters_per_queue: default_max_waiters_per_queue(),
             journal_holder_hold_ms: default_journal_holder_hold_ms(),
             max_activation_secs: default_max_activation_secs(),
+            renewing_claim_timeout_secs: default_renewing_claim_timeout_secs(),
             affinity_enabled: None,
             affinity_lease_secs: None,
             affinity_max_lease_secs: None,
             routing_cleanup_interval_secs: default_routing_cleanup_interval_secs(),
             batch_claim_size: default_batch_claim_size(),
+            full_look_every_ms: default_full_look_every_ms(),
         }
     }
 }
@@ -934,36 +1069,9 @@ impl PollingConfig {
         .filter_map(|(name, set)| set.then_some(name))
         .collect()
     }
-
-    /// Check if sync-match dispatch is enabled
-    #[allow(dead_code)]
-    pub fn is_sync_match_enabled(&self) -> bool {
-        self.use_sync_match
-    }
 }
 
 impl OrchestratorConfig {
-    /// Create a configuration optimized for development and testing
-    ///
-    /// This configuration uses shorter timeouts and more aggressive reclaim
-    /// intervals to speed up failure recovery during development.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let config = OrchestratorConfig::for_development();
-    /// // claim_timeout_secs: 60 (vs 300 in production)
-    /// // reclaim_interval_secs: 5 (vs 10 in production)
-    /// ```
-    #[allow(dead_code)]
-    pub fn for_development() -> Self {
-        let mut config = Self::default();
-        config.polling.claim_timeout_secs = 60; // 1 minute
-        config.polling.reclaim_interval_secs = 5; // 5 seconds - aggressive reclaim
-        config.polling.poll_timeout_secs = 30; // 30 seconds
-        config
-    }
-
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents =
             std::fs::read_to_string(path.as_ref()).context("Failed to read config file")?;
@@ -1139,12 +1247,13 @@ impl OrchestratorConfig {
             );
         }
 
+        anyhow::ensure!(
+            self.polling.max_waiters_per_queue > 0,
+            "max_waiters_per_queue must be greater than 0"
+        );
+
         // Validate sync-match configuration
         if self.polling.use_sync_match {
-            anyhow::ensure!(
-                self.polling.max_waiters_per_queue > 0,
-                "max_waiters_per_queue must be greater than 0"
-            );
             anyhow::ensure!(
                 self.polling.routing_cleanup_interval_secs > 0,
                 "routing_cleanup_interval_secs must be greater than 0"
@@ -1391,13 +1500,12 @@ mod tests {
         assert!(config.enable_notifications);
     }
 
+    /// The shipped example is a working configuration.
     #[test]
-    fn test_for_development_config() {
-        let config = OrchestratorConfig::for_development();
-        assert_eq!(config.polling.claim_timeout_secs, 60);
-        assert_eq!(config.polling.reclaim_interval_secs, 5); // Aggressive reclaim for dev
-        assert_eq!(config.polling.poll_timeout_secs, 30);
-        assert!(config.validate().is_ok());
+    fn the_example_config_loads_and_validates() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml");
+        let config = OrchestratorConfig::load_from_file(path).expect("example config loads");
+        config.validate().expect("example config validates");
     }
 
     #[test]
@@ -1430,14 +1538,14 @@ mod tests {
     fn test_timeout_watcher_config_defaults() {
         let config = TimeoutWatcherConfig::default();
         assert!(config.enabled);
-        assert_eq!(config.poll_interval_secs, 30);
+        assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.batch_size, 100);
         assert!(config.enable_schedule_to_start);
         assert!(config.enable_start_to_close);
         assert!(config.enable_heartbeat);
         assert!(config.enable_workflow_timeout);
         assert_eq!(config.grace_period_secs, 5);
-        assert_eq!(config.default_heartbeat_timeout_secs, 60);
+        assert_eq!(config.default_heartbeat_timeout_secs, 30);
     }
 
     #[test]
@@ -1588,6 +1696,7 @@ mod section_defaults {
         // And the release of a dead worker process's claims, on.
         assert!(config.worker_liveness.enabled);
         assert_eq!(config.worker_liveness.lapse_secs(), 15);
+        assert_eq!(config.worker_liveness.disconnect_grace_ms, 2000);
     }
 
     #[test]

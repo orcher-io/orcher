@@ -275,6 +275,8 @@ async fn a_runs_log_reads_in_write_order_and_says_it_started_once() {
                 annotations: None,
                 start_delay: None,
                 request_id: None,
+                priority: 0,
+                fairness: Default::default(),
             },
             None,
             None,
@@ -328,6 +330,7 @@ async fn a_runs_log_reads_in_write_order_and_says_it_started_once() {
             namespace: NAMESPACE.to_string(),
             identity: WORKER.to_string(),
             result: b"\"charged\"".to_vec(),
+            ..Default::default()
         }))
         .await
         .expect("complete the task");

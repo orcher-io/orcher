@@ -18,7 +18,7 @@ spec:
         component: coordination
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        prometheus.io/port: "9464"
         prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: orchestrator
@@ -26,6 +26,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
+      # Above ORCHER_SHUTDOWN_DRAIN_SECS (default 25), so open calls finish
+      # before the pod is killed.
+      terminationGracePeriodSeconds: 30
       containers:
         - name: orchestrator
           image: orcher/orchestrator:latest
@@ -36,6 +39,9 @@ spec:
               protocol: TCP
             - name: http
               containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9464
               protocol: TCP
           env:
             # Where the mounted ConfigMap is. The binary reads a config file
@@ -72,26 +78,27 @@ spec:
             - name: ORCHER_CLUSTER_HEARTBEAT_SECS
               value: "5"
             # --- connection pool --------------------------------------------
-            # Per-pod pool cap. Keep (replicas x max) + headroom below the
-            # server's max_connections, or new/restarting pods fail to connect.
-            # See README "Sizing Postgres connections".
+            # Per-pod pool cap. The HPA's maxReplicas (6) x 14 = 84 stays
+            # below PostgreSQL's default max_connections of 100, with room for
+            # the migration Job and admin sessions. Raise the two together
+            # with max_connections. See README "Sizing Postgres connections".
             - name: ORCHER_PG_MAX_CONNECTIONS
-              value: "25"
+              value: "14"
             - name: ORCHER_PG_MIN_CONNECTIONS
-              value: "5"
+              value: "4"
             - name: LOG_LEVEL
               value: "info"
             - name: LOG_FORMAT
               value: "json"
             - name: GRPC_BIND_ADDR
               value: "0.0.0.0:50051"
-            # The API is served without authentication inside the cluster
-            # network. Reachable from anywhere else, set [security] auth_mode
-            # in the ConfigMap instead and remove this.
-            - name: ORCHER_INSECURE
-              value: "true"
             - name: HTTP_BIND_ADDR
               value: "0.0.0.0:8080"
+            # Metrics name every organization's namespaces and workflow
+            # types: reachable by the cluster's Prometheus, so keep this port
+            # out of any Service or Ingress that others reach.
+            - name: METRICS_BIND_ADDR
+              value: "0.0.0.0:9464"
           resources:
             requests:
               memory: "512Mi"

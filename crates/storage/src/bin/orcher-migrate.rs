@@ -71,7 +71,7 @@ enum Commands {
 
         /// Automatically create database if it doesn't exist
         ///
-        /// ⚠️  WARNING: Only use in development! In production, the database
+        /// Only use in development! In production, the database
         /// should be created by infrastructure/DevOps.
         #[clap(long)]
         create_db: bool,
@@ -100,7 +100,7 @@ enum Commands {
 
     /// Initialize database (create + migrate)
     ///
-    /// ⚠️  Development only! This command:
+    /// Development only. This command:
     /// - Creates the database if it doesn't exist
     /// - Runs all pending migrations
     ///
@@ -236,7 +236,7 @@ async fn run_migrations(
     }
 
     if dry_run {
-        info!("🔍 DRY RUN MODE - No changes will be applied");
+        info!("Dry run: no changes will be applied");
     }
 
     let config = if create_db {
@@ -262,7 +262,7 @@ async fn check_status(
     database_url: &str,
     detailed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    info!("🔍 Checking migration status...");
+    info!("Checking migration status...");
 
     let config = PostgresConfig {
         url: database_url.to_string(),
@@ -273,7 +273,7 @@ async fn check_status(
 
     match check_migration_status(backend.pool()).await {
         Ok(status) => {
-            println!("\n📊 Migration Status Report");
+            println!("\nMigration status");
             println!("═══════════════════════════════════════════════");
 
             if let Some(version) = status.current_version {
@@ -285,9 +285,9 @@ async fn check_status(
             println!(
                 "Status: {}",
                 if status.up_to_date {
-                    "✅ Up to date"
+                    "up to date"
                 } else {
-                    "⚠️  Pending migrations"
+                    "pending migrations"
                 }
             );
             println!("Pending Count: {}", status.pending_count);
@@ -296,14 +296,14 @@ async fn check_status(
                 println!("\nPending Migrations:");
                 println!("───────────────────");
                 for migration in &status.pending_migrations {
-                    println!("  📋 {}", migration);
+                    println!("  {}", migration);
                 }
             }
 
             println!("═══════════════════════════════════════════════\n");
 
             if !status.up_to_date {
-                info!("💡 To apply pending migrations, run: orcher-migrate run");
+                info!("To apply pending migrations, run: orcher-migrate run");
             }
         }
         Err(e) => {
@@ -318,7 +318,7 @@ async fn check_status(
 
 /// List all available migrations
 fn list_migrations() -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n📋 Available Migrations");
+    println!("\nAvailable migrations");
     println!("═══════════════════════════════════════════════");
 
     let migrations = get_migrations();
@@ -340,7 +340,7 @@ fn list_migrations() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Verify migration checksums
 async fn verify_migrations(database_url: &str) -> Result<(), Box<dyn std::error::Error>> {
-    info!("🔐 Verifying migration checksums...");
+    info!("Verifying migration checksums...");
 
     let config = PostgresConfig {
         url: database_url.to_string(),
@@ -374,7 +374,7 @@ async fn verify_migrations(database_url: &str) -> Result<(), Box<dyn std::error:
 
     let migrations = get_migrations();
 
-    println!("\n🔐 Migration Verification Report");
+    println!("\nMigration verification");
     println!("═══════════════════════════════════════════════");
 
     let mut all_valid = true;
@@ -382,7 +382,7 @@ async fn verify_migrations(database_url: &str) -> Result<(), Box<dyn std::error:
     for (version, description) in applied {
         if let Some(migration) = migrations.iter().find(|m| m.version == version) {
             let descriptions_match = migration.description == description;
-            let status = if descriptions_match { "✅" } else { "⚠️ " };
+            let status = if descriptions_match { "ok  " } else { "diff" };
 
             println!(
                 "{} V{:03} - {} {}",
@@ -401,7 +401,10 @@ async fn verify_migrations(database_url: &str) -> Result<(), Box<dyn std::error:
                 error!("Migration V{:03} description mismatch!", version);
             }
         } else {
-            println!("⚠️  V{:03} - Applied but not found in codebase", version);
+            println!(
+                "missing V{:03} - applied but not found in codebase",
+                version
+            );
             all_valid = false;
         }
     }
@@ -444,7 +447,7 @@ async fn initialize_database(
 
     // Confirmation prompt
     if !skip_confirmation {
-        println!("\n⚠️  Database Initialize");
+        println!("\nDatabase initialize");
         println!("═══════════════════════════════════════════════");
         println!("This will:");
         println!("  1. Create the database if it doesn't exist");
@@ -476,7 +479,7 @@ async fn initialize_database(
     let backend = setup_database(config).await?;
 
     info!("Database initialized successfully");
-    info!("💡 You can now run your ORCHER application");
+    info!("Database ready");
 
     backend.close().await;
     Ok(())

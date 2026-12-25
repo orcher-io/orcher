@@ -24,7 +24,7 @@ impl TaskId {
 
 impl Identifier for TaskId {
     fn generate() -> Self {
-        Self::new_v4()
+        Self(super::new_record_id())
     }
 
     fn is_valid(&self) -> bool {
@@ -133,7 +133,7 @@ impl TaskExecutionId {
 
 impl Identifier for TaskExecutionId {
     fn generate() -> Self {
-        Self::new_v4()
+        Self(super::new_record_id())
     }
 
     fn is_valid(&self) -> bool {

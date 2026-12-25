@@ -17,7 +17,6 @@
 //! ### 1. URL Path Versioning (Recommended)
 //! ```text
 //! GET /api/v1/users
-//! GET /api/v2/users
 //! ```
 //!
 //! ### 2. Header Versioning
@@ -45,8 +44,8 @@
 //!     // Add deprecation warning to response
 //! }
 //!
-//! // Get migration guide
-//! let guide = version.migration_guide_to(ApiVersion::V2);
+//! // Get the migration guide to a later version, once there is one
+//! let guide = version.migration_guide_to(ApiVersion::current());
 //! ```
 //!
 //! ## Version Lifecycle
@@ -70,19 +69,17 @@ use std::{fmt, str::FromStr};
 /// API version identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ApiVersion {
-    /// Version 1 - Current stable version
+    /// Version 1 - Current stable version, and the only one served. A later
+    /// version is added here when its routes exist, not before: every
+    /// version listed is advertised by `GET /api/v1/version`.
     V1,
-    /// Version 2 - Future version (planned)
-    V2,
-    /// Version 3 - Future version (planned)
-    V3,
 }
 
 impl ApiVersion {
     /// Get all supported API versions
     #[must_use]
     pub fn all() -> Vec<Self> {
-        vec![Self::V1, Self::V2, Self::V3]
+        vec![Self::V1]
     }
 
     /// Get all active (non-deprecated) versions
@@ -123,8 +120,6 @@ impl ApiVersion {
     pub fn lifecycle_status(&self) -> VersionLifecycle {
         match self {
             Self::V1 => VersionLifecycle::Stable,
-            Self::V2 => VersionLifecycle::Development,
-            Self::V3 => VersionLifecycle::Development,
         }
     }
 
@@ -166,41 +161,15 @@ impl ApiVersion {
         })
     }
 
-    /// Get breaking changes between versions
-    fn breaking_changes_to(&self, target: ApiVersion) -> Vec<BreakingChange> {
-        match (self, target) {
-            (Self::V1, Self::V2) => vec![
-                BreakingChange {
-                    area: "Authentication".to_string(),
-                    description: "JWT token format changed to include additional claims"
-                        .to_string(),
-                    impact: ChangeImpact::Medium,
-                    mitigation: "Update JWT parsing logic to handle new claims".to_string(),
-                },
-                BreakingChange {
-                    area: "User API".to_string(),
-                    description: "User creation endpoint now requires email verification"
-                        .to_string(),
-                    impact: ChangeImpact::Low,
-                    mitigation: "Add email verification flow to user creation".to_string(),
-                },
-            ],
-            _ => vec![],
-        }
+    /// Get breaking changes between versions. None yet: there is one
+    /// version. A later version lists its own here.
+    fn breaking_changes_to(&self, _target: ApiVersion) -> Vec<BreakingChange> {
+        Vec::new()
     }
 
-    /// Get migration steps between versions
-    fn migration_steps_to(&self, target: ApiVersion) -> Vec<String> {
-        match (self, target) {
-            (Self::V1, Self::V2) => vec![
-                "Update API base URL from /api/v1 to /api/v2".to_string(),
-                "Update authentication flow to handle new JWT format".to_string(),
-                "Add email verification handling for user creation".to_string(),
-                "Test all endpoints with new version".to_string(),
-                "Update client libraries to v2".to_string(),
-            ],
-            _ => vec!["No migration path available yet".to_string()],
-        }
+    /// Get migration steps between versions. None yet: there is one version.
+    fn migration_steps_to(&self, _target: ApiVersion) -> Vec<String> {
+        Vec::new()
     }
 
     /// Estimate migration effort
@@ -229,8 +198,6 @@ impl ApiVersion {
     pub fn as_u8(&self) -> u8 {
         match self {
             Self::V1 => 1,
-            Self::V2 => 2,
-            Self::V3 => 3,
         }
     }
 
@@ -239,8 +206,6 @@ impl ApiVersion {
     pub fn path_segment(&self) -> &'static str {
         match self {
             Self::V1 => "v1",
-            Self::V2 => "v2",
-            Self::V3 => "v3",
         }
     }
 }
@@ -257,8 +222,6 @@ impl FromStr for ApiVersion {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "v1" | "1" => Ok(Self::V1),
-            "v2" | "2" => Ok(Self::V2),
-            "v3" | "3" => Ok(Self::V3),
             _ => Err(VersionError::UnsupportedVersion(s.to_string())),
         }
     }
@@ -603,14 +566,14 @@ mod tests {
         assert_eq!(ApiVersion::from_str("v1").unwrap(), ApiVersion::V1);
         assert_eq!(ApiVersion::from_str("1").unwrap(), ApiVersion::V1);
         assert_eq!(ApiVersion::from_str("V1").unwrap(), ApiVersion::V1);
+        assert!(ApiVersion::from_str("v2").is_err());
         assert!(ApiVersion::from_str("v99").is_err());
     }
 
     #[test]
-    fn test_version_ordering() {
-        assert!(ApiVersion::V1 < ApiVersion::V2);
-        assert!(ApiVersion::V2 < ApiVersion::V3);
-        assert!(ApiVersion::V1 <= ApiVersion::V1);
+    fn only_served_versions_are_listed() {
+        assert_eq!(ApiVersion::all(), vec![ApiVersion::V1]);
+        assert_eq!(ApiVersion::latest(), ApiVersion::V1);
     }
 
     #[test]
@@ -630,7 +593,6 @@ mod tests {
     #[test]
     fn test_version_path_segment() {
         assert_eq!(ApiVersion::V1.path_segment(), "v1");
-        assert_eq!(ApiVersion::V2.path_segment(), "v2");
     }
 
     #[test]
@@ -642,31 +604,14 @@ mod tests {
     }
 
     #[test]
-    fn test_compatibility_older_client() {
-        assert!(VersionCompatibility::is_compatible(
-            ApiVersion::V1,
-            ApiVersion::V2
-        ));
-    }
-
-    #[test]
     fn test_compatibility_check() {
         let result = VersionCompatibility::check(ApiVersion::V1, ApiVersion::V1);
         assert_eq!(result, CompatibilityResult::FullyCompatible);
-
-        let result = VersionCompatibility::check(ApiVersion::V1, ApiVersion::V2);
-        assert_eq!(result, CompatibilityResult::BackwardCompatible);
     }
 
     #[test]
     fn test_migration_guide() {
-        let guide = ApiVersion::V1.migration_guide_to(ApiVersion::V2);
-        assert!(guide.is_some());
-
-        let guide = guide.unwrap();
-        assert_eq!(guide.from, ApiVersion::V1);
-        assert_eq!(guide.to, ApiVersion::V2);
-        assert!(!guide.breaking_changes.is_empty());
-        assert!(!guide.migration_steps.is_empty());
+        // One version: there is nowhere to migrate to.
+        assert!(ApiVersion::V1.migration_guide_to(ApiVersion::V1).is_none());
     }
 }

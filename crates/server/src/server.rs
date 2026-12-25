@@ -36,6 +36,9 @@ pub struct ServerConfig {
     pub enable_tracing: bool,
     /// Emit security response headers via the configured `SecurityPolicy`
     pub enable_security_headers: bool,
+    /// Which requests are refused as a web page of another site's, by `Host`
+    /// and `Origin`. See [`request_origin`](crate::middleware::request_origin).
+    pub request_origins: crate::middleware::request_origin::RequestOrigins,
 }
 
 impl Default for ServerConfig {
@@ -47,8 +50,35 @@ impl Default for ServerConfig {
             enable_cors: true,
             enable_tracing: true,
             enable_security_headers: true,
+            request_origins: crate::middleware::request_origin::RequestOrigins {
+                allowed_origins: cors_allowed_origins(),
+                ..Default::default()
+            },
         }
     }
+}
+
+/// The origins whose pages may call the API, from `CORS_ALLOWED_ORIGINS`
+/// (comma-separated): `None` when it is `*`, any origin; unset, the local
+/// development addresses of the dashboard.
+#[must_use]
+pub fn cors_allowed_origins() -> Option<Vec<String>> {
+    let origins_env = std::env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default();
+    if origins_env.trim() == "*" {
+        return None;
+    }
+    Some(if origins_env.trim().is_empty() {
+        vec![
+            "http://localhost:3000".to_string(),
+            "http://localhost:8080".to_string(),
+        ]
+    } else {
+        origins_env
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
 }
 
 /// HTTP Server instance
@@ -171,6 +201,15 @@ impl Server {
             router = router.layer(CompressionLayer::new());
         }
 
+        // Refuse a web page's requests to the engine from another site. Inside
+        // CORS, so its preflights are answered before this sees them.
+        let origins = self.config.request_origins.clone();
+        router = router.layer(axum::middleware::from_fn(
+            move |request: Request<Body>, next: Next| {
+                crate::middleware::request_origin::guard(origins.clone(), request, next)
+            },
+        ));
+
         // Add CORS middleware if enabled
         if self.config.enable_cors {
             router = router.layer(Self::build_cors_layer());
@@ -206,24 +245,7 @@ impl Server {
     /// Reads `CORS_ALLOWED_ORIGINS` (comma-separated). If set to `"*"`, allows all origins.
     /// Otherwise defaults to `localhost:3000` and `localhost:8080`.
     fn build_cors_layer() -> CorsLayer {
-        let origins_env = std::env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default();
-
-        let cors = if origins_env.trim() == "*" {
-            info!("CORS: allowing all origins (CORS_ALLOWED_ORIGINS=*)");
-            CorsLayer::permissive()
-        } else {
-            let origins: Vec<String> = if origins_env.is_empty() {
-                vec![
-                    "http://localhost:3000".to_string(),
-                    "http://localhost:8080".to_string(),
-                ]
-            } else {
-                origins_env
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect()
-            };
-
+        let cors = if let Some(origins) = cors_allowed_origins() {
             info!("CORS: allowed origins: {:?}", origins);
 
             let allow_origins: Vec<HeaderValue> =
@@ -247,6 +269,9 @@ impl Server {
                 ])
                 .allow_credentials(true)
                 .max_age(std::time::Duration::from_secs(3600))
+        } else {
+            info!("CORS: allowing all origins (CORS_ALLOWED_ORIGINS=*)");
+            CorsLayer::permissive()
         };
 
         cors
@@ -405,6 +430,7 @@ mod tests {
             enable_cors: false,
             enable_tracing: false,
             enable_security_headers: false,
+            request_origins: Default::default(),
         };
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 3000);

@@ -67,6 +67,15 @@ struct TaskExecutionRow {
     heartbeat_details: Option<Vec<u8>>,
     created_at: Timestamptz,
     updated_at: Timestamptz,
+    /// Read by the statements that select it; 0 from those that do not.
+    #[sqlx(default)]
+    priority: i32,
+    /// Read by the statements that select them; `None` from those that do
+    /// not (V104).
+    #[sqlx(default)]
+    fairness_key: Option<String>,
+    #[sqlx(default)]
+    fairness_weight: Option<f32>,
 }
 
 impl From<TaskExecutionRow> for TaskExecution {
@@ -102,6 +111,9 @@ impl From<TaskExecutionRow> for TaskExecution {
             heartbeat_details: row.heartbeat_details,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            priority: row.priority,
+            fairness_key: row.fairness_key,
+            fairness_weight: row.fairness_weight,
         }
     }
 }
@@ -180,7 +192,7 @@ const STARTED_COLUMNS: &str =
      schedule_to_start_timeout_secs, start_to_close_timeout_secs, \
      heartbeat_timeout_secs, input, result, error_message, error_type, \
      error_details, retry_policy, headers, metadata, \
-     last_heartbeat_at, heartbeat_details, created_at, updated_at";
+     last_heartbeat_at, heartbeat_details, created_at, updated_at, priority";
 
 /// Settle the dispatch row of the attempt in the CTE `started`; see
 /// [`ATTEMPT_DISPATCH`].
@@ -193,6 +205,28 @@ fn settle_dispatch_cte() -> String {
             FROM started s \
             WHERE {ATTEMPT_DISPATCH} \
               AND o.status IN ('pending', 'processing'))"
+    )
+}
+
+/// Take the attempt in the CTE `started` out of its matching partition, when
+/// it is waiting there unclaimed; see [`ATTEMPT_DISPATCH`].
+///
+/// A dispatch into the matching layer writes its outbox row completed and its
+/// partition row `ready` at once, so settling the outbox row does not stop a
+/// poll from claiming it. A task handed out eagerly left that row behind:
+/// polls then claimed thousands of rows of tasks already running or done,
+/// one at a time, while the rows of tasks still waiting sat behind them. A
+/// row a poll has already claimed is left to that poll, which finds the task
+/// started and drops it. Should the eager claim lapse, the reclaimer reopens
+/// the outbox row, and the row is moved into its partition again.
+fn unmatch_dispatch_cte() -> String {
+    format!(
+        "unmatched AS ( \
+            DELETE FROM matching_partitions m \
+            USING outbox_queue o, started s \
+            WHERE {ATTEMPT_DISPATCH} \
+              AND m.task_id = o.task_id \
+              AND m.status = 'ready')"
     )
 }
 
@@ -285,6 +319,30 @@ impl TaskExecutionRepository {
         }
     }
 
+    /// The databases to try for a task of the run whose routing id is
+    /// `workflow_id`, in order: the run's own first, then the rest, which
+    /// are only tried when the task isn't there. A task is written beside its
+    /// run. Trying every database in turn put a statement on each database
+    /// before the task's own, for every completion and heartbeat (#251).
+    fn pools_for_workflow_id(&self, workflow_id: &str) -> Vec<&PgPool> {
+        let pools = self.scan_pools();
+        let Some(routed) = Uuid::parse_str(workflow_id)
+            .ok()
+            .filter(|_| pools.len() > 1)
+            .map(|id| self.pool_for(id))
+        else {
+            return pools;
+        };
+        let mut ordered = Vec::with_capacity(pools.len());
+        ordered.push(routed);
+        ordered.extend(
+            pools
+                .into_iter()
+                .filter(|pool| !std::ptr::eq(*pool, routed)),
+        );
+        ordered
+    }
+
     /// Which of `ids` are task executions still scheduled — not yet taken by
     /// any poll — on whichever database holds them.
     pub async fn still_scheduled(&self, ids: &[Uuid]) -> OrcherResult<Vec<Uuid>> {
@@ -294,7 +352,7 @@ impl TaskExecutionRepository {
         let mut scheduled = Vec::new();
         for pool in self.scan_pools() {
             let found: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM task_executions WHERE id = ANY($1) AND status = 'scheduled'",
+                "SELECT id FROM task_executions WHERE id = ANY($1) AND (status = 'scheduled') IS TRUE",
             )
             .bind(ids)
             .fetch_all(pool)
@@ -305,6 +363,29 @@ impl TaskExecutionRepository {
             scheduled.extend(found);
         }
         Ok(scheduled)
+    }
+
+    /// Which of `ids` are task executions that some poll has taken — started,
+    /// or ended since — on whichever database holds them. One not found is in
+    /// neither this nor [`still_scheduled`](Self::still_scheduled).
+    pub async fn taken(&self, ids: &[Uuid]) -> OrcherResult<Vec<Uuid>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut taken = Vec::new();
+        for pool in self.scan_pools() {
+            let found: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM task_executions WHERE id = ANY($1) AND status <> 'scheduled'",
+            )
+            .bind(ids)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to read task execution status: {e}"))
+            })?;
+            taken.extend(found);
+        }
+        Ok(taken)
     }
 
     /// Get a reference to the connection pool
@@ -350,6 +431,7 @@ impl TaskExecutionRepository {
             heartbeat_timeout_secs,
             headers,
             metadata,
+            None,
         )
         .await?
         .ok_or_else(|| OrcherError::internal("task execution insert returned no row"))
@@ -380,6 +462,7 @@ impl TaskExecutionRepository {
         heartbeat_timeout_secs: Option<i32>,
         headers: Option<JsonValue>,
         metadata: Option<JsonValue>,
+        priority: i32,
     ) -> OrcherResult<Option<TaskExecution>> {
         self.insert_scheduled(
             self.pool_for(workflow_id.as_uuid()),
@@ -398,6 +481,7 @@ impl TaskExecutionRepository {
             heartbeat_timeout_secs,
             headers,
             metadata,
+            Some(priority),
         )
         .await
     }
@@ -424,6 +508,7 @@ impl TaskExecutionRepository {
         heartbeat_timeout_secs: Option<i32>,
         headers: Option<JsonValue>,
         metadata: Option<JsonValue>,
+        priority: i32,
     ) -> OrcherResult<Option<TaskExecution>> {
         self.insert_scheduled(
             &mut **tx,
@@ -442,6 +527,7 @@ impl TaskExecutionRepository {
             heartbeat_timeout_secs,
             headers,
             metadata,
+            Some(priority),
         )
         .await
     }
@@ -475,7 +561,7 @@ impl TaskExecutionRepository {
             UPDATE task_executions
             SET last_dispatched_at = NOW()
             WHERE id = $1
-              AND status = 'scheduled'
+              AND (status = 'scheduled') IS TRUE
               AND attempt_number = 1
               AND last_dispatched_at IS NULL
               AND scheduled_at >= $2
@@ -512,13 +598,14 @@ impl TaskExecutionRepository {
         heartbeat_timeout_secs: Option<i32>,
         headers: Option<JsonValue>,
         metadata: Option<JsonValue>,
+        priority: Option<i32>,
     ) -> OrcherResult<Option<TaskExecution>> {
         debug!(
             "Creating scheduled task execution: task_id={}, workflow_id={}, attempt={}",
             task_id, workflow_id, attempt_number
         );
 
-        let id = Uuid::new_v4();
+        let id = orcher_common::types::identifiers::new_record_id();
         let now = Timestamptz::now();
         let headers = headers.unwrap_or_else(|| serde_json::json!({}));
         let metadata = metadata.unwrap_or_else(|| serde_json::json!({}));
@@ -535,7 +622,8 @@ impl TaskExecutionRepository {
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
                 created_at, updated_at, shard_id, scheduled_by_command, organization_id,
-                scheduled_through_entry
+                scheduled_through_entry, priority, fairness_key, fairness_weight,
+                rate_limit_key, rate_limit_cost
             )
             -- A task belongs to its workflow's organization. Recorded here, it
             -- is what the task's dispatch is stamped with, so the claims that
@@ -556,7 +644,29 @@ impl TaskExecutionRepository {
                     CASE WHEN $20 THEN
                         (SELECT claimed_through_entry FROM workflow_executions
                          WHERE execution_id = $5::text)
-                    END)
+                    END,
+                    -- The command's priority; a retry, scheduled with none,
+                    -- keeps the attempt before it's (V098). A command that
+                    -- asks for none (0) takes its workflow's, as a child
+                    -- workflow does.
+                    COALESCE(NULLIF($21, 0),
+                             (SELECT p.priority FROM task_executions p
+                              WHERE p.task_id = $2 AND p.attempt_number = $8 - 1
+                                AND p.execution_id = $5
+                              LIMIT 1),
+                             (SELECT w.priority FROM workflow_executions w
+                              WHERE w.execution_id = $5::text),
+                             0),
+                    -- Its workflow's fairness key and weight: everything a
+                    -- run schedules is shared out under its key (V104).
+                    (SELECT w.fairness_key FROM workflow_executions w
+                     WHERE w.execution_id = $5::text),
+                    (SELECT w.fairness_weight FROM workflow_executions w
+                     WHERE w.execution_id = $5::text),
+                    -- The rate limit the task counts against, from its
+                    -- metadata, which every attempt keeps (V112).
+                    NULLIF(TRIM($16::jsonb #>> '{rate_limit,key}'), ''),
+                    ($16::jsonb #>> '{rate_limit,cost}')::bigint)
             ON CONFLICT (execution_id, task_id, attempt_number) WHERE scheduled_by_command
             DO NOTHING
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
@@ -565,7 +675,8 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority,
+                      fairness_key, fairness_weight
             "#,
         )
         .bind(id)
@@ -588,6 +699,7 @@ impl TaskExecutionRepository {
         .bind(now)
         .bind(self.shard_for(workflow_id.as_uuid()))
         .bind(once.then_some(true))
+        .bind(priority)
         // The caller routes: the pool that owns the workflow's shard, or a
         // transaction on it.
         .fetch_optional(executor)
@@ -609,6 +721,119 @@ impl TaskExecutionRepository {
         }
 
         Ok(row.map(Into::into))
+    }
+
+    /// How many task attempts are running now, by organization, namespace
+    /// and rate-limit key, on every pool. Read by the rate-limit gate's
+    /// refresh through V112's partial index.
+    ///
+    /// A task a poll has claimed but not yet started counts too: it is on
+    /// its way to a worker, and a count without it lets another engine hand
+    /// out its place meanwhile. The claims are read first, on every pool,
+    /// and the started attempts after: a task that starts between the two
+    /// reads is counted twice, for a moment, rather than not at all.
+    pub async fn in_flight_by_rate_limit(
+        &self,
+    ) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
+        let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
+            std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace, payload->>'rate_limit_key', COUNT(*)
+                FROM matching_partitions
+                WHERE status = 'claimed' AND payload->>'rate_limit_key' IS NOT NULL
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count the tasks claimed by rate limit: {e}"
+                ))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace, rate_limit_key, COUNT(*)
+                FROM task_executions
+                WHERE status = 'started' AND rate_limit_key IS NOT NULL
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count the tasks in flight by rate limit: {e}"
+                ))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((organization, namespace, key), count)| (organization, namespace, key, count))
+            .collect())
+    }
+
+    /// How many task attempts are running now, by organization, namespace
+    /// and fairness key, on every pool. Read by the fairness gate's refresh
+    /// (#12) through V106's partial index.
+    ///
+    /// A task claimed by a poll and not yet started counts too, read first,
+    /// as [`Self::in_flight_by_rate_limit`] counts it.
+    pub async fn in_flight_by_key(&self) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
+        let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
+            std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace,
+                       COALESCE(payload->>'fairness_key', organization_id::text, ''), COUNT(*)
+                FROM matching_partitions
+                WHERE status = 'claimed'
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to count the tasks claimed: {e}"))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace,
+                       COALESCE(fairness_key, organization_id::text, ''), COUNT(*)
+                FROM task_executions
+                WHERE status = 'started'
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to count the tasks in flight: {e}"))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((organization, namespace, key), count)| (organization, namespace, key, count))
+            .collect())
     }
 
     /// Mark task execution as started (service claimed), by a worker that does
@@ -670,7 +895,7 @@ impl TaskExecutionRepository {
                 END,
                 worker_instance_id = $7,
                 updated_at = $5
-            WHERE t.id = $1 AND t.status = 'scheduled'
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
               AND NOT {STOPPED_BY_CANCELLATION}
             RETURNING {STARTED_COLUMNS}
             ),
@@ -750,37 +975,7 @@ impl TaskExecutionRepository {
         );
 
         let now = Timestamptz::now();
-
-        // Keyed by the globally-unique task id; scatter across shards (row on exactly one).
-        // The attempt's dispatch row is settled with it, so no poll claims a
-        // dispatch of a task already handed out; the reclaimer opens it again
-        // if it puts the task back. See [`ATTEMPT_DISPATCH`].
-        let sql = format!(
-            r#"
-            WITH started AS (
-            UPDATE task_executions t
-            SET status = 'started',
-                service_identity = $2,
-                task_token = $3,
-                started_at = $4,
-                eager_claim_expires_at = CASE
-                    WHEN start_to_close_timeout_secs IS NULL AND heartbeat_timeout_secs IS NULL
-                         AND $6::INTEGER IS NULL
-                    THEN $5
-                END,
-                auto_heartbeat_timeout_secs = CASE
-                    WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
-                END,
-                updated_at = $4
-            WHERE t.id = $1 AND t.status = 'scheduled'
-              AND NOT {STOPPED_BY_CANCELLATION}
-            RETURNING {STARTED_COLUMNS}
-            ),
-            {settled}
-            SELECT {STARTED_COLUMNS} FROM started
-            "#,
-            settled = settle_dispatch_cte(),
-        );
+        let sql = Self::mark_started_eager_sql();
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
             match sqlx::query_as::<_, TaskExecutionRow>(&sql)
@@ -790,6 +985,8 @@ impl TaskExecutionRepository {
                 .bind(now)
                 .bind(eager_claim_expires_at)
                 .bind(auto_heartbeat_timeout_secs)
+                // The process is named only by the completion's own path.
+                .bind(None::<&str>)
                 .fetch_optional(pool)
                 .await
             {
@@ -815,6 +1012,77 @@ impl TaskExecutionRepository {
             "Failed to mark task as eagerly started: task not found, not in 'scheduled' status, \
              or stopped by its workflow's cancellation",
         ))
+    }
+
+    /// [`mark_started_eager`](Self::mark_started_eager) inside the caller's
+    /// transaction on the task's pool, started at `started_at`: for a task
+    /// handed back with the completion that schedules it, started in the
+    /// transaction that writes it and its dispatch, so no poll ever sees the
+    /// dispatch (orcher-io/orcher#214). `None` when the task is not
+    /// `scheduled`, or its workflow's cancellation stops it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_started_eager_on(
+        conn: &mut sqlx::PgConnection,
+        id: TaskExecutionId,
+        service_identity: &str,
+        task_token: &str,
+        started_at: Timestamptz,
+        eager_claim_expires_at: Timestamptz,
+        auto_heartbeat_timeout_secs: Option<i32>,
+        worker_instance_id: Option<&str>,
+    ) -> OrcherResult<Option<TaskExecution>> {
+        let row = sqlx::query_as::<_, TaskExecutionRow>(&Self::mark_started_eager_sql())
+            .bind(id.as_uuid())
+            .bind(service_identity)
+            .bind(task_token)
+            .bind(started_at)
+            .bind(eager_claim_expires_at)
+            .bind(auto_heartbeat_timeout_secs)
+            .bind(worker_instance_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to mark task as eagerly started: {}", e))
+            })?;
+        Ok(row.map(Into::into))
+    }
+
+    /// The statement of [`mark_started_eager`](Self::mark_started_eager).
+    ///
+    /// Keyed by the globally-unique task id; scatter across shards (row on
+    /// exactly one). The attempt's dispatch row is settled with it, so no poll
+    /// claims a dispatch of a task already handed out; the reclaimer opens it
+    /// again if it puts the task back. See [`ATTEMPT_DISPATCH`].
+    fn mark_started_eager_sql() -> String {
+        format!(
+            r#"
+            WITH started AS (
+            UPDATE task_executions t
+            SET status = 'started',
+                service_identity = $2,
+                task_token = $3,
+                started_at = $4,
+                eager_claim_expires_at = CASE
+                    WHEN start_to_close_timeout_secs IS NULL AND heartbeat_timeout_secs IS NULL
+                         AND $6::INTEGER IS NULL
+                    THEN $5
+                END,
+                auto_heartbeat_timeout_secs = CASE
+                    WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
+                END,
+                worker_instance_id = $7,
+                updated_at = $4
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
+              AND NOT {STOPPED_BY_CANCELLATION}
+            RETURNING {STARTED_COLUMNS}
+            ),
+            {settled},
+            {unmatched}
+            SELECT {STARTED_COLUMNS} FROM started
+            "#,
+            settled = settle_dispatch_cte(),
+            unmatched = unmatch_dispatch_cte(),
+        )
     }
 
     /// Reset task executions whose eager claim TTL has expired back to `'scheduled'`.
@@ -928,7 +1196,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1
               AND status = 'scheduled'
@@ -971,14 +1239,14 @@ impl TaskExecutionRepository {
                 result = $2,
                 completed_at = $3,
                 updated_at = $4
-            WHERE id = $1 AND status = 'started'
+            WHERE id = $1 AND (status = 'started') IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
             )
             .bind(id.as_uuid())
@@ -1031,14 +1299,14 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $5),
                 completed_at = $5,
                 updated_at = $6
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1095,14 +1363,14 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $5),
                 completed_at = $5,
                 updated_at = $5
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(id.as_uuid())
@@ -1132,14 +1400,14 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $2),
                 completed_at = $2,
                 updated_at = $2
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(id.as_uuid())
@@ -1148,6 +1416,151 @@ impl TaskExecutionRepository {
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to mark task as cancelled: {}", e)))?;
         Ok(row.map(Into::into))
+    }
+
+    /// Hand back, uncounted, the attempt the task token `task_token` was
+    /// issued for, on the run whose routing id is `workflow_id`: a worker was
+    /// handed it and will not run it. The attempt is waiting again, as if it
+    /// had never been handed out: no worker, token, start or heartbeat, and
+    /// its attempt number unchanged, so its retry policy and timeouts are
+    /// untouched. Its dispatch row is opened again in the same statement, as
+    /// [`Self::reclaim_expired_eager_tasks`] does, for another worker to be
+    /// handed it.
+    ///
+    /// Returns the task's queue when it was handed back; `None` for an
+    /// attempt no longer running under that token (it completed, failed, or
+    /// was handed elsewhere), which is left as it is.
+    pub async fn release_started_attempt(
+        &self,
+        task_token: &str,
+        workflow_id: &str,
+    ) -> OrcherResult<Option<ReclaimedEagerTask>> {
+        let sql = format!(
+            r#"
+            WITH started AS (
+            UPDATE task_executions
+            SET status = 'scheduled',
+                service_identity = NULL,
+                task_token = NULL,
+                started_at = NULL,
+                eager_claim_expires_at = NULL,
+                auto_heartbeat_timeout_secs = NULL,
+                worker_instance_id = NULL,
+                last_heartbeat_at = NULL,
+                updated_at = NOW()
+            WHERE task_token = $1
+              AND (status = 'started') IS TRUE
+            RETURNING workflow_id, execution_id, task_id, attempt_number, task_queue, namespace
+            ),
+            reopened AS (
+            UPDATE outbox_queue o
+            SET status = 'pending',
+                completed_at = NULL,
+                processing_started_at = NULL,
+                next_retry_at = NULL,
+                lease_expires_at = NULL,
+                lease_owner = NULL,
+                attempt_count = 0
+            FROM started s
+            WHERE {ATTEMPT_DISPATCH}
+              AND o.status <> 'pending'
+            )
+            SELECT workflow_id, task_queue, namespace FROM started
+            "#
+        );
+        for pool in self.pools_for_workflow_id(workflow_id) {
+            let released: Option<ReclaimedEagerTask> = sqlx::query_as(&sql)
+                .bind(task_token)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to hand back a task attempt: {e}"))
+                })?;
+            if released.is_some() {
+                return Ok(released);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The task attempts started under worker process `worker_instance_id`
+    /// of `organization_id` (`None`: the attempts of no organization, as an
+    /// engine without authentication writes them) before `started_before`
+    /// and still started, each
+    /// as its task token and the routing id of its run. Read on every
+    /// database, as a process's attempts may be on any.
+    pub async fn started_by_instance_before(
+        &self,
+        organization_id: Option<Uuid>,
+        worker_instance_id: &str,
+        started_before: Timestamptz,
+    ) -> OrcherResult<Vec<(String, String)>> {
+        let mut attempts = Vec::new();
+        for pool in self.scan_pools() {
+            let found: Vec<(String, String)> = sqlx::query_as(
+                "SELECT task_token, workflow_id::text FROM task_executions \
+                 WHERE worker_instance_id = $1 AND status = 'started' \
+                   AND organization_id IS NOT DISTINCT FROM $2 AND started_at < $3 \
+                   AND task_token IS NOT NULL",
+            )
+            .bind(worker_instance_id)
+            .bind(organization_id)
+            .bind(started_before)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to read the tasks a worker process started: {e}"
+                ))
+            })?;
+            attempts.extend(found);
+        }
+        Ok(attempts)
+    }
+
+    /// Of the task attempts given, each as its task token and the routing id
+    /// of its run (as a heartbeat names them), the indexes of those whose
+    /// work their workflow's cancellation stops (see
+    /// [`STOPPED_BY_CANCELLATION`]), in no particular order. One statement
+    /// per database the attempts are on, each attempt read on its run's own
+    /// database. An attempt that is not found is not stopped.
+    pub async fn stopped_by_cancellation_among(
+        &self,
+        attempts: &[(String, String)],
+    ) -> OrcherResult<Vec<usize>> {
+        let pools = self.scan_pools();
+        // Each database's attempts, in the order the databases are listed.
+        let mut routed: Vec<Vec<usize>> = vec![Vec::new(); pools.len()];
+        for (index, (_, workflow_id)) in attempts.iter().enumerate() {
+            let own = self.pools_for_workflow_id(workflow_id)[0];
+            if let Some(i) = pools.iter().position(|p| std::ptr::eq(*p, own)) {
+                routed[i].push(index);
+            }
+        }
+        let mut stopped = Vec::new();
+        for (pool, indexes) in pools.iter().zip(&routed) {
+            if indexes.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = indexes.iter().map(|&i| attempts[i].0.as_str()).collect();
+            let positions: Vec<i32> = indexes.iter().map(|&i| i as i32).collect();
+            let found: Vec<i32> = sqlx::query_scalar(&format!(
+                "SELECT a.i FROM unnest($1::text[], $2::int[]) AS a(task_token, i) \
+                 JOIN task_executions t ON t.task_token = a.task_token \
+                 WHERE {STOPPED_BY_CANCELLATION}"
+            ))
+            .bind(&tokens)
+            .bind(&positions)
+            .fetch_all(*pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to read which tasks a cancellation stopped: {e}"
+                ))
+            })?;
+            stopped.extend(found.into_iter().map(|i| i as usize));
+        }
+        Ok(stopped)
     }
 
     /// Whether the task execution `id`, of the workflow with row id
@@ -1188,11 +1601,15 @@ impl TaskExecutionRepository {
     /// dead worker polled, waited there for good. Its run is over, so nothing
     /// is recorded for the run to read; only the task row ends, saying why. A
     /// task already running is left to finish or time out.
+    ///
+    /// `shard` restricts it to runs on this engine's shards (all `None`: every
+    /// run), so engines sharing a database split the pass between them.
     pub async fn cancel_scheduled_of_ended_runs_on<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         limit: i64,
+        shard: &crate::sharding::ClaimParams,
     ) -> OrcherResult<u64> {
-        let ended = sqlx::query(
+        let ended = sqlx::query(&format!(
             r#"
             UPDATE task_executions t
             SET status = 'cancelled',
@@ -1207,14 +1624,20 @@ impl TaskExecutionRepository {
                 WHERE o.status = 'scheduled'
                   AND w.status IN ('completed', 'failed', 'cancelled', 'terminated',
                                    'timed_out', 'restarted_fresh', 'reset')
+                  AND {shard}
                 ORDER BY o.scheduled_at
                 LIMIT $1
                 FOR UPDATE OF o SKIP LOCKED
             )
-              AND t.status = 'scheduled'
+              AND (t.status = 'scheduled') IS TRUE
             "#,
-        )
+            shard = crate::sharding::shard_predicate("w", 2),
+        ))
         .bind(limit)
+        .bind(shard.0.clone())
+        .bind(shard.1.clone())
+        .bind(shard.2)
+        .bind(shard.3)
         .execute(executor)
         .await
         .map_err(|e| {
@@ -1229,16 +1652,22 @@ impl TaskExecutionRepository {
     /// Task executions still scheduled that their workflow's cancellation
     /// stops, oldest first, at most `limit`: of the workflow with row id
     /// `workflow_id` when given, of any workflow otherwise. `executor` must be
-    /// on the shard holding them.
+    /// on the shard holding them. Without a workflow, `shard` restricts it
+    /// to runs on this engine's shards (all `None`: every run), so engines
+    /// sharing a database split the sweep between them.
     pub async fn scheduled_stopped_by_cancellation_on<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Option<Uuid>,
         limit: i64,
+        shard: &crate::sharding::ClaimParams,
     ) -> OrcherResult<Vec<TaskExecution>> {
         let scope = if workflow_id.is_some() {
-            "AND t.workflow_id = $2"
+            "AND t.workflow_id = $2".to_string()
         } else {
-            ""
+            format!(
+                "AND {}",
+                crate::sharding::workflow_shard_predicate("t.workflow_id", 2)
+            )
         };
         let sql = format!(
             r#"
@@ -1248,7 +1677,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions t
             WHERE t.status = 'scheduled'
               {scope}
@@ -1258,9 +1687,14 @@ impl TaskExecutionRepository {
             "#
         );
         let mut query = sqlx::query_as::<_, TaskExecutionRow>(&sql).bind(limit);
-        if let Some(workflow_id) = workflow_id {
-            query = query.bind(workflow_id);
-        }
+        query = match workflow_id {
+            Some(workflow_id) => query.bind(workflow_id),
+            None => query
+                .bind(shard.0.clone())
+                .bind(shard.1.clone())
+                .bind(shard.2)
+                .bind(shard.3),
+        };
         let rows = query.fetch_all(executor).await.map_err(|e| {
             OrcherError::internal(format!(
                 "Failed to read the queued tasks a cancellation stops: {}",
@@ -1297,7 +1731,7 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $5),
                 completed_at = $5,
                 updated_at = $5
-            WHERE t.id = $1 AND t.status = 'scheduled'
+            WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
               AND {STOPPED_BY_CANCELLATION}
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
@@ -1305,7 +1739,7 @@ impl TaskExecutionRepository {
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#
         ))
         .bind(id.as_uuid())
@@ -1350,14 +1784,14 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $2),
                 completed_at = $2,
                 updated_at = $3
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1408,14 +1842,14 @@ impl TaskExecutionRepository {
                 started_at = COALESCE(started_at, $4),
                 completed_at = $5,
                 updated_at = $6
-            WHERE id = $1 AND status IN ('scheduled', 'started')
+            WHERE id = $1 AND (status IN ('scheduled', 'started')) IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1469,14 +1903,14 @@ impl TaskExecutionRepository {
                 -- the task is not reset under it.
                 eager_claim_expires_at = NULL,
                 updated_at = $4
-            WHERE id = $1 AND status = 'started'
+            WHERE id = $1 AND (status = 'started') IS TRUE
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#;
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
@@ -1535,7 +1969,7 @@ impl TaskExecutionRepository {
                 eager_claim_expires_at = NULL,
                 updated_at = $3
             FROM unnest($1::uuid[], $2::bytea[]) AS h(id, details)
-            WHERE t.id = h.id AND t.status = 'started'
+            WHERE t.id = h.id AND (t.status = 'started') IS TRUE
             RETURNING t.id, {STOPPED_BY_CANCELLATION}
             "#
         );
@@ -1574,7 +2008,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE id = $1
             "#;
@@ -1601,6 +2035,69 @@ impl TaskExecutionRepository {
         &self,
         task_tokens: &[String],
     ) -> OrcherResult<Vec<TaskExecution>> {
+        let mut found = Vec::new();
+        for pool in self.scan_pools() {
+            found.extend(self.find_by_task_tokens_on(pool, task_tokens).await?);
+        }
+        Ok(found)
+    }
+
+    /// [`Self::find_by_task_tokens`] for tokens each paired with the routing
+    /// id of its task's run, as the token carries it: each run's own database
+    /// is read first, and the others only for tokens not found there.
+    pub async fn find_by_task_tokens_of(
+        &self,
+        task_tokens: &[(String, String)],
+    ) -> OrcherResult<Vec<TaskExecution>> {
+        let pools = self.scan_pools();
+        if pools.len() <= 1 {
+            let raw: Vec<String> = task_tokens.iter().map(|(raw, _)| raw.clone()).collect();
+            return self.find_by_task_tokens(&raw).await;
+        }
+        // Each database's tokens, in the order the databases are listed.
+        let mut routed: Vec<Vec<String>> = vec![Vec::new(); pools.len()];
+        for (raw, workflow_id) in task_tokens {
+            let first = self.pools_for_workflow_id(workflow_id)[0];
+            if let Some(i) = pools.iter().position(|p| std::ptr::eq(*p, first)) {
+                routed[i].push(raw.clone());
+            }
+        }
+        let mut found = Vec::new();
+        for (pool, tokens) in pools.iter().zip(&routed) {
+            if !tokens.is_empty() {
+                found.extend(self.find_by_task_tokens_on(pool, tokens).await?);
+            }
+        }
+        let missing: Vec<String> = task_tokens
+            .iter()
+            .map(|(raw, _)| raw)
+            .filter(|raw| {
+                !found
+                    .iter()
+                    .any(|t: &TaskExecution| t.task_token.as_deref() == Some(raw.as_str()))
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            for (i, pool) in pools.iter().enumerate() {
+                let elsewhere: Vec<String> = missing
+                    .iter()
+                    .filter(|raw| !routed[i].contains(raw))
+                    .cloned()
+                    .collect();
+                if !elsewhere.is_empty() {
+                    found.extend(self.find_by_task_tokens_on(pool, &elsewhere).await?);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    async fn find_by_task_tokens_on(
+        &self,
+        pool: &PgPool,
+        task_tokens: &[String],
+    ) -> OrcherResult<Vec<TaskExecution>> {
         if task_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -1618,25 +2115,42 @@ impl TaskExecutionRepository {
             LEFT JOIN workflow_executions w ON w.id = t.workflow_id
             WHERE t.task_token = ANY($1)
             "#;
-        let mut found = Vec::new();
-        for pool in self.scan_pools() {
-            let rows: Vec<TaskExecutionRow> = sqlx::query_as(sql)
-                .bind(task_tokens)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    error!("Failed to find task executions by task_token: {}", e);
-                    OrcherError::internal(format!("Failed to find task executions: {}", e))
-                })?;
-            found.extend(rows.into_iter().map(TaskExecution::from));
-        }
-        Ok(found)
+        let rows: Vec<TaskExecutionRow> = sqlx::query_as(sql)
+            .bind(task_tokens)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                error!("Failed to find task executions by task_token: {}", e);
+                OrcherError::internal(format!("Failed to find task executions: {}", e))
+            })?;
+        Ok(rows.into_iter().map(TaskExecution::from).collect())
     }
 
     /// Find task execution by task token
     pub async fn find_by_task_token(
         &self,
         task_token: &str,
+    ) -> OrcherResult<Option<TaskExecution>> {
+        self.find_by_task_token_in(task_token, self.scan_pools())
+            .await
+    }
+
+    /// [`Self::find_by_task_token`] for a token naming the routing id of its
+    /// task's run, `workflow_id`, as a token does: the run's own database is
+    /// read first.
+    pub async fn find_by_task_token_of(
+        &self,
+        task_token: &str,
+        workflow_id: &str,
+    ) -> OrcherResult<Option<TaskExecution>> {
+        self.find_by_task_token_in(task_token, self.pools_for_workflow_id(workflow_id))
+            .await
+    }
+
+    async fn find_by_task_token_in(
+        &self,
+        task_token: &str,
+        pools: Vec<&PgPool>,
     ) -> OrcherResult<Option<TaskExecution>> {
         debug!("Finding task execution by task_token: {}", task_token);
 
@@ -1670,7 +2184,7 @@ impl TaskExecutionRepository {
             LEFT JOIN workflow_executions w ON w.id = t.workflow_id
             WHERE t.task_token = $1
             "#;
-        for pool in self.scan_pools() {
+        for pool in pools {
             let row: Option<TaskExecutionRow> = sqlx::query_as(sql)
                 .bind(task_token)
                 .fetch_optional(pool)
@@ -1701,7 +2215,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1
             ORDER BY scheduled_at ASC
@@ -1736,7 +2250,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE execution_id = $1
             ORDER BY scheduled_at ASC
@@ -1771,7 +2285,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status = $1
             ORDER BY scheduled_at DESC
@@ -1812,7 +2326,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE service_identity = $1
             ORDER BY started_at DESC
@@ -1847,7 +2361,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE task_id = $1
             ORDER BY attempt_number ASC, scheduled_at ASC
@@ -1905,7 +2419,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1 AND execution_id = $2 AND task_id = $3
             ORDER BY attempt_number DESC
@@ -1944,7 +2458,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE workflow_id = $1 AND task_id = $2
             ORDER BY attempt_number ASC
@@ -1981,7 +2495,7 @@ impl TaskExecutionRepository {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions
             WHERE status IN ('failed', 'timed_out')
               AND completed_at >= $1
@@ -2060,7 +2574,7 @@ impl TaskExecutionRepository {
             count += n;
         }
 
-        Ok((count > 0).then(|| seconds / count as f64))
+        Ok((count > 0).then_some(seconds / count as f64))
     }
 
     /// Calculate success rate for a task type
@@ -2102,8 +2616,12 @@ impl TaskExecutionRepository {
     /// running.
     ///
     /// What a task's outcome needs to decide whether to wake its workflow,
-    /// answered from `idx_task_executions_open` (V077), which holds only
-    /// unfinished tasks: its cost does not grow with the workflow's length.
+    /// answered from the task's own attempts in
+    /// `idx_task_executions_workflow_task` (V107): one seek, whatever the
+    /// workflow's length or how much else is in flight. The status test is
+    /// written `IS TRUE` so that no partial index of unfinished tasks, which
+    /// statistics gathered while nothing runs make look empty, is taken
+    /// instead (orcher-io/orcher#139).
     pub async fn has_open_attempt(
         &self,
         workflow_id: WorkflowId,
@@ -2113,7 +2631,7 @@ impl TaskExecutionRepository {
             r#"
             SELECT EXISTS (SELECT 1 FROM task_executions
                            WHERE workflow_id = $1 AND task_id = $2
-                             AND status IN ('scheduled', 'started'))
+                             AND (status IN ('scheduled', 'started')) IS TRUE)
             "#,
         )
         .bind(workflow_id.as_uuid())
@@ -2233,16 +2751,16 @@ impl CrudOperations<TaskExecution, TaskExecutionId> for TaskExecutionRepository 
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, result, error_message, error_type,
                 error_details, retry_policy, headers, metadata,
-                last_heartbeat_at, heartbeat_details, created_at, updated_at
+                last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(entity.id.as_uuid())
@@ -2274,6 +2792,7 @@ impl CrudOperations<TaskExecution, TaskExecutionId> for TaskExecutionRepository 
         .bind(&entity.heartbeat_details)
         .bind(entity.created_at)
         .bind(entity.updated_at)
+        .bind(entity.priority)
         .fetch_one(self.pool_for(entity.workflow_id.as_uuid()))
         .await
         .map_err(|e| {
@@ -2330,7 +2849,7 @@ impl CrudOperations<TaskExecution, TaskExecutionId> for TaskExecutionRepository 
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(entity.id.as_uuid())

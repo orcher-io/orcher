@@ -147,6 +147,7 @@ same authentication as its gRPC API:
 | `GET /api/v1/executions` | List workflow executions |
 | `GET /api/v1/executions/:id/status` | Get execution status |
 | `GET /api/v1/executions/:id/journal` | Get execution journal |
+| `GET /api/v1/executions/:id/pending` | What a running execution waits on: its timers that have not fired and its unfinished tasks |
 | `POST /api/v1/executions/:id/cancel` | Cancel execution |
 | `POST /api/v1/executions/:id/reset` | Reset an execution to a journal entry (0.7.1 and later) |
 | `GET /api/v1/namespaces` | List namespaces |
@@ -169,7 +170,8 @@ Environment variables:
 |----------|---------|-------------|
 | `DATABASE_URL` | — | PostgreSQL connection string (required) |
 | `GRPC_BIND_ADDR` | `127.0.0.1:50051` | gRPC API address (`--grpc-addr`) |
-| `HTTP_BIND_ADDR` | `127.0.0.1:8080` | REST API, health and metrics address (`--http-addr`) |
+| `HTTP_BIND_ADDR` | `127.0.0.1:8080` | REST API, dashboard and health address (`--http-addr`) |
+| `METRICS_BIND_ADDR` | `127.0.0.1:9464` | Prometheus metrics address (`--metrics-addr`) |
 | `ORCHER_ORCHESTRATOR_CONFIG` | — | TOML config file (`--config`), e.g. `[security] auth_mode` |
 | `ORCHER_UI_ENABLED` | `true` | `false` (or `--no-ui`) stops the engine serving the dashboard |
 | `ORCHER_INSECURE` | unset | `true` serves without authentication on an address other machines can reach |

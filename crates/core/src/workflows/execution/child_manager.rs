@@ -30,6 +30,12 @@ pub struct ChildRunSettings {
     /// be started with none: its own were dropped, and its parent's are not
     /// inherited.
     pub timeouts: crate::workflows::RunTimeouts,
+    /// The dispatch priority the child's start command asked for; `None`
+    /// (0 in the command) takes its parent's.
+    pub priority: Option<i32>,
+    /// The fairness key and weight the child's start command set; what it
+    /// leaves unset is its parent's.
+    pub fairness: crate::fairness::StoredFairness,
 }
 
 /// Child workflow manager for orchestrating child workflow lifecycle
@@ -203,7 +209,10 @@ impl ChildWorkflowManager {
         // execution carry the same one. The record used to get an id of its
         // own that no execution ever had, so a finished run could not be
         // traced back to its record — or through it, to its parent.
-        let child_execution_id = uuid::Uuid::new_v4().to_string();
+        let child_execution_id = self
+            .workflow_execution_service
+            .new_child_run_id(parent_execution_id, namespace, child_workflow_id)
+            .await?;
 
         // Append ChildWorkflowExecutionInitiated to parent journal
         // This gets the initiated_event_id we need

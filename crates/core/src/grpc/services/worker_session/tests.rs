@@ -1,0 +1,1202 @@
+//! Sessions served over a real gRPC connection, with a delivery that hands
+//! out what the test queues and records what the session asks of it.
+
+use super::*;
+use orcher_proto::orcher::v1::{
+    worker_session_client::WorkerSessionClient, CompleteTaskExecutionRequest,
+    CompleteTaskExecutionResponse, CompleteWorkflowExecutionRequest, Credit, Drain, GrantCredits,
+    HeldActivations, HeldTasks, HeldWork, Ping,
+};
+use std::collections::VecDeque;
+use std::time::Instant;
+
+/// The tasks a cancellation has stopped, by task id.
+#[derive(Default)]
+struct Stopped(Mutex<Vec<String>>);
+
+#[async_trait]
+impl cancels::StoppedTasks for Stopped {
+    async fn stopped(&self, attempts: &[(String, String)]) -> Vec<usize> {
+        let stopped = self.0.lock().unwrap();
+        attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, (raw, _))| {
+                let task_id = crate::grpc::task_token::decode(raw.as_bytes())
+                    .map(|t| t.task_id)
+                    .unwrap_or_default();
+                stopped.contains(&task_id)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+struct Fake {
+    tasks: Mutex<VecDeque<PollTaskExecutionResponse>>,
+    activations: Mutex<VecDeque<PollWorkflowExecutionResponse>>,
+    ready: Notify,
+    /// The `max` of every request on the poll path, in order.
+    asked: Mutex<Vec<u32>>,
+    /// The held runs of every activation poll that restricted itself to them.
+    held_polls: Mutex<Vec<HeldRuns>>,
+    handled: Mutex<Vec<worker_message::Message>>,
+    drained: Mutex<bool>,
+    deregistered: Notify,
+    deregistrations: Mutex<Vec<String>>,
+    /// The queue of every registration.
+    registered_queues: Mutex<Vec<String>>,
+    /// Every actor handler registration ended.
+    handlers_ended: Mutex<Vec<String>>,
+    /// The registration id of every actor poll.
+    actor_polls: Mutex<Vec<String>>,
+    /// The actor registration still current: polls under any other are
+    /// answered at once with nothing, as the engine answers them. Emptied
+    /// to have it lapse.
+    actor_registration: Mutex<String>,
+    /// How many actor registrations were made.
+    actor_registrations: std::sync::atomic::AtomicUsize,
+    /// The registration id of every actor heartbeat.
+    actor_heartbeats: Mutex<Vec<String>>,
+    stopped: Arc<Stopped>,
+    cancels: Arc<cancels::CancelWatch>,
+    /// The tasks the worker's process was handed before its session
+    /// opened, as the engine has them started.
+    started_before: Mutex<Vec<Vec<u8>>>,
+    /// The `started_before` of every read of them.
+    started_before_asked: Mutex<Vec<i64>>,
+    /// Every task handed back.
+    released: Mutex<Vec<Vec<u8>>>,
+    /// The `claimed_before` and held runs of every hand-back of activations.
+    activations_released: Mutex<Vec<(i64, Vec<String>)>>,
+    released_any: Notify,
+}
+
+/// When the fake's sessions open, in microseconds since the epoch.
+const OPENED_AT: i64 = 1_700_000_000_000_000;
+
+impl Default for Fake {
+    fn default() -> Self {
+        let stopped = Arc::new(Stopped::default());
+        Self {
+            tasks: Default::default(),
+            activations: Default::default(),
+            ready: Default::default(),
+            asked: Default::default(),
+            held_polls: Default::default(),
+            handled: Default::default(),
+            drained: Default::default(),
+            deregistered: Default::default(),
+            deregistrations: Default::default(),
+            registered_queues: Default::default(),
+            handlers_ended: Default::default(),
+            actor_polls: Default::default(),
+            actor_registration: Default::default(),
+            actor_registrations: Default::default(),
+            actor_heartbeats: Default::default(),
+            cancels: cancels::CancelWatch::with(stopped.clone(), Duration::from_millis(10)),
+            stopped,
+            started_before: Default::default(),
+            started_before_asked: Default::default(),
+            released: Default::default(),
+            released_any: Default::default(),
+            activations_released: Default::default(),
+        }
+    }
+}
+
+impl Fake {
+    fn add_tasks(&self, n: usize) {
+        let mut tasks = self.tasks.lock().unwrap();
+        let first = tasks.len();
+        for i in 0..n {
+            tasks.push_back(PollTaskExecutionResponse {
+                task_token: format!("token-{}", first + i).into_bytes(),
+                ..Default::default()
+            });
+        }
+        self.ready.notify_waiters();
+    }
+
+    async fn take<T>(&self, from: &Mutex<VecDeque<T>>, max: u32) -> Vec<T> {
+        self.asked.lock().unwrap().push(max);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            let ready = self.ready.notified();
+            {
+                let mut items = from.lock().unwrap();
+                if !items.is_empty() {
+                    let n = items.len().min(max as usize);
+                    return items.drain(..n).collect();
+                }
+            }
+            if tokio::time::timeout_at(deadline.into(), ready)
+                .await
+                .is_err()
+            {
+                return Vec::new();
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Delivery for Fake {
+    async fn activations(
+        &self,
+        _caller: &Caller,
+        poll: PollWorkflowExecutionRequest,
+        max: u32,
+    ) -> Result<Vec<PollWorkflowExecutionResponse>, Status> {
+        if let Some(held) = poll.only_held_runs {
+            self.held_polls.lock().unwrap().push(held);
+        }
+        Ok(self.take(&self.activations, max).await)
+    }
+
+    async fn tasks(
+        &self,
+        _caller: &Caller,
+        poll: PollTaskExecutionRequest,
+        max: u32,
+    ) -> Result<Vec<PollTaskExecutionResponse>, Status> {
+        if poll.task_queue == "forbidden" {
+            return Err(Status::permission_denied("not your queue"));
+        }
+        Ok(self.take(&self.tasks, max).await)
+    }
+
+    async fn actor_operations(
+        &self,
+        _caller: &Caller,
+        poll: PollActorOperationRequest,
+    ) -> Result<Vec<ActorOperation>, Status> {
+        let current = *self.actor_registration.lock().unwrap() == poll.registration_id;
+        self.actor_polls.lock().unwrap().push(poll.registration_id);
+        if current {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(Vec::new())
+    }
+
+    async fn handle(
+        &self,
+        _caller: &Caller,
+        message: worker_message::Message,
+    ) -> Result<Option<session_reply::Answer>, Status> {
+        if let worker_message::Message::CompleteWorkflow(_) = &message {
+            self.handled.lock().unwrap().push(message);
+            return Ok(Some(session_reply::Answer::CompleteWorkflow(
+                orcher_proto::orcher::v1::CompleteWorkflowExecutionResponse {
+                    eager_tasks: vec![PollTaskExecutionResponse {
+                        task_token: task_token("eager"),
+                        ..Default::default()
+                    }],
+                },
+            )));
+        }
+        self.handled.lock().unwrap().push(message);
+        Ok(Some(session_reply::Answer::CompleteTask(
+            CompleteTaskExecutionResponse::default(),
+        )))
+    }
+
+    async fn register_handlers(
+        &self,
+        _caller: &Caller,
+        hello: &SessionHello,
+    ) -> Result<Option<String>, Status> {
+        if hello.actor_handlers.is_empty() {
+            return Ok(None);
+        }
+        let n = self
+            .actor_registrations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let id = format!("actors-{n}");
+        *self.actor_registration.lock().unwrap() = id.clone();
+        Ok(Some(id))
+    }
+
+    async fn heartbeat_handlers(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        registration_id: &str,
+    ) -> bool {
+        self.actor_heartbeats
+            .lock()
+            .unwrap()
+            .push(registration_id.to_string());
+        *self.actor_registration.lock().unwrap() == registration_id
+    }
+
+    async fn deregister_handlers(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        registration_id: &str,
+    ) {
+        self.handlers_ended
+            .lock()
+            .unwrap()
+            .push(registration_id.to_string());
+    }
+
+    fn watch_cancel(
+        &self,
+        token: &[u8],
+        to: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> Option<cancels::Watching> {
+        self.cancels.watch(token, to)
+    }
+
+    async fn open_session(&self, _caller: &Caller, hello: &SessionHello) -> (String, bool) {
+        (
+            session_id::new(OPENED_AT),
+            hello.resume_session_id == "still-held",
+        )
+    }
+
+    async fn register(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        task_queue: &str,
+    ) -> Result<Option<String>, Status> {
+        self.registered_queues
+            .lock()
+            .unwrap()
+            .push(task_queue.to_string());
+        Ok(Some("registration-1".into()))
+    }
+
+    async fn load(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        _registration_id: &str,
+        _load: WorkerLoadMetrics,
+        _draining: bool,
+    ) {
+    }
+
+    async fn drain(&self, _caller: &Caller, _hello: &SessionHello) {
+        *self.drained.lock().unwrap() = true;
+    }
+
+    async fn deregister(&self, _caller: &Caller, _hello: &SessionHello, registration_id: &str) {
+        self.deregistrations
+            .lock()
+            .unwrap()
+            .push(registration_id.to_string());
+        self.deregistered.notify_waiters();
+    }
+
+    fn presence(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        _task_queue: &str,
+        _kind: PollKind,
+    ) -> Option<PollPresence> {
+        None
+    }
+
+    async fn tasks_started_before(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        started_before: i64,
+    ) -> Result<Vec<Vec<u8>>, Status> {
+        self.started_before_asked
+            .lock()
+            .unwrap()
+            .push(started_before);
+        Ok(self.started_before.lock().unwrap().clone())
+    }
+
+    async fn release_unheld_activations(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        self.activations_released
+            .lock()
+            .unwrap()
+            .push((claimed_before, held.to_vec()));
+        Ok(1)
+    }
+
+    async fn release_task(&self, _caller: &Caller, task_token: Vec<u8>, _reason: &str) {
+        self.released.lock().unwrap().push(task_token);
+        self.released_any.notify_waiters();
+    }
+}
+
+struct Worker {
+    send: mpsc::Sender<WorkerMessage>,
+    receive: Streaming<EngineMessage>,
+}
+
+impl Worker {
+    async fn send(&self, request_id: u64, message: worker_message::Message) {
+        self.send
+            .send(WorkerMessage {
+                request_id,
+                message: Some(message),
+            })
+            .await
+            .expect("send");
+    }
+
+    async fn next(&mut self) -> engine_message::Message {
+        tokio::time::timeout(Duration::from_secs(5), self.receive.next())
+            .await
+            .expect("a message in time")
+            .expect("the stream is open")
+            .expect("not an error")
+            .message
+            .expect("a message")
+    }
+
+    /// Nothing arrives for a while.
+    async fn quiet(&mut self) {
+        let next = tokio::time::timeout(Duration::from_millis(300), self.receive.next()).await;
+        assert!(next.is_err(), "expected nothing, got {next:?}");
+    }
+
+    async fn grant(&self, credits: Vec<Credit>) {
+        self.send(
+            0,
+            worker_message::Message::Credits(GrantCredits { credits }),
+        )
+        .await;
+    }
+}
+
+fn hello() -> SessionHello {
+    SessionHello {
+        session_version: 1,
+        identity: "worker@host".into(),
+        worker_instance_id: "instance-1".into(),
+        ..Default::default()
+    }
+}
+
+fn tasks(task_queue: &str, grant: u32) -> Credit {
+    Credit {
+        kind: WorkKind::Task.into(),
+        task_queue: task_queue.into(),
+        grant,
+        ..Default::default()
+    }
+}
+
+async fn serve(fake: Arc<Fake>) -> WorkerSessionClient<tonic::transport::Channel> {
+    let settings = SessionSettings {
+        poll_wait: Duration::from_millis(200),
+        actor_heartbeat: Duration::from_millis(50),
+        retry_after: Duration::from_millis(10),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().unwrap();
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(WorkerSessionService::with_delivery(fake, settings).into_server())
+            .serve_with_incoming(incoming),
+    );
+    WorkerSessionClient::connect(format!("http://{address}"))
+        .await
+        .expect("connect")
+}
+
+/// Open a session with `hello` and read its acceptance.
+async fn open(fake: &Arc<Fake>, hello: SessionHello) -> (Worker, SessionAccepted) {
+    let mut client = serve(Arc::clone(fake)).await;
+    let (send, rx) = mpsc::channel(16);
+    send.send(WorkerMessage {
+        request_id: 0,
+        message: Some(worker_message::Message::Hello(hello)),
+    })
+    .await
+    .unwrap();
+    let receive = client
+        .open(receiver_stream(rx))
+        .await
+        .expect("open")
+        .into_inner();
+    let mut worker = Worker { send, receive };
+    let engine_message::Message::Accepted(accepted) = worker.next().await else {
+        panic!("the first message is not the acceptance");
+    };
+    (worker, accepted)
+}
+
+/// A hello naming an earlier session is told whether it resumed it, as the
+/// engine judges from the process's record.
+#[tokio::test]
+async fn a_hello_resumes_a_session_whose_claims_are_still_held() {
+    let fake = Arc::new(Fake::default());
+    let resuming = |id: &str| SessionHello {
+        resume_session_id: id.into(),
+        ..hello()
+    };
+    let (_worker, accepted) = open(&fake, resuming("still-held")).await;
+    assert!(accepted.resumed);
+    let (_worker, accepted) = open(&fake, resuming("released")).await;
+    assert!(!accepted.resumed);
+}
+
+/// A session id carries when it opened; one the engine did not issue
+/// carries nothing.
+#[test]
+fn a_session_id_carries_when_it_opened() {
+    let id = super::session_id::new(1_766_000_000_000_000);
+    assert_eq!(
+        super::session_id::opened_at(&id),
+        Some(1_766_000_000_000_000)
+    );
+    for foreign in [
+        "",
+        "abc",
+        "abc@1",
+        &format!("{}@x", Uuid::new_v4()),
+        &format!("{}@-1", Uuid::new_v4()),
+    ] {
+        assert_eq!(super::session_id::opened_at(foreign), None, "{foreign}");
+    }
+}
+
+/// A hello opens the session, and the acceptance names it.
+#[tokio::test]
+async fn a_hello_is_accepted() {
+    let fake = Arc::new(Fake::default());
+    let (_worker, accepted) = open(&fake, hello()).await;
+    assert!(!accepted.session_id.is_empty());
+    assert!(!accepted.resumed);
+    assert_eq!(accepted.session_version, 1);
+    assert!(accepted.resume_window.is_some());
+}
+
+/// A session that does not start with a hello, or speaks another version,
+/// is refused.
+#[tokio::test]
+async fn a_session_without_a_proper_hello_is_refused() {
+    let fake = Arc::new(Fake::default());
+    for (first, code) in [
+        (
+            worker_message::Message::Ping(Ping { nonce: 1 }),
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            worker_message::Message::Hello(SessionHello {
+                session_version: 99,
+                ..hello()
+            }),
+            tonic::Code::FailedPrecondition,
+        ),
+        (
+            worker_message::Message::Hello(SessionHello {
+                worker_instance_id: String::new(),
+                ..hello()
+            }),
+            tonic::Code::InvalidArgument,
+        ),
+    ] {
+        let mut client = serve(Arc::clone(&fake)).await;
+        let (send, rx) = mpsc::channel(4);
+        send.send(WorkerMessage {
+            request_id: 0,
+            message: Some(first),
+        })
+        .await
+        .unwrap();
+        let refused = client.open(receiver_stream(rx)).await.expect_err("refused");
+        assert_eq!(refused.code(), code, "{refused:?}");
+    }
+}
+
+/// The engine never pushes more than the worker granted, and a grant later
+/// lets the rest through.
+#[tokio::test]
+async fn work_is_pushed_up_to_the_credit_granted() {
+    let fake = Arc::new(Fake::default());
+    fake.add_tasks(5);
+    let (mut worker, _) = open(&fake, hello()).await;
+
+    worker.grant(vec![tasks("orders", 3)]).await;
+    for _ in 0..3 {
+        assert!(matches!(
+            worker.next().await,
+            engine_message::Message::Task(_)
+        ));
+    }
+    worker.quiet().await;
+    assert_eq!(
+        fake.tasks.lock().unwrap().len(),
+        2,
+        "two tasks still queued"
+    );
+
+    worker.grant(vec![tasks("orders", 2)]).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            worker.next().await,
+            engine_message::Message::Task(_)
+        ));
+    }
+    assert!(
+        fake.asked.lock().unwrap().iter().all(|max| *max <= 3),
+        "a request asked for more than the credit: {:?}",
+        fake.asked.lock().unwrap()
+    );
+}
+
+/// Credit beyond one request's share is asked for by more requests at once,
+/// as a polling worker keeps several polls open; credit granted while one
+/// waits starts another rather than waiting for it.
+#[tokio::test]
+async fn credit_is_served_by_several_requests_at_once() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+
+    worker.grant(vec![tasks("orders", 40)]).await;
+    until("three requests open at once", || {
+        fake.asked.lock().unwrap().len() >= 3
+    })
+    .await;
+    let mut asked = fake.asked.lock().unwrap().clone();
+    asked.sort_unstable();
+    assert_eq!(asked, vec![8, 16, 16], "the credit split between requests");
+
+    worker.grant(vec![tasks("orders", 2)]).await;
+    until("a fourth request for the new credit", || {
+        fake.asked.lock().unwrap().len() >= 4
+    })
+    .await;
+    assert_eq!(fake.asked.lock().unwrap()[3], 2);
+
+    fake.add_tasks(42);
+    for _ in 0..42 {
+        assert!(matches!(
+            worker.next().await,
+            engine_message::Message::Task(_)
+        ));
+    }
+    worker.quiet().await;
+    assert!(
+        fake.tasks.lock().unwrap().is_empty(),
+        "every task was pushed"
+    );
+}
+
+/// Credit taken back is not used.
+#[tokio::test]
+async fn withdrawn_credit_is_not_used() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(vec![Credit {
+            withdraw: 0,
+            ..tasks("orders", 0)
+        }])
+        .await;
+    worker.grant(vec![tasks("orders", 2)]).await;
+    worker
+        .grant(vec![Credit {
+            withdraw: 2,
+            ..tasks("orders", 0)
+        }])
+        .await;
+    // The request already open may still bring what it finds; wait it out.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fake.add_tasks(2);
+    worker.quiet().await;
+}
+
+/// An outcome is handed to its handler with the session's namespace and
+/// identity filled in, and answered by its request id.
+#[tokio::test]
+async fn an_outcome_is_handled_and_answered() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .send(
+            7,
+            worker_message::Message::CompleteTask(CompleteTaskExecutionRequest {
+                task_token: b"token".to_vec(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let engine_message::Message::Reply(reply) = worker.next().await else {
+        panic!("expected a reply");
+    };
+    assert_eq!(reply.request_id, 7);
+    assert!(reply.error.is_none());
+    assert!(matches!(
+        reply.answer,
+        Some(session_reply::Answer::CompleteTask(_))
+    ));
+    let handled = fake.handled.lock().unwrap();
+    let Some(worker_message::Message::CompleteTask(complete)) = handled.first() else {
+        panic!("the completion was not handled");
+    };
+    assert_eq!(complete.namespace, "default");
+    assert_eq!(complete.identity, "worker@host");
+}
+
+/// An outcome that names another namespace is refused, and the session
+/// stays open.
+#[tokio::test]
+async fn an_outcome_for_another_namespace_is_refused() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .send(
+            8,
+            worker_message::Message::CompleteTask(CompleteTaskExecutionRequest {
+                namespace: "other".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let engine_message::Message::Reply(reply) = worker.next().await else {
+        panic!("expected a reply");
+    };
+    assert_eq!(reply.request_id, 8);
+    assert_eq!(
+        reply.error.map(|e| e.code),
+        Some(tonic::Code::InvalidArgument as u32)
+    );
+    assert!(fake.handled.lock().unwrap().is_empty());
+
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 42 }))
+        .await;
+    assert_eq!(
+        worker.next().await,
+        engine_message::Message::Pong(Pong { nonce: 42 })
+    );
+}
+
+/// A credit limited to held runs asks the poll path only for the runs the
+/// worker reported holding.
+#[tokio::test]
+async fn held_runs_reach_the_poll_path() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, hello()).await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                runs_held: vec!["run-1".into(), "run-2".into()],
+                ..Default::default()
+            }),
+        )
+        .await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                runs_dropped: vec!["run-2".into()],
+                ..Default::default()
+            }),
+        )
+        .await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 4,
+            held_runs_only: true,
+            or_journal_up_to: 50,
+            ..Default::default()
+        }])
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let held = loop {
+        if let Some(held) = fake.held_polls.lock().unwrap().first().cloned() {
+            break held;
+        }
+        assert!(Instant::now() < deadline, "no activation poll was made");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(held.execution_ids, vec!["run-1".to_string()]);
+    assert_eq!(held.or_journal_up_to, 50);
+}
+
+/// A drain stops the pushing, tells the engine, and is answered.
+#[tokio::test]
+async fn a_drain_stops_the_work() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 5)]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    worker
+        .send(
+            3,
+            worker_message::Message::Drain(Drain {
+                reason: "deploy".into(),
+            }),
+        )
+        .await;
+    let engine_message::Message::Reply(reply) = worker.next().await else {
+        panic!("expected the drain's answer");
+    };
+    assert_eq!(reply.request_id, 3);
+    assert!(*fake.drained.lock().unwrap());
+    fake.add_tasks(2);
+    worker.quiet().await;
+}
+
+/// A queue the poll path refuses for good ends the session with its refusal.
+#[tokio::test]
+async fn a_refused_queue_ends_the_session() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("forbidden", 1)]).await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), worker.receive.next())
+        .await
+        .expect("in time")
+        .expect("an item");
+    assert_eq!(
+        ended.err().map(|e| e.code()),
+        Some(tonic::Code::PermissionDenied)
+    );
+}
+
+/// A session that ends ends the worker's registration.
+#[tokio::test]
+async fn a_closed_session_is_deregistered() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.registered_queues.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "not registered in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let deregistered = fake.deregistered.notified();
+    drop(worker);
+    tokio::time::timeout(Duration::from_secs(5), deregistered)
+        .await
+        .expect("deregistered in time");
+    assert_eq!(
+        *fake.deregistrations.lock().unwrap(),
+        vec!["registration-1".to_string()]
+    );
+}
+
+/// The worker is registered once, at its first credit, under the queue that
+/// credit names, as a polling worker registers under the queue it polls.
+#[tokio::test]
+async fn the_worker_is_registered_under_its_first_credited_queue() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, hello()).await;
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 1 }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        fake.registered_queues.lock().unwrap().is_empty(),
+        "registered before any credit"
+    );
+    worker
+        .grant(vec![tasks("orders", 2), tasks("billing", 1)])
+        .await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *fake.registered_queues.lock().unwrap(),
+        vec!["orders".to_string()]
+    );
+}
+
+fn task_token(task_id: &str) -> Vec<u8> {
+    crate::grpc::task_token::encode(&crate::grpc::task_token::NewTaskToken {
+        workflow_id: &Uuid::new_v4().to_string(),
+        execution_id: "exec",
+        task_id,
+        attempt: 1,
+        started_at_ms: 0,
+        organization_id: None,
+    })
+    .into_bytes()
+}
+
+/// A task the session pushed is sent a cancel as soon as a cancellation
+/// stops it, and a task the worker already reported is not.
+#[tokio::test]
+async fn a_cancellation_reaches_the_running_task_at_once() {
+    let fake = Arc::new(Fake::default());
+    {
+        let mut tasks = fake.tasks.lock().unwrap();
+        for task_id in ["charge", "ship"] {
+            tasks.push_back(PollTaskExecutionResponse {
+                task_token: task_token(task_id),
+                ..Default::default()
+            });
+        }
+    }
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 2)]).await;
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let engine_message::Message::Task(task) = worker.next().await else {
+            panic!("expected a task");
+        };
+        tokens.push(task.task_token);
+    }
+    // The worker reports "ship" before anything stops it.
+    worker
+        .send(
+            1,
+            worker_message::Message::CompleteTask(CompleteTaskExecutionRequest {
+                task_token: tokens[1].clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Reply(_)
+    ));
+    fake.stopped
+        .0
+        .lock()
+        .unwrap()
+        .extend(["charge".to_string(), "ship".to_string()]);
+    let engine_message::Message::Cancel(cancel) = worker.next().await else {
+        panic!("expected a cancel");
+    };
+    assert_eq!(
+        cancel.target,
+        Some(cancel_requested::Target::TaskToken(tokens[0].clone()))
+    );
+    worker.quiet().await;
+}
+
+/// A worker that declared actor handlers polls under its registration, and
+/// the registration ends when the session does.
+#[tokio::test]
+async fn actors_poll_under_the_sessions_registration() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(
+        &fake,
+        SessionHello {
+            actor_handlers: vec![orcher_proto::orcher::v1::ActorHandler {
+                actor_name: "Cart".into(),
+                operation: "add".into(),
+                ..Default::default()
+            }],
+            ..hello()
+        },
+    )
+    .await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::ActorOperation.into(),
+            grant: 1,
+            ..Default::default()
+        }])
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.actor_polls.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no actor poll");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fake.actor_polls.lock().unwrap()[0], "actors-1");
+    drop(worker);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.handlers_ended.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the registration was not ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *fake.handlers_ended.lock().unwrap(),
+        vec!["actors-1".to_string()]
+    );
+}
+
+fn with_actors() -> SessionHello {
+    SessionHello {
+        actor_handlers: vec![orcher_proto::orcher::v1::ActorHandler {
+            actor_name: "Cart".into(),
+            operation: "add".into(),
+            ..Default::default()
+        }],
+        ..hello()
+    }
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// While the stream is open, the session keeps its actor registration
+/// alive, and makes it again once it has lapsed.
+#[tokio::test]
+async fn the_session_keeps_its_actor_registration_alive() {
+    let fake = Arc::new(Fake::default());
+    let (_worker, _) = open(&fake, with_actors()).await;
+    until("no heartbeat", || {
+        fake.actor_heartbeats.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert!(fake
+        .actor_heartbeats
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|id| id == "actors-1"));
+
+    fake.actor_registration.lock().unwrap().clear();
+    until("not registered again", || {
+        *fake.actor_registration.lock().unwrap() == "actors-2"
+    })
+    .await;
+}
+
+/// An actor poll answered at once with nothing, its registration having
+/// ended, is not asked again in a loop: the session registers again and
+/// polls under the new registration.
+#[tokio::test]
+async fn an_ended_registration_is_made_again_not_polled_in_a_loop() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, with_actors()).await;
+    fake.actor_registration.lock().unwrap().clear();
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::ActorOperation.into(),
+            grant: 1,
+            ..Default::default()
+        }])
+        .await;
+    until("no poll under a new registration", || {
+        fake.actor_polls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "actors-2")
+    })
+    .await;
+    let early = fake
+        .actor_polls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| *id == "actors-1")
+        .count();
+    assert!(
+        early <= 2,
+        "asked {early} times under the ended registration"
+    );
+}
+
+/// A task handed out eagerly in the answer to a workflow's completion is
+/// watched as a pushed one is: its cancellation reaches it at once.
+#[tokio::test]
+async fn a_cancellation_reaches_an_eagerly_handed_task_at_once() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .send(
+            1,
+            worker_message::Message::CompleteWorkflow(Default::default()),
+        )
+        .await;
+    let engine_message::Message::Reply(reply) = worker.next().await else {
+        panic!("expected the answer");
+    };
+    let Some(session_reply::Answer::CompleteWorkflow(done)) = reply.answer else {
+        panic!("expected the completion's answer");
+    };
+    fake.stopped.0.lock().unwrap().push("eager".to_string());
+    let engine_message::Message::Cancel(cancel) = worker.next().await else {
+        panic!("expected a cancel");
+    };
+    assert_eq!(
+        cancel.target,
+        Some(cancel_requested::Target::TaskToken(
+            done.eager_tasks[0].task_token.clone()
+        ))
+    );
+}
+
+/// A resuming worker that lists the tasks it holds has every other task its
+/// process was handed before the session opened handed back at once: one
+/// pushed on the stream that dropped, which it never read.
+#[tokio::test]
+async fn tasks_a_resuming_worker_does_not_hold_are_handed_back() {
+    let fake = Arc::new(Fake::default());
+    let (lost, running, reported) = (
+        task_token("lost"),
+        task_token("running"),
+        task_token("reported"),
+    );
+    *fake.started_before.lock().unwrap() = vec![lost.clone(), running.clone(), reported.clone()];
+    let (worker, accepted) = open(
+        &fake,
+        SessionHello {
+            resume_session_id: "still-held".into(),
+            ..hello()
+        },
+    )
+    .await;
+    assert!(accepted.resumed);
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                replace: true,
+                tasks_held: Some(HeldTasks {
+                    task_tokens: vec![running, reported],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    until("the lost task handed back", || {
+        !fake.released.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*fake.released.lock().unwrap(), vec![lost]);
+    assert_eq!(*fake.started_before_asked.lock().unwrap(), vec![OPENED_AT]);
+}
+
+/// A worker that says nothing of its tasks, as one on an older sdk-core,
+/// has none handed back, however many it was handed.
+#[tokio::test]
+async fn a_worker_that_lists_no_tasks_keeps_them_all() {
+    let fake = Arc::new(Fake::default());
+    *fake.started_before.lock().unwrap() = vec![task_token("running")];
+    let (worker, _) = open(
+        &fake,
+        SessionHello {
+            resume_session_id: "still-held".into(),
+            ..hello()
+        },
+    )
+    .await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                replace: true,
+                runs_held: vec!["run-1".into()],
+                ..Default::default()
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fake.released.lock().unwrap().is_empty());
+    assert!(fake.started_before_asked.lock().unwrap().is_empty());
+    assert!(fake.activations_released.lock().unwrap().is_empty());
+}
+
+/// A task pushed on this session is never handed back for not being
+/// listed, even if the engine's clock put its start before the session's.
+#[tokio::test]
+async fn a_task_pushed_on_this_session_is_not_handed_back() {
+    let fake = Arc::new(Fake::default());
+    let new = task_token("new");
+    fake.tasks
+        .lock()
+        .unwrap()
+        .push_back(PollTaskExecutionResponse {
+            task_token: new.clone(),
+            ..Default::default()
+        });
+    *fake.started_before.lock().unwrap() = vec![new];
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Task(_)
+    ));
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                replace: true,
+                tasks_held: Some(HeldTasks::default()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    until("the tasks read", || {
+        !fake.started_before_asked.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(fake.released.lock().unwrap().is_empty());
+}
+
+/// A workflow's completion on the stream is filled in with the session's
+/// process, so tasks started eagerly by it are known to be that process's.
+#[test]
+fn a_completion_carries_the_sessions_process() {
+    let mut message =
+        worker_message::Message::CompleteWorkflow(CompleteWorkflowExecutionRequest::default());
+    fill_from_session(&hello(), &mut message).unwrap();
+    let worker_message::Message::CompleteWorkflow(m) = message else {
+        unreachable!()
+    };
+    assert_eq!(m.worker_instance_id, "instance-1");
+
+    let mut other = worker_message::Message::CompleteWorkflow(CompleteWorkflowExecutionRequest {
+        worker_instance_id: "instance-2".into(),
+        ..Default::default()
+    });
+    assert!(fill_from_session(&hello(), &mut other).is_err());
+}
+
+/// A resuming worker that lists the runs whose activation it holds has every
+/// other activation its process was handed before the session opened handed
+/// out again, and only those.
+#[tokio::test]
+async fn activations_a_resuming_worker_does_not_hold_are_handed_out_again() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(
+        &fake,
+        SessionHello {
+            resume_session_id: "still-held".into(),
+            ..hello()
+        },
+    )
+    .await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                runs_held: vec!["cached".into(), "working".into()],
+                activations_held: Some(HeldActivations {
+                    execution_ids: vec!["working".into()],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    until("the activations handed out again", || {
+        !fake.activations_released.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        *fake.activations_released.lock().unwrap(),
+        vec![(OPENED_AT, vec!["working".to_string()])]
+    );
+}

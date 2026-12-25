@@ -20,7 +20,7 @@
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let client = NamespaceServiceClient::connect("http://localhost:50051").await?;
 //!
-//! let ns = client.create_namespace("my-namespace", "A test namespace", 30, "owner@example.com").await?;
+//! let ns = client.create_namespace("my-namespace", "A test namespace", 0, Some(30), "owner@example.com").await?;
 //! println!("Created namespace: {}", ns.name);
 //! # Ok(())
 //! # }
@@ -34,6 +34,7 @@ use orcher_proto::orcher::v1::{
 };
 use std::time::Duration;
 use tonic::transport::{Channel, Endpoint};
+use tonic::Status;
 use tracing::{debug, error, info};
 
 /// Default connection timeout for gRPC client
@@ -54,6 +55,9 @@ pub struct NamespaceServiceClient {
     endpoint: String,
 }
 
+// Calls answer with the engine's own `Status`, so the REST API can keep its
+// meaning (`ServerError::from_status`); tonic's `Status` is large.
+#[allow(clippy::result_large_err)]
 impl NamespaceServiceClient {
     /// Connect to a namespace service
     ///
@@ -121,7 +125,8 @@ impl NamespaceServiceClient {
     ///
     /// * `name` - Unique namespace name (1-100 chars, alphanumeric/hyphens/underscores)
     /// * `description` - Human-readable description
-    /// * `retention_period_days` - How long completed workflow data is retained (must be > 0)
+    /// * `retention_period_days` - Older field: stored, but not applied
+    /// * `retention_days` - Days ended runs are kept; `None` for the engine's period
     /// * `owner_email` - Email of the namespace owner
     ///
     /// # Returns
@@ -136,8 +141,9 @@ impl NamespaceServiceClient {
         name: impl Into<String>,
         description: impl Into<String>,
         retention_period_days: i32,
+        retention_days: Option<i32>,
         owner_email: impl Into<String>,
-    ) -> OrcherResult<NamespaceInfo> {
+    ) -> Result<NamespaceInfo, Status> {
         let name = name.into();
         debug!("Creating namespace: {}", name);
 
@@ -147,26 +153,18 @@ impl NamespaceServiceClient {
             retention_period_days,
             owner_email: owner_email.into(),
             data: std::collections::HashMap::new(),
+            retention_days,
         };
 
         let mut client = self.client.clone();
-        let response = client.create_namespace(request).await.map_err(|e| {
+        let response = client.create_namespace(request).await.inspect_err(|e| {
             error!("Failed to create namespace {}: {}", name, e);
-            OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: format!("Failed to create namespace: {}", e),
-                status_code: Some(e.code() as u16),
-            }
         })?;
 
         let ns = response
             .into_inner()
             .namespace
-            .ok_or_else(|| OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: "Create response missing namespace".to_string(),
-                status_code: None,
-            })?;
+            .ok_or_else(|| Status::internal("Create response missing namespace"))?;
 
         info!("Successfully created namespace: {}", ns.name);
         Ok(ns)
@@ -185,7 +183,7 @@ impl NamespaceServiceClient {
     /// # Errors
     ///
     /// Returns an error if the namespace is not found or the request fails.
-    pub async fn get_namespace(&self, name: &str) -> OrcherResult<NamespaceInfo> {
+    pub async fn get_namespace(&self, name: &str) -> Result<NamespaceInfo, Status> {
         debug!("Getting namespace: {}", name);
 
         let request = GetNamespaceRequest {
@@ -193,23 +191,14 @@ impl NamespaceServiceClient {
         };
 
         let mut client = self.client.clone();
-        let response = client.get_namespace(request).await.map_err(|e| {
+        let response = client.get_namespace(request).await.inspect_err(|e| {
             error!("Failed to get namespace {}: {}", name, e);
-            OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: format!("Failed to get namespace: {}", e),
-                status_code: Some(e.code() as u16),
-            }
         })?;
 
         let ns = response
             .into_inner()
             .namespace
-            .ok_or_else(|| OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: "Get response missing namespace".to_string(),
-                status_code: None,
-            })?;
+            .ok_or_else(|| Status::internal("Get response missing namespace"))?;
 
         Ok(ns)
     }
@@ -232,7 +221,7 @@ impl NamespaceServiceClient {
         &self,
         page_size: i32,
         page_offset: i32,
-    ) -> OrcherResult<(Vec<NamespaceInfo>, i64)> {
+    ) -> Result<(Vec<NamespaceInfo>, i64), Status> {
         debug!(
             "Listing namespaces: page_size={}, page_offset={}",
             page_size, page_offset
@@ -253,13 +242,8 @@ impl NamespaceServiceClient {
         }
 
         let mut client = self.client.clone();
-        let response = client.list_namespaces(request).await.map_err(|e| {
+        let response = client.list_namespaces(request).await.inspect_err(|e| {
             error!("Failed to list namespaces: {}", e);
-            OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: format!("Failed to list namespaces: {}", e),
-                status_code: Some(e.code() as u16),
-            }
         })?;
 
         let inner = response.into_inner();
@@ -273,6 +257,8 @@ impl NamespaceServiceClient {
     /// * `name` - The namespace name to update
     /// * `description` - Updated description (empty string means no change)
     /// * `retention_period_days` - Updated retention period (0 means no change)
+    /// * `retention_days` - `None` for no change, 0 for the engine's period,
+    ///   more for the namespace's own
     ///
     /// # Returns
     ///
@@ -286,7 +272,8 @@ impl NamespaceServiceClient {
         name: &str,
         description: impl Into<String>,
         retention_period_days: i32,
-    ) -> OrcherResult<NamespaceInfo> {
+        retention_days: Option<i32>,
+    ) -> Result<NamespaceInfo, Status> {
         debug!("Updating namespace: {}", name);
 
         let request = UpdateNamespaceRequest {
@@ -295,26 +282,18 @@ impl NamespaceServiceClient {
             owner_email: String::new(),
             retention_period_days,
             data: std::collections::HashMap::new(),
+            retention_days,
         };
 
         let mut client = self.client.clone();
-        let response = client.update_namespace(request).await.map_err(|e| {
+        let response = client.update_namespace(request).await.inspect_err(|e| {
             error!("Failed to update namespace {}: {}", name, e);
-            OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: format!("Failed to update namespace: {}", e),
-                status_code: Some(e.code() as u16),
-            }
         })?;
 
         let ns = response
             .into_inner()
             .namespace
-            .ok_or_else(|| OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: "Update response missing namespace".to_string(),
-                status_code: None,
-            })?;
+            .ok_or_else(|| Status::internal("Update response missing namespace"))?;
 
         info!("Successfully updated namespace: {}", ns.name);
         Ok(ns)
@@ -333,7 +312,7 @@ impl NamespaceServiceClient {
     /// # Errors
     ///
     /// Returns an error if the namespace cannot be deprecated.
-    pub async fn deprecate_namespace(&self, name: &str) -> OrcherResult<NamespaceInfo> {
+    pub async fn deprecate_namespace(&self, name: &str) -> Result<NamespaceInfo, Status> {
         info!("Deprecating namespace: {}", name);
 
         let request = DeprecateNamespaceRequest {
@@ -341,23 +320,14 @@ impl NamespaceServiceClient {
         };
 
         let mut client = self.client.clone();
-        let response = client.deprecate_namespace(request).await.map_err(|e| {
+        let response = client.deprecate_namespace(request).await.inspect_err(|e| {
             error!("Failed to deprecate namespace {}: {}", name, e);
-            OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: format!("Failed to deprecate namespace: {}", e),
-                status_code: Some(e.code() as u16),
-            }
         })?;
 
         let ns = response
             .into_inner()
             .namespace
-            .ok_or_else(|| OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: "Deprecate response missing namespace".to_string(),
-                status_code: None,
-            })?;
+            .ok_or_else(|| Status::internal("Deprecate response missing namespace"))?;
 
         info!("Successfully deprecated namespace: {}", ns.name);
         Ok(ns)
@@ -376,7 +346,7 @@ impl NamespaceServiceClient {
     /// # Errors
     ///
     /// Returns an error if the namespace cannot be deleted.
-    pub async fn delete_namespace(&self, name: &str) -> OrcherResult<()> {
+    pub async fn delete_namespace(&self, name: &str) -> Result<(), Status> {
         info!("Deleting namespace: {}", name);
 
         let request = DeleteNamespaceRequest {
@@ -384,13 +354,8 @@ impl NamespaceServiceClient {
         };
 
         let mut client = self.client.clone();
-        client.delete_namespace(request).await.map_err(|e| {
+        client.delete_namespace(request).await.inspect_err(|e| {
             error!("Failed to delete namespace {}: {}", name, e);
-            OrcherError::ExternalService {
-                service: "NamespaceService".to_string(),
-                message: format!("Failed to delete namespace: {}", e),
-                status_code: Some(e.code() as u16),
-            }
         })?;
 
         info!("Successfully deleted namespace: {}", name);

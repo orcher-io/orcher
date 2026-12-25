@@ -83,6 +83,28 @@ impl ClusterMembershipRepository {
         .map_err(|e| OrcherError::internal(format!("Failed to upsert cluster member: {e}")))
     }
 
+    /// Register one run of an engine that runs without clustering, and stamp
+    /// a fresh heartbeat. Marked `solo`, so it is never in a cluster's live
+    /// set ([`live_members`](Self::live_members) reads `active` alone) and
+    /// owns no shard; it is in [`stale_members`](Self::stale_members) once it
+    /// stops heartbeating, which is what releases what it left claimed.
+    pub async fn upsert_solo_member(&self, node_id: &str) -> OrcherResult<ClusterMember> {
+        sqlx::query_as::<_, ClusterMember>(
+            r#"
+            INSERT INTO cluster_members (node_id, address, status, heartbeat_at, created_at)
+            VALUES ($1, '', 'solo', now(), now())
+            ON CONFLICT (node_id) DO UPDATE
+                SET status = 'solo',
+                    heartbeat_at = now()
+            RETURNING node_id, address, status, heartbeat_at, created_at
+            "#,
+        )
+        .bind(node_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to register an engine run: {e}")))
+    }
+
     /// Refresh only the heartbeat (the steady-state tick). Returns `false` if the
     /// node has no membership row (it must `upsert_member` first).
     pub async fn heartbeat(&self, node_id: &str) -> OrcherResult<bool> {
@@ -284,6 +306,95 @@ impl ClusterMembershipRepository {
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to renew shard: {e}")))?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Renew every shard in `held` (`(shard_id, generation)` pairs) in one
+    /// statement, as [`renew_shard`](Self::renew_shard) does one: returns the
+    /// shards this node still holds at those generations. Those missing from
+    /// the answer it has been fenced out of.
+    ///
+    /// One statement however many shards a node holds: renewing them one at a
+    /// time took a round trip each, and under load the hundreds a node holds
+    /// took longer than a peer waits before declaring the node dead.
+    pub async fn renew_shards(&self, node_id: &str, held: &[(i32, i64)]) -> OrcherResult<Vec<i32>> {
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (shards, generations): (Vec<i32>, Vec<i64>) = held.iter().copied().unzip();
+        sqlx::query_scalar::<_, i32>(
+            r#"
+            UPDATE cluster_shards s SET updated_at = now()
+            FROM unnest($2::int[], $3::bigint[]) AS h(shard_id, generation)
+            WHERE s.shard_id = h.shard_id AND s.generation = h.generation
+              AND s.owner_node = $1
+            RETURNING s.shard_id
+            "#,
+        )
+        .bind(node_id)
+        .bind(&shards)
+        .bind(&generations)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to renew shards: {e}")))
+    }
+
+    /// Relinquish every shard in `held` that this node still holds at the
+    /// given generation, in one statement, as
+    /// [`release_shard`](Self::release_shard) does one. Returns how many it
+    /// let go of.
+    pub async fn release_shards(&self, node_id: &str, held: &[(i32, i64)]) -> OrcherResult<u64> {
+        if held.is_empty() {
+            return Ok(0);
+        }
+        let (shards, generations): (Vec<i32>, Vec<i64>) = held.iter().copied().unzip();
+        let result = sqlx::query(
+            r#"
+            UPDATE cluster_shards s SET owner_node = NULL, updated_at = now()
+            FROM unnest($2::int[], $3::bigint[]) AS h(shard_id, generation)
+            WHERE s.shard_id = h.shard_id AND s.generation = h.generation
+              AND s.owner_node = $1
+            "#,
+        )
+        .bind(node_id)
+        .bind(&shards)
+        .bind(&generations)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to release shards: {e}")))?;
+        Ok(result.rows_affected())
+    }
+
+    /// Relinquish the shards recorded for `node_id` that it does not hold
+    /// (`held`) and has not renewed for `stale_after_secs`: what an earlier
+    /// life of a node by the same name held, or a release that failed. A node
+    /// renews every shard it holds, and one it just acquired was updated now,
+    /// so neither is touched. Returns how many it let go of.
+    ///
+    /// Without this, a node that restarted under its name before peers saw it
+    /// die kept those shards recorded as its own while holding none of them:
+    /// the range owner could not take them, as their owner was live, and every
+    /// write to their runs was refused as ownership lost.
+    pub async fn release_unheld_shards(
+        &self,
+        node_id: &str,
+        held: &[i32],
+        stale_after_secs: i64,
+    ) -> OrcherResult<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE cluster_shards SET owner_node = NULL, updated_at = now()
+            WHERE owner_node = $1
+              AND NOT (shard_id = ANY($2::int[]))
+              AND updated_at <= now() - make_interval(secs => $3::double precision)
+            "#,
+        )
+        .bind(node_id)
+        .bind(held)
+        .bind(stale_after_secs)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to release unheld shards: {e}")))?;
+        Ok(result.rows_affected())
     }
 
     /// Relinquish a shard on graceful drain — but only if this node still holds it

@@ -17,7 +17,7 @@ orcher-common = { path = "../../crates/common" }
 orcher-storage = { path = "../../crates/storage" }
 orcher-events = { path = "../../crates/events", features = ["storage"] }
 orcher-monitoring = { path = "../../crates/monitoring" }
-orcher-proto = "0.18"
+orcher-proto = "0.39"
 orcher-dispatch = { path = "../../crates/dispatch" }
 orcher-cluster = { path = "../../crates/cluster", features = ["storage"] }
 orcher-server = { path = "../../crates/server" }
@@ -52,8 +52,6 @@ toml = "0.8"
 
 # Database
 sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres"] }
-
-# Redis (for actor state cache)
 
 # Metrics
 prometheus = { workspace = true }

@@ -68,18 +68,6 @@ pub fn describe_db_pool_metrics() {
         db_pool::UTILIZATION_RATIO,
         "Connection pool utilization ratio (active / max)"
     );
-    describe_counter!(
-        db_pool::ACQUISITIONS_TOTAL,
-        "Total number of connection acquisitions from the pool"
-    );
-    describe_counter!(
-        db_pool::ACQUISITION_TIMEOUTS_TOTAL,
-        "Total number of failed connection acquisitions due to timeout"
-    );
-    describe_histogram!(
-        db_pool::ACQUISITION_DURATION_SECONDS,
-        "Time taken to acquire a connection from the pool"
-    );
     describe_histogram!(
         db_pool::QUERY_DURATION_SECONDS,
         "Database query execution duration in seconds"
@@ -127,25 +115,6 @@ pub fn update_db_pool_metrics(metrics: &DbPoolMetrics) {
             "Database connection pool utilization is high"
         );
     }
-}
-
-pub fn update_connection_metrics(active: u32, idle: u32, max: u32) {
-    let total = active + idle;
-    let metrics = DbPoolMetrics::new(active, idle, total, max);
-    update_db_pool_metrics(&metrics);
-}
-
-pub fn record_connection_acquisition(duration: Duration) {
-    use super::names::db_pool;
-
-    counter!(db_pool::ACQUISITIONS_TOTAL).increment(1);
-    histogram!(db_pool::ACQUISITION_DURATION_SECONDS).record(duration.as_secs_f64());
-}
-
-pub fn record_connection_timeout() {
-    use super::names::db_pool;
-
-    counter!(db_pool::ACQUISITION_TIMEOUTS_TOTAL).increment(1);
 }
 
 /// Sets gauge: 1.0 = healthy, 0.0 = unhealthy.
@@ -286,25 +255,6 @@ pub fn record_journal_incremental_load(entries_loaded: usize) {
     use super::names::journal_cache;
     counter!(journal_cache::INCREMENTAL_LOADS_TOTAL).increment(1);
     counter!(journal_cache::INCREMENTAL_ENTRIES_LOADED).increment(entries_loaded as u64);
-}
-
-pub fn update_journal_cache_size(size: usize) {
-    gauge!(super::names::journal_cache::CACHED_JOURNALS).set(size as f64);
-}
-
-/// Counts hits + incremental loads as effective hits (both avoid full DB loads).
-pub fn update_journal_cache_hit_ratio(hits: u64, misses: u64, incremental_loads: u64) {
-    let total = hits
-        .saturating_add(misses)
-        .saturating_add(incremental_loads);
-    // Count hits + incremental loads as "effective hits" since they avoid full DB loads
-    let effective_hits = hits.saturating_add(incremental_loads);
-    let ratio = if total > 0 {
-        effective_hits as f64 / total as f64
-    } else {
-        0.0
-    };
-    gauge!(super::names::journal_cache::HIT_RATIO).set(ratio);
 }
 
 /// Background collector for DB connection pool metrics.
@@ -479,28 +429,21 @@ mod tests {
     }
 
     #[test]
-    fn test_update_db_pool_metrics() {
-        let metrics = DbPoolMetrics::new(5, 3, 8, 20);
-        update_db_pool_metrics(&metrics);
-        // Metrics should be recorded without panic
-    }
+    fn a_pool_monitor_records_the_pools_connections_and_health() {
+        use super::super::names::db_pool;
+        use crate::metrics::testing::Recorded;
 
-    #[test]
-    fn test_update_connection_metrics() {
-        update_connection_metrics(5, 3, 20);
-        // Should update all metrics without panic
-    }
-
-    #[test]
-    fn test_record_connection_acquisition() {
-        record_connection_acquisition(Duration::from_millis(50));
-        // Should record without panic
-    }
-
-    #[test]
-    fn test_record_connection_timeout() {
-        record_connection_timeout();
-        // Should record without panic
+        let recorded = Recorded::capture(|| {
+            let monitor = DbPoolMonitor::from_pool_fns(|| 8, || 3, 20);
+            monitor.collect();
+            monitor.record_health_check(true);
+        });
+        assert_eq!(recorded.gauge(db_pool::CONNECTIONS_TOTAL), Some(8.0));
+        assert_eq!(recorded.gauge(db_pool::CONNECTIONS_IDLE), Some(3.0));
+        assert_eq!(recorded.gauge(db_pool::CONNECTIONS_ACTIVE), Some(5.0));
+        assert_eq!(recorded.gauge(db_pool::CONNECTIONS_MAX), Some(20.0));
+        assert_eq!(recorded.gauge(db_pool::UTILIZATION_RATIO), Some(0.25));
+        assert_eq!(recorded.gauge(db_pool::HEALTH_STATUS), Some(1.0));
     }
 
     #[test]

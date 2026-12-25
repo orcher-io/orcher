@@ -137,6 +137,30 @@ impl WorkflowRetryPolicy {
         }
     }
 
+    /// The policy a run was started with, as the protocol carries it: the
+    /// inverse of [`convert_retry_policy`]. `None` for a run started without
+    /// one, which is never retried.
+    pub fn proto_of(execution: &WorkflowExecution) -> Option<RetryPolicy> {
+        execution.retry_policy.as_ref()?;
+        let policy = Self::for_execution(execution);
+        let maximum_attempts = if execution.max_retries == UNLIMITED_RETRIES {
+            0
+        } else {
+            execution.max_retries.max(0).saturating_add(1)
+        };
+        let duration = |secs: f64| orcher_proto::prost_types::Duration {
+            seconds: secs.trunc() as i64,
+            nanos: (secs.fract() * 1_000_000_000.0).round() as i32,
+        };
+        Some(RetryPolicy {
+            initial_interval: Some(duration(policy.initial_backoff_secs)),
+            backoff_coefficient: policy.backoff_multiplier,
+            maximum_interval: Some(duration(policy.max_backoff_secs)),
+            maximum_attempts,
+            non_retryable_error_types: policy.non_retryable_error_types,
+        })
+    }
+
     /// [`from_stored`](Self::from_stored) for a run's own row.
     pub fn for_execution(execution: &WorkflowExecution) -> Self {
         Self::from_stored(execution.max_retries, execution.retry_policy.as_ref())
@@ -954,6 +978,46 @@ mod tests {
         assert_eq!(policy.delay_before_retry(1).as_millis(), 250);
         assert_eq!(policy.max_backoff_secs, 4.0);
         assert_eq!(policy.non_retryable_error_types, vec!["Fatal"]);
+    }
+
+    /// A run reports the policy it was started with, and a run started
+    /// without one reports none.
+    #[test]
+    fn a_run_reports_the_policy_it_was_started_with() {
+        let proto = RetryPolicy {
+            initial_interval: Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 250_000_000,
+            }),
+            backoff_coefficient: 3.0,
+            maximum_interval: Some(prost_types::Duration {
+                seconds: 4,
+                nanos: 0,
+            }),
+            maximum_attempts: 3,
+            non_retryable_error_types: vec!["Fatal".to_string()],
+        };
+        let mut run = WorkflowExecution::new(
+            "orders".to_string(),
+            "1.0".to_string(),
+            "default".to_string(),
+            serde_json::Value::Null,
+        );
+        assert_eq!(WorkflowRetryPolicy::proto_of(&run), None);
+
+        let (max_retries, stored) = convert_retry_policy(Some(&proto)).unwrap();
+        run.max_retries = max_retries.unwrap();
+        run.retry_policy = stored;
+        assert_eq!(WorkflowRetryPolicy::proto_of(&run), Some(proto.clone()));
+
+        let unlimited = RetryPolicy {
+            maximum_attempts: 0,
+            ..proto
+        };
+        let (max_retries, stored) = convert_retry_policy(Some(&unlimited)).unwrap();
+        run.max_retries = max_retries.unwrap();
+        run.retry_policy = stored;
+        assert_eq!(WorkflowRetryPolicy::proto_of(&run), Some(unlimited));
     }
 
     /// `maximum_attempts` counts runs, the first included; 0 is unlimited.

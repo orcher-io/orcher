@@ -2,38 +2,17 @@
 
 use orcher_common::{error::OrcherError, OrcherResult};
 use orcher_storage::schema::types::coordination::OutboxTask;
-use serde_json::Value;
-use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use crate::engine::dispatch::waiters::{TaskQueueKey, WaitersRegistry};
+use crate::engine::dispatch::waiters::WaitersRegistry;
 use crate::engine::queues::outbox::OutboxQueue;
-use dashmap::DashMap;
 use orcher_dispatch::polling::notifier::Notifier;
 
-/// Task delivered via sync-match (bypasses outbox claim on poll side)
-#[derive(Debug)]
-pub struct SyncMatchedTask {
-    /// The full outbox task payload (contains all fields needed for response),
-    /// the attempt it delivers among them as `attempt_number`
-    pub payload: Value,
-    /// Outbox task ID (to mark as completed after delivery)
-    pub outbox_task_id: uuid::Uuid,
-    /// When the outbox task was created (for scheduled_time field)
-    pub created_at: orcher_common::types::time::Timestamptz,
-}
-
-/// Result of polling for a task — either claimed from outbox or sync-matched
-#[allow(clippy::large_enum_variant)]
-pub enum PollTaskResult {
-    /// Task claimed from outbox via DB (existing path)
-    Claimed(OutboxTask),
-    /// Task delivered directly via sync-match channel (fast path)
-    SyncMatched(SyncMatchedTask),
-}
+/// How many polls of one organization's queue wait to be woken, unless set
+/// otherwise; see [`TaskPollingManager::with_max_waiters_per_queue`].
+pub const DEFAULT_MAX_WAITERS_PER_QUEUE: usize = 10_000;
 
 /// Request for polling task execution work
 #[derive(Debug, Clone)]
@@ -100,22 +79,6 @@ impl PollTaskRequest {
     }
 }
 
-/// Task polling manager for orchestrating task execution polling
-///
-/// Coordinates long-polling, claim operations, and notifications
-/// to provide efficient work distribution to services with minimal CPU usage.
-/// A waiter for task sync-match: oneshot sender + expiry tracking
-struct TaskWaiter {
-    sender: oneshot::Sender<SyncMatchedTask>,
-    timeout_at: Instant,
-}
-
-impl TaskWaiter {
-    fn is_expired(&self) -> bool {
-        Instant::now() >= self.timeout_at
-    }
-}
-
 /// Task polling manager for distributing task work to service workers.
 pub struct TaskPollingManager {
     /// Outbox queue for claiming tasks
@@ -124,12 +87,9 @@ pub struct TaskPollingManager {
     /// Notifier for waking waiting services (fallback)
     notifier: Arc<Notifier>,
 
-    /// Waiters registry for workflow sync-match (kept for wake_waiters)
+    /// The polls waiting for work, per organization's queue, for new work to
+    /// wake one of them.
     waiters_registry: Arc<WaitersRegistry>,
-
-    /// Task-specific sync-match waiters: task_queue:namespace → FIFO queue of waiters
-    /// Dispatchers try to send SyncMatchedTask directly through these channels
-    task_waiters: DashMap<TaskQueueKey, VecDeque<TaskWaiter>>,
 
     /// Short retry interval when notification-based polling is active
     retry_interval: Duration,
@@ -160,17 +120,22 @@ impl TaskPollingManager {
     /// let manager = TaskPollingManager::new(outbox_queue);
     /// ```
     pub fn new(outbox: Arc<OutboxQueue>) -> Self {
-        info!("Creating task polling manager with sync-match support");
-
         Self {
             outbox,
             notifier: Arc::new(Notifier::new()),
-            waiters_registry: Arc::new(WaitersRegistry::new(10_000)),
-            task_waiters: DashMap::new(),
+            waiters_registry: Arc::new(WaitersRegistry::new(DEFAULT_MAX_WAITERS_PER_QUEUE)),
             retry_interval: Duration::from_millis(200),
             matching_store: std::sync::OnceLock::new(),
             worker_shutdowns: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Let at most `max` polls of one organization's queue wait to be woken
+    /// by new work; polls past it wait on the queue's shared notifier. At
+    /// least 1.
+    pub fn with_max_waiters_per_queue(mut self, max: usize) -> Self {
+        self.waiters_registry = Arc::new(WaitersRegistry::new(max.max(1)));
+        self
     }
 
     /// Answer the polls of workers that have said they are shutting down with
@@ -257,60 +222,6 @@ impl TaskPollingManager {
         &self.waiters_registry
     }
 
-    /// Try to deliver a task directly to a waiting poller (sync-match).
-    ///
-    /// If a poller is registered and waiting, sends the task through its oneshot
-    /// channel — the poller gets the task without any DB reads.
-    /// If no poller is waiting, falls back to wake notification so the poller
-    /// claims from the outbox.
-    ///
-    /// Returns true if sync-match succeeded (task delivered directly).
-    pub fn try_sync_match_task(
-        &self,
-        task_queue: &str,
-        namespace: &str,
-        task: SyncMatchedTask,
-    ) -> bool {
-        let key = TaskQueueKey::from_refs(namespace, task_queue);
-
-        if let Some(mut queue) = self.task_waiters.get_mut(&key) {
-            // Pop waiters from front until we find a valid one
-            while let Some(waiter) = queue.pop_front() {
-                if waiter.is_expired() || waiter.sender.is_closed() {
-                    continue;
-                }
-                match waiter.sender.send(task) {
-                    Ok(()) => {
-                        debug!(
-                            task_queue = %task_queue,
-                            namespace = %namespace,
-                            "Sync-match: task delivered directly to poller (0 DB reads)"
-                        );
-                        return true;
-                    }
-                    Err(_returned_task) => {
-                        // Channel closed between check and send — try next waiter
-                        // But we lost the task data. Fall through to wake path.
-                        warn!("Sync-match channel closed during send, falling back to wake");
-                        break;
-                    }
-                }
-            }
-        }
-
-        // No sync-match — fall back to wake notification
-        let woken = self.waiters_registry.wake_waiters(namespace, task_queue);
-        if woken == 0 {
-            let notifier = self.notifier.clone();
-            let tq = task_queue.to_string();
-            let ns = namespace.to_string();
-            tokio::spawn(async move {
-                notifier.notify_work_available(&tq, &ns).await;
-            });
-        }
-        false
-    }
-
     /// Poll for task execution work (long-poll with notifications)
     ///
     /// Attempts to claim a task from the outbox queue. If no task is
@@ -352,10 +263,7 @@ impl TaskPollingManager {
     ///     }
     /// }
     /// ```
-    pub async fn poll_task(
-        &self,
-        request: PollTaskRequest,
-    ) -> OrcherResult<Option<PollTaskResult>> {
+    pub async fn poll_task(&self, request: PollTaskRequest) -> OrcherResult<Option<OutboxTask>> {
         debug!(
             task_queue = %request.task_queue,
             namespace = %request.namespace,
@@ -369,7 +277,7 @@ impl TaskPollingManager {
 
         // First attempt: try claiming from outbox (handles tasks dispatched before we registered)
         if let Some(task) = self.claim_unless_shut_down(&request).await? {
-            return Ok(Some(PollTaskResult::Claimed(task)));
+            return Ok(Some(task));
         }
 
         // Ends the waits below when a shutdown covering this poll is added.
@@ -378,7 +286,7 @@ impl TaskPollingManager {
             request.as_shutdown_poll(),
         );
 
-        // Main loop: register for sync-match and fall back to outbox claim
+        // Main loop: wait to be woken, then claim
         loop {
             // A worker that has said it is shutting down is answered now, not
             // at the end of its poll timeout.
@@ -406,15 +314,26 @@ impl TaskPollingManager {
 
             let wait_duration = remaining.min(self.retry_interval);
 
-            // Register with WaitersRegistry for targeted wake (notify_one)
-            if let Some((_wait_id, _receiver, wake_notify)) =
-                self.waiters_registry.register_with_wake(
-                    &request.namespace,
-                    &request.task_queue,
-                    &request.identity,
-                    wait_duration,
-                )
-            {
+            // Wait among this organization's polls of the queue, for new work
+            // of its own to wake one of them.
+            if let Some((wait_id, wake_notify)) = self.waiters_registry.register_with_wake(
+                request.organization_id,
+                &request.namespace,
+                &request.task_queue,
+                &request.identity,
+                wait_duration,
+            ) {
+                // Out of the queue's waiters once this wait ends, however it
+                // ends: on drop, so a poll cancelled while it waits leaves too.
+                // Left there, every pass of every poll stayed in the list
+                // until it was full, and each poll after that was refused.
+                let _registered = Registered {
+                    registry: &self.waiters_registry,
+                    organization_id: request.organization_id,
+                    namespace: &request.namespace,
+                    task_queue: &request.task_queue,
+                    wait_id,
+                };
                 // Wait for wake signal or timeout, then claim from outbox
                 tokio::select! {
                     _ = wake_notify.notified() => {}
@@ -422,7 +341,8 @@ impl TaskPollingManager {
                     _ = shutdown.wait() => continue,
                 }
             } else {
-                // Registry full — fall back to generic notifier
+                // This organization's queue is full: wait on the generic
+                // notifier instead.
                 let notify = self
                     .notifier
                     .get_or_create(&request.task_queue, &request.namespace)
@@ -433,7 +353,7 @@ impl TaskPollingManager {
                 }
             }
             if let Some(task) = self.claim_unless_shut_down(&request).await? {
-                return Ok(Some(PollTaskResult::Claimed(task)));
+                return Ok(Some(task));
             }
 
             tokio::task::yield_now().await;
@@ -454,11 +374,19 @@ impl TaskPollingManager {
         // Lease long enough for the worker to build a response and start the task; the
         // matching reclaimer returns an expired lease to `ready`.
         let lease = Duration::from_secs(300);
+        // The claim names the worker process when the poll says which it is, so
+        // that if the process dies before the task is started its claim can be
+        // found and returned at once (see `lapsed_worker_claims`), not after the
+        // lease. A poll that names no process is named by its identity.
+        let owner = request
+            .worker_instance_id
+            .as_deref()
+            .unwrap_or(&request.identity);
         let claimed = store
             .claim(
                 &request.namespace,
                 &request.task_queue,
-                &request.identity,
+                owner,
                 lease,
                 request.organization_id,
             )
@@ -524,34 +452,37 @@ impl TaskPollingManager {
         }
     }
 
-    /// Notify waiting pollers that new task work is available
+    /// Wake a poll waiting for task work on `task_queue` in `namespace`,
+    /// now that some is there, whose claim can take it. `organization_id` is
+    /// the organization the task's row is stamped with. A stamped task wakes
+    /// one of its organization's polls, or, with none waiting, one acting for
+    /// no organization, which claims any organization's task. A row without a
+    /// stamp is claimed by its workflow's organization too, which is not
+    /// known here, so it wakes one poll of each organization waiting on those
+    /// names.
     ///
-    /// This should be called by:
-    /// - CommandProcessor when tasks are dispatched to outbox
-    /// - Retry logic when tasks are scheduled for retry
-    /// - Any component that adds work to the outbox
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// // After dispatching tasks to outbox
-    /// outbox.enqueue_tasks(tasks).await?;
-    /// task_manager.notify_work_available("etl-jobs", "data-pipeline").await;
-    /// ```
-    pub async fn notify_work_available(&self, task_queue: &str, namespace: &str) {
+    /// Call it once the work is committed: the woken poll claims from
+    /// PostgreSQL, so delivery stays the claim's and a wake only saves the
+    /// poll its retry interval.
+    pub async fn notify_work_available(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) {
+        let organization = organization_id.map(Some);
         debug!(
             task_queue = %task_queue,
             namespace = %namespace,
+            organization = ?organization,
             "Notifying waiting services that task work is available"
         );
-        // Wake a parked poller directly so it claims the new task immediately,
-        // rather than idling the full `retry_interval` before its next scan.
-        // `wake_waiters` notifies exactly one waiter (avoiding claim races), and
-        // delivery still goes through the atomic outbox scan-claim, so
-        // exactly-once execution is unchanged — this only removes wake latency.
-        self.waiters_registry.wake_waiters(namespace, task_queue);
-        // Also poke the generic notifier, which covers pollers that fell back to
-        // it when the waiter registry was full.
+        // One poll, not all: every poll woken would race to claim the same
+        // task.
+        self.waiters_registry
+            .wake_waiters(organization, namespace, task_queue);
+        // The polls that found their organization's queue full wait on the
+        // generic notifier, shared by every organization's polls of the queue.
         self.notifier
             .notify_work_available(task_queue, namespace)
             .await;
@@ -575,6 +506,26 @@ pub struct TaskPollingStats {
     // Examples: notification_count, poll_count, timeout_count, etc.
 }
 
+/// A poll's place among its queue's waiters, given up when dropped.
+struct Registered<'a> {
+    registry: &'a WaitersRegistry,
+    organization_id: Option<uuid::Uuid>,
+    namespace: &'a str,
+    task_queue: &'a str,
+    wait_id: uuid::Uuid,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister(
+            self.organization_id,
+            self.namespace,
+            self.task_queue,
+            self.wait_id,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,9 +541,104 @@ mod tests {
             .expect("Failed to connect to test database")
     }
 
+    /// A task's wake reaches the polls whose claim can take it: a task
+    /// stamped with an organization none of whose polls wait wakes a poll
+    /// acting for no organization, and a row without a stamp, which its
+    /// workflow's organization claims too, wakes a poll of each organization.
+    #[tokio::test]
+    async fn a_task_wakes_the_polls_that_can_claim_it() {
+        // Never connects: a wake reads nothing from the database.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("a lazy pool");
+        let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
+        let manager = TaskPollingManager::new(Arc::new(OutboxQueue::new(repo)));
+        let registry = manager.waiters_registry();
+        let wait = Duration::from_secs(30);
+        let woken = |notify: Arc<tokio::sync::Notify>| async move {
+            tokio::time::timeout(Duration::from_secs(1), notify.notified())
+                .await
+                .is_ok()
+        };
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (_, any) = registry
+            .register_with_wake(None, "ns", "q", "worker-any", wait)
+            .unwrap();
+        let (_, of_a) = registry
+            .register_with_wake(Some(a), "ns", "q", "worker-a", wait)
+            .unwrap();
+
+        manager.notify_work_available(Some(b), "q", "ns").await;
+        assert!(
+            woken(any.clone()).await,
+            "b's task did not wake the poll of no organization"
+        );
+
+        manager.notify_work_available(None, "q", "ns").await;
+        assert!(
+            woken(any).await,
+            "an unstamped task did not wake the poll of no organization"
+        );
+        assert!(woken(of_a).await, "an unstamped task did not wake a's poll");
+    }
+
+    /// A poll that waits out its timeout with nothing to claim leaves no
+    /// waiter behind: each pass of its wait gives its place up when it ends.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn an_idle_poll_leaves_no_waiter_behind() {
+        let pool = create_test_pool().await;
+        orcher_storage::setup::run_migrations(&pool)
+            .await
+            .expect("apply migrations");
+        let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
+        let manager = TaskPollingManager::new(Arc::new(OutboxQueue::new(repo)));
+        let queue = format!("idle-{}", uuid::Uuid::new_v4().simple());
+
+        let polled = manager
+            .poll_task(PollTaskRequest::new(
+                queue.as_str(),
+                "default",
+                "idle-worker",
+                Duration::from_secs(1),
+            ))
+            .await
+            .expect("poll");
+        assert!(polled.is_none());
+        assert_eq!(
+            manager
+                .waiters_registry()
+                .waiter_count(None, "default", &queue),
+            0,
+            "the idle poll's waiters are still registered"
+        );
+
+        // Cancelled mid-wait, as when its worker hangs up.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(300),
+            manager.poll_task(PollTaskRequest::new(
+                queue.as_str(),
+                "default",
+                "idle-worker",
+                Duration::from_secs(5),
+            )),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the poll was not still waiting");
+        assert_eq!(
+            manager
+                .waiters_registry()
+                .waiter_count(None, "default", &queue),
+            0,
+            "the cancelled poll's waiter is still registered"
+        );
+    }
+
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_poll_task_immediate_work() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", uuid::Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
         let outbox = Arc::new(OutboxQueue::new(repo));
@@ -601,12 +647,8 @@ mod tests {
         // TODO: Create test task in outbox
         // For now, test structure is in place
 
-        let request = PollTaskRequest::new(
-            "test-queue",
-            "default",
-            "test-worker",
-            Duration::from_secs(1),
-        );
+        let request =
+            PollTaskRequest::new(&queue, "default", "test-worker", Duration::from_secs(1));
 
         // If task exists, should return immediately
         let result = manager.poll_task(request).await;
@@ -643,6 +685,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database with outbox_queue schema (organization_id column)
     async fn test_poll_task_with_notification() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", uuid::Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(OutboxRepository::new(Arc::new(pool)));
         let outbox = Arc::new(OutboxQueue::new(repo));
@@ -650,9 +694,10 @@ mod tests {
 
         // Spawn a task that polls (will wait for notification)
         let manager_clone = Arc::clone(&manager);
+        let polled_queue = queue.clone();
         let poll_handle = tokio::spawn(async move {
             let request = PollTaskRequest::new(
-                "test-queue",
+                polled_queue,
                 "default",
                 "test-worker",
                 Duration::from_secs(10),
@@ -664,7 +709,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Send notification
-        manager.notify_work_available("test-queue", "default").await;
+        manager.notify_work_available(None, &queue, "default").await;
 
         // Poller should wake up and check for work
         // (In this test, it will still return None since no task was added,

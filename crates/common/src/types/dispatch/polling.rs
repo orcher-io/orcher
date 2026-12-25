@@ -36,6 +36,45 @@ pub struct PollExecutionRequest {
     /// it may be sent only the entries after those it was sent before.
     #[serde(default)]
     pub history_cached: bool,
+    /// The claim term to give what this poll takes, in seconds, where the
+    /// run sets no task timeout of its own: a short one for a worker that
+    /// renews its claims. `None`: the engine's claim timeout.
+    #[serde(default)]
+    pub claim_term_secs: Option<i64>,
+    /// The runs the worker holds live, when it takes only those
+    /// (`PollWorkflowExecutionRequest.only_held_runs`): the poll is handed
+    /// an activation of one of them, or of a run whose journal is still short
+    /// enough to replay cheaply, and every other run stays queued. `None`,
+    /// the default, takes any run.
+    #[serde(default)]
+    pub only_held_runs: Option<HeldRuns>,
+    /// The worker answers candidate activations
+    /// (`PollWorkflowExecutionRequest.candidate_activations`): it may be
+    /// handed a run bound to an older release, to move it to its own, which
+    /// is the queue's current one (V117). False, the default, takes runs of
+    /// its own release and unbound ones only.
+    pub candidates: bool,
+}
+
+/// The runs a poll may be handed while its worker has every live-run place
+/// taken (`orcher.v1.HeldRuns`, orcher-io/orcher#208).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRuns {
+    /// The runs the worker holds live. An empty list, with
+    /// [`or_journal_up_to`](Self::or_journal_up_to) 0, takes none.
+    pub execution_ids: Vec<String>,
+    /// Also a run not listed whose journal has at most this many entries,
+    /// when none listed is ready: one the worker replays for about what a
+    /// step of a run it holds costs. 0 takes only the runs listed.
+    #[serde(default)]
+    pub or_journal_up_to: u32,
+}
+
+impl HeldRuns {
+    /// Whether a poll with these runs can be handed anything at all.
+    pub fn takes_any(&self) -> bool {
+        !self.execution_ids.is_empty() || self.or_journal_up_to > 0
+    }
 }
 
 impl PollExecutionRequest {
@@ -55,12 +94,35 @@ impl PollExecutionRequest {
             worker_instance_id: None,
             step_ids: Vec::new(),
             history_cached: false,
+            claim_term_secs: None,
+            only_held_runs: None,
+            candidates: false,
         }
+    }
+
+    /// For a worker that answers candidate activations, or not.
+    pub fn with_candidates(mut self, candidates: bool) -> Self {
+        self.candidates = candidates;
+        self
+    }
+
+    /// The claim term for what this poll takes, where the run sets none;
+    /// `None` keeps the engine's claim timeout.
+    pub fn with_claim_term_secs(mut self, claim_term_secs: Option<i64>) -> Self {
+        self.claim_term_secs = claim_term_secs.filter(|secs| *secs > 0);
+        self
     }
 
     /// Whether the worker process keeps run journals between activations.
     pub fn with_history_cached(mut self, history_cached: bool) -> Self {
         self.history_cached = history_cached;
+        self
+    }
+
+    /// Takes only activations of the runs `held` allows, when given; see
+    /// [`only_held_runs`](Self::only_held_runs).
+    pub fn with_only_held_runs(mut self, held: Option<HeldRuns>) -> Self {
+        self.only_held_runs = held;
         self
     }
 
@@ -120,9 +182,6 @@ pub struct PollExecutionResponse {
     pub claimed_at: Timestamptz,
     pub claim_timeout_at: Timestamptz,
     pub claimed_by: String,
-    /// Redis Stream entry ID for acknowledgment.
-    /// Used with Redis Streams consumer groups to ACK after processing.
-    pub stream_entry_id: Option<String>,
     /// The execution_id of the prior run when this execution was created by RestartFresh.
     /// Empty for first-time executions.
     pub parent_execution_id: Option<String>,
@@ -146,11 +205,22 @@ pub struct PollExecutionResponse {
     /// sent before.
     #[serde(default)]
     pub history_after_entry_id: i64,
+    /// Set for a candidate activation (V117): the release the run is bound
+    /// to, which it leaves for the polling worker's if the worker completes
+    /// the activation.
+    #[serde(default)]
+    pub candidate_from: Option<String>,
     /// The workflow id clients know the run by: the one it was started with,
     /// or, for a run started without one, its `execution_id`, as the start
     /// response reported. `workflow_id` is the engine's own id for the run.
     #[serde(default)]
     pub client_workflow_id: String,
+    /// When the run became ready for this activation (V122): when its claim
+    /// was last released, or its wake-up deferred, otherwise when it came
+    /// due or was submitted. What `orcher_schedule_to_start_seconds`
+    /// measures from.
+    #[serde(default)]
+    pub ready_since: Option<Timestamptz>,
 }
 
 /// Single event in the execution journal.

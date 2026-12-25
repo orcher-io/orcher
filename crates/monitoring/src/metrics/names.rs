@@ -66,9 +66,6 @@ pub mod db_pool {
     pub const CONNECTIONS_TOTAL: &str = "orcher_db_connections_total";
     /// active / max
     pub const UTILIZATION_RATIO: &str = "orcher_db_pool_utilization_ratio";
-    pub const ACQUISITIONS_TOTAL: &str = "orcher_db_pool_acquisitions_total";
-    pub const ACQUISITION_TIMEOUTS_TOTAL: &str = "orcher_db_pool_acquisition_timeouts_total";
-    pub const ACQUISITION_DURATION_SECONDS: &str = "orcher_db_pool_acquisition_duration_seconds";
     pub const QUERY_DURATION_SECONDS: &str = "orcher_db_query_duration_seconds";
     pub const QUERIES_TOTAL: &str = "orcher_db_queries_total";
     pub const QUERY_ERRORS_TOTAL: &str = "orcher_db_query_errors_total";
@@ -156,14 +153,8 @@ pub mod polling {
     pub const POLL_SUCCESS_TOTAL: &str = "orcher_poll_success_total";
     pub const POLL_TIMEOUT_TOTAL: &str = "orcher_poll_timeout_total";
     pub const POLL_ERROR_TOTAL: &str = "orcher_poll_error_total";
-    pub const REDIS_PUSH_DURATION_SECONDS: &str = "orcher_redis_push_duration_seconds";
-    pub const REDIS_POP_DURATION_SECONDS: &str = "orcher_redis_pop_duration_seconds";
     pub const CLAIM_DURATION_SECONDS: &str = "orcher_claim_duration_seconds";
     pub const POLL_QUEUE_DEPTH: &str = "orcher_poll_queue_depth";
-    /// Time from LPUSH to BRPOP return.
-    pub const PUSH_TO_CLAIM_LATENCY_SECONDS: &str = "orcher_push_to_claim_latency_seconds";
-    pub const REDIS_RETRY_TOTAL: &str = "orcher_redis_retry_total";
-    pub const POSTGRES_FALLBACK_TOTAL: &str = "orcher_postgres_fallback_total";
     pub const BATCH_CLAIM_SIZE: &str = "orcher_batch_claim_size";
     pub const BATCH_CLAIM_SUCCESS_RATIO: &str = "orcher_batch_claim_success_ratio";
 }

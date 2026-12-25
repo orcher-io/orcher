@@ -31,6 +31,7 @@ use orcher_core::grpc::services::ExecutionService;
 use orcher_core::workflows::{
     ChildWorkflowManager, CommandProcessor, JournalService, WorkflowExecutionService,
 };
+use orcher_dispatch::polling::{Notifier, Reclaimer};
 use orcher_events::bus::EventBusConfig;
 use orcher_proto::orcher::v1::execution_service_server::ExecutionService as ExecutionServiceTrait;
 use orcher_proto::orcher::v1::{
@@ -338,6 +339,7 @@ async fn an_eager_task_running_past_its_ttl_is_not_run_again() {
             namespace: NAMESPACE.to_string(),
             identity: WORKER.to_string(),
             result: b"\"done\"".to_vec(),
+            ..Default::default()
         }))
         .await
         .expect("complete the task");
@@ -486,6 +488,7 @@ async fn an_outcome_wakes_its_workflow_while_another_task_runs() {
     let (woken, more) = executions
         .wake_parked_with_unconsumed_outcomes(
             Timestamptz::now() - Duration::from_secs(300),
+            Timestamptz::now() - Duration::from_secs(10),
             10,
             200,
         )
@@ -658,6 +661,232 @@ async fn expired_matching_leases_are_returned_and_pruned() {
         matching_status(&pool, lapsed).await.as_deref(),
         Some("ready"),
         "a lapsed lease was not returned to its partition"
+    );
+
+    cleanup(&pool, &[id]).await;
+}
+
+/// Hand out activation 2 of a parked workflow as a claim does, reading its
+/// journal through `through`, and leave it in flight.
+async fn in_flight_through(pool: &PgPool, id: Uuid, through: i64) {
+    sqlx::query(
+        "UPDATE workflow_executions SET activation_seq = 2, completed_activation = 1, \
+         claimed_at = NOW(), claimed_through_entry = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(through)
+    .execute(pool)
+    .await
+    .expect("hand out an activation");
+}
+
+async fn last_entry(pool: &PgPool, execution_id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(MAX(event_id), 0) FROM workflow_execution_journal WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(pool)
+    .await
+    .expect("read the journal")
+}
+
+/// A task's outcome committed after a claim read the activation's journal,
+/// but whose wake-up found the workflow parked before that claim took it,
+/// was in neither the activation nor deferred to it. The activation's
+/// completion now finds it and releases the workflow for the activation that
+/// carries it; left parked, the workflow waited out its claim timeout. One
+/// whose activation read everything stays parked.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_outcome_the_activation_did_not_read_wakes_its_workflow_on_completion() {
+    let pool = pool().await;
+    let repo = WorkflowExecutionRepository::new(pool.clone());
+    let task_queue = queue();
+
+    let (unread, unread_execution) = parked_workflow(&pool, &task_queue, 0).await;
+    journaled_without_wake_up(&pool, unread, &unread_execution, "TaskCompleted", "a_0", 0).await;
+    let through = last_entry(&pool, &unread_execution).await;
+    in_flight_through(&pool, unread, through).await;
+    journaled_without_wake_up(&pool, unread, &unread_execution, "TaskCompleted", "a_1", 0).await;
+
+    let (read, read_execution) = parked_workflow(&pool, &task_queue, 0).await;
+    journaled_without_wake_up(&pool, read, &read_execution, "TaskCompleted", "a_0", 0).await;
+    let through = last_entry(&pool, &read_execution).await;
+    in_flight_through(&pool, read, through).await;
+
+    let fence = repo
+        .enter_activation(&unread.to_string(), &unread_execution)
+        .await
+        .expect("enter the fence")
+        .expect("the execution exists");
+    let resumed = fence.applied(2).await.expect("record the activation");
+    assert!(
+        resumed.is_some(),
+        "the completion did not take the outcome its activation never read"
+    );
+    assert!(
+        !claimed(&pool, unread).await,
+        "the workflow is still parked on an outcome it never read"
+    );
+
+    let fence = repo
+        .enter_activation(&read.to_string(), &read_execution)
+        .await
+        .expect("enter the fence")
+        .expect("the execution exists");
+    assert!(fence.applied(2).await.expect("record").is_none());
+    assert!(
+        claimed(&pool, read).await,
+        "a workflow whose activation read every outcome was woken"
+    );
+
+    cleanup(&pool, &[unread, read]).await;
+}
+
+/// The sweep finds a parked workflow whose activation did not read an
+/// outcome by where the activation's journal ended, not by time: the
+/// outcome's timestamp is its transaction's start, which can come before the
+/// claim it was committed after.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn the_sweep_wakes_a_workflow_on_an_outcome_older_than_its_claim_but_unread() {
+    let pool = pool().await;
+    let task_queue = queue();
+    let (id, execution_id) = parked_workflow(&pool, &task_queue, 0).await;
+    let through = last_entry(&pool, &execution_id).await;
+    sqlx::query("UPDATE workflow_executions SET observed_through_entry = $2 WHERE id = $1")
+        .bind(id)
+        .bind(through)
+        .execute(&pool)
+        .await
+        .expect("record what the activation read");
+    // Timestamped before the claim, as a transaction begun before it is.
+    journaled_without_wake_up(&pool, id, &execution_id, "TaskCompleted", "a_0", 30).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_at = NOW() - INTERVAL '20 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("claim after the outcome's timestamp");
+
+    let (_, polling_manager) = engine(&pool, None).await;
+    let reclaimer = polling_manager.start().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while claimed(&pool, id).await && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    reclaimer.abort();
+    assert!(
+        !claimed(&pool, id).await,
+        "the workflow parked on an unread outcome was not woken"
+    );
+    cleanup(&pool, &[id]).await;
+}
+
+/// A database of its own for the tests that tick the wake-up sweep by hand,
+/// created and migrated on first use, with the lock that keeps them one at a
+/// time: the sweep wakes every parked workflow it finds, so it would wake the
+/// workflows of other tests sharing its database.
+async fn sweep_database() -> (PgPool, tokio::sync::MutexGuard<'static, ()>) {
+    use sqlx::postgres::PgConnectOptions;
+    use std::str::FromStr;
+
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = ONE_AT_A_TIME.lock().await;
+    let pool = pool().await;
+    let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+        "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+    });
+    let options = PgConnectOptions::from_str(&url).expect("TEST_DATABASE_URL");
+    let name = format!(
+        "{}_wake_sweep",
+        options.get_database().unwrap_or("orcher_test")
+    );
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(&name)
+            .fetch_one(&pool)
+            .await
+            .expect("look for the sweep database");
+    if !exists {
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(&pool)
+            .await
+            .expect("create the sweep database");
+    }
+    let own = PgPool::connect_with(options.database(&name))
+        .await
+        .expect("connect to the sweep database");
+    orcher_storage::setup::run_migrations(&own)
+        .await
+        .expect("migrate the sweep database");
+    (own, guard)
+}
+
+/// A reclaimer that runs the wake-up sweep alone when ticked by hand.
+fn sweeper(pool: &PgPool) -> Reclaimer {
+    Reclaimer::new(
+        Arc::new(WorkflowExecutionRepository::new(pool.clone())),
+        Notifier::new(),
+    )
+    .with_wake_sweep(Arc::new(|_: &str, _: &str, _: &str| {}), 300)
+}
+
+/// More lost wake-ups than one sweep query takes are all woken in the same
+/// tick: the stretch cut off at the batch is read again, and the sweep does
+/// not wait a tick per batch.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn lost_wake_ups_beyond_one_batch_are_woken_in_one_tick() {
+    let (pool, _one_at_a_time) = sweep_database().await;
+    let task_queue = queue();
+    let mut ids = Vec::new();
+    for _ in 0..250 {
+        let (id, execution_id) = parked_workflow(&pool, &task_queue, 60).await;
+        journaled_without_wake_up(&pool, id, &execution_id, "TaskCompleted", "a_0", 30).await;
+        ids.push(id);
+    }
+
+    sweeper(&pool).wake_parked_once().await.expect("sweep");
+
+    let mut still_parked = 0;
+    for id in &ids {
+        if claimed(&pool, *id).await {
+            still_parked += 1;
+        }
+    }
+    assert_eq!(still_parked, 0, "lost wake-ups left after one tick");
+
+    cleanup(&pool, &ids).await;
+}
+
+/// An outcome whose transaction committed after the sweep had read past its
+/// timestamp is found by the late pass, which reads the same stretch again
+/// half a minute later; the fresh pass, already past it, does not read it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_outcome_committed_after_the_sweep_read_past_it_is_found_later() {
+    let (pool, _one_at_a_time) = sweep_database().await;
+    let task_queue = queue();
+    let sweeper = sweeper(&pool);
+    sweeper.wake_parked_once().await.expect("first sweep");
+
+    // Stamped 35 s ago, as a transaction begun then, and visible only now:
+    // the first sweep read up to 10 s ago without it.
+    let (id, execution_id) = parked_workflow(&pool, &task_queue, 60).await;
+    journaled_without_wake_up(&pool, id, &execution_id, "TaskCompleted", "a_0", 35).await;
+    sweeper.wake_parked_once().await.expect("sweep");
+    assert!(
+        claimed(&pool, id).await,
+        "the fresh pass read again a stretch it had already read"
+    );
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    sweeper.wake_parked_once().await.expect("sweep");
+    assert!(
+        !claimed(&pool, id).await,
+        "the late pass did not find an outcome that committed late"
     );
 
     cleanup(&pool, &[id]).await;

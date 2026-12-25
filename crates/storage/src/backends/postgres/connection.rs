@@ -50,6 +50,30 @@ impl PostgresConnection {
     }
 }
 
+/// The engine's pools: each connection is set up as below when it opens, and
+/// one opened before a schema change is recycled (see
+/// [`crate::stale_plan`]).
+///
+/// JIT compilation is off. The engine's queries are short and run all the
+/// time; JIT pays off only for long analytic ones. Its threshold is a planner
+/// cost, and the claim queries cost more than it once a queue holds a few
+/// thousand open runs, above all while the release tables are still empty and
+/// never analyzed: then each claim spent 1.5 to 3 seconds compiling a query
+/// that ran in 35 ms, past the engine's wait for it, and abandoned claims
+/// piled up until handouts stopped.
+///
+/// Set with SQL once connected rather than as a startup parameter, which a
+/// connection pooler such as PgBouncer refuses, or drops when told to ignore
+/// it.
+pub fn engine_pool_options(options: PgPoolOptions) -> PgPoolOptions {
+    crate::stale_plan::recycle_stale_connections(options).after_connect(|conn, _meta| {
+        Box::pin(async move {
+            sqlx::Executor::execute(&mut *conn, "SET jit = off").await?;
+            Ok(())
+        })
+    })
+}
+
 /// Create a new PostgreSQL connection pool with the given configuration
 pub async fn create_pool(config: &PostgresConfig) -> OrcherResult<PgPool> {
     info!("Creating PostgreSQL connection pool");
@@ -58,7 +82,7 @@ pub async fn create_pool(config: &PostgresConfig) -> OrcherResult<PgPool> {
         config.max_connections, config.min_connections, config.connect_timeout
     );
 
-    let pool = crate::stale_plan::recycle_stale_connections(PgPoolOptions::new())
+    let pool = engine_pool_options(PgPoolOptions::new())
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
         .acquire_timeout(config.connect_timeout)
@@ -95,5 +119,28 @@ mod tests {
         assert_eq!(config.connect_timeout, Duration::from_secs(30));
         assert_eq!(config.max_lifetime, Duration::from_secs(1800));
         assert_eq!(config.idle_timeout, Duration::from_secs(600));
+    }
+
+    /// The engine's connections never JIT-compile a query, whatever the
+    /// server's default.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn engine_connections_run_without_jit() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let pool = create_pool(&PostgresConfig {
+            url,
+            max_connections: 1,
+            min_connections: 0,
+            ..PostgresConfig::default()
+        })
+        .await
+        .expect("connect");
+        let jit: String = sqlx::query_scalar("SHOW jit")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(jit, "off");
     }
 }

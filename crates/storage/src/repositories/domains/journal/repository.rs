@@ -87,6 +87,15 @@ pub struct JournalRepository {
     shard_resolver: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ShardPoolResolver>>>,
 }
 
+/// Which event id an entry is inserted at.
+#[derive(Clone, Copy, Debug)]
+enum EventId {
+    /// The next of its execution, allocated by the insert.
+    Next,
+    /// The entry's own.
+    Given,
+}
+
 impl JournalRepository {
     /// Create a new journal repository
     pub fn new(pool: PgPool) -> Self {
@@ -147,7 +156,7 @@ impl JournalRepository {
 
         let mut conn = self.acquire_for(&entry.workflow_id).await?;
         let row = retry_on_stale_plan!("journal append", conn => {
-            Self::insert_on(&mut conn, &entry).await
+            Self::insert_on(&mut conn, &entry, EventId::Given).await
         })
         .map_err(|e| Self::append_failed(&entry, e))?;
 
@@ -181,8 +190,20 @@ impl JournalRepository {
     /// held until the row is committed and appends to one execution serialize.
     pub async fn append_next(&self, entry: JournalEntry) -> OrcherResult<JournalEntry> {
         let mut conn = self.acquire_for(&entry.workflow_id).await?;
+        // An entry that refers to no stored payload is one statement, which
+        // allocates its id and inserts it in a transaction of its own: the
+        // lock is held until it commits. One that does is written with its
+        // payload references, in one transaction (#266).
+        let refers = !crate::repositories::domains::payload::run_refs([(
+            entry.execution_id.as_str(),
+            &entry.payload,
+        )])
+        .is_empty();
         retry_on_stale_plan!("journal append", conn => {
             async {
+                if !refers {
+                    return Self::insert_next_on(&mut conn, &entry).await;
+                }
                 let mut tx = sqlx::Connection::begin(&mut *conn).await?;
                 let row = Self::insert_next_on(&mut tx, &entry).await?;
                 tx.commit().await?;
@@ -325,6 +346,77 @@ impl JournalRepository {
             .map_err(|e| Self::append_failed(&entry, e))
     }
 
+    /// Append `entries`, all of one execution, in order, inside a caller's
+    /// transaction on the workflow's pool: one statement, however many
+    /// entries, where [`append_next_on`](Self::append_next_on)
+    /// takes one an entry. The entries take consecutive event ids
+    /// after the execution's last, and commit, or not, with the caller's
+    /// other writes; the per-execution lock is held until that transaction
+    /// ends. Returns the event ids given, in the entries' order.
+    pub async fn append_all_next_on(
+        conn: &mut sqlx::PgConnection,
+        entries: &[JournalEntry],
+    ) -> OrcherResult<Vec<i64>> {
+        let Some(first) = entries.first() else {
+            return Ok(Vec::new());
+        };
+        debug_assert!(
+            entries.iter().all(|e| e.workflow_id == first.workflow_id
+                && e.execution_id == first.execution_id),
+            "entries of one execution"
+        );
+        // The payloads the entries refer to, recorded before the entries.
+        let refs = crate::repositories::domains::payload::run_refs(
+            entries
+                .iter()
+                .map(|e| (e.execution_id.as_str(), &e.payload)),
+        );
+        crate::repositories::domains::payload::insert_run_refs(conn, &refs)
+            .await
+            .map_err(|e| Self::append_failed(first, e))?;
+        let organization_ids: Vec<Option<uuid::Uuid>> =
+            entries.iter().map(|e| e.organization_id).collect();
+        let event_types: Vec<&str> = entries.iter().map(|e| e.event_type.as_str()).collect();
+        let timestamps: Vec<Timestamptz> = entries.iter().map(|e| e.timestamp).collect();
+        let payloads: Vec<&serde_json::Value> = entries.iter().map(|e| &e.payload).collect();
+        let versions: Vec<i32> = entries.iter().map(|e| e.version).collect();
+        let task_ids: Vec<i64> = entries.iter().map(|e| e.task_id).collect();
+        // The first id is allocated inside the insert, once, by a CTE that
+        // calls `get_next_event_id` (volatile, so neither inlined nor run
+        // per row): it holds the execution's lock and reads the journal
+        // after taking it, as when it was asked for first, one round trip
+        // earlier (#266). The entries take the ids after it in their order.
+        let mut event_ids: Vec<i64> = sqlx::query_scalar(
+            r#"
+            WITH first AS (SELECT get_next_event_id($2, $3) AS event_id)
+            INSERT INTO workflow_execution_journal (
+                organization_id, workflow_id, execution_id, event_id, event_type,
+                timestamp, payload, version, task_id
+            )
+            SELECT o, $2, $3, first.event_id + n - 1, t, ts, p, v, k
+            FROM first, UNNEST(
+                $1::uuid[], $4::text[], $5::timestamptz[], $6::jsonb[],
+                $7::int[], $8::bigint[]
+            ) WITH ORDINALITY AS u(o, t, ts, p, v, k, n)
+            RETURNING event_id
+            "#,
+        )
+        .bind(&organization_ids)
+        .bind(&first.workflow_id)
+        .bind(&first.execution_id)
+        .bind(&event_types)
+        .bind(&timestamps)
+        .bind(&payloads)
+        .bind(&versions)
+        .bind(&task_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| Self::append_failed(first, e))?;
+        // Consecutive, in the entries' order.
+        event_ids.sort_unstable();
+        Ok(event_ids)
+    }
+
     /// Allocate the next event id for `entry`'s execution and insert it
     /// there, on `conn`. The lock `get_next_event_id` takes is held until the
     /// transaction `conn` is in ends.
@@ -332,33 +424,38 @@ impl JournalRepository {
         conn: &mut sqlx::PgConnection,
         entry: &JournalEntry,
     ) -> Result<JournalEntry, sqlx::Error> {
-        let event_id = sqlx::query_scalar::<_, i64>("SELECT get_next_event_id($1, $2)")
-            .bind(&entry.workflow_id)
-            .bind(&entry.execution_id)
-            .fetch_one(&mut *conn)
-            .await?;
-        Self::insert_on(
-            conn,
-            &JournalEntry {
-                event_id,
-                ..entry.clone()
-            },
-        )
-        .await
+        Self::insert_on(conn, entry, EventId::Next).await
     }
 
-    /// Insert `entry` as it is, on `conn`.
+    /// Insert `entry` on `conn`, at the event id `event_id` says.
+    ///
+    /// The next id is allocated inside the insert, by `get_next_event_id`,
+    /// rather than asked for first, which cost a round trip an entry (#266).
+    /// It is as safe: the function takes the execution's lock, and as a
+    /// volatile function it reads the journal with a snapshot taken after
+    /// the lock is held, so it sees every entry committed before.
     async fn insert_on(
         conn: &mut sqlx::PgConnection,
         entry: &JournalEntry,
+        event_id: EventId,
     ) -> Result<JournalEntry, sqlx::Error> {
+        // The payloads the entry refers to, recorded before the entry.
+        let refs = crate::repositories::domains::payload::run_refs([(
+            entry.execution_id.as_str(),
+            &entry.payload,
+        )]);
+        crate::repositories::domains::payload::insert_run_refs(conn, &refs).await?;
         let row = sqlx::query_as::<_, JournalEntryRow>(concat!(
             r#"
             INSERT INTO workflow_execution_journal (
                 organization_id, workflow_id, execution_id, event_id, event_type,
                 timestamp, payload, version, task_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES (
+                $1, $2, $3,
+                CASE WHEN $4::bigint IS NULL THEN get_next_event_id($2, $3) ELSE $4 END,
+                $5, $6, $7, $8, $9
+            )
             RETURNING "#,
             crate::repositories::columns::workflow_execution_journal!(),
             r#"
@@ -367,7 +464,10 @@ impl JournalRepository {
         .bind(entry.organization_id)
         .bind(&entry.workflow_id)
         .bind(&entry.execution_id)
-        .bind(entry.event_id)
+        .bind(match event_id {
+            EventId::Next => None,
+            EventId::Given => Some(entry.event_id),
+        })
         .bind(&entry.event_type)
         .bind(entry.timestamp)
         .bind(&entry.payload)
@@ -393,8 +493,7 @@ impl JournalRepository {
     ///
     /// # Performance
     ///
-    /// - 5-10x faster than individual inserts for batches of 10+ entries
-    /// - Uses single round-trip to database
+    /// - Uses a single round-trip to the database, instead of one per entry
     /// - Maintains atomicity (all-or-nothing)
     pub async fn append_batch(&self, entries: &[JournalEntry]) -> OrcherResult<usize> {
         if entries.is_empty() {
@@ -447,6 +546,18 @@ impl JournalRepository {
 
             // Every entry in this group shares a pool; resolve from the first.
             let pool = self.pool_for(&entries[idxs[0]].workflow_id);
+
+            // The payloads the entries refer to, recorded before the entries.
+            let refs = crate::repositories::domains::payload::run_refs(
+                idxs.iter()
+                    .map(|&i| (entries[i].execution_id.as_str(), &entries[i].payload)),
+            );
+            if !refs.is_empty() {
+                let mut conn = pool.acquire().await.map_err(|e| {
+                    OrcherError::internal(format!("Failed to append journal entries batch: {e}"))
+                })?;
+                crate::repositories::domains::payload::record_run_refs(&mut conn, &refs).await?;
+            }
             let result = sqlx::query(
                 r#"
             INSERT INTO workflow_execution_journal (
@@ -1104,7 +1215,7 @@ impl JournalRepository {
 
     /// Delete all journal entries for a workflow execution
     ///
-    /// ⚠️ WARNING: This deletes immutable journal entries. Use with extreme caution.
+    /// This deletes immutable journal entries. Use with extreme caution.
     /// Typically only used for testing or data cleanup.
     ///
     /// # Arguments
@@ -1163,6 +1274,13 @@ impl JournalRepository {
         target_execution_id: &str,
         target_event_id: i64,
     ) -> OrcherResult<u64> {
+        // The payloads the copied history refers to, now the target's too.
+        crate::repositories::domains::payload::copy_run_refs(
+            conn,
+            source_execution_id,
+            target_execution_id,
+        )
+        .await?;
         let result = sqlx::query(
             r#"
             INSERT INTO workflow_execution_journal (
@@ -1273,6 +1391,76 @@ mod tests {
         assert_eq!(
             event_ids(&pool, &workflow_id, &execution_id).await,
             (1..=APPENDS).collect::<Vec<_>>()
+        );
+        delete_journal(&pool, &workflow_id).await;
+    }
+
+    /// Batches of entries, each in a transaction of its own, and single
+    /// entries, appended to one execution at once: each allocates its ids
+    /// inside its insert (#266), and every entry lands, with no id taken
+    /// twice and none skipped, each batch's entries consecutive.
+    #[tokio::test]
+    #[ignore]
+    async fn concurrent_batches_and_single_appends_all_land() {
+        const BATCHES: i64 = 12;
+        const BATCH: i64 = 3;
+        const SINGLES: i64 = 12;
+        let pool = test_pool().await;
+        let repo = std::sync::Arc::new(JournalRepository::new(pool.clone()));
+        let workflow_id = uuid::Uuid::new_v4().to_string();
+        let execution_id = uuid::Uuid::new_v4().to_string();
+
+        let batches = (0..BATCHES).map(|b| {
+            let pool = pool.clone();
+            let entries: Vec<JournalEntry> = (0..BATCH)
+                .map(|i| {
+                    entry(
+                        &workflow_id,
+                        &execution_id,
+                        "StepCompleted",
+                        serde_json::json!({ "batch": b, "n": i }),
+                    )
+                })
+                .collect();
+            tokio::spawn(async move {
+                let mut tx = pool.begin().await.unwrap();
+                let ids = JournalRepository::append_all_next_on(&mut tx, &entries)
+                    .await
+                    .expect("append a batch");
+                tx.commit().await.unwrap();
+                ids
+            })
+        });
+        let singles = (0..SINGLES).map(|i| {
+            let repo = repo.clone();
+            let entry = entry(
+                &workflow_id,
+                &execution_id,
+                "TaskCompleted",
+                serde_json::json!({ "task_id": i }),
+            );
+            tokio::spawn(async move { repo.append_next(entry).await })
+        });
+        let (batches, singles) = futures::future::join(
+            futures::future::join_all(batches),
+            futures::future::join_all(singles),
+        )
+        .await;
+        for ids in batches {
+            let ids = ids.unwrap();
+            assert_eq!(ids.len() as i64, BATCH);
+            assert!(
+                ids.windows(2).all(|w| w[1] == w[0] + 1),
+                "a batch's entries take consecutive ids: {ids:?}"
+            );
+        }
+        for result in singles {
+            result.unwrap().expect("a single append failed");
+        }
+
+        assert_eq!(
+            event_ids(&pool, &workflow_id, &execution_id).await,
+            (1..=BATCHES * BATCH + SINGLES).collect::<Vec<_>>()
         );
         delete_journal(&pool, &workflow_id).await;
     }

@@ -38,7 +38,7 @@ pub mod scheduler {
 }
 
 pub mod storage {
-    /// e.g., "postgres", "redis", "filesystem"
+    /// e.g., "postgres"
     pub const BACKEND_TYPE: &str = "backend_type";
     /// e.g., "read", "write", "delete"
     pub const OPERATION_TYPE: &str = "operation_type";

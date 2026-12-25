@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::retry_policy::{DlqReason, RetryDecision, RetryPolicyEvaluator};
 use orcher_storage::schema::types::execution::TaskExecution;
 use orcher_storage::sharding::pool_routing::ShardPoolResolver;
+use orcher_storage::sharding::{workflow_shard_predicate, ClaimScope, ScopedPools};
 
 /// Workflow statuses after which none of a workflow's tasks is to be
 /// dispatched: neither a retry nor a first attempt found never dispatched.
@@ -40,6 +41,9 @@ pub struct TaskRetryScheduler {
     /// on the same shard as their workflow (routing key = `workflow_executions.id`).
     /// Unset ⇒ the single `pool` is used, byte-identical to before.
     shard_resolver: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ShardPoolResolver>>>,
+    /// The shards this engine owns: its periodic sweeps read only their
+    /// databases. Unset ⇒ every database.
+    claim_scope: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ClaimScope>>>,
 }
 
 impl TaskRetryScheduler {
@@ -49,6 +53,7 @@ impl TaskRetryScheduler {
             pool,
             evaluator: RetryPolicyEvaluator::new(),
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
+            claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -58,6 +63,7 @@ impl TaskRetryScheduler {
             pool,
             evaluator,
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
+            claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -74,6 +80,25 @@ impl TaskRetryScheduler {
             Some(resolver) => resolver.pool_for_workflow(None, workflow_id),
             None => &self.pool,
         }
+    }
+
+    /// Restrict the periodic sweeps to the databases holding the shards
+    /// `scope` reports: every engine sweeps its own, so between them they
+    /// sweep every one. Set once at startup when clustering is on.
+    pub fn set_claim_scope(&self, scope: std::sync::Arc<dyn ClaimScope>) {
+        let _ = self.claim_scope.set(scope);
+    }
+
+    /// What a periodic sweep reads: the rows on this engine's shards, in the
+    /// databases holding them. Every row in every database without a scope
+    /// or while ownership is unknown. Engines sharing a database so split
+    /// its sweeps between them rather than each running all of them.
+    fn owned_scope(&self) -> ScopedPools<'_> {
+        orcher_storage::sharding::scoped_pools::for_owned(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+        )
     }
 
     /// Pools to scan for an op keyed only by status/time (not the routing id): every
@@ -171,11 +196,13 @@ impl TaskRetryScheduler {
                 },
             });
         }
-        self.evaluator.evaluate_retry(
-            failed_task.attempt_number,
-            failed_task.retry_policy.as_ref(),
-            error_type,
-        )
+        self.evaluator
+            .evaluate_retry(
+                counted_attempts(failed_task),
+                failed_task.retry_policy.as_ref(),
+                error_type,
+            )
+            .map(|decision| renumbered(decision, failed_task))
     }
 
     /// Decide what a timed-out attempt gets, without writing anything: the
@@ -186,11 +213,13 @@ impl TaskRetryScheduler {
         timed_out_task: &TaskExecution,
         timeout_type: &str,
     ) -> OrcherResult<RetryDecision> {
-        self.evaluator.evaluate_timeout_retry(
-            timed_out_task.attempt_number,
-            timed_out_task.retry_policy.as_ref(),
-            timeout_type,
-        )
+        self.evaluator
+            .evaluate_timeout_retry(
+                counted_attempts(timed_out_task),
+                timed_out_task.retry_policy.as_ref(),
+                timeout_type,
+            )
+            .map(|decision| renumbered(decision, timed_out_task))
     }
 
     /// Carry out a [`decide`](Self::decide) decision on `conn`, so the retry
@@ -303,7 +332,8 @@ impl TaskRetryScheduler {
         );
 
         // Create new scheduled task execution with incremented attempt number
-        let new_task_id = TaskExecutionId::new_v4();
+        let new_task_id =
+            TaskExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id());
 
         let result = sqlx::query_as::<_, TaskExecutionRow>(
             r#"
@@ -312,7 +342,8 @@ impl TaskRetryScheduler {
                 task_queue, namespace, attempt_number, status, scheduled_at,
                 schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                 heartbeat_timeout_secs, input, retry_policy, headers, metadata,
-                created_at, updated_at, organization_id
+                created_at, updated_at, organization_id, priority,
+                rate_limit_key, rate_limit_cost
             )
             -- The workflow's organization where the workflow is on this
             -- database, the attempt's own otherwise: an attempt written before
@@ -322,14 +353,24 @@ impl TaskRetryScheduler {
                     COALESCE(
                         (SELECT organization_id FROM workflow_executions WHERE id = $4),
                         $20
-                    ))
+                    ),
+                    -- The failed attempt's priority as stored: not every read
+                    -- of an attempt selects it.
+                    COALESCE(
+                        (SELECT priority FROM task_executions WHERE id = $21),
+                        $22
+                    ),
+                    -- The rate limit the task counts against, from the
+                    -- metadata the retry keeps (V112).
+                    NULLIF(TRIM($17::jsonb #>> '{rate_limit,key}'), ''),
+                    ($17::jsonb #>> '{rate_limit,cost}')::bigint)
             RETURNING id, organization_id, task_id, task_type, workflow_id, execution_id,
                       task_queue, namespace, service_identity, attempt_number, status,
                       scheduled_at, started_at, completed_at, task_token,
                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                       heartbeat_timeout_secs, input, result, error_message, error_type,
                       error_details, retry_policy, headers, metadata,
-                      last_heartbeat_at, heartbeat_details, created_at, updated_at
+                      last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#,
         )
         .bind(new_task_id.as_uuid())
@@ -352,6 +393,8 @@ impl TaskRetryScheduler {
         .bind(Timestamptz::now())
         .bind(Timestamptz::now())
         .bind(original_task.organization_id)
+        .bind(original_task.id.as_uuid())
+        .bind(original_task.priority)
         .fetch_one(executor)
         .await
         .map_err(|e| {
@@ -444,7 +487,8 @@ impl TaskRetryScheduler {
                 COUNT(DISTINCT task_id) as unique_tasks,
                 SUM(CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END) as retried_tasks,
                 MAX(attempt_number) as max_attempts,
-                AVG(attempt_number) as avg_attempts,
+                -- AVG of an integer is NUMERIC: read as the f64 it is decoded into.
+                AVG(attempt_number)::float8 as avg_attempts,
                 COUNT(CASE WHEN metadata->>'dlq_reason' IS NOT NULL THEN 1 END) as dlq_tasks
             FROM task_executions
             WHERE workflow_id = $1 AND execution_id = $2
@@ -493,7 +537,8 @@ impl TaskRetryScheduler {
     /// merges — a retry row lives on its workflow's shard. With no resolver this is a
     /// single pool, identical to before.
     pub async fn find_ready_retries(&self) -> OrcherResult<Vec<TaskExecution>> {
-        let sql = r#"
+        let sql = format!(
+            r#"
             -- The organization is the workflow's, as for a claim: the dispatch
             -- made from this row is stamped with it, and a row from before
             -- tasks were stamped carries none of its own.
@@ -509,7 +554,7 @@ impl TaskRetryScheduler {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions t
             WHERE t.status = 'scheduled'
               AND t.attempt_number > 1
@@ -530,9 +575,12 @@ impl TaskRetryScheduler {
                   WHERE w.id = t.workflow_id
                     AND w.status = ANY($3)
               )
+              AND {shard}
             ORDER BY t.scheduled_at ASC
             LIMIT 100
-            "#;
+            "#,
+            shard = workflow_shard_predicate("t.workflow_id", 4),
+        );
         let now = Timestamptz::now();
         // How long a row waits before this sweep looks at it again. Long enough
         // that a worker has a fair chance to claim it first, short enough that a
@@ -541,11 +589,19 @@ impl TaskRetryScheduler {
             .checked_sub(jiff::SignedDuration::from_secs(RETRY_DISPATCH_LEASE_SECS))
             .unwrap_or(now);
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
                 .bind(now)
                 .bind(lease_cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -589,7 +645,8 @@ impl TaskRetryScheduler {
         grace: std::time::Duration,
         scheduled_since: Timestamptz,
     ) -> OrcherResult<Vec<TaskExecution>> {
-        let sql = r#"
+        let sql = format!(
+            r#"
             -- The organization is the workflow's, as for a claim: the dispatch
             -- made from this row is stamped with it, and a row from before
             -- tasks were stamped carries none of its own.
@@ -605,7 +662,7 @@ impl TaskRetryScheduler {
                    schedule_to_start_timeout_secs, start_to_close_timeout_secs,
                    heartbeat_timeout_secs, input, result, error_message, error_type,
                    error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             FROM task_executions t
             WHERE t.status = 'scheduled'
               AND t.attempt_number = 1
@@ -617,20 +674,31 @@ impl TaskRetryScheduler {
                   WHERE w.id = t.workflow_id
                     AND w.status = ANY($3)
               )
+              AND {shard}
             ORDER BY t.scheduled_at ASC
             LIMIT 100
-            "#;
+            "#,
+            shard = workflow_shard_predicate("t.workflow_id", 4),
+        );
         let now = Timestamptz::now();
         let cutoff = jiff::SignedDuration::try_from(grace)
             .ok()
             .and_then(|g| now.checked_sub(g))
             .unwrap_or(now);
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        for &pool in &pools {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
                 .bind(scheduled_since)
                 .bind(cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
@@ -722,6 +790,8 @@ struct TaskExecutionRow {
     heartbeat_details: Option<Vec<u8>>,
     created_at: Timestamptz,
     updated_at: Timestamptz,
+    #[sqlx(default)]
+    priority: i32,
 }
 
 impl From<TaskExecutionRow> for TaskExecution {
@@ -757,6 +827,9 @@ impl From<TaskExecutionRow> for TaskExecution {
             heartbeat_details: row.heartbeat_details,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            priority: row.priority,
+            fairness_key: None,
+            fairness_weight: None,
         }
     }
 }
@@ -774,6 +847,42 @@ struct RetryStatsRow {
 // ================================================================================================
 // TESTS
 // ================================================================================================
+
+/// The metadata field counting a task's attempts that the service behind its
+/// rate limit refused, which its retry policy does not count.
+pub const REFUSED_ATTEMPTS: &str = "rate_limit_refused_attempts";
+
+/// How many of `task`'s attempts the service behind its rate limit refused.
+pub fn refused_attempts(task: &TaskExecution) -> u64 {
+    task.metadata
+        .get(REFUSED_ATTEMPTS)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// `task`'s attempt as its retry policy counts it: without the attempts a
+/// rate limit's service refused.
+fn counted_attempts(task: &TaskExecution) -> i32 {
+    let refused = i32::try_from(refused_attempts(task)).unwrap_or(i32::MAX);
+    task.attempt_number.saturating_sub(refused).max(1)
+}
+
+/// A retry decision numbered after `task`'s own attempt, whatever attempt
+/// the policy counted.
+fn renumbered(decision: RetryDecision, task: &TaskExecution) -> RetryDecision {
+    match decision {
+        RetryDecision::Retry {
+            backoff_duration,
+            scheduled_at,
+            ..
+        } => RetryDecision::Retry {
+            backoff_duration,
+            next_attempt: task.attempt_number + 1,
+            scheduled_at,
+        },
+        other => other,
+    }
+}
 
 #[cfg(test)]
 mod tests {

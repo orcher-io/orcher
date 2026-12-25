@@ -95,7 +95,6 @@ fn build_default_filter(
         "orcher_storage",
         "orcher_monitoring",
         "orcher_server",
-        "orcher_config",
         "orcher_cluster",
         "orcher_dispatch",
         "orcher_events",
@@ -184,7 +183,7 @@ pub fn build_minimal_filter(service_name: &str, level: &str) -> EnvFilter {
 pub fn build_debug_filter(service_name: &str) -> EnvFilter {
     let filter = format!(
         "{}=trace,orcher_common=trace,orcher_core=trace,orcher_storage=trace,\
-         orcher_monitoring=trace,orcher_server=trace,orcher_config=trace,\
+         orcher_monitoring=trace,orcher_server=trace,\
          orcher_cluster=trace,orcher_dispatch=trace,orcher_events=trace,\
          tower_http=debug,axum=debug,tonic=debug,sqlx=debug,tokio=info,\
          tracing_subscriber=info,h2=info,hyper=info",

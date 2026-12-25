@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 
 mod admin;
 mod config;
+mod database_down;
 mod health;
 mod server;
 mod shutdown;
@@ -30,9 +31,13 @@ struct Cli {
     #[arg(long, env = "GRPC_BIND_ADDR")]
     grpc_addr: Option<String>,
 
-    /// HTTP server bind address (for health/metrics)
+    /// HTTP server bind address (REST API, dashboard and health checks)
     #[arg(long, env = "HTTP_BIND_ADDR")]
     http_addr: Option<String>,
+
+    /// Address Prometheus metrics are served on (default 127.0.0.1:9464)
+    #[arg(long, env = "METRICS_BIND_ADDR")]
+    metrics_addr: Option<String>,
 
     /// Database URL
     #[arg(long, env = "DATABASE_URL")]
@@ -242,10 +247,26 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(missed) = env_number("ORCHER_WORKER_LIVENESS_MISSED_REFRESHES").filter(|n| *n > 0) {
         config.worker_liveness.missed_refreshes = missed as u32;
     }
+    // Serve the worker stream transport beside polling.
+    if let Ok(on) = std::env::var("ORCHER_WORKER_SESSIONS_ENABLED") {
+        config.worker_sessions.enabled =
+            matches!(on.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on");
+    }
+    // How soon a worker process that drops its connections has its claims
+    // released; 0 turns it off.
+    if let Some(ms) = env_number("ORCHER_WORKER_DISCONNECT_GRACE_MS").filter(|n| *n >= 0) {
+        config.worker_liveness.disconnect_grace_ms = ms as u64;
+    }
 
     // How long a poll waits for its claim query before failing as UNAVAILABLE.
     if let Some(ms) = env_number("ORCHER_CLAIM_QUERY_TIMEOUT_MS").filter(|n| *n > 0) {
         config.polling.claim_query_timeout_ms = ms as u64;
+    }
+
+    // How often a waiting workflow poll reads every database; 0 turns the
+    // marks of where runs are ready off.
+    if let Some(ms) = env_number("ORCHER_FULL_LOOK_EVERY_MS").filter(|n| *n >= 0) {
+        config.polling.full_look_every_ms = ms as u64;
     }
 
     // How large a message and a payload may be.
@@ -254,6 +275,29 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     }
     if let Some(bytes) = env_number("ORCHER_PAYLOAD_MAX_BYTES").filter(|n| *n > 0) {
         config.limits.payload_max_bytes = bytes as usize;
+    }
+    if let Some(secs) = env_number("ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS").filter(|n| *n > 0) {
+        config.actor_streams.keep_for_secs = secs as u64;
+    }
+    if let Some(chunks) = env_number("ORCHER_ACTOR_STREAMS_KEEP_CHUNKS").filter(|n| *n > 0) {
+        config.actor_streams.keep_chunks = chunks as u64;
+    }
+
+    // External payload storage.
+    if let Ok(backend) = std::env::var("ORCHER_PAYLOAD_STORAGE_BACKEND") {
+        config.payload_storage.backend = backend.trim().to_string();
+    }
+    if let Some(bytes) = env_number("ORCHER_PAYLOAD_STORAGE_OFFLOAD_ABOVE_BYTES").filter(|n| *n > 0)
+    {
+        config.payload_storage.offload_above_bytes = bytes as u64;
+    }
+    if let Some(bytes) = env_number("ORCHER_PAYLOAD_STORAGE_MAX_PAYLOAD_BYTES").filter(|n| *n > 0) {
+        config.payload_storage.max_payload_bytes = bytes as u64;
+    }
+    if let Some(secs) =
+        env_number("ORCHER_PAYLOAD_STORAGE_UNREFERENCED_GRACE_SECS").filter(|n| *n > 0)
+    {
+        config.payload_storage.unreferenced_grace_secs = secs as u64;
     }
 
     // The dashboard
@@ -278,6 +322,17 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     }
     if let Some(http_addr) = &cli.http_addr {
         config.server.http_addr = http_addr.clone();
+    }
+    if let Some(metrics_addr) = &cli.metrics_addr {
+        config.server.metrics_addr = metrics_addr.clone();
+    }
+    if let Ok(secs) = std::env::var("ORCHER_SHUTDOWN_DRAIN_SECS") {
+        match secs.trim().parse::<u64>() {
+            Ok(secs) => config.server.drain_timeout_secs = secs,
+            Err(_) => {
+                warn!(value = %secs, "ORCHER_SHUTDOWN_DRAIN_SECS is not a number of seconds; ignored")
+            }
+        }
     }
     if let Some(database_url) = &cli.database_url {
         config.storage.database_url = database_url.clone();
@@ -365,7 +420,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Statement cache capacity optimization:
     // Each connection caches prepared statements to avoid repeated query planning.
     // Default is 100, but we increase to 256 for high-throughput claim queries.
-    // This reduces query planning overhead from ~20ms to <1ms for repeated queries.
+    // A repeated query then skips planning.
     let connect_options = config
         .storage
         .database_url
@@ -376,15 +431,16 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // A connection opened before this process saw a statement refused as
     // prepared against an older schema is closed rather than handed out:
     // see orcher_storage::stale_plan.
-    let pool =
-        orcher_storage::stale_plan::recycle_stale_connections(sqlx::postgres::PgPoolOptions::new())
-            .max_connections(pg_max_connections)
-            .min_connections(pg_min_connections)
-            .acquire_timeout(Duration::from_secs(30))
-            .idle_timeout(Duration::from_secs(600))
-            .connect_with(connect_options)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
+    let pool = orcher_storage::backends::postgres::engine_pool_options(
+        sqlx::postgres::PgPoolOptions::new(),
+    )
+    .max_connections(pg_max_connections)
+    .min_connections(pg_min_connections)
+    .acquire_timeout(Duration::from_secs(30))
+    .idle_timeout(Duration::from_secs(600))
+    .connect_with(connect_options)
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
     info!(
         max_connections = pool.size(),
         "PostgreSQL connection pool created"
@@ -428,7 +484,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .parse::<sqlx::postgres::PgConnectOptions>()
             .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?
             .statement_cache_capacity(256);
-        let shard_pool = orcher_storage::stale_plan::recycle_stale_connections(
+        let shard_pool = orcher_storage::backends::postgres::engine_pool_options(
             sqlx::postgres::PgPoolOptions::new(),
         )
         .max_connections(pg_max_connections)
@@ -465,6 +521,22 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{}", e))?;
     }
 
+    // Engines hear each other's changes through LISTEN/NOTIFY on every
+    // database. A pooler in transaction mode starts and serves as usual but
+    // delivers no notifications, so refuse it here rather than run unheard.
+    orcher_storage::notifications::ensure_notifications_heard("database", &pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    for (i, shard) in shard_pools.iter().enumerate() {
+        orcher_storage::notifications::ensure_notifications_heard(
+            &format!("shard database {}", i + 1),
+            shard,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    }
+    info!("Databases deliver notifications");
+
     // ── Cluster membership + shard-ownership fencing (opt-in) ─────────────────
     // With ORCHER_CLUSTER_ENABLED=true this node registers itself in
     // cluster_members and heartbeats on a timer, refreshing its view of the live
@@ -484,6 +556,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Who this engine is in the cluster, how stale a member has to be to be
     // out of it, and the heartbeat interval. Set only when clustering is on.
     let mut cluster_node: Option<(String, i64, i64)> = None;
+    // How many engines share each fairness key's room: the live members with
+    // clustering on, this one alone without it.
+    let mut live_engines: orcher_core::fairness::refresh::LiveEngines = Arc::new(|| 1);
     // Releases the claims of engines that died, from the membership loop.
     // Filled in once the polling manager it offers the work to exists; until
     // then the loop has nothing to run.
@@ -500,6 +575,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let mut owner_forwarder: Option<Arc<orcher_core::grpc::forward::OwnerForwarder>> = None;
     // This node's view of who is in the cluster. Set only with clustering on.
     let mut cluster_view: Option<Arc<dyn orcher_cluster::Membership>> = None;
+    // Who owns each shard, as this node sees it. Set only with clustering on.
+    let mut shard_map: Option<Arc<dyn orcher_cluster::ShardMap>> = None;
     if std::env::var("ORCHER_CLUSTER_ENABLED")
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false)
@@ -547,16 +624,26 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         cluster_node = Some((node_id.clone(), stale_after_secs, heartbeat_secs as i64));
         let members = membership.clone();
         let store: Arc<dyn ClusterStore> = membership;
+        // The heartbeat and the live-set read on a connection of their own:
+        // whether peers think this node is alive must not depend on how busy
+        // its pool is. On the shared pool a heartbeat waits behind every
+        // request queued for a connection (orcher-io/orcher#220).
+        let liveness_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("cluster: open the heartbeat's database connection: {e}")
+            })?;
+        let liveness: Arc<dyn ClusterStore> =
+            Arc::new(ClusterMembershipRepository::new(liveness_pool));
         // Align ownership to the shard databases, so a node's range stays inside
         // one of them rather than straddling two. The primary is pool 0, so the
         // count is the extra databases plus one.
         let cluster = Arc::new(
-            DbCluster::with_defaults(
-                NodeId::new(node_id.clone()),
-                store.clone(),
-                stale_after_secs,
-            )
-            .with_pools(shard_pools.len() + 1),
+            DbCluster::with_defaults(NodeId::new(node_id.clone()), liveness, stale_after_secs)
+                .with_pools(shard_pools.len() + 1),
         );
         // The relay to workflow owners. Built before ownership, which must
         // decide range-strictness by the same view of which peers are reachable.
@@ -616,16 +703,31 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             ownership = ownership.with_range_strict(forwarder.peers());
         }
         let ownership = Arc::new(ownership);
+        // An earlier process under this name may have left shards recorded
+        // as this node's; this one holds none of them yet.
+        match ownership.release_earlier_life().await {
+            Ok(0) => {}
+            Ok(released) => info!(
+                released,
+                "cluster: released the shards an earlier process under this name held"
+            ),
+            Err(e) => {
+                warn!(error = %e, "cluster: could not release the shards an earlier process under this name held; maintenance retries")
+            }
+        }
 
         // Register before serving so we're in the live set from the start.
         match cluster.register(&address).await {
-            Ok(()) => info!(
-                node_id = %node_id,
-                address = %address,
-                heartbeat_secs,
-                forwarding,
-                "cluster membership + fencing enabled"
-            ),
+            Ok(()) => {
+                orcher_monitoring::metrics::sharding::record_registration(&node_id);
+                info!(
+                    node_id = %node_id,
+                    address = %address,
+                    heartbeat_secs,
+                    forwarding,
+                    "cluster membership + fencing enabled"
+                );
+            }
             Err(e) => warn!(error = %e, "cluster: initial member registration failed (continuing)"),
         }
 
@@ -642,12 +744,18 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         let addr = address.clone();
         let dead_claims = dead_node_claims.clone();
         let sweeping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintaining = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let this_node = node_id.clone();
         // A sweep that has not finished well within a heartbeat interval is
         // abandoned, so a slow database cannot pile sweeps up behind it.
         let sweep_bound = Duration::from_millis((heartbeat_secs * 1000 / 2).max(500));
         let membership_loop = engine_loops.spawn("cluster membership", async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(heartbeat_secs));
+            use orcher_monitoring::metrics::sharding as sharding_metrics;
+            let interval = Duration::from_secs(heartbeat_secs);
+            let mut tick = tokio::time::interval(interval);
+            // A late tick is not made up with a burst of them: the next one
+            // comes a full interval later.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut draining = false;
             loop {
                 tokio::select! {
@@ -659,27 +767,70 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                             // register(), which would mark it active again, and
                             // no shard maintenance, which would renew shards it
                             // has handed over.
-                            if let Err(e) = hb.heartbeat().await {
-                                warn!(error = %e, "cluster: heartbeat failed");
+                            match hb.heartbeat().await {
+                                Ok(()) => sharding_metrics::record_heartbeat_success(&this_node),
+                                Err(e) => {
+                                    sharding_metrics::record_heartbeat_failed(&this_node);
+                                    warn!(error = %e, "cluster: heartbeat failed");
+                                }
                             }
                             if let Err(e) = hb.refresh().await {
                                 warn!(error = %e, "cluster: membership refresh failed");
                             }
                             continue;
                         }
+                        let beat_at = std::time::Instant::now();
                         // register() is an idempotent upsert — doubles as heartbeat and
                         // re-creates our row if a reaper removed it.
                         let registered = hb.register(&addr).await;
-                        if let Err(e) = &registered {
-                            warn!(error = %e, "cluster: heartbeat failed");
+                        match &registered {
+                            Ok(()) => sharding_metrics::record_heartbeat_success(&this_node),
+                            Err(e) => {
+                                sharding_metrics::record_heartbeat_failed(&this_node);
+                                warn!(error = %e, "cluster: heartbeat failed");
+                            }
                         }
                         let refreshed = hb.refresh().await;
                         if let Err(e) = &refreshed {
                             warn!(error = %e, "cluster: membership refresh failed");
                         }
-                        // Renew held shards / release the ones we no longer own.
-                        if let Err(e) = own.maintain().await {
-                            warn!(error = %e, "cluster: shard maintenance failed");
+                        let beat = beat_at.elapsed();
+                        if beat > interval {
+                            warn!(
+                                took_ms = beat.as_millis() as u64,
+                                interval_ms = interval.as_millis() as u64,
+                                "cluster: the heartbeat took longer than its interval; \
+                                 peers declare this node dead after three"
+                            );
+                        }
+                        // Renew held shards / release the ones we no longer
+                        // own. In a task of its own, and never two at once,
+                        // like the sweep below: the heartbeat must not wait
+                        // for it. It did, and under load the renewals took
+                        // longer than peers wait between heartbeats, so they
+                        // declared this live node dead and took its shards
+                        // (orcher-io/orcher#220).
+                        if !maintaining.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let own = own.clone();
+                            let node = this_node.clone();
+                            let running = LoopTaskRunning(maintaining.clone());
+                            tokio::spawn(async move {
+                                let _running = running;
+                                let started = std::time::Instant::now();
+                                if let Err(e) = own.maintain().await {
+                                    warn!(error = %e, "cluster: shard maintenance failed");
+                                }
+                                sharding_metrics::update_owned_shards(&node, own.held_count());
+                                let took = started.elapsed();
+                                if took > interval {
+                                    warn!(
+                                        took_ms = took.as_millis() as u64,
+                                        held = own.held_count(),
+                                        "cluster: shard maintenance took longer than the \
+                                         heartbeat interval"
+                                    );
+                                }
+                            });
                         }
                         // Release what members that stopped heartbeating left
                         // claimed — only on a tick whose own heartbeat and
@@ -703,7 +854,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                                     // Clears the flag however the sweep ends —
                                     // a panic included — or no sweep would
                                     // ever run again.
-                                    let running = SweepRunning(sweeping.clone());
+                                    let running = LoopTaskRunning(sweeping.clone());
                                     tokio::spawn(async move {
                                         let _running = running;
                                         // Cut short, what was released is
@@ -756,6 +907,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         });
         membership_stop = Some((stop_tx, membership_loop));
 
+        {
+            let view = cluster.clone();
+            live_engines = Arc::new(move || {
+                use orcher_cluster::Membership;
+                view.live_nodes().len().max(1)
+            });
+        }
+
         // Same cluster view that drives fencing, so a node claims from exactly the
         // shards it acquires rather than two derivations that can disagree.
         claim_scope = Some(Arc::new(orcher_cluster::ClusterClaimScope::new(
@@ -765,8 +924,43 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         owner_forwarder =
             forwarder.map(|forwarder| Arc::new(forwarder.with_ownership(ownership.clone())));
         cluster_view = Some(cluster.clone());
+        shard_map = Some(cluster.clone());
         shard_ownership = Some(ownership);
     }
+
+    // A single engine (no clustering) names its claims too, by an id of its
+    // own for this run, and heartbeats it. An engine killed while it was
+    // handing activations out left them claimed by workers that never got
+    // them, and nothing released those claims but the claim timeout, five
+    // minutes in production: the workers were alive, so the release of a dead
+    // worker's claims did not apply, and the release of a dead engine's only
+    // ran with clustering. With this, the run that follows releases them, or
+    // any other engine on the database does, as soon as this run's heartbeat
+    // has gone stale. Its row is marked `solo`, which is never in a cluster's
+    // live set. ORCHER_SOLO_CLAIM_RELEASE=false turns it off.
+    let solo_node: Option<(String, i64, i64)> = if cluster_node.is_none()
+        && std::env::var("ORCHER_SOLO_CLAIM_RELEASE")
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true)
+    {
+        let heartbeat_secs: i64 = std::env::var("ORCHER_SOLO_HEARTBEAT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|n: &i64| *n > 0)
+            .unwrap_or(1);
+        Some((
+            format!("solo-{}", uuid::Uuid::new_v4()),
+            heartbeat_secs * 3,
+            heartbeat_secs,
+        ))
+    } else {
+        None
+    };
+    // The engine every claim made here is recorded against, if any.
+    let claim_node: Option<String> = cluster_node
+        .as_ref()
+        .or(solo_node.as_ref())
+        .map(|(node_id, _, _)| node_id.clone());
 
     // Initialize execution repositories for Service polling
     let workflow_execution_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
@@ -780,7 +974,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     workflow_execution_repo.set_journal_holder_hold(journal_holder_hold);
     // Every claim names the engine that made it, so that if this engine dies
     // the others can release what it left claimed.
-    if let Some((node_id, _, _)) = &cluster_node {
+    if let Some(node_id) = &claim_node {
         workflow_execution_repo.set_claim_node(node_id);
     }
     let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
@@ -810,6 +1004,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             orcher_storage::repositories::domains::workflow_execution::LogWriterConfig::default(),
         );
     }
+    // Completed tasks' execution log rows, for runs that replay from their
+    // journal, go in multi-row writes rather than a commit each on the way
+    // to waking the workflow. Opt out with ORCHER_BATCHED_STEP_LOG=0.
+    let batched_step_log = std::env::var("ORCHER_BATCHED_STEP_LOG")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
+        .unwrap_or(true);
+    if batched_step_log {
+        orcher_storage::repositories::init_step_log_writer(pool.clone());
+    }
     info!(
         component = "repositories",
         "Execution repositories initialized for Service polling (including ExecutionLogRepository, TaskExecutionRepository, and CoordinationRepository)"
@@ -828,8 +1031,31 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let worker_projection = Arc::new(tokio::sync::RwLock::new(WorkerStateProjection::new()));
     info!("Projections initialized");
 
+    // Where each shard's rows live. Built once, here, so the background jobs
+    // started next can tell databases apart; the repositories and the
+    // coordinator are given the same instance below. With shard databases
+    // (ORCHER_SHARD_DATABASE_URLS) it spreads the shards over
+    // [primary, shard_1, …]; without, every shard is on the primary.
+    let placement: Option<std::sync::Arc<orcher_cluster::NamespacePlacement>> =
+        (!shard_pools.is_empty()).then(|| {
+            let mut pools: Vec<sqlx::PgPool> = Vec::with_capacity(shard_pools.len() + 1);
+            pools.push(pool.clone());
+            for sp in &shard_pools {
+                pools.push((**sp).clone());
+            }
+            std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools))
+        });
+    let single_router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));
+    let databases: std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver> =
+        match &placement {
+            Some(placement) => placement.clone(),
+            None => single_router.clone(),
+        };
+
     // Initialize background jobs system from configuration
-    use orcher_core::jobs::{start_background_jobs, BackgroundJobsConfig, RetentionDays};
+    use orcher_core::jobs::{
+        start_background_jobs, BackgroundJobsConfig, RetentionDays, RetentionScope,
+    };
 
     let job_config = BackgroundJobsConfig {
         metrics_enabled: config.background_jobs.metrics_enabled,
@@ -855,8 +1081,19 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         let _ = jobs_shutdown_tx.send(true);
     });
 
-    let job_handles =
-        start_background_jobs(Arc::new(pool.clone()), job_config.clone(), jobs_shutdown_rx).await;
+    let job_handles = start_background_jobs(
+        Arc::new(pool.clone()),
+        // Retention on every database, primary and shards. In a cluster
+        // each engine clears the databases of the shards it owns, so
+        // between them they clear each one, once.
+        RetentionScope {
+            databases: Some(databases.clone()),
+            claim_scope: claim_scope.clone(),
+        },
+        job_config.clone(),
+        jobs_shutdown_rx,
+    )
+    .await;
     for (name, handle) in &job_handles {
         engine_loops.watch(name, handle.abort_handle());
     }
@@ -918,23 +1155,18 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         {
             // Sync-match: hand work straight to a waiting worker, in-process.
             let routing_config = config.polling.to_routing_config();
-            info!("╔══════════════════════════════════════════════════════════════════╗");
-            info!("║                      SYNC-MATCH ENABLED                          ║");
-            info!("╠══════════════════════════════════════════════════════════════════╣");
-            info!("║  Mode: Direct dispatch to waiting workers                        ║");
-            info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!("║  Expected latency: P99 < 1ms for sync-matched tasks              ║");
-            info!(
-                "║  Max waiters/queue: {:>6}                                        ║",
-                routing_config.max_waiters_per_queue
-            );
             if prefetch_enabled {
                 info!(
-                    "║  Prefetch batch size: {:>3}                                        ║",
-                    config.polling.batch_claim_size
+                    max_waiters_per_queue = routing_config.max_waiters_per_queue,
+                    prefetch_batch_size = config.polling.batch_claim_size,
+                    "Workflow sync-match enabled"
+                );
+            } else {
+                info!(
+                    max_waiters_per_queue = routing_config.max_waiters_per_queue,
+                    "Workflow sync-match enabled"
                 );
             }
-            info!("╚══════════════════════════════════════════════════════════════════╝");
 
             let manager = PollingManager::with_sync_match(
                 workflow_execution_repo.clone(),
@@ -977,45 +1209,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             Arc::new(manager)
         }
     };
-
-    // Start sync-match cleanup task for expired waiters
-    let _sync_match_cleanup_handle: Option<tokio::task::JoinHandle<()>> =
-        if config.polling.use_sync_match && polling_manager.is_sync_match_enabled() {
-            let pm = polling_manager.clone();
-            let interval_secs = config.polling.routing_cleanup_interval_secs;
-            let mut shutdown_rx = shutdown.subscribe();
-            let handle = tokio::spawn(async move {
-                let mut interval =
-                    tokio::time::interval(std::time::Duration::from_secs(interval_secs));
-                interval.tick().await; // skip immediate tick
-                loop {
-                    tokio::select! {
-                        _ = interval.tick() => {
-                            if let Some(registry) = pm.waiters_registry() {
-                                let expired = registry.cleanup_expired();
-                                if expired > 0 {
-                                    tracing::debug!(
-                                        expired_count = expired,
-                                        "Sync-match cleanup: removed expired waiters"
-                                    );
-                                }
-                            }
-                        }
-                        _ = shutdown_rx.recv() => {
-                            tracing::info!("Sync-match cleanup task shutting down");
-                            break;
-                        }
-                    }
-                }
-            });
-            info!(
-                cleanup_interval_secs = interval_secs,
-                "Sync-match cleanup task started for expired waiters"
-            );
-            Some(handle)
-        } else {
-            None
-        };
 
     // Start reclaimer background task if notifications enabled
     let _reclaimer_handle = if config.polling.enable_notifications {
@@ -1068,6 +1261,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         timeout_watcher.set_activation_in_flight_bound(activation_in_flight_bound(
             config.polling.claim_timeout_secs,
         ));
+        // In a cluster, each engine sweeps only its own shards' databases.
+        if let Some(scope) = &claim_scope {
+            timeout_watcher.set_claim_scope(scope.clone());
+        }
         let handle = timeout_watcher.start();
         engine_loops.watch("timeout watcher", handle.abort_handle());
 
@@ -1220,6 +1417,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     let timer_processor_config = TimerProcessorConfig {
         batch_size: 100,
+        concurrency: 16,
         max_sleep_duration: std::time::Duration::from_secs(30),
         min_sleep_duration: std::time::Duration::from_millis(10),
         stuck_threshold_secs: 30, // 30 seconds instead of 300 for faster recovery
@@ -1261,12 +1459,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     let shard_resolver: Option<
         std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
-    > = if !shard_pools.is_empty() {
-        let mut pools: Vec<sqlx::PgPool> = Vec::with_capacity(shard_pools.len() + 1);
-        pools.push(pool.clone());
-        for sp in &shard_pools {
-            pools.push((**sp).clone());
-        }
+    > = if let Some(router) = placement.clone() {
         // One router instance drives both the coordinator's write path and the
         // repositories' shard-pool routing, so a workflow's ledger/journal/outbox and
         // its coordinator state co-locate on the same shard's database.
@@ -1275,7 +1468,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // router). A Cloud policy can later pin a namespace to a dedicated pool-set via
         // `with_override`. One instance drives both the coordinator's `ShardRouter` and
         // the repositories' `ShardPoolResolver`, so a workflow's state co-locates.
-        let router = std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools));
         workflow_coordinator.set_shard_router(router.clone());
         workflow_execution_repo.set_shard_resolver(router.clone());
         // Co-locate the rest of a workflow's state (its task rows and journal) on the
@@ -1305,7 +1497,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // exist: ownership partitions work across *nodes*, which is orthogonal to
         // pool count. Gating this on multi-DB left `shard_id` NULL on every row in
         // single-pool deployments, which is every deployment we actually run.
-        let router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));
+        let router = single_router.clone();
         // Ungated for the same reason as the repositories below: the coordinator
         // writes `dispatch_task` outbox rows and derives their `shard_id` from this
         // router. Gating it on clustering left exactly those rows NULL while every
@@ -1321,6 +1513,97 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             router as std::sync::Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
         )
     };
+
+    // Each database's outbox processor claims only this node's shards, and
+    // reads a database holding none of them only on a sweep poll (#246).
+    if let (Some(scope), Some(resolver)) = (&claim_scope, &shard_resolver) {
+        orchestration_system.set_claim_scope(scope.clone(), resolver.clone());
+    }
+
+    // Which databases have new runs for each queue, so a waiting poll reads
+    // only those, and announcements of runs made ready on a database another
+    // engine claims from (orcher-io/orcher#251).
+    if let (Some(resolver), true) = (&shard_resolver, config.polling.full_look_every_ms > 0) {
+        let signals = Arc::new(orcher_storage::sharding::work_signals::WorkSignals::new(
+            resolver.clone(),
+            std::time::Duration::from_millis(config.polling.full_look_every_ms),
+        ));
+        if let Some(scope) = &claim_scope {
+            signals.set_claim_scope(scope.clone());
+        }
+        // A worker's poll reaches whichever engine its balancer picked, and
+        // claims only this engine's shards. When another engine says runs
+        // are ready on a shard this one does not own, one poll waiting here
+        // relays itself to that shard's owner (orcher-io/orcher#283): a poll
+        // of the runs' organization, which can claim them.
+        if let (Some(shard_map), true) = (shard_map.clone(), owner_forwarder.is_some()) {
+            let polling_manager = polling_manager.clone();
+            signals.on_runs_elsewhere(Arc::new(
+                move |namespace, task_queue, shard, organization| {
+                    let Some(owner) = shard_map.owner_of(orcher_cluster::ShardId(shard as u32))
+                    else {
+                        return;
+                    };
+                    if !shard_map.owns(orcher_cluster::ShardId(shard as u32)) {
+                        polling_manager.relay_or_owe(
+                            organization,
+                            task_queue,
+                            namespace,
+                            owner.as_str(),
+                        );
+                    }
+                },
+            ));
+        }
+        // And runs no announcement told this engine of, made ready while no
+        // poll here could be relayed or before their shard changed hands: a
+        // look each second, while polls that may be relayed wait here, finds
+        // them, and one such poll goes to their owner.
+        if let (Some(shard_map), true) = (shard_map.clone(), owner_forwarder.is_some()) {
+            let polling_manager = polling_manager.clone();
+            let runs = workflow_execution_repo.clone();
+            let handle = tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    every.tick().await;
+                    for (organization, task_queue, namespace) in polling_manager.relayable_queues()
+                    {
+                        let shards = match runs
+                            .ready_shards_elsewhere(&task_queue, &namespace, organization, 8)
+                            .await
+                        {
+                            Ok(shards) => shards,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "could not look for ready runs elsewhere");
+                                continue;
+                            }
+                        };
+                        for shard in shards {
+                            let shard = orcher_cluster::ShardId(shard as u32);
+                            if shard_map.owns(shard) {
+                                continue;
+                            }
+                            if let Some(owner) = shard_map.owner_of(shard) {
+                                polling_manager.relay_a_waiting_poll(
+                                    Some(organization),
+                                    &task_queue,
+                                    &namespace,
+                                    owner.as_str(),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            engine_loops.watch("ready runs elsewhere", handle.abort_handle());
+        }
+        signals.start();
+        // And each database's outbox processor claims when its database is
+        // marked, as a committed dispatch or start marks it.
+        orchestration_system.set_work_signals(signals.clone());
+        workflow_execution_repo.set_work_signals(signals);
+    }
 
     // A schedule's fires are kept beside it on the primary database; the runs
     // they started are looked for wherever the router put them.
@@ -1378,9 +1661,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // commands are processed, the CommandProcessor needs to notify TaskPollingManager
     // so task pollers are immediately woken up instead of waiting for poll timeout.
     use orcher_core::engine::dispatch::TaskPollingManager;
-    let task_polling_manager = Arc::new(TaskPollingManager::new(Arc::clone(
-        workflow_coordinator.outbox(),
-    )));
+    let task_polling_manager = Arc::new(
+        TaskPollingManager::new(Arc::clone(workflow_coordinator.outbox()))
+            .with_max_waiters_per_queue(config.polling.max_waiters_per_queue),
+    );
     info!(
         service = "grpc",
         component = "TaskPollingManager",
@@ -1430,6 +1714,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         if let Some(resolver) = &shard_resolver {
             retry_scheduler.set_shard_resolver(resolver.clone());
         }
+        // In a cluster, each engine scans only its own shards' databases.
+        if let Some(scope) = &claim_scope {
+            retry_scheduler.set_claim_scope(scope.clone());
+        }
         // The sweep for first attempts never dispatched looks back only as far
         // as completed outbox rows are kept; see `undispatched_repair_window`.
         workflow_coordinator
@@ -1468,6 +1756,13 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     )))
     .with_payload_limits(config.limits.payload_limits());
 
+    // A client waiting on a run's result here hears of its end on another
+    // engine when that engine says so, not at its next look (#280).
+    if let Some(signals) = workflow_execution_repo.work_signals() {
+        signals.on_run_ended(workflow_service.answer_runs_ended_elsewhere());
+    }
+    let stop_result_waits = workflow_service.result_waits_stopper();
+
     // Create ExecutionService for gRPC server with both polling managers
     let execution_service = ExecutionService::new(
         command_processor,
@@ -1501,14 +1796,39 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     .with_claim_renewal(
         config.polling.claim_timeout_secs as i64,
         std::time::Duration::from_secs(config.polling.max_activation_secs),
-    );
+    )
+    // A worker that says it renews its claims is given a short term, so an
+    // activation it never answers is handed out again within it.
+    .with_renewing_claim_term(std::time::Duration::from_secs(
+        config
+            .polling
+            .renewing_claim_timeout_secs
+            .min(config.polling.claim_timeout_secs),
+    ));
     let execution_service = match owner_forwarder.clone() {
         Some(forwarder) => execution_service.with_owner_forwarder(forwarder),
         None => execution_service,
     };
+    // One fairness gate for every handout path (#12): the queues' claims ask
+    // it in their repositories, direct handout here. It reads the
+    // namespaces' caps every few seconds, and while any caps a key, what
+    // each key has out a few times a second.
+    let fairness_gate = Arc::new(orcher_core::fairness::FairnessGate::new());
+    workflow_execution_repo.set_handout_gate(fairness_gate.clone());
+    let execution_service = execution_service.with_fairness_gate(fairness_gate.clone());
+    let _fairness_refresh = orcher_core::fairness::refresh::spawn(
+        fairness_gate.clone(),
+        orcher_core::fairness::refresh::GateSources {
+            pool: pool.clone(),
+            executions: workflow_execution_repo.clone(),
+            tasks: task_execution_repo.clone(),
+            live_engines: live_engines.clone(),
+        },
+    );
     // A worker's polls reach any replica, so each one listens for the workers
     // shut down through the others.
     let _worker_shutdown_listener = execution_service.start_worker_shutdown_listener();
+    let stop_every_poll = execution_service.poll_stopper();
 
     // The child reconciliation sweep: delivers every child outcome the
     // completion paths did not — cancellations, timeouts, terminations, and
@@ -1546,6 +1866,13 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         None
     };
 
+    // An activation handed out here and completed on another engine: that
+    // engine, holding no permit for it, says so, and the permit taken here is
+    // returned at once.
+    if let Some(signals) = workflow_execution_repo.work_signals() {
+        signals.on_permit_returned(execution_service.return_permits_completed_elsewhere());
+    }
+
     // Return activation permits whose completion never came back here.
     //
     // A permit is returned by its activation's completion, but with more than
@@ -1575,6 +1902,166 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         });
     }
 
+    // Hand out each delayed start's run once it is due. Every engine runs
+    // this, each for its own shards; see
+    // `orcher_core::engine::dispatch::delayed_starts`.
+    {
+        use orcher_core::engine::dispatch::DelayedStarts;
+        let delayed_starts = DelayedStarts::new(
+            workflow_execution_repo.clone(),
+            polling_manager.clone(),
+            workflow_execution_service.delayed_start_wake(),
+        );
+        let mut stop = shutdown.subscribe();
+        engine_loops.spawn(
+            "delayed starts",
+            Arc::new(delayed_starts).run(async move {
+                let _ = stop.recv().await;
+            }),
+        );
+        info!("Delayed starts are handed out as they come due");
+    }
+
+    // Quotas at admission (#12): every start asks the namespace's limits
+    // before its run is written. They are read every few seconds; while a
+    // namespace caps its open runs, its held starts are released as runs make
+    // room, and its open runs counted, twice a second.
+    let _admission_refresh = orcher_core::admission::refresh::spawn(
+        workflow_execution_service.admission(),
+        orcher_core::admission::refresh::AdmissionSources {
+            pool: pool.clone(),
+            executions: workflow_execution_repo.clone(),
+            polling: polling_manager.clone(),
+            live_engines: live_engines.clone(),
+        },
+    );
+
+    // Route the failure-driven retry (handle_task_failure → schedule_retry) to the
+    // workflow's shard so a rescheduled attempt co-locates rather than stranding.
+    if let Some(resolver) = &shard_resolver {
+        execution_service.set_shard_resolver(resolver.clone());
+    }
+
+    info!(
+        service = "grpc",
+        component = "WorkflowService",
+        endpoints = "StartWorkflow, GetWorkflowStatus, CancelWorkflow, etc.",
+        "WorkflowService created successfully for client workflow API"
+    );
+
+    // Create QueryService for querying workflow executions
+    let query_service = QueryService::new(
+        workflow_execution_repo.clone(),
+        journal_repo.clone(),
+        workflow_logs_repo.clone(),
+        task_execution_repo.clone(),
+        coordination_repo.clone(),
+    )
+    .with_execution_log_repository(execution_log_repo.clone())
+    .with_schedule_repository(Arc::new(
+        orcher_storage::repositories::domains::schedule::ScheduleRepository::new(pool.clone()),
+    ));
+
+    info!(
+        service = "grpc",
+        component = "QueryService",
+        endpoints = "ListWorkflows, SearchWorkflows, GetExecutionJournal, etc.",
+        "QueryService created successfully for workflow query API"
+    );
+
+    // Initialize TaskDispatchService for outbox task execution
+    use orcher_core::services::TaskDispatchService;
+
+    let task_dispatch_service = if config.polling.use_sync_match {
+        {
+            // Sync-match: direct handoff to a waiting worker.
+            info!("Task sync-match enabled");
+
+            Arc::new(
+                TaskDispatchService::with_sync_match(polling_manager.clone())
+                    .with_repositories(workflow_execution_repo.clone(), journal_repo.clone()),
+            )
+        }
+    } else {
+        // NOTE: Sharding configuration is read from environment variables:
+        //   - ORCHER_SHARDING_ENABLED (default: false)
+        //   - ORCHER_SHARD_COUNT (default: 1)
+        // These MUST match the worker configuration or performance will degrade!
+
+        // Log sharding configuration prominently at startup
+        let sharding_enabled = std::env::var("ORCHER_SHARDING_ENABLED")
+            .map(|v| v.to_lowercase() == "true" || v == "1")
+            .unwrap_or(false);
+        let shard_count: u32 = std::env::var("ORCHER_SHARD_COUNT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        if sharding_enabled {
+            info!(
+                shard_count,
+                "Task queue sharding enabled; workers must set ORCHER_SHARDING_ENABLED=true, \
+                 the same ORCHER_SHARD_COUNT and ORCHER_ASSIGNED_SHARDS"
+            );
+        } else {
+            info!("Task queue sharding disabled; workers must not set ORCHER_SHARDING_ENABLED");
+        }
+
+        Arc::new(TaskDispatchService::new(polling_manager.clone()))
+    };
+
+    info!(
+        sync_match_enabled = config.polling.use_sync_match,
+        "TaskDispatchService initialized for task dispatch"
+    );
+
+    // Matching layer (opt-in via ORCHER_MATCHING_ENABLED). Delivery is separated from
+    // partitioned persistence: the dispatch service (run by the per-shard outbox
+    // processors) transfers a DispatchTask into its (namespace, task_queue) matching
+    // partition, and the worker poll claims from that partition — so a worker reaches a
+    // shard-resident task without scanning every shard. The store is on the coordination
+    // database. Absent ⇒ the legacy primary-outbox path, unchanged.
+    let mut pg_matching_store: Option<
+        std::sync::Arc<orcher_storage::repositories::domains::matching::PgMatchingStore>,
+    > = None;
+    if matching_enabled {
+        let mut store =
+            orcher_storage::repositories::domains::matching::PgMatchingStore::new(pool.clone());
+        // Each claim names this engine, for the release of a dead one's claims.
+        if let Some(node_id) = &claim_node {
+            store = store.with_node(node_id.clone());
+        }
+        // Its claims ask the fairness gate, as the workflow claims do.
+        store.set_handout_gate(fairness_gate.clone());
+        // A task waits on its workflow's database, the one that schedules it.
+        if let Some(resolver) = &shard_resolver {
+            store.set_shard_resolver(resolver.clone());
+        }
+        // In a cluster, claims read this engine's own databases first, and
+        // its lease sweep only those.
+        if let Some(scope) = &claim_scope {
+            store.set_claim_scope(scope.clone());
+        }
+        let store = std::sync::Arc::new(store);
+        pg_matching_store = Some(store.clone());
+        let matching_store: std::sync::Arc<
+            dyn orcher_storage::repositories::domains::matching::MatchingStore,
+        > = store;
+        task_dispatch_service.set_matching_store(matching_store.clone());
+        task_polling_manager.set_matching_store(matching_store.clone());
+        // Its reclaimer returns the rows whose lease ran out before their task
+        // was taken.
+        polling_manager.set_matching_store(matching_store);
+        // A dispatch goes into its partition, on its workflow's database, in
+        // the transaction that schedules it, ready for a poller at once, with
+        // or without shard databases (orcher-io/orcher#18).
+        workflow_coordinator.set_dispatch_into_matching();
+        info!(
+            shard_databases = shard_pools.len(),
+            "matching layer enabled: DispatchTask delivery via (namespace, task_queue) partitions"
+        );
+    }
+
     // Release what a worker process held once nobody sees it polling. Its
     // unanswered activations are handed out again within seconds, and its
     // task attempts timed out once their heartbeats stop too, rather than
@@ -1599,8 +2086,20 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             settings,
         )
         .releasing(config.worker_liveness.enabled);
+        if config.worker_liveness.enabled && config.worker_liveness.disconnect_grace_ms > 0 {
+            release = release.release_on_disconnect(Duration::from_millis(
+                config.worker_liveness.disconnect_grace_ms,
+            ));
+        }
         if let Some((ref timeout_watcher, _)) = timeout_watcher_handle {
             release = release.with_tasks(timeout_watcher.clone());
+        }
+        if let Some(store) = &pg_matching_store {
+            release = release.with_matching(
+                store.clone(),
+                task_execution_repo.clone(),
+                task_polling_manager.clone(),
+            );
         }
         let mut stop = shutdown.subscribe();
         engine_loops.spawn(
@@ -1613,7 +2112,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             info!(
                 refresh_interval_secs = settings.refresh.as_secs(),
                 lapse_secs = settings.lapse_secs(),
-                "A worker process's claims are released once it stops polling"
+                disconnect_grace_ms = config.worker_liveness.disconnect_grace_ms,
+                "A worker process's claims are released once it stops polling or drops its connections"
             );
         } else {
             warn!(
@@ -1621,158 +2121,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                  leaves its workflow claimed until the claim timeout"
             );
         }
-    }
-
-    // Hand out each delayed start's run once it is due. Every engine runs
-    // this, each for its own shards; see
-    // `orcher_core::engine::dispatch::delayed_starts`.
-    {
-        use orcher_core::engine::dispatch::DelayedStarts;
-        let delayed_starts = DelayedStarts::new(
-            workflow_execution_repo.clone(),
-            polling_manager.clone(),
-            workflow_execution_service.delayed_start_wake(),
-        );
-        let mut stop = shutdown.subscribe();
-        engine_loops.spawn(
-            "delayed starts",
-            Arc::new(delayed_starts).run(async move {
-                let _ = stop.recv().await;
-            }),
-        );
-        info!("Delayed starts are handed out as they come due");
-    }
-
-    // Route the failure-driven retry (handle_task_failure → schedule_retry) to the
-    // workflow's shard so a rescheduled attempt co-locates rather than stranding.
-    if let Some(resolver) = &shard_resolver {
-        execution_service.set_shard_resolver(resolver.clone());
-    }
-
-    info!(
-        service = "grpc",
-        component = "WorkflowService",
-        endpoints = "StartWorkflow, GetWorkflowStatus, CancelWorkflow, etc.",
-        "WorkflowService created successfully for client workflow API"
-    );
-
-    // Create QueryService for querying workflow executions
-    let query_service = QueryService::new(
-        workflow_execution_repo.clone(),
-        journal_repo.clone(),
-        workflow_logs_repo.clone(),
-        task_execution_repo.clone(),
-        coordination_repo.clone(),
-    );
-
-    info!(
-        service = "grpc",
-        component = "QueryService",
-        endpoints = "ListWorkflows, SearchWorkflows, GetExecutionJournal, etc.",
-        "QueryService created successfully for workflow query API"
-    );
-
-    // Initialize TaskDispatchService for outbox task execution
-    use orcher_core::services::TaskDispatchService;
-
-    let task_dispatch_service = if config.polling.use_sync_match {
-        {
-            // Sync-match: direct handoff to a waiting worker.
-            let _routing_config = config.polling.to_routing_config();
-            info!("╔══════════════════════════════════════════════════════════════════╗");
-            info!("║                TASK DISPATCH WITH SYNC-MATCH                     ║");
-            info!("╠══════════════════════════════════════════════════════════════════╣");
-            info!("║  Mode: Direct dispatch to waiting workers                        ║");
-            info!("║  Durability: outbox row, committed with the workflow state       ║");
-            info!("║  Expected: 80%+ sync-match rate, P99 < 1ms dispatch latency      ║");
-            info!("╚══════════════════════════════════════════════════════════════════╝");
-
-            Arc::new(
-                TaskDispatchService::with_sync_match(polling_manager.clone(), state_cache.clone())
-                    .with_repositories(workflow_execution_repo.clone(), journal_repo.clone()),
-            )
-        }
-    } else {
-        // NOTE: Sharding configuration is read from environment variables:
-        //   - ORCHER_SHARDING_ENABLED (default: false)
-        //   - ORCHER_SHARD_COUNT (default: 1)
-        // These MUST match the worker configuration or performance will degrade!
-
-        // Log sharding configuration prominently at startup
-        let sharding_enabled = std::env::var("ORCHER_SHARDING_ENABLED")
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(false);
-        let shard_count: u32 = std::env::var("ORCHER_SHARD_COUNT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
-
-        info!("╔══════════════════════════════════════════════════════════════════╗");
-        info!("║                   SHARDING CONFIGURATION                         ║");
-        info!("╠══════════════════════════════════════════════════════════════════╣");
-        if sharding_enabled {
-            info!("║  SHARDING: ENABLED                                              ║");
-            info!(
-                "║  Shard Count: {:>4}                                              ║",
-                shard_count
-            );
-            info!("║  Queue Pattern: task_queue:namespace:shard:N                    ║");
-            info!("╠══════════════════════════════════════════════════════════════════╣");
-            info!("║  Workers MUST set:                                               ║");
-            info!("║    ORCHER_SHARDING_ENABLED=true                                  ║");
-            info!(
-                "║    ORCHER_SHARD_COUNT={}                                          ║",
-                shard_count
-            );
-            info!("║    ORCHER_ASSIGNED_SHARDS=<comma-separated shard IDs>            ║");
-        } else {
-            warn!("║  SHARDING: DISABLED                                             ║");
-            warn!("║  Queue Pattern: task_queue:namespace                             ║");
-            warn!("╠══════════════════════════════════════════════════════════════════╣");
-            warn!("║  If workers have ORCHER_SHARDING_ENABLED=true, they will NOT     ║");
-            warn!("║                                                                   ║");
-            warn!("║  To enable sharding, restart orchestrator with:                  ║");
-            warn!("║    ORCHER_SHARDING_ENABLED=true ORCHER_SHARD_COUNT=N             ║");
-        }
-        info!("╚══════════════════════════════════════════════════════════════════╝");
-
-        Arc::new(TaskDispatchService::new(polling_manager.clone()))
-    };
-
-    info!(
-        sync_match_enabled = config.polling.use_sync_match,
-        "TaskDispatchService initialized for task dispatch"
-    );
-
-    // Matching layer (opt-in via ORCHER_MATCHING_ENABLED). Delivery is separated from
-    // partitioned persistence: the dispatch service (run by the per-shard outbox
-    // processors) transfers a DispatchTask into its (namespace, task_queue) matching
-    // partition, and the worker poll claims from that partition — so a worker reaches a
-    // shard-resident task without scanning every shard. The store is on the coordination
-    // database. Absent ⇒ the legacy primary-outbox path, unchanged.
-    let mut pg_matching_store: Option<
-        std::sync::Arc<orcher_storage::repositories::domains::matching::PgMatchingStore>,
-    > = None;
-    if matching_enabled {
-        let mut store =
-            orcher_storage::repositories::domains::matching::PgMatchingStore::new(pool.clone());
-        // Each claim names this engine, for the release of a dead one's claims.
-        if let Some((node_id, _, _)) = &cluster_node {
-            store = store.with_node(node_id.clone());
-        }
-        let store = std::sync::Arc::new(store);
-        pg_matching_store = Some(store.clone());
-        let matching_store: std::sync::Arc<
-            dyn orcher_storage::repositories::domains::matching::MatchingStore,
-        > = store;
-        task_dispatch_service.set_matching_store(matching_store.clone());
-        task_polling_manager.set_matching_store(matching_store.clone());
-        // Its reclaimer returns the rows whose lease ran out before their task
-        // was taken.
-        polling_manager.set_matching_store(matching_store);
-        info!(
-            "matching layer enabled: DispatchTask delivery via (namespace, task_queue) partitions"
-        );
     }
 
     // A member is treated as dead one heartbeat interval after it drops out
@@ -1804,6 +2152,77 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         info!(
             stale_after_secs,
             grace_secs, "cluster: a dead member's outstanding claims are released"
+        );
+    }
+
+    // A single engine: heartbeat this run, and release what a run that
+    // stopped heartbeating left claimed. The grace is one heartbeat, as in a
+    // cluster: a worker that did get an activation from the run that died
+    // completes it through this one meanwhile, and is not made to repeat it.
+    if let Some((node_id, stale_after_secs, heartbeat_secs)) = &solo_node {
+        use orcher_storage::repositories::domains::cluster::ClusterMembershipRepository;
+        let membership = Arc::new(ClusterMembershipRepository::new(pool.clone()));
+        let mut release = orcher_core::engine::dispatch::DeadNodeClaims::new(
+            node_id.clone(),
+            membership.clone(),
+            workflow_execution_repo.clone(),
+            polling_manager.clone(),
+            *stale_after_secs,
+            *heartbeat_secs,
+            config.polling.claim_timeout_secs as i64,
+        );
+        if let Some(store) = &pg_matching_store {
+            release = release.with_tasks(
+                store.clone(),
+                task_execution_repo.clone(),
+                task_polling_manager.clone(),
+            );
+        }
+        let release = Arc::new(release);
+        let node_id = node_id.clone();
+        let every = Duration::from_secs(*heartbeat_secs as u64);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let solo_loop = engine_loops.spawn("engine run heartbeat", async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        // Recorded first, so no engine takes this run for dead
+                        // while it sweeps; a sweep only on a tick that recorded.
+                        let recorded = match membership.heartbeat(&node_id).await {
+                            Ok(true) => true,
+                            Ok(false) => membership.upsert_solo_member(&node_id).await.is_ok(),
+                            Err(e) => {
+                                warn!(error = %e, "Could not record this engine run's heartbeat");
+                                false
+                            }
+                        };
+                        if !recorded {
+                            continue;
+                        }
+                        // Bounded by the tick, so a slow database delays the
+                        // next heartbeat by at most that.
+                        match tokio::time::timeout(every, release.sweep()).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => warn!(
+                                error = %e,
+                                "Could not release what a stopped engine run left claimed"
+                            ),
+                            Err(_) => warn!(
+                                "Releasing what a stopped engine run left claimed took too \
+                                 long; the next tick tries again"
+                            ),
+                        }
+                    }
+                    _ = stop_rx.changed() => break,
+                }
+            }
+        });
+        membership_stop = Some((stop_tx, solo_loop));
+        info!(
+            stale_after_secs,
+            heartbeat_secs, "What an engine run that stops heartbeating left claimed is released"
         );
     }
 
@@ -1984,7 +2403,33 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     // Create ActorServiceImpl (clone the registry Arc so the stale-service
     // reaper below shares the same registration state)
-    let actor_service = ActorServiceImpl::new(actor_router, actor_storage, actor_registry.clone());
+    // Actor streams: an operation appends through ExecutionService's
+    // AppendRunStream, a client reads through ActorService. Both go to the
+    // engine that admitted the operation, which alone knows whether it runs.
+    let actor_streams = orcher_core::actor::ActorStreams::new(
+        actor_router.clone(),
+        orcher_storage::repositories::domains::actor::ActorStreamRepository::new(pool.clone()),
+        config.actor_streams.settings(),
+    );
+    let actor_streams = Arc::new(match owner_forwarder.clone() {
+        Some(forwarder) => actor_streams.with_owner_forwarder(forwarder),
+        None => actor_streams,
+    });
+    {
+        let trimmer = actor_streams.clone();
+        let mut trim_shutdown = shutdown.subscribe();
+        engine_loops.spawn("actor stream trimming", async move {
+            trimmer
+                .run_trimmer(async move {
+                    let _ = trim_shutdown.recv().await;
+                })
+                .await;
+        });
+    }
+    let execution_service = execution_service.with_actor_streams(actor_streams.clone());
+
+    let actor_service = ActorServiceImpl::new(actor_router, actor_storage, actor_registry.clone())
+        .with_streams(actor_streams);
     let actor_service = match owner_forwarder.clone() {
         Some(forwarder) => actor_service.with_owner_forwarder(forwarder),
         None => actor_service,
@@ -2125,6 +2570,41 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         "Prometheus metrics recorder installed"
     );
 
+    // The primary pool's connections (in use, idle, total, max) and whether
+    // it answers a query, every 15 seconds.
+    {
+        let pool = pool.clone();
+        let monitor = {
+            let (sized, idle) = (pool.clone(), pool.clone());
+            orcher_monitoring::metrics::storage::DbPoolMonitor::from_pool_fns(
+                move || sized.size(),
+                move || u32::try_from(idle.num_idle()).unwrap_or(u32::MAX),
+                pg_max_connections,
+            )
+        };
+        let mut pool_metrics_shutdown = shutdown.subscribe();
+        engine_loops.spawn("database pool metrics", async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        monitor.collect();
+                        let answered = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            sqlx::query("SELECT 1").execute(&pool),
+                        )
+                        .await;
+                        monitor.record_health_check(matches!(answered, Ok(Ok(_))));
+                        orcher_monitoring::metrics::storage::update_last_health_check(
+                            monitor.seconds_since_last_health_check(),
+                        );
+                    }
+                    _ = pool_metrics_shutdown.recv() => break,
+                }
+            }
+        });
+    }
+
     // Create health manager with OrchestrationSystem integration and Prometheus registry
     let health = Arc::new(
         health::HealthManager::with_orchestration_system(orchestration_system.clone())
@@ -2186,10 +2666,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 let cached = Arc::new(CachedAuthenticator::with_config(accepted, cache.clone()));
                 // A key revoked anywhere is forgotten here at once, rather
                 // than accepted until its cache entry expires.
-                tokio::spawn(orcher_core::auth::keys::follow_revocations(
-                    pool.clone(),
-                    cached.clone(),
-                ));
+                orcher_core::auth::keys::follow_revocations(pool.clone(), cached.clone());
                 cached
             }
             // No credential is asked for: the layer never consults it.
@@ -2222,6 +2699,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             orcher_server::server::ServerConfig {
                 host: String::new(),
                 port: 0,
+                // Without sign-in, a request's Host is all that tells a
+                // browser's page of a rebound name from a local caller.
+                request_origins:
+                    orcher_server::middleware::request_origin::RequestOrigins::from_env(
+                        config.security.auth_mode == orcher_core::grpc::auth_layer::AuthMode::None,
+                        config
+                            .server
+                            .http_addr
+                            .rsplit_once(':')
+                            .map_or(config.server.http_addr.as_str(), |(host, _)| host),
+                    ),
                 ..Default::default()
             },
             state,
@@ -2250,6 +2738,57 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         actor_service,
         worker_service,
         namespace_service,
+    )
+    .with_database(pool.clone())
+    .with_release_service(
+        orcher_core::grpc::services::release::ReleaseServiceImpl::new(
+            workflow_execution_repo.clone(),
+        ),
+    )
+    .with_worker_sessions(config.worker_sessions.enabled.then(|| {
+        orcher_core::grpc::services::worker_session::SessionSettings {
+            resume_window: std::time::Duration::from_millis(
+                config.worker_liveness.disconnect_grace_ms,
+            ),
+            worker_instances: Some(
+                orcher_storage::repositories::domains::worker::WorkerInstanceRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            ..Default::default()
+        }
+    }));
+    // External payload storage. Its references can be in any database a run
+    // or an actor state is in.
+    let payload_storage = {
+        let mut ref_pools = vec![pool.clone()];
+        ref_pools.extend(shard_pools.iter().map(|p| (**p).clone()));
+        Arc::new(
+            orcher_core::payloads::PayloadStorage::new(
+                config.payload_storage.clone(),
+                pool.clone(),
+                ref_pools,
+            )
+            .map_err(|e| anyhow::anyhow!("payload_storage: {e}"))?,
+        )
+    };
+    if payload_storage.enabled() {
+        info!(
+            backend = %config.payload_storage.backend,
+            offload_above_bytes = config.payload_storage.offload_above_bytes,
+            "External payload storage is on"
+        );
+        let mut collector_shutdown = shutdown.subscribe();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let _ = collector_shutdown.recv().await;
+            let _ = stop_tx.send(true);
+        });
+        let collector = tokio::spawn(payload_storage.clone().run_collector(stop_rx));
+        engine_loops.watch("payload_collector", collector.abort_handle());
+    }
+    let grpc_manager = grpc_manager.with_payload_service(
+        orcher_core::payloads::PayloadServiceImpl::new(payload_storage),
     );
     let grpc_manager = match loopback {
         Some(incoming) => grpc_manager.with_loopback(incoming),
@@ -2262,7 +2801,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     info!(
         protocol = "grpc",
         address = %config.server.grpc_addr,
-        services = "ExecutionService, WorkflowService, QueryService, ActorService, WorkerService, NamespaceService",
+        services = "ExecutionService, WorkflowService, QueryService, ActorService, WorkerService, NamespaceService, ReleaseService",
         max_concurrent_streams = config.server.max_concurrent_streams,
         "gRPC server started"
     );
@@ -2303,10 +2842,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         protocol = "http",
         address = %config.server.http_addr,
         endpoints = match (serves_rest_api, serves_dashboard) {
-            (true, true) => "health,metrics,api/v1,dashboard",
-            (true, false) => "health,metrics,api/v1",
-            _ => "health,metrics",
+            (true, true) => "health,api/v1,dashboard",
+            (true, false) => "health,api/v1",
+            _ => "health",
         },
+        metrics_address = %config.server.metrics_addr,
         "HTTP server started"
     );
 
@@ -2356,6 +2896,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         signal = "shutdown",
         "Shutdown signal received, stopping services"
     );
+    // Waiting polls are answered now, with nothing, and none is handed more
+    // work, while the gRPC server lets the calls in flight finish.
+    stop_every_poll();
+    stop_result_waits();
 
     // Mark service as not ready
     health.set_ready(false).await;
@@ -2561,11 +3105,12 @@ fn activation_in_flight_bound(claim_timeout_secs: u64) -> std::time::Duration {
     )
 }
 
-/// Marks a dead-member sweep as running for as long as it lives; see the
-/// membership loop.
-struct SweepRunning(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// Marks a task of the membership loop (a dead-member sweep, or shard
+/// maintenance) as running for as long as it lives, so the loop never starts
+/// a second one beside it.
+struct LoopTaskRunning(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-impl Drop for SweepRunning {
+impl Drop for LoopTaskRunning {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::Release);
     }

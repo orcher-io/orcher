@@ -21,6 +21,33 @@ use crate::{
 };
 
 /// All columns for SELECT queries on the schedules table.
+/// What [`ScheduleRepository::register`] found or did.
+#[derive(Debug)]
+pub enum Registration {
+    /// No schedule had the name in its namespace; this one was created.
+    Created(Schedule),
+    /// The same schedule was there: the start was a repeat.
+    Existing(Schedule),
+    /// The same schedule was there under its earlier, derived name, and now
+    /// has this one.
+    Adopted(Schedule),
+    /// A schedule with another definition has the name.
+    Taken(Schedule),
+}
+
+/// Whether `a` and `b` fire the same runs at the same times: everything a
+/// start sets, not what firing has changed since.
+fn same_definition(a: &Schedule, b: &Schedule) -> bool {
+    a.cron_expression == b.cron_expression
+        && a.timezone == b.timezone
+        && a.task_template == b.task_template
+        && a.max_instances == b.max_instances
+        && a.overlap_policy == b.overlap_policy
+        && a.max_runs == b.max_runs
+        && a.start_date.map(|t| t.timestamp()) == b.start_date.map(|t| t.timestamp())
+        && a.end_date.map(|t| t.timestamp()) == b.end_date.map(|t| t.timestamp())
+}
+
 const SCHEDULE_COLUMNS: &str = r#"
     id, organization_id, name, description, cron_expression, timezone, enabled,
     task_template, max_instances, overlap_policy, timeout_seconds, retry_policy,
@@ -38,7 +65,34 @@ pub struct ScheduleRepository {
     shard_resolver: Arc<OnceLock<Arc<dyn ShardPoolResolver>>>,
 }
 
+/// The channel a change to when schedules fire is announced on, on the
+/// database schedules are kept in: a processor sleeping until the next fire
+/// it knew of wakes and reads again, on whichever engine it runs.
+pub const SCHEDULES_CHANGED_CHANNEL: &str = "orcher_schedules_changed";
+
 impl ScheduleRepository {
+    /// Announce that a schedule's next fire may be sooner than any processor
+    /// knows: one was created, changed or resumed. A hint, sent after the
+    /// change has committed and outside its transaction; a processor that
+    /// misses it still reads again within its longest sleep.
+    pub async fn announce_changed(&self) {
+        if let Err(e) = sqlx::query("SELECT pg_notify($1, '')")
+            .bind(SCHEDULES_CHANGED_CHANNEL)
+            .execute(&self.pool)
+            .await
+        {
+            warn!(error = %e, "Could not announce a schedule change");
+        }
+    }
+
+    /// A listener on [`SCHEDULES_CHANGED_CHANNEL`], connected to the database
+    /// schedules are kept in.
+    pub async fn listen_for_changes(&self) -> sqlx::Result<sqlx::postgres::PgListener> {
+        let mut listener = sqlx::postgres::PgListener::connect_with(&self.pool).await?;
+        listener.listen(SCHEDULES_CHANGED_CHANNEL).await?;
+        Ok(listener)
+    }
+
     /// Create a new ScheduleRepository instance without caching
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -53,6 +107,25 @@ impl ScheduleRepository {
         let _ = self.shard_resolver.set(resolver);
     }
 
+    /// The cron expression of the schedule whose fire started the run
+    /// `run_id` (its `workflow_executions.id`), if a schedule started it.
+    pub async fn cron_of_run(&self, run_id: uuid::Uuid) -> OrcherResult<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT s.cron_expression FROM schedule_executions se \
+             JOIN schedules s ON s.id = se.schedule_id \
+             WHERE se.workflow_execution_id = $1 \
+             ORDER BY se.scheduled_at DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            orcher_common::error::OrcherError::internal(format!(
+                "Failed to read the run's schedule: {e}"
+            ))
+        })
+    }
+
     /// Every database a run can be on.
     fn run_pools(&self) -> Vec<&PgPool> {
         match self.shard_resolver.get() {
@@ -64,12 +137,6 @@ impl ScheduleRepository {
     /// Get a reference to the connection pool
     pub fn pool(&self) -> &PgPool {
         &self.pool
-    }
-
-    /// Generate cache key for a schedule ID
-    #[allow(dead_code)]
-    fn cache_key(id: &ScheduleId) -> String {
-        format!("schedule:{}", id)
     }
 
     // ========================================================================
@@ -177,13 +244,113 @@ impl ScheduleRepository {
         Ok(count)
     }
 
-    /// Upsert a schedule by name — used for SDK-driven registration.
+    /// Register the schedule a start with a cron expression asks for, named
+    /// `entity.name` in its namespace (the run's workflow id).
     ///
-    /// If a schedule with the given name already exists, updates the cron expression,
-    /// timezone, overlap policy, and other configuration. Preserves run statistics.
-    pub async fn upsert_by_name(&self, entity: Schedule) -> OrcherResult<Schedule> {
-        debug!("Upserting schedule by name: {}", entity.name);
+    /// A schedule is never replaced here. One of that name with the same
+    /// definition is the start repeated, and is answered as it is; one with
+    /// another definition is [`Registration::Taken`]. Before naming a
+    /// schedule after the workflow id, a start named it `legacy_name`
+    /// ("{workflow_type}:{cron}") within the organisation: such a schedule in
+    /// the same namespace with the same definition becomes this one, so an
+    /// upgrade does not leave two copies firing.
+    pub async fn register(
+        &self,
+        entity: Schedule,
+        legacy_name: Option<&str>,
+    ) -> OrcherResult<Registration> {
+        let namespace = entity
+            .task_template
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        // A concurrent start can take the name between the look and the
+        // write; look again then.
+        for _ in 0..3 {
+            if let Some(found) = self
+                .find_named(entity.organization_id, namespace.as_deref(), &entity.name)
+                .await?
+            {
+                return Ok(if same_definition(&found, &entity) {
+                    Registration::Existing(found)
+                } else {
+                    Registration::Taken(found)
+                });
+            }
+            if let Some(legacy) = legacy_name.filter(|l| *l != entity.name) {
+                if let Some(old) = self
+                    .find_named(entity.organization_id, namespace.as_deref(), legacy)
+                    .await?
+                    .filter(|old| same_definition(old, &entity))
+                {
+                    match self.rename(&old, &entity.name).await? {
+                        Some(adopted) => {
+                            info!(schedule = %adopted.id, from = %legacy, to = %adopted.name, "Named a schedule after its workflow id");
+                            self.announce_changed().await;
+                            return Ok(Registration::Adopted(adopted));
+                        }
+                        None => continue,
+                    }
+                }
+            }
+            if let Some(created) = self.insert_unless_named(&entity).await? {
+                debug!("Schedule created: name={}", created.name);
+                self.announce_changed().await;
+                return Ok(Registration::Created(created));
+            }
+        }
+        Err(orcher_common::error::OrcherError::internal(format!(
+            "Schedule '{}' kept changing while it was registered",
+            entity.name
+        )))
+    }
 
+    /// The schedule named `name` in `namespace`, of `organization_id`.
+    async fn find_named(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> OrcherResult<Option<Schedule>> {
+        sqlx::query_as::<_, Schedule>(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules \
+             WHERE organization_id IS NOT DISTINCT FROM $1 \
+               AND namespace IS NOT DISTINCT FROM $2 AND name = $3"
+        ))
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            orcher_common::error::OrcherError::internal(format!("Failed to read schedule: {e}"))
+        })
+    }
+
+    /// Rename `schedule` to `name`, if it still has its name and `name` is
+    /// free in its namespace; `None` otherwise.
+    async fn rename(&self, schedule: &Schedule, name: &str) -> OrcherResult<Option<Schedule>> {
+        let renamed = sqlx::query_as::<_, Schedule>(&format!(
+            "UPDATE schedules SET name = $2, updated_at = NOW() \
+             WHERE id = $1 AND name = $3 RETURNING {SCHEDULE_COLUMNS}"
+        ))
+        .bind(schedule.id.as_uuid())
+        .bind(name)
+        .bind(&schedule.name)
+        .fetch_optional(&self.pool)
+        .await;
+        match renamed {
+            Ok(renamed) => Ok(renamed),
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(None),
+            Err(e) => Err(orcher_common::error::OrcherError::internal(format!(
+                "Failed to rename schedule: {e}"
+            ))),
+        }
+    }
+
+    /// Insert `entity` unless a schedule of that name is in its namespace
+    /// already; `None` then.
+    async fn insert_unless_named(&self, entity: &Schedule) -> OrcherResult<Option<Schedule>> {
         let schedule = sqlx::query_as::<_, Schedule>(&format!(
             r#"
             INSERT INTO schedules (
@@ -193,25 +360,7 @@ impl ScheduleRepository {
                 run_count, success_count, failure_count, tags, metadata, created_at, updated_at, created_by
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
-            -- Keyed by owner and name together: the name is unique within an
-            -- organisation, not across the deployment, so this updates the
-            -- caller's schedule rather than whichever tenant got there first.
-            ON CONFLICT (organization_id, name) DO UPDATE SET
-                cron_expression = EXCLUDED.cron_expression,
-                timezone = EXCLUDED.timezone,
-                enabled = EXCLUDED.enabled,
-                task_template = EXCLUDED.task_template,
-                max_instances = EXCLUDED.max_instances,
-                overlap_policy = EXCLUDED.overlap_policy,
-                timeout_seconds = EXCLUDED.timeout_seconds,
-                retry_policy = EXCLUDED.retry_policy,
-                start_date = EXCLUDED.start_date,
-                end_date = EXCLUDED.end_date,
-                max_runs = EXCLUDED.max_runs,
-                description = EXCLUDED.description,
-                tags = EXCLUDED.tags,
-                metadata = EXCLUDED.metadata,
-                updated_at = NOW()
+            ON CONFLICT DO NOTHING
             RETURNING {SCHEDULE_COLUMNS}
             "#
         ))
@@ -241,16 +390,15 @@ impl ScheduleRepository {
         .bind(entity.created_at)
         .bind(entity.updated_at)
         .bind(&entity.created_by)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| {
             orcher_common::error::OrcherError::internal(format!(
-                "Failed to upsert schedule: {}",
+                "Failed to create schedule: {}",
                 e
             ))
         })?;
 
-        debug!("Schedule upserted successfully: name={}", schedule.name);
         Ok(schedule)
     }
 
@@ -458,16 +606,29 @@ impl ScheduleRepository {
         if !settled.is_empty() {
             sqlx::query(
                 r#"
-                UPDATE schedule_executions se
-                SET status = s.outcome, completed_at = COALESCE(s.ended_at, NOW())
-                FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])
-                    AS s(id, outcome, ended_at)
-                WHERE se.id = s.id AND se.status = 'running'
+                WITH settled AS (
+                    UPDATE schedule_executions se
+                    SET status = s.outcome, completed_at = COALESCE(s.ended_at, NOW())
+                    FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])
+                        AS s(id, outcome, ended_at)
+                    WHERE se.id = s.id AND se.status = 'running'
+                    RETURNING se.status
+                )
+                -- Count each fire once, as it settles: the guard on 'running'
+                -- above keeps a fire settled twice from counting twice. A
+                -- start that failed was counted when it failed.
+                UPDATE schedules
+                SET success_count = success_count
+                        + (SELECT count(*) FROM settled WHERE status = 'completed'),
+                    failure_count = failure_count
+                        + (SELECT count(*) FROM settled WHERE status = 'failed')
+                WHERE id = $4
                 "#,
             )
             .bind(&settled)
             .bind(&outcomes)
             .bind(&ended_at)
+            .bind(schedule_id.as_uuid())
             .execute(&self.pool)
             .await
             .map_err(|e| failed("settling ended fires", e))?;
@@ -488,7 +649,7 @@ impl ScheduleRepository {
         scheduled_at: Timestamptz,
         run: Option<uuid::Uuid>,
     ) -> OrcherResult<uuid::Uuid> {
-        let id = uuid::Uuid::new_v4();
+        let id = orcher_common::types::identifiers::new_record_id();
 
         sqlx::query(
             r#"
@@ -562,9 +723,7 @@ impl CrudOperations<Schedule, ScheduleId> for ScheduleRepository {
         .bind(&entity.created_by)
         .execute(&self.pool)
         .await
-        .map_err(|e| {
-            orcher_common::error::OrcherError::internal(format!("Failed to create schedule: {}", e))
-        })?;
+        .map_err(|e| schedule_write_error("create", &entity.name, e))?;
 
         if result.rows_affected() > 0 {
             debug!("Schedule created successfully: id={}", entity.id);
@@ -635,9 +794,7 @@ impl CrudOperations<Schedule, ScheduleId> for ScheduleRepository {
         .bind(&entity.created_by)
         .execute(&self.pool)
         .await
-        .map_err(|e| {
-            orcher_common::error::OrcherError::internal(format!("Failed to update schedule: {}", e))
-        })?;
+        .map_err(|e| schedule_write_error("update", &entity.name, e))?;
 
         if result.rows_affected() > 0 {
             debug!("Schedule updated successfully: id={}", entity.id);
@@ -1260,77 +1417,174 @@ mod tenancy_tests {
     }
 
     fn a_schedule(name: &str, owner: Uuid, cron: &str) -> Schedule {
+        in_namespace(name, owner, "default", cron, "A")
+    }
+
+    fn in_namespace(name: &str, owner: Uuid, namespace: &str, cron: &str, input: &str) -> Schedule {
         let mut schedule = Schedule::new(
             name.to_string(),
             cron.to_string(),
             "UTC".to_string(),
-            serde_json::json!({ "workflow_type": "reconcile", "input": owner.to_string() }),
+            serde_json::json!({ "workflow_type": "reconcile", "namespace": namespace, "input": input }),
         );
         schedule.organization_id = Some(owner);
         schedule
     }
 
-    /// The overwrite this closes.
-    ///
-    /// Cron schedule names are derived — "{workflow_type}:{cron}" — so two
-    /// tenants scheduling the same workflow collide by construction. With the
-    /// name unique across the deployment and the upsert keyed on it alone, the
-    /// second tenant rewrote the first one's schedule: cron, timezone, dates,
-    /// and the task template carrying its namespace, queue and input.
+    async fn created(
+        repo: &ScheduleRepository,
+        schedule: Schedule,
+        legacy: Option<&str>,
+    ) -> Schedule {
+        match repo.register(schedule, legacy).await.expect("register") {
+            Registration::Created(s) => s,
+            other => panic!("expected a new schedule, got {other:?}"),
+        }
+    }
+
+    /// Two organisations may hold the same name, each its own schedule.
     #[tokio::test]
     #[ignore]
     async fn two_organisations_can_hold_the_same_schedule_name() {
         let repo = repo().await;
-        let name = format!("reconcile:{}", Uuid::new_v4());
+        let name = format!("reconcile-{}", Uuid::new_v4());
         let mine = an_organisation(&repo).await;
         let theirs = an_organisation(&repo).await;
 
-        let ours = repo
-            .upsert_by_name(a_schedule(&name, mine, "0 * * * *"))
-            .await
-            .expect("my schedule");
-        let other = repo
-            .upsert_by_name(a_schedule(&name, theirs, "*/5 * * * *"))
-            .await
-            .expect("their schedule");
-
+        let ours = created(&repo, a_schedule(&name, mine, "0 * * * *"), None).await;
+        let other = created(&repo, a_schedule(&name, theirs, "*/5 * * * *"), None).await;
         assert_ne!(ours.id, other.id, "each organisation gets its own row");
-
-        let reread = CrudOperations::find_by_id(&repo, ours.id)
-            .await
-            .expect("read back")
-            .expect("my schedule still exists");
-        assert_eq!(
-            reread.cron_expression, "0 * * * *",
-            "my schedule was not rewritten by the other organisation"
-        );
-        assert_eq!(
-            reread.organization_id,
-            Some(mine),
-            "and still belongs to me"
-        );
     }
 
-    /// The same owner upserting the same name still updates in place, which is
-    /// what the start path relies on for a schedule it has already created.
+    /// The same workflow id in two namespaces is two schedules, as it is two
+    /// runs; neither replaces the other.
     #[tokio::test]
     #[ignore]
-    async fn one_organisation_upserting_twice_updates_in_place() {
+    async fn the_same_name_in_two_namespaces_is_two_schedules() {
         let repo = repo().await;
-        let name = format!("reconcile:{}", Uuid::new_v4());
+        let name = format!("w-{}", Uuid::new_v4());
         let mine = an_organisation(&repo).await;
 
-        let first = repo
-            .upsert_by_name(a_schedule(&name, mine, "0 * * * *"))
+        let prod = created(
+            &repo,
+            in_namespace(&name, mine, "prod", "0 9 * * *", "A"),
+            None,
+        )
+        .await;
+        let dev = created(
+            &repo,
+            in_namespace(&name, mine, "dev", "0 9 * * *", "B"),
+            None,
+        )
+        .await;
+        assert_ne!(prod.id, dev.id);
+        let reread = CrudOperations::find_by_id(&repo, prod.id)
             .await
-            .expect("first");
-        let second = repo
-            .upsert_by_name(a_schedule(&name, mine, "*/5 * * * *"))
-            .await
-            .expect("second");
+            .unwrap()
+            .unwrap();
+        assert_eq!(reread.task_template["input"], "A");
+        assert_eq!(reread.task_template["namespace"], "prod");
+    }
 
-        assert_eq!(first.id, second.id, "the same row");
-        assert_eq!(second.cron_expression, "*/5 * * * *", "updated in place");
+    /// A start repeated is answered with its schedule; one that differs is
+    /// refused, and the schedule is left as it was.
+    #[tokio::test]
+    #[ignore]
+    async fn a_repeat_finds_its_schedule_and_a_different_one_is_refused() {
+        let repo = repo().await;
+        let name = format!("w-{}", Uuid::new_v4());
+        let mine = an_organisation(&repo).await;
+
+        let first = created(&repo, a_schedule(&name, mine, "0 * * * *"), None).await;
+        match repo
+            .register(a_schedule(&name, mine, "0 * * * *"), None)
+            .await
+            .unwrap()
+        {
+            Registration::Existing(s) => assert_eq!(s.id, first.id),
+            other => panic!("a repeat is the same schedule, got {other:?}"),
+        }
+        match repo
+            .register(a_schedule(&name, mine, "*/5 * * * *"), None)
+            .await
+            .unwrap()
+        {
+            Registration::Taken(s) => assert_eq!(s.id, first.id),
+            other => panic!("another cron is refused, got {other:?}"),
+        }
+        let mut other_input = a_schedule(&name, mine, "0 * * * *");
+        other_input.task_template["input"] = serde_json::json!("B");
+        assert!(matches!(
+            repo.register(other_input, None).await.unwrap(),
+            Registration::Taken(_)
+        ));
+        let reread = CrudOperations::find_by_id(&repo, first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reread.cron_expression, "0 * * * *");
+        assert_eq!(reread.task_template["input"], "A");
+    }
+
+    /// A schedule made before schedules were named after the workflow id is
+    /// taken over by the first start with the same definition in its
+    /// namespace, not doubled; one that differs is left alone.
+    #[tokio::test]
+    #[ignore]
+    async fn a_schedule_under_its_old_name_is_taken_over_not_doubled() {
+        let repo = repo().await;
+        let mine = an_organisation(&repo).await;
+        let legacy = format!("reconcile-{}:0 9 * * *", Uuid::new_v4());
+        let old = created(
+            &repo,
+            in_namespace(&legacy, mine, "prod", "0 9 * * *", "A"),
+            None,
+        )
+        .await;
+
+        // Another namespace's start does not take it.
+        let elsewhere = format!("w-{}", Uuid::new_v4());
+        created(
+            &repo,
+            in_namespace(&elsewhere, mine, "dev", "0 9 * * *", "A"),
+            Some(&legacy),
+        )
+        .await;
+
+        // Nor one with other input.
+        let other = format!("w-{}", Uuid::new_v4());
+        created(
+            &repo,
+            in_namespace(&other, mine, "prod", "0 9 * * *", "B"),
+            Some(&legacy),
+        )
+        .await;
+
+        let id = format!("w-{}", Uuid::new_v4());
+        match repo
+            .register(
+                in_namespace(&id, mine, "prod", "0 9 * * *", "A"),
+                Some(&legacy),
+            )
+            .await
+            .unwrap()
+        {
+            Registration::Adopted(s) => {
+                assert_eq!(s.id, old.id, "the same schedule");
+                assert_eq!(s.name, id, "now named after the workflow id");
+            }
+            other => panic!("expected the old schedule taken over, got {other:?}"),
+        }
+        // And found by that name from then on.
+        assert!(matches!(
+            repo.register(
+                in_namespace(&id, mine, "prod", "0 9 * * *", "A"),
+                Some(&legacy)
+            )
+            .await
+            .unwrap(),
+            Registration::Existing(_)
+        ));
     }
 }
 
@@ -1360,5 +1614,24 @@ mod tests {
     fn test_schedule_repository_repository_trait() {
         fn _assert_repository<T: Repository<Schedule>>() {}
         _assert_repository::<ScheduleRepository>();
+    }
+}
+
+/// A failed schedule write, as the caller can act on it: the name already
+/// taken in the organization is a conflict, anything else an internal error.
+fn schedule_write_error(
+    verb: &str,
+    name: &str,
+    error: sqlx::Error,
+) -> orcher_common::error::OrcherError {
+    match &error {
+        sqlx::Error::Database(e) if e.is_unique_violation() => {
+            orcher_common::error::OrcherError::conflict(format!(
+                "A schedule named '{name}' already exists"
+            ))
+        }
+        _ => orcher_common::error::OrcherError::internal(format!(
+            "Failed to {verb} schedule: {error}"
+        )),
     }
 }

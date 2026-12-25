@@ -72,4 +72,40 @@ impl ClusterStore for ClusterMembershipRepository {
         )
         .await?)
     }
+
+    async fn renew_shards(
+        &self,
+        node: &NodeId,
+        held: &[(ShardId, Generation)],
+    ) -> StoreResult<Vec<ShardId>> {
+        let held: Vec<(i32, i64)> = held.iter().map(|(s, g)| (s.0 as i32, *g as i64)).collect();
+        let renewed = ClusterMembershipRepository::renew_shards(self, node.as_str(), &held).await?;
+        Ok(renewed.into_iter().map(|s| ShardId(s as u32)).collect())
+    }
+
+    async fn release_shards(
+        &self,
+        node: &NodeId,
+        held: &[(ShardId, Generation)],
+    ) -> StoreResult<()> {
+        let held: Vec<(i32, i64)> = held.iter().map(|(s, g)| (s.0 as i32, *g as i64)).collect();
+        ClusterMembershipRepository::release_shards(self, node.as_str(), &held).await?;
+        Ok(())
+    }
+
+    async fn release_unheld_shards(
+        &self,
+        node: &NodeId,
+        held: &[ShardId],
+        stale_after_secs: i64,
+    ) -> StoreResult<u64> {
+        let held: Vec<i32> = held.iter().map(|s| s.0 as i32).collect();
+        Ok(ClusterMembershipRepository::release_unheld_shards(
+            self,
+            node.as_str(),
+            &held,
+            stale_after_secs,
+        )
+        .await?)
+    }
 }

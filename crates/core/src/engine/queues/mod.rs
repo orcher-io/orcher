@@ -1,5 +1,6 @@
 //! Internal coordination queues.
 
+pub(crate) mod coalesce;
 pub mod outbox;
 pub mod schedule;
 pub mod timer;

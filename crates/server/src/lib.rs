@@ -36,8 +36,5 @@ pub mod services;
 /// Application state management (dependency injection for services)
 pub mod state;
 
-/// Integration with other ORCHER crates and API-to-gRPC bridges
-pub mod integration;
-
 /// Configuration management for server components
 pub mod config;

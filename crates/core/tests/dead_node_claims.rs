@@ -791,6 +791,7 @@ async fn scheduled_task(engine: &Engine, id: Uuid, execution_id: &str, task_id: 
             None,
             None,
             None,
+            0,
         )
         .await
         .expect("insert the task row")
@@ -1148,7 +1149,7 @@ async fn no_claim_takes_an_execution_whose_completion_is_being_applied() {
         .await
         .expect("claim by id")
         .is_none());
-    drop(fence);
+    fence.leave().await.expect("leave the fence");
 
     // Unfenced, it is claimed — and a claimed activation is not handed on
     // from the prefetch buffer while a completion holds the fence either.
@@ -1187,7 +1188,7 @@ async fn no_claim_takes_an_execution_whose_completion_is_being_applied() {
             .expect("hand out"),
         HandOut::Busy
     );
-    drop(fence);
+    fence.leave().await.expect("leave the fence");
     assert_eq!(
         a.repo
             .hand_to(
@@ -1282,4 +1283,90 @@ async fn a_draining_engine_hands_its_shards_over_and_keeps_its_claims() {
         .execute(&pool)
         .await;
     cleanup(&pool, &task_queue, &[&draining, &other]).await;
+}
+
+/// One engine, run without clustering, killed while it handed out an
+/// activation, and started again. Its claims name its run, and the run
+/// heartbeats as a `solo` member, which no cluster takes for live. The run
+/// that follows finds the killed run stale and hands the activation out
+/// again, rather than leaving it to the five-minute claim timeout: the worker
+/// that never got the reply is alive, so nothing else would release it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_restarted_single_engine_hands_out_what_its_last_run_left_claimed() {
+    let pool = pool().await;
+    let killed = engine(&pool, None).await;
+    let task_queue = queue();
+    let execution_id = workflow(&pool, Uuid::new_v4(), &task_queue).await;
+
+    // Run as a single engine: its rows are `solo`, not cluster members.
+    sqlx::query("DELETE FROM cluster_members WHERE node_id = $1")
+        .bind(&killed.node)
+        .execute(&pool)
+        .await
+        .expect("forget the cluster row");
+    killed
+        .membership
+        .upsert_solo_member(&killed.node)
+        .await
+        .expect("register the run");
+    let live = killed
+        .membership
+        .live_members(STALE_AFTER_SECS)
+        .await
+        .expect("live members");
+    assert!(
+        live.iter().all(|m| m.node_id != killed.node),
+        "a single engine's run is never in a cluster's live set"
+    );
+
+    // The reply carrying this activation never reached the worker.
+    let handed = killed
+        .repo
+        .claim_and_get_next(
+            &task_queue,
+            NAMESPACE,
+            WORKER,
+            CLAIM_TIMEOUT_SECS,
+            None,
+            None,
+        )
+        .await
+        .expect("claim")
+        .expect("claimable");
+    assert_eq!(handed.execution_id, execution_id);
+    assert_eq!(
+        claim_of(&pool, &execution_id).await.1.as_deref(),
+        Some(killed.node.as_str()),
+        "the claim names the run that made it"
+    );
+
+    // Killed, and its last heartbeat is now past the staleness window and
+    // the grace. The next run starts and sweeps on its first tick.
+    died_ago(&pool, &[&pool], &killed, STALE_AFTER_SECS + GRACE_SECS + 1).await;
+    let restarted = engine(&pool, None).await;
+    sqlx::query("DELETE FROM cluster_members WHERE node_id = $1")
+        .bind(&restarted.node)
+        .execute(&pool)
+        .await
+        .expect("forget the cluster row");
+    restarted
+        .membership
+        .upsert_solo_member(&restarted.node)
+        .await
+        .expect("register the run");
+    let swept = restarted.dead_claims.sweep().await.expect("sweep");
+    assert_eq!(
+        swept.workflows, 1,
+        "the lost activation's claim is released"
+    );
+
+    let (redelivered, activation) = restarted
+        .poll(&task_queue, "worker-a", Duration::from_secs(2))
+        .await
+        .expect("handed out again");
+    assert_eq!(redelivered, execution_id);
+    assert!(activation > handed.activation_seq, "as a new activation");
+
+    cleanup(&pool, &task_queue, &[&killed, &restarted]).await;
 }

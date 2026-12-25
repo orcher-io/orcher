@@ -5,8 +5,9 @@
 
 use crate::api::rest::v1::models::workflows::{
     CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse,
-    ExecutionCountsResponse, ExecutionResultResponse, ExecutionStatusResponse,
-    ListExecutionsResponse, LogEntry, ResetExecutionRequest, ResetExecutionResponse,
+    ExecutionCountsResponse, ExecutionPendingResponse, ExecutionResultResponse,
+    ExecutionStatusResponse, ListExecutionsResponse, LogEntry, ResetExecutionRequest,
+    ResetExecutionResponse,
 };
 use crate::error::Result;
 use crate::state::AppState;
@@ -38,6 +39,9 @@ pub struct ListExecutionsQuery {
     /// Filter by namespace
     pub namespace: Option<String>,
 
+    /// Only runs on this task queue: what a worker polling it can pick up
+    pub task_queue: Option<String>,
+
     /// Only runs whose workflow name, workflow id or execution id contains
     /// this text, ignoring case
     pub search: Option<String>,
@@ -68,6 +72,12 @@ pub struct CountExecutionsQuery {
 
     /// Filter by namespace
     pub namespace: Option<String>,
+
+    /// Only runs on this task queue
+    pub task_queue: Option<String>,
+
+    /// `workflow` adds the counts per workflow type (`byWorkflow`)
+    pub group_by: Option<String>,
 
     /// Only runs whose workflow name, workflow id or execution id contains
     /// this text, ignoring case
@@ -230,6 +240,52 @@ pub async fn get_execution_status(
     Ok(Json(response))
 }
 
+/// What a run is waiting on
+///
+/// The timers of the run that have not fired, soonest first, and its tasks
+/// that have not finished, oldest first: what a running run is held up by.
+/// A run that has finished waits on nothing, and both lists are empty.
+///
+/// # Request
+///
+/// GET /`api/v1/executions/{execution_id}/pending`
+///
+/// # Response
+///
+/// ```json
+/// {
+///   "executionId": "550e8400-e29b-41d4-a716-446655440000",
+///   "status": "RUNNING",
+///   "timers": [
+///     { "kind": "fire_timer", "name": "timer-0", "firesAt": "2024-01-15T12:30:00Z" }
+///   ],
+///   "tasks": [
+///     {
+///       "taskId": "task-1", "taskType": "charge", "taskQueue": "payments",
+///       "status": "scheduled", "attempt": 2, "scheduledAt": "2024-01-15T10:30:05Z"
+///     }
+///   ]
+/// }
+/// ```
+///
+/// # Errors
+///
+/// - 404 Not Found - Execution not found
+/// - 503 Service Unavailable - No connection to the engine, which holds the tasks
+pub async fn get_execution_pending(
+    State(state): State<AppState>,
+    Path(execution_id): Path<String>,
+) -> Result<Json<ExecutionPendingResponse>> {
+    debug!(execution_id = %execution_id, "Getting what an execution waits on");
+
+    let response = state
+        .workflow_service()
+        .get_execution_pending(&execution_id)
+        .await?;
+
+    Ok(Json(response))
+}
+
 /// Get workflow execution result
 ///
 /// Retrieves the final result of a completed workflow execution.
@@ -386,7 +442,7 @@ pub async fn reset_execution(
 ///
 /// # Request
 ///
-/// GET /api/v1/executions?workflowName=order-processor&status=RUNNING&limit=50&offset=0
+/// GET /api/v1/executions?workflowName=order-processor&status=RUNNING&taskQueue=orders&limit=50&offset=0
 ///
 /// # Response
 ///
@@ -457,6 +513,7 @@ pub async fn list_executions(
             query.workflow_name,
             status,
             query.namespace,
+            query.task_queue.filter(|queue| !queue.is_empty()),
             query.search.filter(|text| !text.is_empty()),
             HashMap::new(),
             query.limit,
@@ -472,7 +529,7 @@ pub async fn list_executions(
 ///
 /// # Request
 ///
-/// GET /api/v1/executions/counts?namespace=default&search=order&since=2024-01-15T00:00:00Z
+/// GET /api/v1/executions/counts?namespace=default&taskQueue=orders&search=order&since=2024-01-15T00:00:00Z&groupBy=workflow
 ///
 /// # Response
 ///
@@ -480,7 +537,9 @@ pub async fn list_executions(
 /// { "total": 120, "byStatus": { "COMPLETED": 100, "FAILED": 12, "RUNNING": 8 } }
 /// ```
 ///
-/// A status no matching execution has is left out of `byStatus`.
+/// A status no matching execution has is left out of `byStatus`. With
+/// `groupBy=workflow` the response also has `byWorkflow`, the same counts per
+/// workflow type: `{ "order": { "total": 100, "byStatus": { ... } } }`.
 pub async fn count_executions(
     State(state): State<AppState>,
     Query(query): Query<CountExecutionsQuery>,
@@ -489,13 +548,24 @@ pub async fn count_executions(
         .since
         .as_ref()
         .and_then(|s| orcher_common::types::time::Timestamptz::parse_rfc3339(s).ok());
+    let by_workflow = match query.group_by.as_deref() {
+        None | Some("") => false,
+        Some("workflow") => true,
+        Some(other) => {
+            return Err(crate::error::ServerError::validation(format!(
+                "groupBy must be \"workflow\", not \"{other}\""
+            )))
+        }
+    };
     let response = state
         .workflow_service()
         .count_executions(
             query.workflow_name,
             query.namespace,
+            query.task_queue.filter(|queue| !queue.is_empty()),
             query.search.filter(|text| !text.is_empty()),
             submitted_after,
+            by_workflow,
         )
         .await?;
     Ok(Json(response))
@@ -685,46 +755,6 @@ fn parse_execution_status(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::rest::v1::models::workflows::ExecutionStatus;
-
-    #[test]
-    fn test_parse_execution_status() {
-        assert_eq!(
-            parse_execution_status("PENDING").ok(),
-            Some(ExecutionStatus::Pending)
-        );
-        assert_eq!(
-            parse_execution_status("running").ok(),
-            Some(ExecutionStatus::Running)
-        );
-        assert_eq!(
-            parse_execution_status("COMPLETED").ok(),
-            Some(ExecutionStatus::Completed)
-        );
-        assert_eq!(
-            parse_execution_status("terminated").ok(),
-            Some(ExecutionStatus::Terminated)
-        );
-        assert_eq!(
-            parse_execution_status("restarted_fresh").ok(),
-            Some(ExecutionStatus::RestartedFresh)
-        );
-        assert_eq!(
-            parse_execution_status("canceled").ok(),
-            Some(ExecutionStatus::Cancelled)
-        );
-        assert!(parse_execution_status("invalid").is_err());
-    }
-
-    #[test]
-    fn test_default_limit() {
-        assert_eq!(default_limit(), 1000);
-    }
-}
-
 /// Journal entry for REST API response
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -826,4 +856,44 @@ pub async fn get_execution_journal(
     );
 
     Ok(Json(JournalResponse { entries, total }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::rest::v1::models::workflows::ExecutionStatus;
+
+    #[test]
+    fn test_parse_execution_status() {
+        assert_eq!(
+            parse_execution_status("PENDING").ok(),
+            Some(ExecutionStatus::Pending)
+        );
+        assert_eq!(
+            parse_execution_status("running").ok(),
+            Some(ExecutionStatus::Running)
+        );
+        assert_eq!(
+            parse_execution_status("COMPLETED").ok(),
+            Some(ExecutionStatus::Completed)
+        );
+        assert_eq!(
+            parse_execution_status("terminated").ok(),
+            Some(ExecutionStatus::Terminated)
+        );
+        assert_eq!(
+            parse_execution_status("restarted_fresh").ok(),
+            Some(ExecutionStatus::RestartedFresh)
+        );
+        assert_eq!(
+            parse_execution_status("canceled").ok(),
+            Some(ExecutionStatus::Cancelled)
+        );
+        assert!(parse_execution_status("invalid").is_err());
+    }
+
+    #[test]
+    fn test_default_limit() {
+        assert_eq!(default_limit(), 1000);
+    }
 }

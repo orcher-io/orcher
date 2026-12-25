@@ -469,6 +469,8 @@ async fn a_child_holds_its_id_like_any_run() {
                         annotations: None,
                         start_delay: None,
                         request_id: None,
+                        priority: 0,
+                        fairness: Default::default(),
                     },
                     Some(parent.execution_id.clone()),
                     Some(organization),

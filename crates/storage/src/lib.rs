@@ -33,7 +33,7 @@ pub mod traits;
 /// Database migrations and schema versioning
 pub mod migrations;
 
-/// Backend implementations for PostgreSQL and Redis
+/// The PostgreSQL backend
 pub mod backends;
 
 /// Repository implementations for domain entities
@@ -45,14 +45,14 @@ pub mod stale_plan;
 /// Shard-ownership seams: shard → database pool, and node → owned shards
 pub mod sharding;
 
-/// Configuration management integration with orcher-config
-pub mod config;
-
 /// Storage utilities and helpers
 pub mod utils;
 
 /// Database setup and migration management
 pub mod setup;
+
+/// Whether a connection hears `NOTIFY`, which engines tell each other changes with.
+pub mod notifications;
 
 /// Testing utilities and framework (requires test-utils feature)
 #[cfg(feature = "test-utils")]

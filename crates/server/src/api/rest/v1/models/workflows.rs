@@ -39,10 +39,21 @@ pub struct ExecuteWorkflowRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
 
-    /// Not supported: runs are handed out in the order they become ready, so
-    /// a start that sets this is refused rather than have it ignored
+    /// Dispatch priority of the run, 0 (the default, the lowest) to 100;
+    /// higher first. Its tasks and child workflows take it unless they set
+    /// their own
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+
+    /// The key the run's work is shared out by among keys competing for the
+    /// same workers; the run's organization when unset. At most 255 bytes.
+    /// Its tasks and child workflows take it unless they set their own
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fairness_key: Option<String>,
+
+    /// The key's weight, above 0 and at most 1000; 1 when unset
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fairness_weight: Option<f32>,
 
     /// Optional idempotency key: a repeat of a start with the same key
     /// answers the run the first one started
@@ -105,6 +116,13 @@ pub struct ExecutionStatusResponse {
     /// Task queue its tasks are dispatched on
     pub task_queue: String,
 
+    /// The release the run is bound to: only workers of that release take
+    /// its next steps. `null` while unbound, when any release may take it
+    /// (written out, so a client can tell it from an engine that predates it).
+    /// Set on first claim; `POST /executions/:id/rebind` changes it.
+    #[serde(default)]
+    pub bound_version_id: Option<String>,
+
     /// Current execution status
     pub status: ExecutionStatus,
 
@@ -127,9 +145,59 @@ pub struct ExecutionStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 
+    /// Set while workers refuse the run's activations because their code
+    /// does not replay its history: the run is blocked, not idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<ActivationRefusal>,
+
     /// Execution tags
     #[serde(default)]
     pub tags: HashMap<String, String>,
+}
+
+/// Workers are refusing a run's activations: their code does not replay its
+/// history, so each hands the activation back instead of failing the run,
+/// which is offered again with backoff until code that replays it takes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationRefusal {
+    /// Where the code first disagrees with the history, as the worker that
+    /// refused last found it.
+    pub divergence: Divergence,
+    /// Refusals since the run last moved.
+    pub attempts: u32,
+    /// The first of them.
+    pub first_refused_at: Timestamptz,
+    /// The latest.
+    pub last_refused_at: Timestamptz,
+    /// The worker that refused last.
+    pub worker_identity: String,
+    /// The release that worker declared, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+}
+
+/// Where workflow code first disagrees with a run's history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Divergence {
+    /// What differs: "task type", "order of steps", ...; "non-determinism"
+    /// when the SDK reported it itself.
+    pub kind: String,
+    /// The step it is at, when it is at one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// The journal entry it was found at, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<i64>,
+    /// For a person to read.
+    pub description: String,
+    /// What the history recorded, where it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// What the code issued, where it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
 }
 
 /// Response containing execution result
@@ -227,6 +295,22 @@ pub struct ExecutionCountsResponse {
     /// Matching executions per status, keyed as an execution's `status` is in
     /// the list (`RUNNING`, `COMPLETED`, ...); a status with none is left out
     pub by_status: std::collections::BTreeMap<String, u64>,
+
+    /// The same counts per workflow type, when asked for with
+    /// `groupBy=workflow`; a type with no matching execution is left out
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_workflow: Option<std::collections::BTreeMap<String, WorkflowTypeCounts>>,
+}
+
+/// How many executions of one workflow type match the filters, per status
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTypeCounts {
+    /// All matching executions of this type
+    pub total: u64,
+
+    /// Matching executions of this type per status, keyed as in `byStatus`
+    pub by_status: std::collections::BTreeMap<String, u64>,
 }
 
 /// Response containing list of executions
@@ -284,6 +368,11 @@ pub struct ExecutionSummary {
     /// Task queue
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_queue: Option<String>,
+
+    /// Set while workers refuse the run's activations; see
+    /// [`ExecutionStatusResponse::refusal`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<ActivationRefusal>,
 
     /// Execution tags
     #[serde(default)]
@@ -412,6 +501,72 @@ impl ExecutionStatus {
     }
 }
 
+/// What a run is waiting on: its timers that have not fired and its tasks
+/// that have not finished. Both lists are empty for a run that has finished.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionPendingResponse {
+    /// Execution ID
+    pub execution_id: String,
+
+    /// Current execution status
+    pub status: ExecutionStatus,
+
+    /// Timers still to fire, soonest first
+    pub timers: Vec<PendingTimer>,
+
+    /// Tasks waiting for a worker or running on one, oldest first
+    pub tasks: Vec<PendingTask>,
+}
+
+/// A timer of a run that has not fired yet
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTimer {
+    /// What the timer is for: `fire_timer` (a timer the workflow started),
+    /// `timeout_step`, `timeout_task`, `retry_step` or `schedule_to_start_timeout`
+    pub kind: String,
+
+    /// The name the workflow gave the timer, if it has one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// When it fires
+    pub fires_at: Timestamptz,
+}
+
+/// A task of a run that has not finished
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTask {
+    /// The task's id within its workflow
+    pub task_id: String,
+
+    /// Task type
+    pub task_type: String,
+
+    /// The queue it waits on, or was taken from
+    pub task_queue: String,
+
+    /// `scheduled` (waiting for a worker) or `started` (a worker has it)
+    pub status: String,
+
+    /// Attempt number, 1 for the first
+    pub attempt: i32,
+
+    /// When this attempt was scheduled
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<Timestamptz>,
+
+    /// When a worker took it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamptz>,
+
+    /// The worker that took it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_identity: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +592,36 @@ mod tests {
         without.workflow_id = None;
         let written = serde_json::to_value(&without).unwrap();
         assert!(written.get("workflowId").is_none());
+    }
+
+    #[test]
+    fn a_run_names_its_release_or_null_while_unbound() {
+        let status = serde_json::json!({
+            "executionId": "31f014b8-2755-43d5-a53a-729b495a9acc",
+            "workflowName": "order",
+            "workflowVersion": "1.0",
+            "namespace": "default",
+            "taskQueue": "orders",
+            "boundVersionId": "build-41",
+            "status": "RUNNING",
+            "submittedAt": "2026-01-01T00:00:00Z",
+            "tags": {}
+        });
+        let parsed: ExecutionStatusResponse = serde_json::from_value(status).unwrap();
+        assert_eq!(parsed.bound_version_id.as_deref(), Some("build-41"));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["boundVersionId"],
+            "build-41"
+        );
+
+        // Unbound: any release may take it, and the field says so with `null`
+        let mut unbound = parsed;
+        unbound.bound_version_id = None;
+        let written = serde_json::to_value(&unbound).unwrap();
+        assert_eq!(
+            written.get("boundVersionId"),
+            Some(&serde_json::Value::Null)
+        );
     }
 
     #[test]

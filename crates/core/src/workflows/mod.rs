@@ -6,9 +6,11 @@ pub mod event_delivery;
 pub mod execution;
 pub mod journal;
 pub mod retry;
+pub mod task_headers;
 
-// Re-export main types for backward compatibility
+// Re-export main types
 pub use commands::{CommandProcessingResult, CommandProcessor};
+pub use execution::{stored_priority, MAX_PRIORITY};
 pub use execution::{
     BatchStartOutcome, CancelOutcome, ChildOutcome, ChildOutcomeDelivery, ChildReconciler,
     ChildReconcilerConfig, ChildRunSettings, ChildWorkflowManager, RunStart, RunTimeouts,

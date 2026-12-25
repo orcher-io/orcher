@@ -188,6 +188,25 @@ pub struct RunStart {
     /// made. `None` for a start that gave none, and for a child or a
     /// schedule's run, which are started by the engine, not by a request.
     pub request_id: Option<String>,
+    /// The run's dispatch priority, 0 (the default, the lowest) to
+    /// [`MAX_PRIORITY`]; higher first. Its activations are handed out ahead
+    /// of lower-priority ones on its queue, and its tasks and children take
+    /// it unless they ask for their own.
+    pub priority: i32,
+    /// The key the run's work is shared out by, and its weight; the defaults
+    /// (the organization, 1) when unset. Its tasks and children take them
+    /// unless they set their own.
+    pub fairness: crate::fairness::StoredFairness,
+}
+
+/// The highest dispatch priority a run or task may ask for: the range a run's
+/// row allows (V003's `workflow_exec_priority_check`).
+pub const MAX_PRIORITY: i32 = 100;
+
+/// A requested dispatch priority as a run's or task's row stores it, or
+/// `None` for one past [`MAX_PRIORITY`].
+pub fn stored_priority(priority: u32) -> Option<i32> {
+    i32::try_from(priority).ok().filter(|p| *p <= MAX_PRIORITY)
 }
 
 /// A top-level start: the run, and whether it may take a workflow id an
@@ -313,11 +332,9 @@ pub struct WorkflowExecutionService {
     execution_repository: Arc<WorkflowExecutionRepository>,
 
     /// Journal service for execution history
-    #[allow(dead_code)]
     journal_service: Arc<JournalService>,
 
     /// Outbox queue for atomic dispatch
-    #[allow(dead_code)]
     outbox_queue: Arc<OutboxQueue>,
 
     /// Event bus for publishing lifecycle events
@@ -326,24 +343,10 @@ pub struct WorkflowExecutionService {
     /// Polling manager for notifying waiting services
     polling_manager: Option<Arc<crate::engine::dispatch::PollingManager>>,
 
-    /// Message queue reference (optional, retained for API compatibility)
-    ///
-    /// NOTE: This field is no longer used for direct publishing in start_workflow.
-    /// The transactional outbox pattern (OutboxProcessor → TaskDispatchService)
-    /// now handles all workflow dispatch to ensure exactly-once semantics.
-    /// See docs/bugs/MULTI_WORKER_SCALING_BUG.md for details.
-    ///
-    /// This field is kept for backward compatibility with the public API.
-    #[allow(dead_code)]
-
     /// Workflow execution logs repository for user-facing logs
     logs_repository: Arc<WorkflowExecutionLogsRepository>,
 
-    /// Optional direct dispatch service for sync-match fast path.
-    /// When set, start_workflow calls dispatch_with_sync_match immediately
-    /// after the outbox write, bypassing the outbox processor poll delay.
-    /// The outbox entry is marked completed after successful sync-match.
-    /// Uses std::sync::OnceLock for safe one-time initialization after Arc wrapping.
+    /// The task dispatch service, set once at startup after Arc wrapping.
     task_dispatch: std::sync::OnceLock<Arc<TaskDispatchService>>,
 
     /// Ends the queued tasks a cancellation request interrupts as the request
@@ -355,6 +358,11 @@ pub struct WorkflowExecutionService {
     /// Notified when a delayed run is started here, so that the engine's
     /// `DelayedStarts` looks again at when the next one is due.
     delayed_start_wake: Arc<tokio::sync::Notify>,
+
+    /// What every start asks before its run is written: the namespace's
+    /// quotas at admission (#12). No limits until the engine keeps it
+    /// current (`crate::admission::refresh`).
+    admission: Arc<crate::admission::AdmissionControl>,
 }
 
 impl WorkflowExecutionService {
@@ -386,6 +394,40 @@ impl WorkflowExecutionService {
             task_dispatch: std::sync::OnceLock::new(),
             queued_task_cancellation: std::sync::OnceLock::new(),
             delayed_start_wake: Arc::new(tokio::sync::Notify::new()),
+            admission: Arc::new(crate::admission::AdmissionControl::new()),
+        }
+    }
+
+    /// What every start asks before its run is written: give it to
+    /// `crate::admission::refresh` to keep it current.
+    pub fn admission(&self) -> Arc<crate::admission::AdmissionControl> {
+        self.admission.clone()
+    }
+
+    /// Whether `start` may go now under its namespace's quotas, and how; a
+    /// start refused is an error to retry after the time it gives. A child
+    /// (`child`) is never refused, only delayed or held.
+    fn admit(
+        &self,
+        start: &RunStart,
+        organization_id: Option<Uuid>,
+        child: bool,
+    ) -> OrcherResult<crate::admission::Admission> {
+        match self
+            .admission
+            .admit(organization_id, &start.namespace, child)
+        {
+            crate::admission::Admission::Refuse { retry_after, limit } => {
+                Err(OrcherError::RateLimit {
+                    message: format!(
+                        "namespace '{}' is over its {limit} quota; retry after {:.1}s",
+                        start.namespace,
+                        retry_after.as_secs_f64()
+                    ),
+                    retry_after_secs: Some(retry_after.as_secs_f64().ceil().max(1.0) as u64),
+                })
+            }
+            admission => Ok(admission),
         }
     }
 
@@ -456,13 +498,16 @@ impl WorkflowExecutionService {
         parent_execution_id: Option<String>,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<WorkflowExecution> {
-        self.start_workflow_with_id(
-            Uuid::new_v4().to_string(),
-            start,
-            parent_execution_id,
-            organization_id,
-        )
-        .await
+        let execution_id = self
+            .execution_repository
+            .new_run_id(
+                organization_id,
+                &start.namespace,
+                start.workflow_id.as_deref(),
+            )
+            .to_string();
+        self.start_workflow_with_id(execution_id, start, parent_execution_id, organization_id)
+            .await
     }
 
     /// The row of a new run of `start`, not yet written: the one place a run
@@ -482,6 +527,7 @@ impl WorkflowExecutionService {
         parent_execution_id: Option<String>,
         root_execution_id: Option<String>,
         organization_id: Option<Uuid>,
+        admission: crate::admission::Admission,
     ) -> WorkflowExecution {
         // Destructured whole, so a setting added to RunStart is a compile
         // error here until it is stored.
@@ -499,6 +545,8 @@ impl WorkflowExecutionService {
             annotations,
             start_delay,
             request_id,
+            priority,
+            fairness,
         } = start;
 
         let holds_workflow_id = workflow_id.is_some();
@@ -523,7 +571,10 @@ impl WorkflowExecutionService {
             // Workflow-level retry is opt-in: a start without a retry policy
             // is not retried. An explicit policy's `maximum_attempts` has been
             // converted to the retry count by `convert_retry_policy`.
-            .max_retries(max_retries.unwrap_or(0));
+            .max_retries(max_retries.unwrap_or(0))
+            .priority(*priority)
+            .fairness_key(fairness.key.clone())
+            .fairness_weight(fairness.weight);
         if let Some(wf_id) = workflow_id {
             builder = builder.workflow_id(wf_id.clone());
         }
@@ -548,11 +599,16 @@ impl WorkflowExecutionService {
         execution.holds_workflow_id = holds_workflow_id;
         if let (Some(wf_id), true) = (workflow_id, holds_workflow_id) {
             execution.id = orcher_common::types::identifiers::ExecutionId::from_uuid(
+                // The execution id first, so a run started under an id
+                // chosen by `new_run_id` keeps it as its routing id.
                 self.execution_repository.id_beside_workflow_id(
                     organization_id,
                     namespace,
                     wf_id,
-                    |_| Uuid::new_v4(),
+                    |n| match (n, Uuid::parse_str(&execution_id)) {
+                        (0, Ok(id)) => id,
+                        _ => orcher_common::types::identifiers::new_record_id(),
+                    },
                 ),
             );
         }
@@ -564,17 +620,57 @@ impl WorkflowExecutionService {
         // claim takes it while it awaits its start, and the delayed-start
         // release lets it go then (`DelayedStarts`). It starts when it is
         // due, and its clocks with it.
+        //
+        // A start over its namespace's rate is given its slot under it as a
+        // delay, if that is later than the delay it asked for.
+        let start_delay = match admission {
+            crate::admission::Admission::After(slot) => {
+                Some(start_delay.unwrap_or_default().max(slot))
+            }
+            _ => *start_delay,
+        };
         if let Some(delay) = start_delay.filter(|delay| !delay.is_zero()) {
             let due = execution.submitted_at + delay;
             execution.start_after = Some(due);
             execution.awaiting_start = true;
             execution.started_at = Some(due);
         }
+        // A start over its namespace's open-run cap is held: awaiting its
+        // start with no due time, so neither a claim nor the delayed-start
+        // release takes it, until the cap has room and the admission release
+        // lets it go (`crate::admission::refresh`). Its clocks start then.
+        if admission == crate::admission::Admission::Hold {
+            execution.start_after = None;
+            execution.awaiting_start = true;
+            execution.started_at = None;
+        }
         // The limits the caller asked for. `None` means no limit, which is
         // what the watchers treat as "never expires" — so an unset limit and a
         // dropped one look identical.
         timeouts.apply_to(&mut execution);
         execution
+    }
+
+    /// An execution id for a child of `parent_execution_id` under
+    /// `child_workflow_id`: one that is also its routing id and lands beside
+    /// that workflow id's runs, as a top-level start's does, so the child is
+    /// found on its own database by its execution id (#245). The child
+    /// belongs to its parent's organization, which places the workflow id.
+    pub async fn new_child_run_id(
+        &self,
+        parent_execution_id: &str,
+        namespace: &str,
+        child_workflow_id: &str,
+    ) -> OrcherResult<String> {
+        let parent = self
+            .execution_repository
+            .find_by_execution_id(parent_execution_id)
+            .await?
+            .ok_or_else(|| OrcherError::not_found("parent execution", parent_execution_id))?;
+        Ok(self
+            .execution_repository
+            .new_run_id(parent.organization_id, namespace, Some(child_workflow_id))
+            .to_string())
     }
 
     /// [`start_workflow`](Self::start_workflow) under an execution id the
@@ -606,12 +702,14 @@ impl WorkflowExecutionService {
             Some(execution_id.clone())
         };
 
+        let admission = self.admit(&start, organization_id, parent_execution_id.is_some())?;
         let execution = self.new_run(
             &start,
             execution_id.clone(),
             parent_execution_id.clone(),
             root_execution_id,
             organization_id,
+            admission,
         );
         let task_queue = start.task_queue.as_str();
         let namespace = start.namespace.as_str();
@@ -699,11 +797,21 @@ impl WorkflowExecutionService {
         } else {
             // Wake the outbox processor so it picks up the new task without
             // waiting for its next poll interval.
-            self.outbox_queue.notify_new_tasks();
+            // With marks of where rows are (#251), the run's own database is
+            // marked for the processor that claims from it instead.
+            // The repository marked it as it committed.
+            if self.execution_repository.work_signals().is_none() {
+                self.outbox_queue.notify_new_tasks();
+            }
             // The outbox wake reaches task pollers, not the workflow polls.
             if let Some(ref polling_manager) = self.polling_manager {
                 polling_manager
-                    .notify_work_available(&created.task_queue, &created.namespace)
+                    .notify_run_ready(
+                        created.organization_id,
+                        &created.task_queue,
+                        &created.namespace,
+                        &created.execution_id,
+                    )
                     .await;
             }
         }
@@ -755,6 +863,44 @@ impl WorkflowExecutionService {
         )
     }
 
+    /// [`check_start_request`](Self::check_start_request) and, for a start
+    /// under a workflow id, [`check_workflow_id`](Self::check_workflow_id),
+    /// from one lookup of each database (#266). `None` for the workflow id
+    /// when the start gives none.
+    async fn check_start(
+        &self,
+        run: &RunStart,
+        policy: WorkflowIdReusePolicy,
+        organization_id: Option<Uuid>,
+    ) -> OrcherResult<(RequestCheck, Option<IdCheck>)> {
+        let found = self
+            .execution_repository
+            .start_lookups(
+                organization_id,
+                &run.namespace,
+                run.workflow_id.as_deref(),
+                run.request_id.as_deref(),
+            )
+            .await?;
+        let request = match found.by_request {
+            None => RequestCheck::New,
+            Some(earlier) => {
+                if earlier.workflow_type == run.workflow_name
+                    && earlier.workflow_id == run.workflow_id
+                {
+                    RequestCheck::Repeat(earlier)
+                } else {
+                    RequestCheck::InUse(earlier)
+                }
+            }
+        };
+        let id = run
+            .workflow_id
+            .as_ref()
+            .map(|_| Self::id_check(policy, found.holder, found.latest));
+        Ok((request, id))
+    }
+
     /// Whether `execution` is the run `run` itself made: the same request id,
     /// for the same workflow. The request id is looked up before the
     /// workflow id, so a racing repeat can find nothing by its request id and
@@ -781,33 +927,46 @@ impl WorkflowExecutionService {
         namespace: &str,
         workflow_id: &str,
     ) -> OrcherResult<IdCheck> {
-        if let Some(open) = self
+        let open = self
             .execution_repository
             .open_run_holding(organization_id, namespace, workflow_id)
-            .await?
-        {
-            return Ok(if policy == WorkflowIdReusePolicy::TerminateIfRunning {
+            .await?;
+        if open.is_some() {
+            return Ok(Self::id_check(policy, open, None));
+        }
+        let previous = self
+            .execution_repository
+            .latest_run_named(organization_id, namespace, workflow_id)
+            .await?;
+        Ok(Self::id_check(policy, None, previous))
+    }
+
+    /// What a workflow id allows a start under `policy`, given `open`, the
+    /// open run holding it, and `previous`, its latest run.
+    fn id_check(
+        policy: WorkflowIdReusePolicy,
+        open: Option<WorkflowExecution>,
+        previous: Option<WorkflowExecution>,
+    ) -> IdCheck {
+        if let Some(open) = open {
+            return if policy == WorkflowIdReusePolicy::TerminateIfRunning {
                 IdCheck::TerminateFirst(open)
             } else {
                 IdCheck::Refused {
                     execution: open,
                     open: true,
                 }
-            });
+            };
         }
-        if let Some(previous) = self
-            .execution_repository
-            .latest_run_named(organization_id, namespace, workflow_id)
-            .await?
-        {
+        if let Some(previous) = previous {
             if !policy.allows_reuse_after(&previous) {
-                return Ok(IdCheck::Refused {
+                return IdCheck::Refused {
                     execution: previous,
                     open: false,
-                });
+                };
             }
         }
-        Ok(IdCheck::Free)
+        IdCheck::Free
     }
 
     /// Terminate `open`, a run a TerminateIfRunning start replaces, through
@@ -855,7 +1014,10 @@ impl WorkflowExecutionService {
         // means the id is being fought over; say so rather than spin.
         const PASSES: usize = 5;
         for _ in 0..PASSES {
-            match self.check_start_request(&run, organization_id).await? {
+            let (request, id) = self
+                .check_start(&run, reuse_policy, organization_id)
+                .await?;
+            match request {
                 RequestCheck::New => {}
                 RequestCheck::Repeat(execution) => return Ok(StartOutcome::Repeated(execution)),
                 RequestCheck::InUse(execution) => {
@@ -872,10 +1034,7 @@ impl WorkflowExecutionService {
                     Err(e) => return Err(e),
                 }
             };
-            match self
-                .check_workflow_id(reuse_policy, organization_id, &run.namespace, &workflow_id)
-                .await?
-            {
+            match id.unwrap_or(IdCheck::Free) {
                 IdCheck::Refused { execution, .. } | IdCheck::TerminateFirst(execution)
                     if Self::made_by(&run, &execution) =>
                 {
@@ -1047,16 +1206,19 @@ impl WorkflowExecutionService {
                 .zip(&repeated)
                 .filter(|(_, repeat)| repeat.is_none())
                 .map(|(start, _)| {
-                    let execution_id = Uuid::new_v4().to_string();
-                    self.new_run(
+                    let admission = self.admit(&start.run, organization_id, false)?;
+                    let execution_id =
+                        orcher_common::types::identifiers::new_record_id().to_string();
+                    Ok(self.new_run(
                         &start.run,
                         execution_id.clone(),
                         None,
                         Some(execution_id),
                         organization_id,
-                    )
+                        admission,
+                    ))
                 })
-                .collect();
+                .collect::<OrcherResult<_>>()?;
 
             match self
                 .execution_repository
@@ -1095,37 +1257,6 @@ impl WorkflowExecutionService {
             "the batch's workflow ids changed hands on each of {PASSES} attempts to start it; \
              try again"
         )))
-    }
-
-    /// Queue workflow execution for service pickup
-    ///
-    /// ⚠️ DEPRECATED: This method is no longer used.
-    ///
-    /// Use `create_with_outbox_task` in the repository for atomic execution + outbox task creation.
-    /// This ensures atomicity and prevents orphan executions or lost dispatches.
-    ///
-    /// # Task #5: Atomic Outbox Transaction
-    ///
-    /// This method has been replaced by the atomic transaction approach in `start_workflow`.
-    /// Keeping this for backward compatibility but it should not be called.
-    #[deprecated(
-        since = "0.1.0",
-        note = "Use create_with_outbox_task for atomic transaction"
-    )]
-    #[allow(dead_code)]
-    async fn queue_workflow_execution(
-        &self,
-        execution: &WorkflowExecution,
-        _task_queue: &str,
-    ) -> OrcherResult<()> {
-        warn!(
-            execution_id = %execution.execution_id,
-            "queue_workflow_execution called but is deprecated - use atomic transaction instead"
-        );
-
-        // This method is deprecated and should not be used
-        // The atomic approach in start_workflow is now the standard
-        Ok(())
     }
 
     /// Publish workflow started event to EventBus
@@ -1369,12 +1500,12 @@ impl WorkflowExecutionService {
         // parent is the one issuing this command, so its row not being there
         // is transient or a bug, and either way the child must not be created
         // belonging to no one.
-        let organization_id = self
+        let parent = self
             .execution_repository
             .find_by_execution_id(parent_execution_id)
             .await?
-            .ok_or_else(|| OrcherError::not_found("parent execution", parent_execution_id))?
-            .organization_id;
+            .ok_or_else(|| OrcherError::not_found("parent execution", parent_execution_id))?;
+        let organization_id = parent.organization_id;
 
         // Destructured whole, so a setting added to ChildRunSettings is a
         // compile error here until it reaches the run.
@@ -1384,6 +1515,8 @@ impl WorkflowExecutionService {
             labels,
             annotations,
             timeouts,
+            priority,
+            fairness,
         } = settings;
         let start = RunStart {
             workflow_name: child_workflow_type.to_string(),
@@ -1410,6 +1543,15 @@ impl WorkflowExecutionService {
             // made once by its parent's command, not by a request.
             start_delay: None,
             request_id: None,
+            // The child's own priority if its start command asked for one,
+            // else its parent's.
+            priority: priority.unwrap_or(parent.priority),
+            // The child's own key and weight where its start command set
+            // them, else its parent's.
+            fairness: fairness.or(&crate::fairness::StoredFairness {
+                key: parent.fairness_key.clone(),
+                weight: parent.fairness_weight,
+            }),
         };
         let execution = match self
             .start_workflow_with_id(
@@ -1438,12 +1580,15 @@ impl WorkflowExecutionService {
                      in namespace '{namespace}'"
                 );
                 let root_execution_id = self.get_root_execution_id(parent_execution_id).await?;
+                // A record of the refusal, never handed out: it takes
+                // nothing of the namespace's quotas.
                 let mut refused = self.new_run(
                     &start,
                     execution_id.to_string(),
                     Some(parent_execution_id.to_string()),
                     root_execution_id,
                     organization_id,
+                    crate::admission::Admission::Now,
                 );
                 refused.holds_workflow_id = false;
                 warn!(

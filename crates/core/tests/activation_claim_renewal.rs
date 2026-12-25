@@ -38,9 +38,10 @@ use orcher_core::workflows::{
 use orcher_events::bus::EventBusConfig;
 use orcher_proto::orcher::v1::execution_service_server::ExecutionService as ExecutionServiceTrait;
 use orcher_proto::orcher::v1::{
-    command, ActivationCheckpoint, ActivationCheckpointAnswer, CheckpointWorkflowExecutionRequest,
-    Command, CommandType, CompleteWorkflowCommandAttributes, CompleteWorkflowExecutionRequest,
-    PollWorkflowExecutionRequest, PollWorkflowExecutionResponse,
+    command, journal_entry, ActivationCheckpoint, ActivationCheckpointAnswer,
+    CheckpointWorkflowExecutionRequest, Command, CommandType, CompleteWorkflowCommandAttributes,
+    CompleteWorkflowExecutionRequest, PollWorkflowExecutionRequest, PollWorkflowExecutionResponse,
+    RecordStepResultCommandAttributes, StepType,
 };
 use orcher_storage::repositories::domains::worker::WorkerInstanceRepository;
 use orcher_storage::repositories::domains::workflow_execution::Resume;
@@ -57,6 +58,9 @@ use uuid::Uuid;
 const NAMESPACE: &str = "default";
 /// The engine's claim timeout, for runs without a task timeout of their own.
 const CLAIM_TIMEOUT_SECS: i64 = 300;
+/// The term for a worker that says it renews its claims, where the run sets
+/// none.
+const RENEWING_TERM_SECS: i64 = 30;
 /// Each engine records what it sees every second here, and a process unseen
 /// for three of those has lapsed.
 const REFRESH: Duration = Duration::from_secs(1);
@@ -150,7 +154,8 @@ async fn engine(pool: &PgPool, max_activation: Duration, release_lapsed: bool) -
             task_execution_repo,
             pool.clone(),
         )
-        .with_claim_renewal(CLAIM_TIMEOUT_SECS, max_activation),
+        .with_claim_renewal(CLAIM_TIMEOUT_SECS, max_activation)
+        .with_renewing_claim_term(Duration::from_secs(RENEWING_TERM_SECS as u64)),
     );
 
     let stop = release_lapsed.then(|| {
@@ -241,6 +246,37 @@ async fn poll(
         .await
         .expect("poll")
         .into_inner()
+}
+
+/// Poll as a worker that says it renews its claims.
+async fn poll_renewing(
+    service: &ExecutionService,
+    task_queue: &str,
+    process: &Process,
+) -> PollWorkflowExecutionResponse {
+    service
+        .poll_workflow_execution(Request::new(PollWorkflowExecutionRequest {
+            task_queue: task_queue.to_string(),
+            namespace: NAMESPACE.to_string(),
+            identity: process.identity.clone(),
+            poll_timeout: Some(orcher_proto::prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            }),
+            worker_instance_id: process.instance.clone(),
+            renews_claims: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("poll")
+        .into_inner()
+}
+
+fn seconds(secs: i64) -> Option<orcher_proto::prost_types::Duration> {
+    Some(orcher_proto::prost_types::Duration {
+        seconds: secs,
+        nanos: 0,
+    })
 }
 
 /// Renew the activation `activation` was handed in, as `process`, and
@@ -388,6 +424,7 @@ async fn released_within(pool: &PgPool, id: Uuid, within: Duration) -> bool {
 async fn cleanup(pool: &PgPool, id: Uuid, processes: &[&Process]) {
     for q in [
         "DELETE FROM outbox_queue WHERE workflow_id = $1",
+        "DELETE FROM execution_log WHERE workflow_id = $1",
         "DELETE FROM workflow_execution_journal WHERE execution_id IN \
          (SELECT execution_id FROM workflow_executions WHERE id = $1)",
         "DELETE FROM workflow_execution_logs WHERE execution_id IN \
@@ -478,10 +515,169 @@ async fn a_renewal_extends_the_claim() {
     cleanup(&pool, id, &[&a]).await;
 }
 
+/// A step's result, as the worker sends it on a checkpoint.
+fn step_result(step: &str, result: &str) -> Command {
+    Command {
+        command_type: CommandType::RecordStepResult as i32,
+        attributes: Some(command::Attributes::RecordStepResult(
+            RecordStepResultCommandAttributes {
+                step_name: step.to_string(),
+                step_type: StepType::Closure as i32,
+                result: result.as_bytes().to_vec(),
+                failure: None,
+                execution_attempt: 1,
+            },
+        )),
+    }
+}
+
+/// The results the run's journal holds, by step, in the order written.
+async fn journaled_steps(pool: &PgPool, execution_id: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT payload->>'step_name', COALESCE(payload->>'result', '') \
+         FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'StepCompleted' ORDER BY id",
+    )
+    .bind(execution_id)
+    .fetch_all(pool)
+    .await
+    .expect("read the journal")
+}
+
+/// The results of steps an activation has finished, sent on a checkpoint, are
+/// recorded at once and the claim renewed, so a worker that dies later in the
+/// activation does not run them again. The completion carrying them again
+/// records nothing more. An activation that no longer holds the claim records
+/// nothing: its results are the newer activation's to send.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_checkpoint_records_the_steps_an_activation_has_finished() {
+    let pool = pool().await;
+    let engine = engine(&pool, DAY, false).await;
+    let (id, execution_id, task_queue) = workflow(&pool, None).await;
+    let a = process();
+    let b = process();
+
+    let first = poll(&engine.service, &task_queue, &a).await;
+    assert!(
+        first.checkpoint_commands_accepted,
+        "the poll says step results may ride on a checkpoint"
+    );
+    let answer = checkpoint_with(
+        &engine.service,
+        &a,
+        &first,
+        &first.stream_entry_id,
+        vec![step_result("step-1", "1"), step_result("step-2", "2")],
+    )
+    .await;
+    assert_eq!(
+        answer.refused_code, 0,
+        "refused: {}",
+        answer.refused_message
+    );
+    assert!(
+        claim_of(&pool, id).await.renewed,
+        "and the claim is renewed"
+    );
+    let recorded = journaled_steps(&pool, &execution_id).await;
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|(step, _)| step.as_str())
+            .collect::<Vec<_>>(),
+        ["step-1", "step-2"],
+        "recorded at once, in the order sent: {recorded:?}"
+    );
+    assert_eq!(claim_of(&pool, id).await.completed_activation, None);
+
+    // The same results again, with the next one: only the new one is added.
+    let again = checkpoint_with(
+        &engine.service,
+        &a,
+        &first,
+        &first.stream_entry_id,
+        vec![step_result("step-2", "22"), step_result("step-3", "3")],
+    )
+    .await;
+    assert_eq!(again.refused_code, 0, "refused: {}", again.refused_message);
+    assert_eq!(
+        journaled_steps(&pool, &execution_id).await,
+        [
+            ("step-1".to_string(), "1".to_string()),
+            ("step-2".to_string(), "2".to_string()),
+            ("step-3".to_string(), "3".to_string()),
+        ],
+        "a step already recorded keeps its first result"
+    );
+
+    // The worker dies; the claim runs out and the run goes to another.
+    sqlx::query(
+        "UPDATE workflow_executions SET claim_timeout_at = NOW() - INTERVAL '1 second' \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    engine.repo.reclaim_expired().await.unwrap();
+    let second = poll(&engine.service, &task_queue, &b).await;
+    assert_eq!(second.execution_id, first.execution_id);
+    let replayed: Vec<String> = second
+        .journal
+        .iter()
+        .filter_map(|entry| match &entry.attributes {
+            Some(journal_entry::Attributes::StepCompleted(step)) => Some(step.step_name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replayed,
+        ["step-1", "step-2", "step-3"],
+        "the next activation is handed the finished steps"
+    );
+
+    // The old activation's late results record nothing.
+    let late = checkpoint_with(
+        &engine.service,
+        &a,
+        &first,
+        &first.stream_entry_id,
+        vec![step_result("step-4", "4")],
+    )
+    .await;
+    assert_eq!(late.refused_code, Code::FailedPrecondition as i32);
+    assert_eq!(journaled_steps(&pool, &execution_id).await.len(), 3);
+
+    // The new one completes, carrying the results again among its commands.
+    let mut completion = complete(&b, &second);
+    completion.get_mut().commands.splice(
+        0..0,
+        [step_result("step-1", "1"), step_result("step-4", "4")],
+    );
+    engine
+        .service
+        .complete_workflow_execution(completion)
+        .await
+        .expect("the completion repeating recorded results is applied");
+    assert_eq!(
+        journaled_steps(&pool, &execution_id)
+            .await
+            .iter()
+            .map(|(step, _)| step.as_str())
+            .collect::<Vec<_>>(),
+        ["step-1", "step-2", "step-3", "step-4"],
+        "each step recorded once"
+    );
+
+    cleanup(&pool, id, &[&a, &b]).await;
+}
+
 /// A checkpoint for an activation that no longer holds the claim renews
 /// nothing: not once the claim has run out and been taken back, not for an
 /// activation superseded by a newer one, and not once it has completed. A
-/// malformed one — no token, a token for another run, commands — is refused
+/// malformed one — no token, a token for another run, a command other than
+/// a step's result — is refused
 /// as such, and one for a run the caller cannot see is not found.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
@@ -770,4 +966,85 @@ async fn a_renewal_counts_as_a_sighting_until_renewals_stop() {
     assert_eq!(late.refused_code, Code::FailedPrecondition as i32);
 
     cleanup(&pool, id, &[&a]).await;
+}
+
+/// A worker that says it renews its claims is given a short term where the
+/// run sets none, and each renewal gives it that term again: an activation it
+/// never answers is handed out again within it, not after the claim timeout
+/// (orcher-io/orcher#223). Any other worker keeps the claim timeout, renewed
+/// or not, and a run's own task timeout is its term whoever polls.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_that_renews_is_given_a_short_term() {
+    let pool = pool().await;
+    let engine = engine(&pool, DAY, false).await;
+
+    // Renewing, no task timeout: the short term, kept on renewal.
+    let (id, _, task_queue) = workflow(&pool, None).await;
+    let a = process();
+    let activation = poll_renewing(&engine.service, &task_queue, &a).await;
+    assert_eq!(activation.claim_term, seconds(RENEWING_TERM_SECS));
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (RENEWING_TERM_SECS as f64 - 2.0..=RENEWING_TERM_SECS as f64 + 0.5).contains(&expires_in),
+        "{expires_in}s left"
+    );
+    // Most of the term gone, then renewed: the short term again.
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_at = NOW() - INTERVAL '28 seconds', \
+                claim_timeout_at = NOW() + INTERVAL '2 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let answer = checkpoint(&engine.service, &a, &activation).await;
+    assert_eq!(
+        answer.refused_code, 0,
+        "refused: {}",
+        answer.refused_message
+    );
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (RENEWING_TERM_SECS as f64 - 2.0..=RENEWING_TERM_SECS as f64 + 0.5).contains(&expires_in),
+        "renewed for the short term: {expires_in}s left"
+    );
+    // And again: a renewal keeps the term the last one gave.
+    let answer = checkpoint(&engine.service, &a, &activation).await;
+    assert_eq!(
+        answer.refused_code, 0,
+        "refused: {}",
+        answer.refused_message
+    );
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (RENEWING_TERM_SECS as f64 - 2.0..=RENEWING_TERM_SECS as f64 + 0.5).contains(&expires_in),
+        "{expires_in}s left"
+    );
+    cleanup(&pool, id, &[&a]).await;
+
+    // Not renewing: the claim timeout, kept on renewal.
+    let (id, _, task_queue) = workflow(&pool, None).await;
+    let b = process();
+    let activation = poll(&engine.service, &task_queue, &b).await;
+    assert_eq!(activation.claim_term, seconds(CLAIM_TIMEOUT_SECS));
+    let answer = checkpoint(&engine.service, &b, &activation).await;
+    assert_eq!(
+        answer.refused_code, 0,
+        "refused: {}",
+        answer.refused_message
+    );
+    let expires_in = claim_of(&pool, id).await.expires_in.unwrap();
+    assert!(
+        (CLAIM_TIMEOUT_SECS as f64 - 2.0..=CLAIM_TIMEOUT_SECS as f64 + 0.5).contains(&expires_in),
+        "{expires_in}s left"
+    );
+    cleanup(&pool, id, &[&b]).await;
+
+    // Renewing, with a task timeout of the run's own: that is its term.
+    let (id, _, task_queue) = workflow(&pool, Some(120)).await;
+    let c = process();
+    let activation = poll_renewing(&engine.service, &task_queue, &c).await;
+    assert_eq!(activation.claim_term, seconds(120));
+    cleanup(&pool, id, &[&c]).await;
 }

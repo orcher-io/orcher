@@ -26,6 +26,15 @@ pub mod domains;
 /// ExecutionLog repository (v2.2 durable execution)
 pub mod execution_log;
 
+/// The starvation guard on claims that hand work out by priority
+pub mod starvation;
+
+/// The fairness gate every claim consults
+pub mod admission;
+pub mod fair_turns;
+pub mod handout_gate;
+pub mod rate_limits;
+
 // Re-export commonly used base types
 pub use base::{
     crud::CrudOperations,
@@ -36,8 +45,8 @@ pub use base::{
 
 // Re-export ExecutionLog repository types
 pub use execution_log::{
-    ExecutionLogEntry, ExecutionLogFilter, ExecutionLogRepository, ExecutionLogStatus,
-    ExecutionStepType, PostgresExecutionLogRepository, WorkflowExecutionStats,
+    init_step_log_writer, ExecutionLogEntry, ExecutionLogFilter, ExecutionLogRepository,
+    ExecutionLogStatus, ExecutionStepType, PostgresExecutionLogRepository, WorkflowExecutionStats,
 };
 
 #[cfg(test)]

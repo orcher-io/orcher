@@ -75,6 +75,11 @@ impl AppState {
                 Arc::new(crate::services::workflow::WorkflowService::new_stub(
                     execution_repository.clone(),
                     logs_repository.clone(),
+                    Arc::new(
+                        orcher_storage::repositories::domains::coordination::TimerRepository::new(
+                            Arc::new(pool.clone()),
+                        ),
+                    ),
                 )),
             )
         } else {
@@ -90,6 +95,7 @@ impl AppState {
                         Arc::new(crate::services::workflow::WorkflowService::new(
                             execution_repository.clone(),
                             logs_repository.clone(),
+            Arc::new(orcher_storage::repositories::domains::coordination::TimerRepository::new(Arc::new(pool.clone()))),
                             client.clone(),
                         ));
 
@@ -117,6 +123,7 @@ impl AppState {
                         Arc::new(crate::services::workflow::WorkflowService::new_stub(
                             execution_repository.clone(),
                             logs_repository.clone(),
+            Arc::new(orcher_storage::repositories::domains::coordination::TimerRepository::new(Arc::new(pool.clone()))),
                         )),
                     )
                 }
@@ -152,6 +159,11 @@ impl AppState {
         let workflow_service = Arc::new(crate::services::workflow::WorkflowService::new(
             execution_repository.clone(),
             logs_repository,
+            Arc::new(
+                orcher_storage::repositories::domains::coordination::TimerRepository::new(
+                    Arc::new(pool.clone()),
+                ),
+            ),
             workflow_client.clone(),
         ));
         Self::from_parts(
@@ -310,6 +322,11 @@ impl AppState {
         let workflow_service = Arc::new(crate::services::workflow::WorkflowService::new_stub(
             execution_repository.clone(),
             logs_repository,
+            Arc::new(
+                orcher_storage::repositories::domains::coordination::TimerRepository::new(
+                    Arc::new(pool.clone()),
+                ),
+            ),
         ));
         let auth_provider: Arc<dyn crate::auth::AuthProvider> =
             Arc::new(crate::auth::NoOpAuthProvider);

@@ -318,6 +318,41 @@ impl CommandProcessor {
         Ok(())
     }
 
+    /// Record the results of steps a running activation has finished, which
+    /// its worker sent ahead of the completion on a checkpoint, in the order
+    /// it sent them. Only RecordStepResult commands; the caller checks.
+    ///
+    /// A result over the payload limits is not recorded here: the completion
+    /// carries it again and fails the run with the reason, as it would have.
+    pub async fn record_finished_steps(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        commands: &[Command],
+    ) -> OrcherResult<()> {
+        for command in commands {
+            if let Some(reason) = oversized_payload(command, &self.payload_limits) {
+                debug!(
+                    workflow_id = %workflow_id,
+                    execution_id = %execution_id,
+                    reason = %reason,
+                    "Step result over the payload limits left for the completion"
+                );
+                continue;
+            }
+            handlers::task::handle_record_step_result(
+                &self.journal_service,
+                &self.execution_log_repository,
+                &self.logs_repository,
+                workflow_id,
+                execution_id,
+                command,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Process commands and return result with scheduled tasks for eager dispatch
     #[instrument(skip(self, commands), fields(
         workflow_id = %workflow_id,
@@ -331,6 +366,39 @@ impl CommandProcessor {
         execution_id: &str,
         namespace: &str,
         commands: Vec<Command>,
+    ) -> OrcherResult<CommandProcessingResult> {
+        self.process_commands_returning(workflow_id, execution_id, namespace, commands, None)
+            .await
+    }
+
+    /// [`process_commands_with_result`](Self::process_commands_with_result),
+    /// starting the tasks it schedules that go back with the completion, as
+    /// `eager` offers room for, in the transactions that write them; they are
+    /// in the result's `eager_started` (orcher-io/orcher#214).
+    pub async fn process_commands_returning(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        namespace: &str,
+        commands: Vec<Command>,
+        eager: Option<&super::EagerReturn>,
+    ) -> OrcherResult<CommandProcessingResult> {
+        let mut result = self
+            .apply_commands(workflow_id, execution_id, namespace, commands, eager)
+            .await?;
+        if let Some(eager) = eager {
+            result.eager_started = eager.take_started();
+        }
+        Ok(result)
+    }
+
+    async fn apply_commands(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        namespace: &str,
+        commands: Vec<Command>,
+        eager: Option<&super::EagerReturn>,
     ) -> OrcherResult<CommandProcessingResult> {
         let mut result = CommandProcessingResult::new();
 
@@ -353,7 +421,51 @@ impl CommandProcessor {
         let commands = screen_payloads(workflow_id, execution_id, commands, &self.payload_limits);
 
         // Process each command in order
-        for (index, command) in commands.iter().enumerate() {
+        let mut next = 0;
+        while next < commands.len() {
+            // A run of ScheduleTask commands is applied in one go; see
+            // handle_schedule_tasks_with_result.
+            let run = self.schedule_task_run(workflow_id, execution_id, &commands[next..]);
+            if run.len() > 1 {
+                let scheduled = handlers::task::handle_schedule_tasks_with_result(
+                    &self.journal_service,
+                    &self.task_execution_repository,
+                    &self.coordinator,
+                    &self.logs_repository,
+                    workflow_id,
+                    execution_id,
+                    namespace,
+                    &run,
+                    eager,
+                )
+                .await
+                .inspect_err(|e| {
+                    error!(
+                        workflow_id = %workflow_id,
+                        execution_id = %execution_id,
+                        command_index = next,
+                        commands = run.len(),
+                        error = %e,
+                        "Failed to process a run of ScheduleTask commands"
+                    );
+                })?;
+                for task in scheduled.into_iter().flatten() {
+                    debug!(
+                        workflow_id = %workflow_id,
+                        execution_id = %execution_id,
+                        task_id = %task.task_id,
+                        task_execution_id = %task.id,
+                        "EAGER_TASK: Captured scheduled task for eager return"
+                    );
+                    result.scheduled_tasks.push(task);
+                }
+                result.commands_processed += run.len();
+                next += run.len();
+                continue;
+            }
+            let index = next;
+            let command = &commands[index];
+            next += 1;
             debug!(
                 workflow_id = %workflow_id,
                 execution_id = %execution_id,
@@ -386,7 +498,13 @@ impl CommandProcessor {
 
             // Route command and capture scheduled tasks
             match self
-                .process_single_command_with_result(workflow_id, execution_id, namespace, command)
+                .process_single_command_with_result(
+                    workflow_id,
+                    execution_id,
+                    namespace,
+                    command,
+                    eager,
+                )
                 .await
             {
                 Ok(CommandOutput::RefusedChild(child_execution_id)) => {
@@ -470,6 +588,29 @@ impl CommandProcessor {
         Ok(result)
     }
 
+    /// The ScheduleTask commands at the start of `commands` that can be
+    /// applied together: each one readable, so a command refused as invalid is
+    /// still refused on its own, with its own index, as before.
+    fn schedule_task_run<'c>(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        commands: &'c [Command],
+    ) -> Vec<&'c Command> {
+        if uuid::Uuid::parse_str(workflow_id).is_err()
+            || uuid::Uuid::parse_str(execution_id).is_err()
+        {
+            return Vec::new();
+        }
+        commands
+            .iter()
+            .take_while(|command| {
+                CommandType::try_from(command.command_type) == Ok(CommandType::ScheduleTask)
+                    && handlers::task::plan_schedule_task(command).is_ok()
+            })
+            .collect()
+    }
+
     /// Process a single command, returning what it produced that the caller
     /// acts on once the completion is applied.
     async fn process_single_command_with_result(
@@ -478,6 +619,7 @@ impl CommandProcessor {
         execution_id: &str,
         namespace: &str,
         command: &Command,
+        eager: Option<&super::EagerReturn>,
     ) -> OrcherResult<CommandOutput> {
         match CommandType::try_from(command.command_type) {
             Ok(CommandType::StartChildWorkflow) => Ok(
@@ -504,6 +646,7 @@ impl CommandProcessor {
                 execution_id,
                 namespace,
                 command,
+                eager,
             )
             .await
             .map(|task| {
@@ -561,7 +704,6 @@ impl CommandProcessor {
                     &self.journal_service,
                     &self.task_execution_repository,
                     &self.coordinator,
-                    &self.polling_manager,
                     &self.logs_repository,
                     workflow_id,
                     execution_id,
@@ -697,6 +839,10 @@ impl CommandProcessor {
                 .await
             }
             Ok(CommandType::UpsertLabels) => self.handle_upsert_labels(execution_id, command).await,
+            Ok(CommandType::RecordPatch) => {
+                self.handle_record_patch(workflow_id, execution_id, command)
+                    .await
+            }
             Ok(CommandType::Unspecified) | Err(_) => {
                 warn!(
                     workflow_id = %workflow_id,
@@ -714,6 +860,48 @@ impl CommandProcessor {
                 )))
             }
         }
+    }
+
+    /// Records a patch marker: journals it, once, among the completion's other
+    /// commands in the order the worker sent them, so a step after it is
+    /// never journaled without it, and labels the run `orcher.patch.<id>`.
+    async fn handle_record_patch(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        command: &Command,
+    ) -> OrcherResult<()> {
+        let patch_id = match command.attributes.as_ref() {
+            Some(orcher_proto::orcher::v1::command::Attributes::RecordPatch(patch)) => {
+                patch.patch_id.as_str()
+            }
+            _ => {
+                return Err(OrcherError::invalid_input(
+                    "Missing record_patch attributes",
+                ))
+            }
+        };
+        if patch_id.is_empty() {
+            return Err(OrcherError::invalid_input(
+                "A patch marker needs a patch id",
+            ));
+        }
+        let appended = self
+            .journal_service
+            .append_patch_recorded_once(workflow_id, execution_id, patch_id)
+            .await?;
+        let label = serde_json::json!({ crate::workflows::journal::patch_label(patch_id): "true" });
+        self.workflow_execution_repository
+            .update_labels(execution_id, &label)
+            .await?;
+        debug!(
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
+            patch_id = %patch_id,
+            appended,
+            "Recorded patch marker"
+        );
+        Ok(())
     }
 
     /// Handle UpsertLabels command — merge new attributes into existing ones
@@ -747,69 +935,5 @@ impl CommandProcessor {
         );
 
         Ok(())
-    }
-}
-
-// ================================================================================================
-// TESTS
-// ================================================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use orcher_storage::repositories::domains::journal::JournalRepository;
-    use sqlx::PgPool;
-
-    #[allow(dead_code)]
-    fn create_test_processor(pool: PgPool) -> CommandProcessor {
-        let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
-        let journal_service = Arc::new(JournalService::new(journal_repo));
-
-        use crate::engine::queues::outbox::OutboxQueue;
-        use crate::events::EventBus;
-        use crate::workflows::WorkflowExecutionService;
-        use orcher_events::bus::EventBusConfig;
-        use orcher_storage::repositories::domains::child_workflow::ChildWorkflowRepository;
-        use orcher_storage::repositories::domains::coordination::OutboxRepository;
-        use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
-        use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
-        use orcher_storage::repositories::PostgresExecutionLogRepository;
-
-        let child_repo = Arc::new(ChildWorkflowRepository::new(pool.clone()));
-        let exec_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
-        let outbox_repo = Arc::new(OutboxRepository::new(Arc::new(pool.clone())));
-        let outbox_queue = Arc::new(OutboxQueue::new(outbox_repo));
-        let event_bus = EventBus::new(EventBusConfig::default());
-        let execution_log_repo = Arc::new(PostgresExecutionLogRepository::new(pool.clone()));
-        let task_execution_repo = Arc::new(TaskExecutionRepository::new(pool.clone()));
-
-        let workflow_execution_service = Arc::new(WorkflowExecutionService::new(
-            exec_repo.clone(),
-            journal_service.clone(),
-            outbox_queue.clone(),
-            event_bus.clone(),
-            pool.clone(),
-        ));
-
-        let child_workflow_manager = Arc::new(ChildWorkflowManager::new(
-            child_repo,
-            journal_service.clone(),
-            workflow_execution_service,
-        ));
-
-        CommandProcessor::new(
-            journal_service,
-            child_workflow_manager,
-            event_bus,
-            execution_log_repo,
-            task_execution_repo,
-            exec_repo,
-            Arc::new(pool),
-        )
-    }
-
-    #[test]
-    fn test_command_processor_creation() {
-        // Just ensure it compiles without database
     }
 }

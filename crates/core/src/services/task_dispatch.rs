@@ -2,46 +2,16 @@
 
 use crate::engine::dispatch::PollingManager;
 use crate::engine::queues::OutboxTask;
-use crate::engine::state::high_perf_cache::HighPerfCache;
 use orcher_common::error::{OrcherError, OrcherResult};
 use orcher_storage::repositories::domains::journal::JournalRepository;
 use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
-
-/// Outcome of a dispatch operation
-#[derive(Debug, Clone)]
-pub enum DispatchOutcome {
-    /// Fast-path: Worker received complete response immediately at dispatch time
-    FastPathMatched {
-        /// ID of the worker that received the work
-        worker_id: String,
-        /// Redis stream entry ID for tracking
-        stream_entry_id: String,
-    },
-    /// Sync-match: Worker received work directly without polling Redis
-    SyncMatched {
-        /// ID of the worker that received the work
-        worker_id: String,
-    },
-    /// Affinity routing: Work sent to preferred worker
-    AffinityRouted {
-        /// ID of the worker that received the work
-        worker_id: String,
-    },
-    /// Normal path: Work queued to Redis/PostgreSQL
-    Queued {
-        /// Redis stream entry ID if queued to streams
-        stream_entry_id: Option<String>,
-    },
-}
+use tracing::{debug, warn};
 
 /// Service responsible for dispatching tasks to workers
 ///
-/// This service encapsulates the logic for:
-/// - Fast-path dispatch with cached state (sub-ms latency)
-/// - Sync-match dispatch to waiting workers
-/// - Legacy: Redis Lists or PostgreSQL-only polling
+/// It wakes the polls waiting on the queue of the work in an outbox row,
+/// which pollers then claim from PostgreSQL.
 pub struct TaskDispatchService {
     /// Polling manager for PostgreSQL-based notifications
     polling_manager: Arc<PollingManager>,
@@ -49,9 +19,6 @@ pub struct TaskDispatchService {
     workflow_execution_repo: Option<Arc<WorkflowExecutionRepository>>,
     /// Journal repository (fast-path)
     journal_repo: Option<Arc<JournalRepository>>,
-    /// Workflow state cache (fast-path)
-    #[allow(dead_code)]
-    state_cache: Option<Arc<HighPerfCache>>,
     /// Matching store (partitioned task delivery). When set, a `DispatchTask` is
     /// transferred into its `(namespace, task_queue)` matching partition instead of the
     /// legacy task-dispatch path — the emitter side of the matching layer. Unset ⇒
@@ -59,11 +26,9 @@ pub struct TaskDispatchService {
     matching_store: std::sync::OnceLock<
         Arc<dyn orcher_storage::repositories::domains::matching::MatchingStore>,
     >,
-    /// Task polling manager. Its `task_waiters` are what the activity task pollers
-    /// register in — a SEPARATE registry from `polling_manager`'s. Set so a dispatch
-    /// wakes those pollers directly; without it they only re-check on their ~200ms
-    /// retry interval, which is the delivery-latency floor. Unset ⇒ unchanged (the
-    /// pollers still claim on their retry).
+    /// Task polling manager, whose waiting task polls a dispatch wakes; without
+    /// it they only re-check on their ~200ms retry interval. Unset ⇒ unchanged
+    /// (the pollers still claim on their retry).
     task_polling_manager: std::sync::OnceLock<Arc<crate::engine::dispatch::TaskPollingManager>>,
 }
 
@@ -72,32 +37,22 @@ impl TaskDispatchService {
     ///
     /// # Arguments
     /// * `polling_manager` - Manager for PostgreSQL polling and notifications
-    /// * `redis_queue` - Optional Redis queue for fast task delivery
     pub fn new(polling_manager: Arc<PollingManager>) -> Self {
         Self {
             polling_manager,
             workflow_execution_repo: None,
             journal_repo: None,
-            state_cache: None,
             matching_store: std::sync::OnceLock::new(),
             task_polling_manager: std::sync::OnceLock::new(),
         }
     }
 
-    /// Create with sync-match support
-    ///
-    /// # Arguments
-    /// * `polling_manager` - Manager with WaitersRegistry for sync-match
-    /// * `state_cache` - High-performance cache for fast-path optimization
-    pub fn with_sync_match(
-        polling_manager: Arc<PollingManager>,
-        state_cache: Arc<HighPerfCache>,
-    ) -> Self {
+    /// As [`Self::new`]; kept for the engine's sync-match configuration.
+    pub fn with_sync_match(polling_manager: Arc<PollingManager>) -> Self {
         Self {
             polling_manager,
             workflow_execution_repo: None,
             journal_repo: None,
-            state_cache: Some(state_cache),
             matching_store: std::sync::OnceLock::new(),
             task_polling_manager: std::sync::OnceLock::new(),
         }
@@ -138,92 +93,10 @@ impl TaskDispatchService {
         let _ = self.task_polling_manager.set(manager);
     }
 
-    /// Dispatch with fast-path optimization
-    ///
-    /// Flow:
-    /// 1. Durability is the outbox row, already committed with the workflow state
-    /// 2. Check if worker is waiting (peek_waiter)
-    /// 3. If yes, notify the waiter immediately
-    /// 4. Worker will load state when it processes the notification
-    ///
-    /// Note: Full response building happens on the worker side to avoid
-    /// incomplete PollExecutionResponse construction. This still achieves
-    /// sub-millisecond notification latency.
-    pub async fn dispatch_with_fast_path(
-        &self,
-        namespace: &str,
-        task_queue: &str,
-        execution_id: &str,
-    ) -> OrcherResult<DispatchOutcome> {
-        // For now, delegate to sync-match which handles notification properly
-        // Future optimization: pre-build response from cache if available
-        self.dispatch_with_sync_match(namespace, task_queue, execution_id)
-            .await
-    }
-
-    /// Dispatch with sync-match (simplified notification)
-    ///
-    /// Flow:
-    /// 1. Durability is the outbox row, already committed with the workflow state
-    /// 2. Notify polling manager (which wakes waiting workers)
-    /// 3. Return outcome based on whether workers are waiting
-    pub async fn dispatch_with_sync_match(
-        &self,
-        namespace: &str,
-        task_queue: &str,
-        execution_id: &str,
-    ) -> OrcherResult<DispatchOutcome> {
-        // Durability is the outbox row, written in the same PostgreSQL
-        // transaction as the workflow state that produced this task. A Redis
-        // Streams XADD used to run first, but it could never have been the
-        // durable record: it cannot commit atomically with that transaction, and
-        // nothing ever read the stream back. The match and the wake below are
-        // in-process, so removing the write leaves delivery unchanged.
-
-        // Step 2: Check if sync-match is enabled and workers are waiting
-        let has_waiting_worker = if self.polling_manager.is_sync_match_enabled() {
-            self.polling_manager
-                .peek_waiting_worker(namespace, task_queue)
-                .is_some()
-        } else {
-            false
-        };
-
-        // Step 3: Notify polling manager (wakes waiting workers or queues for poll)
-        self.polling_manager
-            .notify_work_available(task_queue, namespace)
-            .await;
-
-        // Step 4: Return appropriate outcome
-        if has_waiting_worker {
-            debug!(
-                execution_id = %execution_id,
-                "Sync-match notification sent to waiting worker"
-            );
-
-            Ok(DispatchOutcome::SyncMatched {
-                worker_id: "notified".to_string(), // Actual worker_id determined by PollingManager
-            })
-        } else {
-            info!(
-                execution_id = %execution_id,
-                "Queued for polling (no waiting workers)"
-            );
-
-            Ok(DispatchOutcome::Queued {
-                // No stream entry: the durable record is the outbox row. Other
-                // call sites already pass None/empty here; the field is vestigial
-                // and goes with the rest of the Streams plumbing.
-                stream_entry_id: None,
-            })
-        }
-    }
-
     /// Dispatch a workflow step execution
     ///
-    /// This handles `DispatchStep` tasks by:
-    /// 1. Pushing to Redis matching queue (if available)
-    /// 2. Notifying PostgreSQL pollers
+    /// This handles `DispatchStep` tasks by
+    /// notifying the PostgreSQL pollers of its queue.
     ///
     /// # Arguments
     /// * `task` - The outbox task containing workflow dispatch information
@@ -314,14 +187,15 @@ impl TaskDispatchService {
             })
             .await?;
 
-        // Wake the ACTIVITY task pollers. They register their waiters in the
-        // `TaskPollingManager` registry — a different one from `polling_manager` — so the
-        // `polling_manager` notify below never reaches them, and they'd otherwise only
-        // claim this task on their ~200ms retry (the delivery-latency floor). Enqueue is
-        // committed above, so the row is visible when a woken poller claims. When the
-        // manager isn't wired, behavior is unchanged (pollers wait for their retry).
+        // Wake a task poll of the task's organization. Task polls wait in the
+        // `TaskPollingManager`, which the `polling_manager` notify below never
+        // reaches, so they'd otherwise only claim this task on their ~200ms
+        // retry. Enqueue is committed above, so the row is visible when a woken
+        // poller claims. When the manager isn't wired, pollers wait for their
+        // retry.
         if let Some(tpm) = self.task_polling_manager.get() {
-            tpm.notify_work_available(&task_queue, &namespace).await;
+            tpm.notify_work_available(task.organization_id, &task_queue, &namespace)
+                .await;
         }
 
         self.polling_manager
@@ -409,73 +283,12 @@ impl TaskDispatchService {
 
         match task_type_str.as_str() {
             "DispatchStep" => {
-                // Sync-match: hand the step straight to a worker that is already
-                // waiting, instead of leaving it for the next poll. Gated on the
-                // capability itself — the polling manager having a waiters registry
-                // — rather than on a Redis client being present, which is what it
-                // used to key off even though the handoff was always in-process.
-                if self.polling_manager.is_sync_match_enabled() {
-                    // Extract execution details from payload
-                    let payload = &task.payload;
-                    let task_queue = payload
-                        .get("task_queue")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            OrcherError::internal("DispatchStep task missing task_queue in payload")
-                        })?;
-                    let namespace = payload
-                        .get("namespace")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            OrcherError::internal("DispatchStep task missing namespace in payload")
-                        })?;
-                    let execution_id = payload
-                        .get("execution_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            OrcherError::internal(
-                                "DispatchStep task missing execution_id in payload",
-                            )
-                        })?;
-
-                    debug!(
-                        task_id = %task.task_id,
-                        workflow_id = %task.workflow_id,
-                        execution_id = %execution_id,
-                        "TASK_DISPATCH: dispatching via sync-match"
-                    );
-
-                    match self
-                        .dispatch_with_sync_match(namespace, task_queue, execution_id)
-                        .await
-                    {
-                        Ok(outcome) => {
-                            debug!(
-                                task_id = %task.task_id,
-                                outcome = ?outcome,
-                                "TASK_DISPATCH: sync-match dispatch completed"
-                            );
-                            Ok(())
-                        }
-                        Err(e) => {
-                            warn!(
-                                task_id = %task.task_id,
-                                error = %e,
-                                "TASK_DISPATCH: sync-match dispatch failed, falling back to legacy"
-                            );
-                            // Fall back to legacy dispatch on error
-                            self.dispatch_workflow_step(&task).await
-                        }
-                    }
-                } else {
-                    // Legacy: Use Redis Lists or PostgreSQL-only
-                    debug!(
-                        task_id = %task.task_id,
-                        workflow_id = %task.workflow_id,
-                        "TASK_DISPATCH: Routing to dispatch_workflow_step (legacy)"
-                    );
-                    self.dispatch_workflow_step(&task).await
-                }
+                debug!(
+                    task_id = %task.task_id,
+                    workflow_id = %task.workflow_id,
+                    "TASK_DISPATCH: Routing to dispatch_workflow_step"
+                );
+                self.dispatch_workflow_step(&task).await
             }
             "DispatchTask" => {
                 // Matching layer (emitter): when a matching store is wired, transfer the
@@ -517,24 +330,5 @@ mod tests {
             _is_send::<TaskDispatchService>();
             _is_sync::<TaskDispatchService>();
         }
-    }
-
-    #[test]
-    fn test_dispatch_outcome_variants() {
-        let outcome = DispatchOutcome::FastPathMatched {
-            worker_id: "worker-1".to_string(),
-            stream_entry_id: "1234-0".to_string(),
-        };
-        assert!(matches!(outcome, DispatchOutcome::FastPathMatched { .. }));
-
-        let outcome = DispatchOutcome::SyncMatched {
-            worker_id: "worker-2".to_string(),
-        };
-        assert!(matches!(outcome, DispatchOutcome::SyncMatched { .. }));
-
-        let outcome = DispatchOutcome::Queued {
-            stream_entry_id: Some("5678-0".to_string()),
-        };
-        assert!(matches!(outcome, DispatchOutcome::Queued { .. }));
     }
 }

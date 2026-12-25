@@ -56,8 +56,8 @@ impl NamespaceRepositoryTrait for NamespaceRepository {
             INSERT INTO namespaces (
                 id, name, description, status, owner_email,
                 retention_period_days, data, organization_id,
-                created_at, updated_at, deleted_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                created_at, updated_at, deleted_at, retention_applies
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             "#,
         )
         .bind(ns.id)
@@ -71,6 +71,7 @@ impl NamespaceRepositoryTrait for NamespaceRepository {
         .bind(ns.created_at)
         .bind(ns.updated_at)
         .bind(ns.deleted_at)
+        .bind(ns.retention_applies)
         .execute(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to create namespace: {}", e)))?;
@@ -173,7 +174,8 @@ impl NamespaceRepositoryTrait for NamespaceRepository {
         sqlx::query(
             r#"
             UPDATE namespaces
-            SET description = $1, owner_email = $2, retention_period_days = $3, data = $4
+            SET description = $1, owner_email = $2, retention_period_days = $3, data = $4,
+                retention_applies = $7
             WHERE name = $5 AND (organization_id = $6 OR ($6 IS NULL AND organization_id IS NULL))
               AND status != 'deleted'
             "#,
@@ -184,6 +186,7 @@ impl NamespaceRepositoryTrait for NamespaceRepository {
         .bind(&ns.data)
         .bind(&ns.name)
         .bind(ns.organization_id)
+        .bind(ns.retention_applies)
         .execute(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to update namespace: {}", e)))?;

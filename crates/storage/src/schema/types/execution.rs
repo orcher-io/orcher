@@ -41,6 +41,17 @@ pub struct TaskExecution {
     pub heartbeat_details: Option<Vec<u8>>,
     pub created_at: Timestamptz,
     pub updated_at: Timestamptz,
+    /// Dispatch priority among the queue's waiting tasks; higher first, 0
+    /// the default. A retry keeps its first attempt's.
+    #[serde(default)]
+    pub priority: i32,
+    /// The fairness key its workflow's work is shared out by (V104); `None`
+    /// for the organization. Read by the statements that select it.
+    #[serde(default)]
+    pub fairness_key: Option<String>,
+    /// The key's weight; `None` for 1.
+    #[serde(default)]
+    pub fairness_weight: Option<f32>,
 }
 
 impl orcher_common::types::dispatch::EagerDispatchable for TaskExecution {
@@ -95,13 +106,21 @@ pub struct WorkflowExecution {
     #[serde(default)]
     pub workflow_type: String,
     pub workflow_version: String,
-    /// The code release this execution is pinned to, set on first claim and
-    /// never changed (V034). `None` means unbound — claimable by any release.
+    /// The code release this execution is bound to, set on first claim
+    /// (V034). `None` means unbound — claimable by any release. It changes
+    /// only when the run moves: to the queue's current release, with the
+    /// completion of an activation whose worker replayed its history there
+    /// (V117), or by an operator.
     ///
-    /// Read-only for most callers: the claim statement owns writing it. The one
-    /// exception is reset, which must carry it onto a successor that replays
-    /// this execution's journal.
+    /// Read-only for most callers: the claim and the completion own writing
+    /// it. The one exception is reset, which must carry it onto a successor
+    /// that replays this execution's journal.
     pub bound_version_id: Option<String>,
+    /// The release this execution's current activation moves it to if it
+    /// completes: set by a claim that hands the run to a worker of another
+    /// release (a candidate activation, V117), `None` otherwise.
+    #[serde(default)]
+    pub moving_to: Option<String>,
     pub namespace: String,
     /// pending | queued | running | paused | completed | failed | cancelled | timed_out | retrying | waiting
     pub status: String,
@@ -125,6 +144,14 @@ pub struct WorkflowExecution {
     pub idempotency_key: Option<String>,
     /// 0-100, higher = higher priority
     pub priority: i32,
+    /// The key the run's work is shared out by, among keys competing for the
+    /// same workers (V104); `None` for the run's organization. Its tasks and
+    /// children take it unless they set their own.
+    #[serde(default)]
+    pub fairness_key: Option<String>,
+    /// The key's weight, above 0 and at most 1000; `None` for 1.
+    #[serde(default)]
+    pub fairness_weight: Option<f32>,
     /// The execution timeout the workflow was started with, in seconds. It
     /// bounds the whole chain of runs, and is enforced through
     /// [`execution_deadline`](Self::execution_deadline). `None` = no deadline.
@@ -268,6 +295,11 @@ pub struct WorkflowExecution {
     /// outcome up to it in an earlier activation. `None`: not known.
     #[serde(default)]
     pub observed_through_entry: Option<i64>,
+    /// When the run last became ready to be handed out (V122): its claim was
+    /// released, or its delayed start came due. `None` for a run never
+    /// released; see [`ready_since`](Self::ready_since).
+    #[serde(default)]
+    pub ready_at: Option<Timestamptz>,
 }
 
 /// `{}`, a run's annotations when it has none.
@@ -276,6 +308,15 @@ fn empty_object() -> serde_json::Value {
 }
 
 impl WorkflowExecution {
+    /// When the run became ready for the activation it is handed out for:
+    /// its last release ([`ready_at`](Self::ready_at)), otherwise, never
+    /// released, when its delayed start came due or it was submitted.
+    pub fn ready_since(&self) -> Timestamptz {
+        self.ready_at
+            .or(self.start_after)
+            .map_or(self.submitted_at, |at| at.max(self.submitted_at))
+    }
+
     /// The run's history lineage: the bound one, or the run's own id while
     /// none is bound, which is what the first activation binds.
     pub fn lineage(&self) -> String {
@@ -291,12 +332,15 @@ impl WorkflowExecution {
         parameters: serde_json::Value,
     ) -> Self {
         let now = Timestamptz::now();
-        let execution_id = Uuid::new_v4();
+        let execution_id = orcher_common::types::identifiers::new_record_id();
 
         Self {
-            id: ExecutionId::from_uuid(Uuid::new_v4()),
+            // A run's routing id is its execution id, so the database holding
+            // it follows from the id every request names it by (#245).
+            id: ExecutionId::from_uuid(execution_id),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
+            moving_to: None,
             execution_id: execution_id.to_string(),
             workflow_id: None,
             registry_id: None,
@@ -324,6 +368,8 @@ impl WorkflowExecution {
             average_step_duration_ms: None,
             idempotency_key: None,
             priority: 0,
+            fairness_key: None,
+            fairness_weight: None,
             timeout_secs: None,
             execution_deadline: None,
             run_timeout_secs: None,
@@ -368,6 +414,7 @@ impl WorkflowExecution {
             step_results_journaled: true,
             claimed_through_entry: None,
             observed_through_entry: None,
+            ready_at: None,
         }
     }
 
@@ -479,6 +526,8 @@ pub struct WorkflowExecutionBuilder {
     parameters: Option<serde_json::Value>,
     idempotency_key: Option<String>,
     priority: Option<i32>,
+    fairness_key: Option<String>,
+    fairness_weight: Option<f32>,
     timeout_secs: Option<i32>,
     max_retries: Option<i32>,
     retry_policy: Option<serde_json::Value>,
@@ -543,6 +592,18 @@ impl WorkflowExecutionBuilder {
         self
     }
 
+    /// The key the run's work is shared out by; `None` for its organization.
+    pub fn fairness_key(mut self, key: Option<String>) -> Self {
+        self.fairness_key = key;
+        self
+    }
+
+    /// The key's weight; `None` for 1.
+    pub fn fairness_weight(mut self, weight: Option<f32>) -> Self {
+        self.fairness_weight = weight;
+        self
+    }
+
     pub fn timeout_secs(mut self, timeout: i32) -> Self {
         self.timeout_secs = Some(timeout);
         self
@@ -602,12 +663,19 @@ impl WorkflowExecutionBuilder {
         let now = Timestamptz::now();
         let execution_id = self
             .execution_id
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+            .unwrap_or_else(|| orcher_common::types::identifiers::new_record_id().to_string());
+        // A run's routing id is its execution id, so the database holding it
+        // follows from the id every request names it by (#245). An execution
+        // id that isn't a UUID gets a routing id of its own, and is found by
+        // trying every database.
+        let id = uuid::Uuid::parse_str(&execution_id)
+            .unwrap_or_else(|_| orcher_common::types::identifiers::new_record_id());
 
         WorkflowExecution {
-            id: ExecutionId::from_uuid(Uuid::new_v4()),
+            id: ExecutionId::from_uuid(id),
             // Unbound until a worker claims it and stamps its release.
             bound_version_id: None,
+            moving_to: None,
             execution_id,
             workflow_id: self.workflow_id,
             registry_id: self.registry_id,
@@ -642,6 +710,8 @@ impl WorkflowExecutionBuilder {
             average_step_duration_ms: None,
             idempotency_key: self.idempotency_key,
             priority: self.priority.unwrap_or(0),
+            fairness_key: self.fairness_key,
+            fairness_weight: self.fairness_weight,
             timeout_secs: self.timeout_secs,
             execution_deadline: None,
             run_timeout_secs: None,
@@ -688,6 +758,7 @@ impl WorkflowExecutionBuilder {
             step_results_journaled: true,
             claimed_through_entry: None,
             observed_through_entry: None,
+            ready_at: None,
         }
     }
 }
@@ -792,7 +863,7 @@ impl TaskExecution {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: TaskExecutionId::new_v4(),
+            id: TaskExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id: None,
             task_id,
             task_type,
@@ -822,6 +893,9 @@ impl TaskExecution {
             heartbeat_details: None,
             created_at: now,
             updated_at: now,
+            priority: 0,
+            fairness_key: None,
+            fairness_weight: None,
         }
     }
 
@@ -842,7 +916,7 @@ impl TaskExecution {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: TaskExecutionId::new_v4(),
+            id: TaskExecutionId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id: Some(organization_id),
             task_id,
             task_type,
@@ -872,6 +946,9 @@ impl TaskExecution {
             heartbeat_details: None,
             created_at: now,
             updated_at: now,
+            priority: 0,
+            fairness_key: None,
+            fairness_weight: None,
         }
     }
 

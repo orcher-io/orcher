@@ -59,7 +59,10 @@ impl PrefetchConfig {
 ///   it, and handing it to a poll of another release would run it against
 ///   code its journal was not written by;
 /// - the same step-id schemes: a run is bound to a scheme the claiming poll
-///   supports, and a poll supporting others would not find its history.
+///   supports, and a poll supporting others would not find its history;
+/// - the same answer to candidate activations: a batch claimed for a poll
+///   that answers them may hold runs bound to an older release, moving to
+///   this one, which a poll that does not answer them must not be handed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PrefetchKey {
     task_queue: String,
@@ -67,6 +70,7 @@ pub struct PrefetchKey {
     organization_id: Option<uuid::Uuid>,
     version_id: Option<String>,
     step_ids: Vec<i16>,
+    candidates: bool,
 }
 
 impl PrefetchKey {
@@ -79,6 +83,7 @@ impl PrefetchKey {
             organization_id,
             version_id: None,
             step_ids: Vec::new(),
+            candidates: false,
         }
     }
 
@@ -100,6 +105,18 @@ impl PrefetchKey {
         self
     }
 
+    /// For polls that answer candidate activations, or not.
+    pub fn with_candidates(mut self, candidates: bool) -> Self {
+        self.candidates = candidates;
+        self
+    }
+
+    /// Whether the batch is claimed for polls that answer candidate
+    /// activations.
+    pub fn candidates(&self) -> bool {
+        self.candidates
+    }
+
     /// The queue the batch is claimed from.
     pub fn task_queue(&self) -> &str {
         &self.task_queue
@@ -109,19 +126,20 @@ impl PrefetchKey {
 struct QueueBuffer {
     executions: VecDeque<WorkflowExecution>,
     last_claim_at: Instant,
-    #[allow(dead_code)]
-    claimed_by: String,
     /// Only one worker can attempt a batch claim at a time.
     refill_in_progress: AtomicBool,
+    /// Signalled when a batch claim finishes, for the polls that lost the
+    /// race to it and wait to see what it brought.
+    refilled: Arc<tokio::sync::Notify>,
 }
 
 impl QueueBuffer {
-    fn new(claimed_by: String) -> Self {
+    fn new() -> Self {
         Self {
             executions: VecDeque::new(),
             last_claim_at: Instant::now(),
-            claimed_by,
             refill_in_progress: AtomicBool::new(false),
+            refilled: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -141,6 +159,7 @@ impl QueueBuffer {
 
     fn finish_refill(&self) {
         self.refill_in_progress.store(false, Ordering::SeqCst);
+        self.refilled.notify_waiters();
     }
 
     fn is_refilling(&self) -> bool {
@@ -202,7 +221,7 @@ impl WorkPrefetchBuffer {
     pub fn put_back(&self, key: &PrefetchKey, execution: WorkflowExecution) {
         self.buffers
             .entry(key.clone())
-            .or_insert_with(|| QueueBuffer::new("pending".to_string()))
+            .or_insert_with(QueueBuffer::new)
             .executions
             .push_front(execution);
     }
@@ -224,7 +243,7 @@ impl WorkPrefetchBuffer {
         let buffer = self
             .buffers
             .entry(key.clone())
-            .or_insert_with(|| QueueBuffer::new("pending".to_string()));
+            .or_insert_with(QueueBuffer::new);
 
         // Try to acquire the refill lock
         if buffer.try_start_refill() {
@@ -256,6 +275,30 @@ impl WorkPrefetchBuffer {
                 "PREFETCH: Refill complete, lock released"
             );
         }
+    }
+
+    /// Wait until the batch claim in progress for `key` finishes, or `limit`
+    /// passes, whichever is first; at once if none is in progress.
+    ///
+    /// For a poll that lost the race to refill: it slept a flat 50 ms instead,
+    /// however soon the claim finished. A workflow started while another
+    /// poll's claim was already under way is not in that claim's batch, so
+    /// the poll woken for it, the loser, found the buffer empty only after the
+    /// whole 50 ms, and then claimed the workflow itself: on a lightly loaded
+    /// queue, one first activation in six took 50 ms longer than the rest.
+    pub async fn wait_for_refill(&self, key: &PrefetchKey, limit: Duration) {
+        let Some(refilled) = self.buffers.get(key).map(|b| b.refilled.clone()) else {
+            return;
+        };
+        let notified = refilled.notified();
+        tokio::pin!(notified);
+        // Registered before the check, so a claim finishing in between is
+        // not missed.
+        notified.as_mut().enable();
+        if !self.is_refilling(key) {
+            return;
+        }
+        let _ = tokio::time::timeout(limit, notified).await;
     }
 
     pub fn is_refilling(&self, key: &PrefetchKey) -> bool {
@@ -302,7 +345,7 @@ impl WorkPrefetchBuffer {
             let mut buffer = self
                 .buffers
                 .entry(key.clone())
-                .or_insert_with(|| QueueBuffer::new(identity.to_string()));
+                .or_insert_with(QueueBuffer::new);
 
             buffer.mark_claimed();
 
@@ -397,6 +440,7 @@ mod tests {
     fn create_test_execution(id: &str) -> WorkflowExecution {
         WorkflowExecution {
             bound_version_id: None,
+            moving_to: None,
             id: Uuid::new_v4().into(),
             execution_id: id.to_string(),
             workflow_id: Some(format!("wf_{}", id)),
@@ -425,6 +469,8 @@ mod tests {
             average_step_duration_ms: None,
             idempotency_key: None,
             priority: 0,
+            fairness_key: None,
+            fairness_weight: None,
             timeout_secs: None,
             execution_deadline: None,
             run_timeout_secs: None,
@@ -468,6 +514,7 @@ mod tests {
             step_results_journaled: true,
             claimed_through_entry: None,
             observed_through_entry: None,
+            ready_at: None,
         }
     }
 
@@ -611,5 +658,62 @@ mod tests {
                 || buffer.is_refilling(&PrefetchKey::new("queue", "ns", None))
         ); // Check it's set
         buffer.finish_refill(&PrefetchKey::new("queue", "ns", None));
+    }
+
+    /// A poll that lost the refill race waits for the claim to finish, not a
+    /// fixed time: it is let go as soon as the claim is done.
+    #[tokio::test]
+    async fn a_lost_race_waits_only_until_the_refill_finishes() {
+        let buffer = Arc::new(WorkPrefetchBuffer::new());
+        let key = PrefetchKey::new("queue", "ns", None);
+        assert!(buffer.try_start_refill(&key));
+
+        let waiter = {
+            let buffer = buffer.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                buffer.wait_for_refill(&key, Duration::from_secs(60)).await;
+                started.elapsed()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        buffer.finish_refill(&key);
+        let waited = waiter.await.unwrap();
+        assert!(
+            waited < Duration::from_secs(1),
+            "waited {waited:?} after the refill finished"
+        );
+    }
+
+    /// With no claim in progress there is nothing to wait for; with one that
+    /// never finishes, the wait ends at its limit.
+    #[tokio::test]
+    async fn waiting_for_a_refill_is_bounded() {
+        let buffer = WorkPrefetchBuffer::new();
+        let key = PrefetchKey::new("queue", "ns", None);
+        let soon = Duration::from_secs(1);
+        let limit = Duration::from_secs(5);
+
+        let started = tokio::time::Instant::now();
+        buffer.wait_for_refill(&key, limit).await;
+        assert!(started.elapsed() < soon, "no buffer yet");
+
+        assert!(buffer.try_start_refill(&key));
+        buffer.finish_refill(&key);
+        let started = tokio::time::Instant::now();
+        buffer.wait_for_refill(&key, limit).await;
+        assert!(started.elapsed() < soon, "no claim in progress");
+
+        assert!(buffer.try_start_refill(&key));
+        let started = tokio::time::Instant::now();
+        buffer
+            .wait_for_refill(&key, Duration::from_millis(50))
+            .await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(50) && waited < soon,
+            "a claim that never finishes is waited for {waited:?}"
+        );
     }
 }

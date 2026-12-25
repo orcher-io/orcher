@@ -46,6 +46,22 @@ impl NamespaceServiceImpl {
     }
 }
 
+/// Refuse a retention period longer than [`Namespace::MAX_RETENTION_DAYS`],
+/// in either field: an update still applies the older one.
+#[allow(clippy::result_large_err)]
+fn refuse_past_max_retention(
+    retention_days: Option<i32>,
+    retention_period_days: i32,
+) -> Result<(), Status> {
+    let max = Namespace::MAX_RETENTION_DAYS;
+    if retention_days.is_some_and(|days| days > max) || retention_period_days > max {
+        return Err(Status::invalid_argument(format!(
+            "A retention period can be at most {max} days"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate a namespace name format
 #[allow(clippy::result_large_err)]
 fn validate_namespace_name(name: &str) -> Result<(), Status> {
@@ -72,7 +88,9 @@ fn namespace_to_info(ns: &Namespace) -> NamespaceInfo {
         status: ns.status.clone(),
         description: ns.description.clone(),
         owner_email: ns.owner_email.clone().unwrap_or_default(),
+        // The period stored, applied or not; retention_days says which.
         retention_period_days: ns.retention_period_days,
+        retention_days: ns.retention_days(),
         data: serde_json::from_value::<std::collections::HashMap<String, String>>(ns.data.clone())
             .unwrap_or_default(),
         created_at: Some(prost_types::Timestamp {
@@ -98,11 +116,17 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
 
         validate_namespace_name(&req.name)?;
 
-        if req.retention_period_days <= 0 {
+        if req.retention_days.is_some_and(|days| days <= 0) {
+            return Err(Status::invalid_argument(
+                "retention_days must be more than 0; leave it unset for the engine's retention period",
+            ));
+        }
+        if req.retention_period_days < 0 {
             return Err(Status::invalid_argument(
                 "Retention period must be a positive number of days",
             ));
         }
+        refuse_past_max_retention(req.retention_days, req.retention_period_days)?;
 
         // Unique within the organisation, not globally: two tenants may each
         // have a `development`.
@@ -118,7 +142,13 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
             )));
         }
 
-        let mut ns = Namespace::new(req.name.clone(), req.retention_period_days);
+        // Only retention_days applies. Released clients fill the older
+        // retention_period_days with a default nobody chose, so it is kept
+        // but the namespace follows the engine's period.
+        let mut ns = Namespace::new(req.name.clone(), req.retention_days.unwrap_or(0));
+        if req.retention_days.is_none() && req.retention_period_days > 0 {
+            ns.retention_period_days = req.retention_period_days;
+        }
         ns.organization_id = organization_id;
         ns.description = req.description;
         ns.owner_email = if req.owner_email.is_empty() {
@@ -219,8 +249,21 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
         if !req.owner_email.is_empty() {
             ns.owner_email = Some(req.owner_email);
         }
-        if req.retention_period_days > 0 {
-            ns.retention_period_days = req.retention_period_days;
+        refuse_past_max_retention(req.retention_days, req.retention_period_days)?;
+        match req.retention_days {
+            Some(days) if days < 0 => {
+                return Err(Status::invalid_argument(
+                    "retention_days must be 0 (the engine's retention period) or more",
+                ));
+            }
+            Some(0) => ns.follow_engine_retention(),
+            Some(days) => ns.set_retention_days(days),
+            // An update names a period on purpose, so the older field
+            // applies here too.
+            None if req.retention_period_days > 0 => {
+                ns.set_retention_days(req.retention_period_days)
+            }
+            None => {}
         }
         if !req.data.is_empty() {
             ns.data = serde_json::to_value(&req.data)

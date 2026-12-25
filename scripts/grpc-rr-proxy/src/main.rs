@@ -103,9 +103,16 @@ async fn main() {
     let backends: Vec<String> = args.collect();
     assert!(!backends.is_empty(), "at least one backend is required");
 
+    // Small HTTP/2 frames to the engines go out at once, as on the listening
+    // side. Without TCP_NODELAY, Nagle's algorithm held a frame back until the
+    // engine acknowledged the previous one, which a delayed ACK put off by up
+    // to 40 ms: most relayed calls took that much longer, and benchmarks of
+    // several engines measured mostly the relay.
+    let mut connector = HttpConnector::new();
+    connector.set_nodelay(true);
     let client = Client::builder(TokioExecutor::new())
         .http2_only(true)
-        .build_http();
+        .build(connector);
     let relay = Arc::new(Relay {
         backends,
         next: AtomicUsize::new(0),

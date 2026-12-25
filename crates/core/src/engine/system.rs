@@ -164,6 +164,9 @@ pub struct OrchestrationSystem {
     shard_timer_processors: Vec<Arc<TimerProcessor>>,
     /// Handles for the per-shard processor tasks.
     shard_handles: Arc<RwLock<Vec<JoinHandle<()>>>>,
+    /// The outbox repository of each database, primary first, in the order
+    /// the shard router lists the databases.
+    outbox_repos: Vec<Arc<orcher_storage::repositories::domains::coordination::OutboxRepository>>,
 
     /// Shutdown signal
     shutdown_tx: Arc<RwLock<Option<tokio::sync::broadcast::Sender<()>>>>,
@@ -207,6 +210,7 @@ impl OrchestrationSystem {
         let coordination_repo = Arc::new(CoordinationRepository::new(pool.clone()));
 
         let outbox_repo = Arc::new(OutboxRepository::new(pool.clone()));
+        let mut outbox_repos = vec![outbox_repo.clone()];
         let outbox_queue = crate::engine::queues::OutboxQueue::new(outbox_repo);
         let outbox_processor = Arc::new(OutboxProcessor::new(
             outbox_queue,
@@ -224,6 +228,9 @@ impl OrchestrationSystem {
         // Let a scheduled timer wake the processor immediately instead of
         // waiting out its idle sleep.
         coordinator.set_timer_wake(timer_processor.wake_handle());
+        // Likewise a committed task dispatch wakes the outbox processor, which
+        // otherwise picks it up only on its next poll.
+        coordinator.set_outbox_wake(outbox_processor.wake_handle());
 
         let schedule_repo = Arc::new(
             orcher_storage::repositories::domains::schedule::ScheduleRepository::new(
@@ -246,9 +253,9 @@ impl OrchestrationSystem {
         let mut shard_timer_processors = Vec::with_capacity(shard_pools.len());
         for sp in &shard_pools {
             let shard_coord = Arc::new(CoordinationRepository::new(sp.clone()));
-            let obx = crate::engine::queues::OutboxQueue::new(Arc::new(OutboxRepository::new(
-                sp.clone(),
-            )));
+            let shard_outbox = Arc::new(OutboxRepository::new(sp.clone()));
+            outbox_repos.push(shard_outbox.clone());
+            let obx = crate::engine::queues::OutboxQueue::new(shard_outbox);
             shard_outbox_processors.push(Arc::new(OutboxProcessor::new(
                 obx,
                 shard_coord,
@@ -278,6 +285,7 @@ impl OrchestrationSystem {
             shard_outbox_processors,
             shard_timer_processors,
             shard_handles: Arc::new(RwLock::new(Vec::new())),
+            outbox_repos,
             shutdown_tx: Arc::new(RwLock::new(Some(shutdown_tx))),
         };
 
@@ -312,6 +320,51 @@ impl OrchestrationSystem {
     /// Get coordinator metrics
     pub async fn coordinator_metrics(&self) -> crate::engine::coordinator::CoordinatorMetrics {
         self.coordinator.get_metrics().await
+    }
+
+    /// Restrict the outbox processors' claims to this node's shards: each
+    /// database's processor claims only rows on this node's shards, and reads
+    /// a database holding none of them only on a sweep poll. `resolver` lists
+    /// the databases in the order this system was built with, primary first.
+    ///
+    /// Every engine claimed from every database's outbox, unfiltered, ten
+    /// times a second, so the claims grew with engines times databases while
+    /// one engine owned each database's shards (#246).
+    pub fn set_claim_scope(
+        &self,
+        scope: Arc<dyn orcher_storage::sharding::ClaimScope>,
+        resolver: Arc<dyn orcher_storage::sharding::pool_routing::ShardPoolResolver>,
+    ) {
+        let databases = resolver.all_pools().len();
+        for (index, repo) in self.outbox_repos.iter().enumerate() {
+            repo.set_claim_scope(scope.clone());
+            // Named only when the router lists the same databases, so a
+            // mismatch reads every database as before rather than the wrong one.
+            if databases == self.outbox_repos.len() {
+                repo.set_database(resolver.clone(), index);
+            }
+        }
+    }
+
+    /// Have each database's outbox processor claim only when `signals`
+    /// marks its database as having new rows, or on a full look, and have
+    /// the coordinator mark a dispatch's database rather than wake the first
+    /// database's processor alone (#251). Ignored when the marks are kept for
+    /// other databases than the processors': each then claims as before.
+    pub fn set_work_signals(
+        &self,
+        signals: Arc<orcher_storage::sharding::work_signals::WorkSignals>,
+    ) {
+        let processors: Vec<&Arc<OutboxProcessor>> = std::iter::once(&self.outbox_processor)
+            .chain(self.shard_outbox_processors.iter())
+            .collect();
+        if signals.database_count() != processors.len() {
+            return;
+        }
+        for (database, processor) in processors.into_iter().enumerate() {
+            processor.set_work_signals(signals.clone(), database);
+        }
+        self.coordinator.set_work_signals(signals);
     }
 
     /// Get a reference to the outbox processor
@@ -813,9 +866,6 @@ impl OrchestrationSystem {
             instance_id: self.config.coordinator.instance_id.clone(),
             healthy: health.healthy,
             operational: health.is_operational(),
-            workflows_started: coordinator_metrics.workflows_started,
-            workflows_completed: coordinator_metrics.workflows_completed,
-            workflows_failed: coordinator_metrics.workflows_failed,
             tasks_dispatched: coordinator_metrics.tasks_dispatched,
             timers_scheduled: coordinator_metrics.timers_scheduled,
             cache_hit_rate: if coordinator_metrics.cache_hits + coordinator_metrics.cache_misses > 0
@@ -851,15 +901,6 @@ pub struct SystemSummary {
 
     /// System is operational
     pub operational: bool,
-
-    /// Total workflows started
-    pub workflows_started: u64,
-
-    /// Total workflows completed
-    pub workflows_completed: u64,
-
-    /// Total workflows failed
-    pub workflows_failed: u64,
 
     /// Total tasks dispatched
     pub tasks_dispatched: u64,
@@ -906,11 +947,6 @@ impl std::fmt::Display for SystemSummary {
             }
         )?;
         writeln!(f, "  Healthy: {}", if self.healthy { "Yes" } else { "No" })?;
-        writeln!(f)?;
-        writeln!(f, "Workflows:")?;
-        writeln!(f, "  Started: {}", self.workflows_started)?;
-        writeln!(f, "  Completed: {}", self.workflows_completed)?;
-        writeln!(f, "  Failed: {}", self.workflows_failed)?;
         writeln!(f)?;
         writeln!(f, "Tasks & Timers:")?;
         writeln!(f, "  Tasks dispatched: {}", self.tasks_dispatched)?;

@@ -1,6 +1,7 @@
 //! Workflow management gRPC service.
 
 use crate::grpc::payload_limits::PayloadLimits;
+use crate::grpc::run_streams::RunStreamWaiters;
 use dashmap::DashMap;
 use orcher_proto::orcher::v1::{
     workflow_service_server::{WorkflowService as WorkflowServiceTrait, WorkflowServiceServer},
@@ -9,10 +10,11 @@ use orcher_proto::orcher::v1::{
     BatchTerminateWorkflowRequest, BatchTerminateWorkflowResponse, CancelWorkflowRequest,
     CancelWorkflowResponse, GetWorkflowResultRequest, GetWorkflowResultResponse,
     GetWorkflowStatusRequest, GetWorkflowStatusResponse, QueryWorkflowRequest,
-    QueryWorkflowResponse, ResetWorkflowRequest, ResetWorkflowResponse, SendEventRequest,
-    SendEventResponse, SendEventWithStartWorkflowRequest, SendEventWithStartWorkflowResponse,
-    StartWorkflowRequest, StartWorkflowResponse, TerminateWorkflowRequest,
-    TerminateWorkflowResponse, UpdateWorkflowRequest, UpdateWorkflowResponse, WorkflowExecution,
+    QueryWorkflowResponse, ReadRunStreamRequest, ReadRunStreamResponse, ResetWorkflowRequest,
+    ResetWorkflowResponse, RunStreamChunk, SendEventRequest, SendEventResponse,
+    SendEventWithStartWorkflowRequest, SendEventWithStartWorkflowResponse, StartWorkflowRequest,
+    StartWorkflowResponse, TerminateWorkflowRequest, TerminateWorkflowResponse,
+    UpdateWorkflowRequest, UpdateWorkflowResponse, WorkflowExecution,
     WorkflowStatus as ProtoWorkflowStatus,
 };
 use orcher_proto::tonic::{Request, Response, Status};
@@ -22,7 +24,7 @@ use orcher_storage::repositories::domains::workflow_execution::{
 use orcher_storage::schema::types::OverlapPolicy;
 use orcher_storage::traits::domain::NamespaceRepositoryTrait;
 use std::sync::Arc;
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 use tracing::{debug, error, info, instrument, warn};
 
 /// A run's final outcome, as handed to the clients waiting on its result.
@@ -111,8 +113,9 @@ impl WorkflowCompletionNotifier {
 use crate::engine::dispatch::PollingManager;
 use crate::engine::queues::ScheduleQueue;
 use crate::grpc::runs::find_named_run;
-use crate::grpc::services::query_dispatch::{PendingQuery, PendingQueryRegistry};
-use crate::grpc::services::update_dispatch::{PendingUpdate, PendingUpdateRegistry};
+use crate::grpc::services::pending_answers::wait_for_answer;
+use crate::grpc::services::query_dispatch::PendingQueryRegistry;
+use crate::grpc::services::update_dispatch::PendingUpdateRegistry;
 use crate::utils::payload_handler::decode_input_payload;
 use crate::workflows::execution::{run_was_replaced, string_map};
 use crate::workflows::retry::convert_retry_policy;
@@ -124,7 +127,6 @@ use orcher_common::types::time::Timestamptz;
 use orcher_proto::orcher::v1::QueryRequest;
 use orcher_storage::repositories::domains::child_workflow::ChildWorkflowRepository;
 use orcher_storage::repositories::domains::journal::JournalRepository;
-use std::sync::Mutex;
 
 /// Default timeout for GetWorkflowResult if not specified (60 seconds)
 const DEFAULT_RESULT_TIMEOUT_SECS: i64 = 60;
@@ -147,13 +149,17 @@ pub struct WorkflowService {
     /// Repository for querying workflow state
     workflow_execution_repository: Arc<WorkflowExecutionRepository>,
 
-    /// Schedule queue for upsert when schedule_config is provided
+    /// Schedule queue, for a start with a cron expression
     schedule_queue: Option<Arc<ScheduleQueue>>,
 
     /// Shared completion channel map for get_workflow_result waiters.
     /// Keyed by execution_id. ExecutionService sends the outcome on completion,
     /// allowing waiters to return the result without querying the database.
     workflow_completion_notifier: WorkflowCompletionNotifier,
+
+    /// Set once this engine is stopping: a client waiting on a result is then
+    /// told to ask again, at once, rather than held until the engine exits.
+    stopping: Arc<tokio::sync::watch::Sender<bool>>,
 
     /// Journal repository for appending event entries to workflow journals
     journal_repository: Option<Arc<JournalRepository>>,
@@ -183,6 +189,31 @@ pub struct WorkflowService {
 
     /// How large a workflow input, event payload or update argument may be.
     payload_limits: PayloadLimits,
+
+    /// Reads waiting on a run stream for its next chunk.
+    run_stream_waiters: RunStreamWaiters,
+}
+
+/// A stored chunk as a reader receives it.
+fn run_stream_chunk(
+    chunk: orcher_storage::repositories::domains::workflow_execution::StreamChunk,
+) -> Result<RunStreamChunk, Status> {
+    use orcher_proto::prost::Message;
+    let data = orcher_proto::orcher::v1::Payload::decode(chunk.payload.as_slice()).map_err(|e| {
+        error!(error = %e, offset = chunk.chunk_offset, "A stored run stream chunk does not decode");
+        Status::internal("A stored stream chunk could not be read")
+    })?;
+    Ok(RunStreamChunk {
+        offset: u64::try_from(chunk.chunk_offset).unwrap_or_default(),
+        data: Some(data),
+        task_id: chunk.task_id,
+        attempt: chunk.attempt,
+        appended_at: Some(prost_types::Timestamp {
+            seconds: chunk.appended_at.timestamp(),
+            nanos: chunk.appended_at.timestamp_subsec_nanos() as i32,
+        }),
+        operation_id: String::new(),
+    })
 }
 
 /// Refuse `what`, `size` bytes long, when it is over the payload limit: it is
@@ -208,6 +239,7 @@ impl WorkflowService {
             workflow_execution_repository,
             schedule_queue: None,
             workflow_completion_notifier: WorkflowCompletionNotifier::default(),
+            stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
             journal_repository: None,
             polling_manager: None,
             pending_queries: crate::grpc::services::query_dispatch::new_pending_query_registry(),
@@ -215,6 +247,7 @@ impl WorkflowService {
             namespace_repository: None,
             child_repository: None,
             payload_limits: PayloadLimits::default(),
+            run_stream_waiters: RunStreamWaiters::default(),
         }
     }
 
@@ -333,6 +366,51 @@ impl WorkflowService {
     /// Get the shared workflow completion notifier for wiring to ExecutionService
     pub fn completion_notifier(&self) -> WorkflowCompletionNotifier {
         self.workflow_completion_notifier.clone()
+    }
+
+    /// Called when this engine is stopping: every client waiting here on a
+    /// result, and every one that asks from then on, is answered UNAVAILABLE,
+    /// which the SDKs retry, so it waits on another engine instead of being
+    /// cut off when this one exits.
+    pub fn result_waits_stopper(&self) -> impl Fn() + Send + Sync + 'static {
+        let stopping = self.stopping.clone();
+        move || {
+            stopping.send_replace(true);
+        }
+    }
+
+    /// What this engine does when another says a run has ended
+    /// (`WorkSignals::on_run_ended`): read the run and answer this engine's
+    /// clients waiting on its result, as the engine that ended it answers
+    /// its own (#280). Nothing is read when nobody here waits on the run.
+    pub fn answer_runs_ended_elsewhere(
+        &self,
+    ) -> orcher_storage::sharding::work_signals::RunEndedHook {
+        let notifier = self.workflow_completion_notifier.clone();
+        let runs = self.workflow_execution_repository.clone();
+        Arc::new(move |execution_id: &str| {
+            if !notifier.has_waiters(execution_id) {
+                return;
+            }
+            let (notifier, runs, execution_id) =
+                (notifier.clone(), runs.clone(), execution_id.to_string());
+            tokio::spawn(async move {
+                match runs.find_by_execution_id(&execution_id).await {
+                    Ok(Some(run)) => {
+                        if let Some(outcome) = CompletionOutcome::of_run(&run) {
+                            notifier.notify(&execution_id, outcome);
+                        }
+                    }
+                    Ok(None) => {}
+                    // The waiter reads the run itself at its next look.
+                    Err(e) => debug!(
+                        execution_id = %execution_id,
+                        error = %e,
+                        "Could not read a run another engine ended for its waiters here"
+                    ),
+                }
+            });
+        })
     }
 
     /// Get the shared pending query registry for wiring to ExecutionService
@@ -484,6 +562,9 @@ fn read_start_request(
         start_delay,
         schedule_config,
         workflow_id_reuse_policy,
+        priority,
+        fairness_key,
+        fairness_weight,
     } = req;
 
     if workflow_type.is_empty() {
@@ -540,10 +621,18 @@ fn read_start_request(
     } else if let Some(ref request_id) = request_id {
         workflow_id_of_request(&namespace, request_id)
     } else {
-        uuid::Uuid::new_v4().to_string()
+        orcher_common::types::identifiers::new_record_id().to_string()
     };
 
     let start_delay = start_delay_of(start_delay.as_ref())?;
+    let priority = crate::workflows::stored_priority(priority).ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "priority is {priority}; the highest is {}",
+            crate::workflows::MAX_PRIORITY
+        ))
+    })?;
+    let fairness = crate::fairness::StoredFairness::of_request(&fairness_key, fairness_weight)
+        .map_err(Status::invalid_argument)?;
 
     let cron_expression = schedule_config
         .as_ref()
@@ -579,6 +668,8 @@ fn read_start_request(
                     run_timeout.as_ref(),
                     task_timeout.as_ref(),
                 ),
+                priority,
+                fairness,
             },
             reuse_policy,
         },
@@ -653,6 +744,9 @@ fn start_request_of_event(req: &SendEventWithStartWorkflowRequest) -> StartWorkf
         annotations,
         labels,
         request_id,
+        priority,
+        fairness_key,
+        fairness_weight,
     } = req;
     StartWorkflowRequest {
         workflow_id: workflow_id.clone(),
@@ -673,6 +767,9 @@ fn start_request_of_event(req: &SendEventWithStartWorkflowRequest) -> StartWorkf
         // An event-with-start starts the id only when no run of it is open,
         // and a closed one is always reused.
         workflow_id_reuse_policy: 0,
+        priority: *priority,
+        fairness_key: fairness_key.clone(),
+        fairness_weight: *fairness_weight,
     }
 }
 
@@ -808,6 +905,9 @@ impl WorkflowServiceTrait for WorkflowService {
             workflow_id = %req.workflow_id,
             "Received StartWorkflow request"
         );
+        // Whether the caller named the workflow: one it left unnamed is given
+        // a fresh id, which can't name a schedule a repeated start finds.
+        let workflow_id_given = !req.workflow_id.is_empty();
 
         let StartRequest {
             start,
@@ -821,7 +921,7 @@ impl WorkflowServiceTrait for WorkflowService {
         self.validate_namespace(&namespace, organization_id.as_ref())
             .await?;
 
-        // If a cron expression is provided, upsert a schedule instead of starting immediately
+        // With a cron expression, register a schedule instead of starting now
         if let Some(cron_expr) = cron_expression {
             let schedule_queue = self.schedule_queue.as_ref().ok_or_else(|| {
                 Status::failed_precondition(
@@ -851,7 +951,12 @@ impl WorkflowServiceTrait for WorkflowService {
                 _ => OverlapPolicy::Skip,
             };
 
-            let max_instances = sc.as_ref().map(|c| c.max_instances).unwrap_or(1);
+            // Unset (0) is one at a time, as with no schedule config at all.
+            let max_instances = sc
+                .as_ref()
+                .map(|c| c.max_instances)
+                .filter(|n| *n > 0)
+                .unwrap_or(1);
             let max_runs = sc.as_ref().and_then(|c| {
                 if c.max_runs > 0 {
                     Some(c.max_runs)
@@ -864,8 +969,14 @@ impl WorkflowServiceTrait for WorkflowService {
             // back (see ScheduleExecutionService).
             let task_template = crate::services::schedule_execution::schedule_template(&start.run);
 
-            // Schedule name defaults to "{workflow_type}:{cron_expr}"
-            let schedule_name = format!("{}:{}", workflow_type, cron_expr);
+            // A schedule is the run's workflow id in its namespace, as a run
+            // is. Unnamed, as with a request id, the name the start path has
+            // always given it: "{workflow_type}:{cron_expr}".
+            let legacy_name = format!("{}:{}", workflow_type, cron_expr);
+            let schedule_name = match &start.run.workflow_id {
+                Some(id) if workflow_id_given || start.run.request_id.is_some() => id.clone(),
+                _ => legacy_name.clone(),
+            };
 
             let mut schedule = orcher_storage::schema::types::Schedule::new(
                 schedule_name,
@@ -873,10 +984,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 timezone.clone(),
                 task_template,
             );
-            // Stamp the owner. The name is derived from the workflow type and
-            // cron expression, so two tenants scheduling the same workflow
-            // collide by construction; without an owner they collide into one
-            // row and the later one silently rewrites the earlier.
+            // Stamp the owner: names are unique per organisation and namespace.
             schedule.organization_id = organization_id;
             schedule.overlap_policy = overlap_policy;
             schedule.max_instances = max_instances;
@@ -900,17 +1008,36 @@ impl WorkflowServiceTrait for WorkflowService {
                     })?;
             schedule.next_run_at = next_run;
 
-            // Upsert schedule
-            let schedule = schedule_queue.upsert(schedule).await.map_err(|e| {
-                error!(error = %e, "Failed to upsert schedule");
-                Status::internal(format!("Failed to create schedule: {}", e))
-            })?;
+            use orcher_storage::repositories::domains::schedule::Registration;
+            let registered = schedule_queue
+                .register(schedule, Some(&legacy_name))
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to register schedule");
+                    Status::internal(format!("Failed to create schedule: {}", e))
+                })?;
+            // Never replaced from here: a start that differs from the
+            // schedule already of its name is refused, as a start of a
+            // workflow id that is taken is.
+            let schedule = match registered {
+                Registration::Created(s) | Registration::Existing(s) | Registration::Adopted(s) => {
+                    s
+                }
+                Registration::Taken(s) => {
+                    return Err(Status::already_exists(format!(
+                        "A schedule named '{}' is already in namespace '{}' with another \
+                         cron expression, input or settings; change it as a schedule, or \
+                         start with another workflow id",
+                        s.name, namespace
+                    )));
+                }
+            };
 
             info!(
                 schedule_id = %schedule.id,
                 schedule_name = %schedule.name,
                 cron = %cron_expr,
-                "Schedule upserted successfully"
+                "Schedule registered"
             );
 
             let now = Timestamptz::now();
@@ -935,6 +1062,9 @@ impl WorkflowServiceTrait for WorkflowService {
             )
             .await
             .map_err(|e| {
+                if let Some(status) = over_quota(&e) {
+                    return status;
+                }
                 error!(error = %e, "Failed to start workflow");
                 Status::internal(format!("Failed to start workflow: {}", e))
             })?;
@@ -1057,7 +1187,17 @@ impl WorkflowServiceTrait for WorkflowService {
             started_at,
             completed_at,
             outcome: None,
+            refusal: None,
         };
+        // A run that is open may be blocked: workers refusing its activations.
+        if status == ProtoWorkflowStatus::Running {
+            response.refusal = self
+                .workflow_execution_repository
+                .activation_refusal(&execution)
+                .await
+                .map_err(|e| Status::unavailable(format!("Failed to read the run's refusal: {e}")))?
+                .map(super::refusal::to_proto);
+        }
 
         // Set outcome based on status
         if status == ProtoWorkflowStatus::Completed {
@@ -1209,23 +1349,45 @@ impl WorkflowServiceTrait for WorkflowService {
             let sub_timeout = (overall_deadline - now).min(CHAIN_POLL_INTERVAL);
 
             let mut rx = self.workflow_completion_notifier.subscribe(&execution_id);
+            let mut stopping = self.stopping.subscribe();
 
             let outcome = tokio::time::timeout(sub_timeout, async {
                 loop {
                     if rx.borrow().is_some() {
-                        return rx.borrow().clone();
+                        return Some(rx.borrow().clone());
                     }
-                    if rx.changed().await.is_err() {
+                    if *stopping.borrow_and_update() {
                         return None;
                     }
+                    tokio::select! {
+                        changed = rx.changed() => if changed.is_err() {
+                            return Some(None);
+                        },
+                        _ = stopping.changed() => {}
+                    }
                     if rx.borrow().is_some() {
-                        return rx.borrow().clone();
+                        return Some(rx.borrow().clone());
                     }
                 }
             })
             .await;
 
             self.workflow_completion_notifier.remove(&execution_id);
+
+            let outcome = match outcome {
+                Ok(Some(outcome)) => Ok(outcome),
+                Ok(None) => {
+                    debug!(
+                        workflow_id = %workflow_id_display,
+                        execution_id = %execution_id,
+                        "This engine is stopping; the client is told to wait on another"
+                    );
+                    return Err(Status::unavailable(
+                        "this engine is stopping; ask again for the result",
+                    ));
+                }
+                Err(elapsed) => Err(elapsed),
+            };
 
             if let Ok(Some(completion)) = outcome {
                 // Only a run that has ended for good is ever handed over (see
@@ -1544,8 +1706,16 @@ impl WorkflowServiceTrait for WorkflowService {
 
         // --- Perform the reset ---
 
-        // The run that replaces it, with the same workflow identity.
-        let new_execution_id = uuid::Uuid::new_v4().to_string();
+        // The run that replaces it, with the same workflow identity. It is
+        // written in one transaction with the old run, so it routes to the old
+        // run's database; its execution id is its routing id, so it is found
+        // there by that id (#245).
+        let new_execution_id = self
+            .workflow_execution_repository
+            .id_beside(execution.id.as_uuid(), |_| {
+                orcher_common::types::identifiers::new_record_id()
+            })
+            .to_string();
 
         let mut new_execution =
             orcher_storage::schema::types::execution::WorkflowExecution::builder()
@@ -1623,10 +1793,6 @@ impl WorkflowServiceTrait for WorkflowService {
         // holds it.
         new_execution.organization_id = execution.organization_id;
         new_execution.holds_workflow_id = execution.holds_workflow_id;
-        new_execution.id = orcher_common::types::identifiers::ExecutionId::from_uuid(
-            self.workflow_execution_repository
-                .id_beside(execution.id.as_uuid(), |_| uuid::Uuid::new_v4()),
-        );
 
         // One transaction ends the old run, seeds the new one's journal,
         // creates it with its outbox task, and journals the reset in the old
@@ -1714,7 +1880,12 @@ impl WorkflowServiceTrait for WorkflowService {
         // Tell pollers the new run is there.
         if let Some(ref polling_manager) = self.polling_manager {
             polling_manager
-                .notify_work_available(&new_execution.task_queue, &new_execution.namespace)
+                .notify_run_ready(
+                    new_execution.organization_id,
+                    &new_execution.task_queue,
+                    &new_execution.namespace,
+                    &new_execution.execution_id,
+                )
                 .await;
         }
 
@@ -2004,6 +2175,9 @@ impl WorkflowServiceTrait for WorkflowService {
                     // A repeat of this request got there first; the next
                     // pass answers with its run.
                     Err(e) if is_start_request_held(&e) && pass < PASSES => continue,
+                    Err(e) if over_quota(&e).is_some() => {
+                        return Err(over_quota(&e).expect("checked"));
+                    }
                     Err(e) if is_workflow_id_held(&e) => {
                         // Another run holds the id. Running, it is where the event
                         // goes, next pass; open but not running (a failure waiting
@@ -2137,24 +2311,17 @@ impl WorkflowServiceTrait for WorkflowService {
         // Generate unique query ID
         let query_id = uuid::Uuid::new_v4().to_string();
 
-        // Create pending query entry
-        let notify = Arc::new(Notify::new());
-        let result: Arc<Mutex<Option<orcher_proto::orcher::v1::QueryResult>>> =
-            Arc::new(Mutex::new(None));
-
-        let pending = PendingQuery {
-            request: QueryRequest {
+        // Put the query to the run; only an answer for this run reaches it.
+        let mut answer = self.pending_queries.join(
+            &execution.execution_id,
+            &query_id,
+            &execution.id.to_string(),
+            || QueryRequest {
                 query_id: query_id.clone(),
                 query_type: req.query_type.clone(),
                 query_args: req.query_args.clone(),
             },
-            execution_id: execution.execution_id.clone(),
-            notify: notify.clone(),
-            result: result.clone(),
-        };
-
-        // Register in shared pending query map
-        self.pending_queries.insert(query_id.clone(), pending);
+        );
 
         debug!(
             query_id = %query_id,
@@ -2171,18 +2338,24 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
 
         if let Some(ref pm) = self.polling_manager {
-            pm.notify_work_available(&execution.task_queue, &execution.namespace)
-                .await;
+            pm.notify_run_ready(
+                execution.organization_id,
+                &execution.task_queue,
+                &execution.namespace,
+                &execution.execution_id,
+            )
+            .await;
         }
 
         // Wait for the worker to respond (with timeout)
         let timeout = tokio::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS);
-        let answered = tokio::time::timeout(timeout, notify.notified()).await;
+        let answered = wait_for_answer(&mut answer, timeout).await;
 
         // Clean up the pending query entry regardless of outcome
-        self.pending_queries.remove(&query_id);
+        self.pending_queries
+            .leave(&execution.execution_id, &query_id);
 
-        if answered.is_err() {
+        let Some(query_result) = answered else {
             warn!(
                 query_id = %query_id,
                 query_type = %req.query_type,
@@ -2192,14 +2365,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 "Query '{}' timed out after {}s — worker may not have a handler registered",
                 req.query_type, DEFAULT_QUERY_TIMEOUT_SECS
             )));
-        }
-
-        // Extract the result
-        let query_result = result
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| Status::internal("Query was notified but no result found"))?;
+        };
 
         // Check if the query handler returned an error
         match query_result.result {
@@ -2294,25 +2460,19 @@ impl WorkflowServiceTrait for WorkflowService {
             req.update_id.clone()
         };
 
-        // Create pending update entry
-        let notify = Arc::new(Notify::new());
-        let result: Arc<Mutex<Option<orcher_proto::orcher::v1::UpdateResult>>> =
-            Arc::new(Mutex::new(None));
-
-        let pending = PendingUpdate {
-            request: orcher_proto::orcher::v1::UpdateRequest {
+        // Put the update to the run; only an answer for this run reaches it.
+        // The same id asked again while it waits joins it: the id is the
+        // client's idempotency key.
+        let mut answer = self.pending_updates.join(
+            &execution.execution_id,
+            &update_id,
+            &execution.id.to_string(),
+            || orcher_proto::orcher::v1::UpdateRequest {
                 update_id: update_id.clone(),
                 update_type: req.update_type.clone(),
                 args: req.args.clone(),
             },
-            execution_id: execution.execution_id.clone(),
-            workflow_id: execution.id.to_string(),
-            notify: notify.clone(),
-            result: result.clone(),
-        };
-
-        // Register in shared pending update map
-        self.pending_updates.insert(update_id.clone(), pending);
+        );
 
         debug!(
             update_id = %update_id,
@@ -2328,18 +2488,24 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
 
         if let Some(ref pm) = self.polling_manager {
-            pm.notify_work_available(&execution.task_queue, &execution.namespace)
-                .await;
+            pm.notify_run_ready(
+                execution.organization_id,
+                &execution.task_queue,
+                &execution.namespace,
+                &execution.execution_id,
+            )
+            .await;
         }
 
         // Wait for the worker to respond (with timeout)
         let timeout = tokio::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS);
-        let answered = tokio::time::timeout(timeout, notify.notified()).await;
+        let answered = wait_for_answer(&mut answer, timeout).await;
 
         // Clean up the pending update entry regardless of outcome
-        self.pending_updates.remove(&update_id);
+        self.pending_updates
+            .leave(&execution.execution_id, &update_id);
 
-        if answered.is_err() {
+        let Some(update_result) = answered else {
             warn!(
                 update_id = %update_id,
                 update_type = %req.update_type,
@@ -2349,14 +2515,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 "Update '{}' timed out after {}s — worker may not have an update handler registered",
                 req.update_type, DEFAULT_UPDATE_TIMEOUT_SECS
             )));
-        }
-
-        // Extract the result
-        let update_result = result
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| Status::internal("Update was notified but no result found"))?;
+        };
 
         // Map to response
         match update_result.result {
@@ -2791,7 +2950,7 @@ impl WorkflowServiceTrait for WorkflowService {
         }
 
         // Every namespace the batch starts in, each checked as a single
-        // start's is. Only the first workflow's used to be.
+        // start's is, not only the first workflow's.
         let mut namespaces: Vec<&str> = starts.iter().map(|s| s.run.namespace.as_str()).collect();
         namespaces.sort_unstable();
         namespaces.dedup();
@@ -2815,6 +2974,9 @@ impl WorkflowServiceTrait for WorkflowService {
             .batch_start_workflows(starts, organization_id)
             .await
             .map_err(|e| {
+                if let Some(status) = over_quota(&e) {
+                    return status;
+                }
                 if is_workflow_id_held(&e) {
                     // The batch is all or nothing, and one of its ids was
                     // taken by a start racing it; nothing was started.
@@ -2879,6 +3041,164 @@ impl WorkflowServiceTrait for WorkflowService {
             orcher_proto::orcher::v1::BatchStartWorkflowResponse { executions },
         ))
     }
+
+    /// Read a run stream from an offset, waiting for a chunk when asked to.
+    ///
+    /// A read of an ended run's stream seals it first: the append that was
+    /// in progress when the run ended has committed by then, and no other
+    /// will, so a read that finds every chunk of a sealed stream may say the
+    /// stream is closed.
+    #[instrument(skip(self, request), fields(
+        workflow_id = %request.get_ref().workflow_id,
+        execution_id = %request.get_ref().execution_id,
+        namespace = %request.get_ref().namespace,
+        stream = %request.get_ref().stream,
+        offset = request.get_ref().offset
+    ))]
+    async fn read_run_stream(
+        &self,
+        request: Request<ReadRunStreamRequest>,
+    ) -> Result<Response<ReadRunStreamResponse>, Status> {
+        use crate::grpc::run_streams::{
+            stream_name, DEFAULT_READ_CHUNKS, LOOK_AGAIN_EVERY, MAX_READ_BYTES, MAX_READ_CHUNKS,
+            MAX_READ_WAIT, MAX_STREAM_NAME_BYTES,
+        };
+
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+
+        if req.stream.len() > MAX_STREAM_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "stream names are at most {MAX_STREAM_NAME_BYTES} bytes"
+            )));
+        }
+        let stream = stream_name(&req.stream);
+        let offset = i64::try_from(req.offset)
+            .map_err(|_| Status::invalid_argument("offset is past any stream's end"))?;
+        let max_chunks = match req.max_chunks {
+            0 => DEFAULT_READ_CHUNKS,
+            n => n.min(MAX_READ_CHUNKS),
+        };
+        let wait = req
+            .wait
+            .as_ref()
+            .and_then(|d| std::time::Duration::try_from(*d).ok())
+            .unwrap_or_default()
+            .min(MAX_READ_WAIT);
+        let deadline = tokio::time::Instant::now() + wait;
+
+        // The run the request names, if the caller may see it: another
+        // organisation's run reads as missing.
+        let mut run = find_named_run(
+            &self.workflow_execution_repository,
+            caller,
+            &req.namespace,
+            &req.workflow_id,
+            &req.execution_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            let id = if req.execution_id.is_empty() {
+                &req.workflow_id
+            } else {
+                &req.execution_id
+            };
+            Status::not_found(format!("Workflow execution not found: {id}"))
+        })?;
+
+        let repository = &self.workflow_execution_repository;
+        self.run_stream_waiters
+            .follow(|| repository.run_stream_pools());
+        let waiting = self.run_stream_waiters.wait_on(&run.execution_id, stream);
+
+        loop {
+            // Taken before looking, so a chunk appended meanwhile still wakes
+            // this read.
+            let woken = waiting.notify().notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+
+            let run_id = run.id.as_uuid();
+            let ended = crate::workflows::execution::run_is_over(&run);
+            if ended {
+                repository
+                    .seal_run_stream(run_id, &run.execution_id, stream)
+                    .await
+                    .map_err(|e| {
+                        error!(error = %e, "Failed to seal a run stream");
+                        Status::unavailable(format!("Could not read the stream: {e}"))
+                    })?;
+            }
+            let read = repository
+                .read_run_stream(
+                    run_id,
+                    &run.execution_id,
+                    stream,
+                    offset,
+                    i64::from(max_chunks),
+                    MAX_READ_BYTES,
+                )
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to read a run stream");
+                    Status::unavailable(format!("Could not read the stream: {e}"))
+                })?;
+
+            let next_offset = read
+                .chunks
+                .last()
+                .map_or(offset, |chunk| chunk.chunk_offset + 1);
+            // Every chunk the stream will hold has been read. The workflow's
+            // output then goes on in the run that replaced this one, if one
+            // did; a run that may still be retried has no successor yet, and
+            // the read waits for it.
+            let mut successor = None;
+            let mut closed = false;
+            if read.sealed && next_offset >= read.end_offset {
+                let workflow_id = run.workflow_id.clone().unwrap_or_default();
+                successor = repository
+                    .find_latest_successor(&run.execution_id, &workflow_id)
+                    .await
+                    .map_err(|e| {
+                        Status::unavailable(format!("Could not follow the run's successors: {e}"))
+                    })?;
+                closed = successor.is_some() || crate::workflows::execution::run_is_final(&run);
+            }
+
+            let now = tokio::time::Instant::now();
+            if !read.chunks.is_empty() || closed || now >= deadline {
+                let chunks = read
+                    .chunks
+                    .into_iter()
+                    .map(run_stream_chunk)
+                    .collect::<Result<Vec<_>, Status>>()?;
+                return Ok(Response::new(ReadRunStreamResponse {
+                    chunks,
+                    next_offset: u64::try_from(next_offset).unwrap_or_default(),
+                    closed,
+                    execution_id: run.execution_id.clone(),
+                    successor_execution_id: successor
+                        .filter(|_| closed)
+                        .map(|next| next.execution_id)
+                        .unwrap_or_default(),
+                }));
+            }
+
+            tokio::select! {
+                _ = &mut woken => {}
+                _ = tokio::time::sleep_until(deadline.min(now + LOOK_AGAIN_EVERY)) => {}
+            }
+            // The run may have ended meanwhile.
+            if let Some(latest) = repository
+                .find_by_id(run_id)
+                .await
+                .map_err(|e| Status::unavailable(format!("Could not read the run: {e}")))?
+            {
+                run = latest;
+            }
+        }
+    }
 }
 
 /// The time by which a cancelled workflow must have ended, from the cleanup
@@ -2901,9 +3221,103 @@ fn cleanup_deadline(
         .ok_or_else(|| Status::invalid_argument("cleanup_timeout is too large"))
 }
 
+/// A start refused for its namespace's quota (#12, fairness step 4), as
+/// `RESOURCE_EXHAUSTED` with the whole seconds to retry after in its
+/// `retry-after` metadata, which the REST API answers as a 429 with a
+/// `Retry-After` header. `None` for any other error.
+fn over_quota(e: &orcher_common::error::OrcherError) -> Option<Status> {
+    let orcher_common::error::OrcherError::RateLimit {
+        message,
+        retry_after_secs,
+    } = e
+    else {
+        return None;
+    };
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    if let Some(secs) = retry_after_secs {
+        if let Ok(value) = secs.to_string().parse() {
+            metadata.insert("retry-after", value);
+        }
+    }
+    Some(Status::with_metadata(
+        tonic::Code::ResourceExhausted,
+        message.clone(),
+        metadata,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start's priority is the run's, up to the highest a run may have; one
+    /// past it is refused rather than cut down, and an event-with-start
+    /// carries its own.
+    #[test]
+    fn a_start_carries_its_priority_and_one_past_the_highest_is_refused() {
+        let start = |priority: u32| StartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            priority,
+            ..Default::default()
+        };
+        let limits = PayloadLimits::default();
+        let read = read_start_request(start(42), &limits).expect("read the start");
+        assert_eq!(read.start.run.priority, 42);
+        let max = crate::workflows::MAX_PRIORITY as u32;
+        assert!(read_start_request(start(max), &limits).is_ok());
+        let refused = read_start_request(start(max + 1), &limits)
+            .err()
+            .expect("refused");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+        let event = SendEventWithStartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            priority: 9,
+            ..Default::default()
+        };
+        assert_eq!(start_request_of_event(&event).priority, 9);
+    }
+
+    /// A start's fairness key and weight reach the run, empty and 0 are the
+    /// defaults, and one out of range is refused; an event-with-start carries
+    /// them.
+    #[test]
+    fn a_start_carries_its_fairness_key_and_weight() {
+        let start = |key: &str, weight: f32| StartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            fairness_key: key.to_string(),
+            fairness_weight: weight,
+            ..Default::default()
+        };
+        let limits = PayloadLimits::default();
+        let read = read_start_request(start("tenant-a", 2.0), &limits).expect("read the start");
+        assert_eq!(read.start.run.fairness.key.as_deref(), Some("tenant-a"));
+        assert_eq!(read.start.run.fairness.weight, Some(2.0));
+        let default = read_start_request(start("", 0.0), &limits).expect("read the start");
+        assert_eq!(default.start.run.fairness, Default::default());
+        for refused in [
+            start(&"k".repeat(crate::fairness::MAX_KEY_BYTES + 1), 1.0),
+            start("k", -1.0),
+            start("k", crate::fairness::MAX_WEIGHT * 2.0),
+        ] {
+            let refused = read_start_request(refused, &limits).err().expect("refused");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        }
+
+        let event = SendEventWithStartWorkflowRequest {
+            workflow_type: "checkout".to_string(),
+            task_queue: "orders".to_string(),
+            fairness_key: "tenant-b".to_string(),
+            fairness_weight: 0.5,
+            ..Default::default()
+        };
+        let carried = start_request_of_event(&event);
+        assert_eq!(carried.fairness_key, "tenant-b");
+        assert_eq!(carried.fairness_weight, 0.5);
+    }
 
     /// A timed-out workflow is finished: a client waiting on its result is
     /// answered at once, with the status and the reason.

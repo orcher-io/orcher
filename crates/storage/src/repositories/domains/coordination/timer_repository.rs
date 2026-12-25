@@ -309,6 +309,43 @@ impl TimerRepository {
         Ok(result)
     }
 
+    /// Mark several timer tasks as completed, in one statement and one
+    /// commit. Ids that name no row are skipped.
+    pub async fn complete_many(&self, task_ids: &[Uuid]) -> OrcherResult<()> {
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        let rows_affected = sqlx::query(
+            r#"
+            UPDATE timer_queue
+            SET status = 'completed',
+                completed_at = NOW()
+            WHERE task_id = ANY($1)
+            "#,
+        )
+        .bind(task_ids)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| {
+            error!("Failed to complete timer tasks: {}", e);
+            orcher_common::error::OrcherError::Internal {
+                message: format!("Failed to complete timer tasks: {}", e),
+                source: None,
+            }
+        })?
+        .rows_affected();
+
+        if rows_affected < task_ids.len() as u64 {
+            warn!(
+                requested = task_ids.len(),
+                completed = rows_affected,
+                "Some timer tasks were not found for completion"
+            );
+        }
+
+        Ok(())
+    }
+
     /// Mark a timer task as completed
     pub async fn complete(&self, task_id: Uuid) -> OrcherResult<()> {
         let rows_affected = sqlx::query(
@@ -346,9 +383,9 @@ impl TimerRepository {
     ///
     /// A timer is retried until it fires. Its workflow is parked on it, so a
     /// timer given up on is a workflow that never wakes; and what makes a fire
-    /// fail is the engine's own storage, not anything the workflow did. It
-    /// used to be put back due at once, so a fault lasting a moment spent all
-    /// its attempts in milliseconds and the workflow waited forever.
+    /// fail is the engine's own storage, not anything the workflow did. Put back
+    /// due at once, a fault lasting a moment would spend all its attempts in
+    /// milliseconds and the workflow would wait forever.
     ///
     /// Only a timer this attempt still holds is put back: one the stuck-timer
     /// sweep has released, and another processor may since have claimed, is

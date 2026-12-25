@@ -64,7 +64,7 @@ docker run -d --name orcher-test-postgres -p 5432:5432 \
 export CI_POSTGRES_ADMIN_URL=postgresql://orcher:orcher@localhost:5432/postgres
 ```
 
-**The contract suite** starts its own engine on ports 50251 and 8201, so it
+**The contract suite** starts its own engine on ports 7251 and 8201, so it
 does not disturb one you are running on the defaults. It expects the Rust SDK
 at `../sdk-rust`, or wherever `CONTRACT_SDK_RUST_DIR` points:
 

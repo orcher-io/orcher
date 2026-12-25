@@ -101,12 +101,6 @@ impl HealthManager {
         self.state.write().await.ready = ready;
     }
 
-    /// Set the liveness state
-    #[allow(dead_code)]
-    pub async fn set_live(&self, live: bool) {
-        self.state.write().await.live = live;
-    }
-
     /// The engine's background jobs: while the engine runs, one ending makes
     /// it neither ready nor live.
     pub fn with_jobs(mut self, jobs: Arc<Loops>) -> Self {
@@ -183,6 +177,13 @@ impl HealthManager {
             .route("/health/ready", get(readiness_handler))
             .route("/health/live", get(liveness_handler))
             .route("/health", get(health_handler))
+            .with_state(self)
+    }
+
+    /// The metrics endpoints, served on the metrics address
+    /// (`server.metrics_addr`), apart from the API.
+    pub fn metrics_router(self) -> Router {
+        Router::new()
             .route("/metrics/orchestration", get(orchestration_summary_handler))
             .route("/metrics", get(prometheus_metrics_handler))
             .with_state(self)
@@ -378,15 +379,28 @@ async fn prometheus_metrics_handler(State(health): State<HealthManager>) -> impl
     )
     .unwrap();
 
-    // Readiness and liveness
-    let state = health.state.read().await;
-    writeln!(output, "# HELP orcher_ready Whether the service is ready").unwrap();
+    // Readiness and liveness, by the same checks as /health/ready and
+    // /health/live. They used to report the flags set at start, so the gauge
+    // said ready while the endpoint answered 503. The state is copied out,
+    // not held: `not_ready` reads it again, and a second read queued behind a
+    // waiting writer would never be granted.
+    let live = health.state.read().await.live && health.dead_loops().is_empty();
+    let ready = health.not_ready().await.is_empty();
+    writeln!(
+        output,
+        "# HELP orcher_ready Whether the engine is ready to be sent work, as /health/ready says"
+    )
+    .unwrap();
     writeln!(output, "# TYPE orcher_ready gauge").unwrap();
-    writeln!(output, "orcher_ready {}", if state.ready { 1 } else { 0 }).unwrap();
+    writeln!(output, "orcher_ready {}", u8::from(ready)).unwrap();
 
-    writeln!(output, "# HELP orcher_live Whether the service is live").unwrap();
+    writeln!(
+        output,
+        "# HELP orcher_live Whether the engine is live, as /health/live says"
+    )
+    .unwrap();
     writeln!(output, "# TYPE orcher_live gauge").unwrap();
-    writeln!(output, "orcher_live {}", if state.live { 1 } else { 0 }).unwrap();
+    writeln!(output, "orcher_live {}", u8::from(live)).unwrap();
 
     write_workflows_executing(&mut output, &health.metric_pools).await;
     write_oldest_ready(&mut output, &health.metric_pools).await;
@@ -444,14 +458,6 @@ mod tests {
         manager.set_ready(true).await;
         let state = manager.state.read().await;
         assert!(state.ready);
-    }
-
-    #[tokio::test]
-    async fn test_set_live() {
-        let manager = HealthManager::new();
-        manager.set_live(false).await;
-        let state = manager.state.read().await;
-        assert!(!state.live);
     }
 
     #[tokio::test]
@@ -605,6 +611,25 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(body.contains("database does not answer"), "{body}");
         assert_eq!(probe(&manager, "/health/live").await.0, StatusCode::OK);
+
+        // The gauges say what the endpoints say.
+        let response = manager
+            .clone()
+            .metrics_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.lines().any(|line| line == "orcher_ready 0"), "{body}");
+        assert!(body.lines().any(|line| line == "orcher_live 1"), "{body}");
     }
 }
 

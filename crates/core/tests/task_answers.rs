@@ -279,6 +279,7 @@ fn completion(token: &[u8], result: &str) -> Request<CompleteTaskExecutionReques
         namespace: NAMESPACE.to_string(),
         identity: WORKER.to_string(),
         result: serde_json::to_vec(result).unwrap(),
+        ..Default::default()
     })
 }
 
@@ -292,6 +293,7 @@ fn failure(token: &[u8], failure_type: &str) -> Request<FailTaskExecutionRequest
             failure_type: failure_type.to_string(),
             ..Default::default()
         }),
+        ..Default::default()
     })
 }
 
@@ -918,4 +920,293 @@ async fn an_outcome_wakes_the_workflow_while_another_task_runs() {
         !woken(&engine.pool, id).await,
         "a failure whose retry is waiting woke the workflow"
     );
+}
+
+/// A worker killed just after it sent a task's result left the result
+/// recorded and its workflow never woken: the server drops a request's
+/// handler when its caller goes away, and the wake-up came after the commit.
+/// The workflow stood still until a sweep found it. Here the caller gives up
+/// after a millisecond, which ends the handler the same way; the completion
+/// is applied in full regardless, wake-up included.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_whose_caller_goes_away_still_wakes_the_workflow() {
+    use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
+
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("caller-goes-away").await;
+    let token = started_attempt(&engine, id, &execution_id, "charge_0", 1).await;
+    let Engine { pool, service, .. } = engine;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let address = listener.local_addr().unwrap();
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .expect("incoming");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service.into_server())
+            .serve_with_incoming(incoming),
+    );
+    let mut client = ExecutionServiceClient::connect(format!("http://{address}"))
+        .await
+        .expect("connect");
+
+    let mut request = completion(&token, "done");
+    request.set_timeout(std::time::Duration::from_millis(1));
+    let answer = client.complete_task_execution(request).await;
+    assert!(
+        answer.is_err(),
+        "the caller was meant to give up before the answer: {answer:?}"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (status, _) = attempt_status(&pool, &token).await;
+        if status == "completed" && woken(&pool, id).await {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the completion was not applied in full after its caller went away: \
+             attempt {status}, woken {}",
+            woken(&pool, id).await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    Engine::new().await.cleanup(&[id]).await;
+}
+
+/// A fan-out's tasks finishing together each wake their workflow. The
+/// wake-ups now share rounds instead of each updating the workflow's row in
+/// turn; every completion still returns only once a wake-up that covers it
+/// has run, so the workflow is released by the time the last one answers,
+/// and one finishing after a poller took the workflow again releases it
+/// again.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn completions_finishing_together_wake_the_workflow_and_a_later_one_wakes_it_again() {
+    use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
+
+    const TASKS: usize = 24;
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("fan-out-wakes").await;
+    let mut tokens = Vec::new();
+    for i in 0..=TASKS {
+        tokens.push(started_attempt(&engine, id, &execution_id, &format!("tool_{i}"), 1).await);
+    }
+    let last = tokens.pop().unwrap();
+    let Engine { pool, service, .. } = engine;
+
+    // Served, so completions take the path a worker's do.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let address = listener.local_addr().unwrap();
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .expect("incoming");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service.into_server())
+            .serve_with_incoming(incoming),
+    );
+    let client = ExecutionServiceClient::connect(format!("http://{address}"))
+        .await
+        .expect("connect");
+
+    let calls: Vec<_> = tokens
+        .iter()
+        .map(|token| {
+            let mut client = client.clone();
+            let request = completion(token, "result");
+            tokio::spawn(async move { client.complete_task_execution(request).await })
+        })
+        .collect();
+    for call in calls {
+        call.await.unwrap().expect("complete the task");
+    }
+    for token in &tokens {
+        assert_eq!(attempt_status(&pool, token).await.0, "completed");
+    }
+    for i in 0..TASKS {
+        assert_eq!(
+            task_completed_count(&pool, id, &format!("tool_{i}")).await,
+            1,
+            "tool_{i} is recorded once"
+        );
+    }
+    assert!(
+        woken(&pool, id).await,
+        "the workflow is released once its completions have answered"
+    );
+
+    reclaim(&pool, id).await;
+    let mut client = client.clone();
+    client
+        .complete_task_execution(completion(&last, "result"))
+        .await
+        .expect("complete the last task");
+    assert!(
+        woken(&pool, id).await,
+        "a completion after the workflow was taken again releases it again"
+    );
+
+    Engine::new().await.cleanup(&[id]).await;
+}
+
+/// The `usage` a task's `event_type` entry stores, if any.
+async fn stored_usage(pool: &PgPool, id: Uuid, event_type: &str) -> Option<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT payload->'usage' FROM workflow_execution_journal \
+         WHERE workflow_id = $1::text AND event_type = $2",
+    )
+    .bind(id)
+    .bind(event_type)
+    .fetch_one(pool)
+    .await
+    .expect("read the entry's usage")
+}
+
+fn usage() -> orcher_proto::orcher::v1::TaskUsage {
+    orcher_proto::orcher::v1::TaskUsage {
+        input_tokens: 1200,
+        output_tokens: 345,
+        finish_reason: "tool_calls".to_string(),
+        cost_micros: 4567,
+        currency: "EUR".to_string(),
+        ..Default::default()
+    }
+}
+
+/// What a completing attempt reports it used is stored, as plain JSON, on
+/// its TaskCompleted entry, where the journal API shows it unconverted.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_stores_what_the_attempt_used() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-completion").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = completion(&token, "answer");
+    request.get_mut().usage = Some(usage());
+    engine
+        .service
+        .complete_task_execution(request)
+        .await
+        .expect("complete the task");
+
+    assert_eq!(
+        stored_usage(&engine.pool, id, "TaskCompleted").await,
+        Some(serde_json::json!({
+            "input_tokens": 1200,
+            "output_tokens": 345,
+            "finish_reason": "tool_calls",
+            "cost_micros": 4567,
+            "currency": "EUR",
+        }))
+    );
+
+    engine.cleanup(&[id]).await;
+}
+
+/// A completion that reports nothing stores no usage.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_without_usage_stores_none() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("no-usage-completion").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    engine
+        .service
+        .complete_task_execution(completion(&token, "answer"))
+        .await
+        .expect("complete the task");
+
+    assert_eq!(stored_usage(&engine.pool, id, "TaskCompleted").await, None);
+
+    engine.cleanup(&[id]).await;
+}
+
+/// What a failing attempt reports it used before failing is stored on its
+/// TaskFailed entry.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_failure_stores_what_the_attempt_used() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-failure").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = failure(&token, "ModelError");
+    request.get_mut().usage = Some(usage());
+    engine
+        .service
+        .fail_task_execution(request)
+        .await
+        .expect("fail the task");
+
+    let stored = stored_usage(&engine.pool, id, "TaskFailed")
+        .await
+        .expect("the failure stores its usage");
+    assert_eq!(stored["output_tokens"], 345);
+    assert_eq!(stored["finish_reason"], "tool_calls");
+
+    engine.cleanup(&[id]).await;
+}
+
+/// A finish reason past its limit is the caller's to fix: the report is
+/// refused as an invalid argument and the attempt is left running.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_long_finish_reason_is_refused() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-refused").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = completion(&token, "answer");
+    request.get_mut().usage = Some(orcher_proto::orcher::v1::TaskUsage {
+        finish_reason: "x".repeat(129),
+        ..usage()
+    });
+    let refusal = engine
+        .service
+        .complete_task_execution(request)
+        .await
+        .expect_err("refused");
+    assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
+    assert_eq!(attempt_status(&engine.pool, &token).await.0, "started");
+
+    engine.cleanup(&[id]).await;
+}
+
+/// A cost without its currency is the caller's to fix, like a long finish
+/// reason: refused as an invalid argument, the attempt left running.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_cost_without_a_currency_is_refused() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("usage-no-currency").await;
+    let token = started_attempt(&engine, id, &execution_id, "ask_0", 1).await;
+
+    let mut request = failure(&token, "ModelError");
+    request.get_mut().usage = Some(orcher_proto::orcher::v1::TaskUsage {
+        currency: String::new(),
+        ..usage()
+    });
+    let refusal = engine
+        .service
+        .fail_task_execution(request)
+        .await
+        .expect_err("refused");
+    assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
+    assert!(
+        refusal.message().contains("currency"),
+        "{}",
+        refusal.message()
+    );
+    assert_eq!(attempt_status(&engine.pool, &token).await.0, "started");
+
+    engine.cleanup(&[id]).await;
 }

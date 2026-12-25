@@ -3,6 +3,7 @@
 use orcher_common::types::time::Timestamptz;
 use orcher_common::{error::OrcherError, OrcherResult};
 use orcher_proto::orcher::v1::{command, Command, StepType};
+use orcher_storage::repositories::domains::journal::JournalRepository;
 use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
@@ -10,13 +11,14 @@ use orcher_storage::repositories::domains::workflow_execution::logs::{
 use orcher_storage::repositories::{
     ExecutionLogEntry, ExecutionLogRepository, ExecutionLogStatus, ExecutionStepType,
 };
+use orcher_storage::schema::types::journal::JournalEntry;
 use orcher_storage::schema::types::TaskExecution;
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
-use crate::engine::dispatch::PollingManager;
 use crate::engine::WorkflowCoordinator;
+use crate::workflows::commands::eager::EagerReturn;
 use crate::workflows::JournalService;
 
 /// Convert a proto `Duration` to whole seconds for a task-timeout column,
@@ -41,7 +43,6 @@ pub async fn handle_schedule_task(
     journal_service: &Arc<JournalService>,
     task_execution_repository: &Arc<TaskExecutionRepository>,
     coordinator: &Option<Arc<WorkflowCoordinator>>,
-    polling_manager: &Option<Arc<PollingManager>>,
     logs_repository: &Arc<WorkflowExecutionLogsRepository>,
     workflow_id: &str,
     execution_id: &str,
@@ -118,8 +119,10 @@ pub async fn handle_schedule_task(
     // row's uniqueness (V049), so a repeated command cannot run a finished
     // task a second time.
     let Some(task_execution) = record_and_dispatch(
+        journal_service,
         task_execution_repository,
         coordinator,
+        (workflow_id, execution_id),
         workflow_id_uuid,
         execution_id_uuid,
         namespace,
@@ -128,6 +131,7 @@ pub async fn handle_schedule_task(
         schedule_to_start_timeout_secs,
         start_to_close_timeout_secs,
         heartbeat_timeout_secs,
+        None,
     )
     .await?
     else {
@@ -147,20 +151,6 @@ pub async fn handle_schedule_task(
         task_execution_id = %task_execution.id,
         "SCHEDULE_TASK: Task execution record and its dispatch committed"
     );
-
-    // Append TaskScheduled journal entry
-    journal_service
-        .append_task_scheduled(
-            workflow_id,
-            execution_id,
-            &attrs.task_id,
-            &attrs.task_type,
-            serde_json::json!({
-                "task_queue": attrs.task_queue,
-                "input": format!("{} bytes", attrs.input.len()),
-            }),
-        )
-        .await?;
 
     debug!(
         workflow_id = %workflow_id,
@@ -195,17 +185,10 @@ pub async fn handle_schedule_task(
         );
     }
 
-    // Notify waiting services that new task work is available
-    if let Some(ref pm) = polling_manager {
-        pm.notify_work_available(&attrs.task_queue, namespace).await;
-
-        debug!(
-            task_id = %attrs.task_id,
-            task_queue = %attrs.task_queue,
-            namespace = %namespace,
-            "Notified waiting services of scheduled task"
-        );
-    }
+    // Workflow polls are not woken: a scheduled task makes no run ready.
+    // Task pollers are woken when the dispatch commits (`announce_dispatch`).
+    // Woken here, every workflow poll on a queue of the task's name looked
+    // again, on every database, for each task scheduled (#251).
 
     Ok(())
 }
@@ -213,6 +196,7 @@ pub async fn handle_schedule_task(
 /// Handle ScheduleTask command with result for eager dispatch
 ///
 /// This is the enhanced version that returns the TaskExecution for eager task return.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_schedule_task_with_result(
     journal_service: &Arc<JournalService>,
     task_execution_repository: &Arc<TaskExecutionRepository>,
@@ -222,6 +206,7 @@ pub async fn handle_schedule_task_with_result(
     execution_id: &str,
     namespace: &str,
     command: &Command,
+    eager: Option<&EagerReturn>,
 ) -> OrcherResult<Option<TaskExecution>> {
     debug!(
         workflow_id = %workflow_id,
@@ -294,8 +279,10 @@ pub async fn handle_schedule_task_with_result(
     // uniqueness (V049), so a repeated command cannot run a finished task a
     // second time.
     let Some(task_execution) = record_and_dispatch(
+        journal_service,
         task_execution_repository,
         coordinator,
+        (workflow_id, execution_id),
         workflow_id_uuid,
         execution_id_uuid,
         namespace,
@@ -304,6 +291,7 @@ pub async fn handle_schedule_task_with_result(
         schedule_to_start_timeout_secs,
         start_to_close_timeout_secs,
         heartbeat_timeout_secs,
+        eager,
     )
     .await?
     else {
@@ -325,21 +313,305 @@ pub async fn handle_schedule_task_with_result(
         "SCHEDULE_TASK_WITH_RESULT: Task execution record and its dispatch committed"
     );
 
-    // Append TaskScheduled journal entry
-    journal_service
-        .append_task_scheduled(
-            workflow_id,
-            execution_id,
-            &attrs.task_id,
-            &attrs.task_type,
-            serde_json::json!({
-                "task_queue": attrs.task_queue,
-                "input": format!("{} bytes", attrs.input.len()),
-            }),
-        )
-        .await?;
-
     // Write user-facing log
+    write_scheduled_log(logs_repository, execution_id, attrs).await;
+
+    debug!(
+        workflow_id = %workflow_id,
+        execution_id = %execution_id,
+        task_id = %attrs.task_id,
+        task_execution_id = %task_execution.id,
+        "SCHEDULE_TASK_WITH_RESULT: Returning task for eager dispatch"
+    );
+
+    Ok(Some(task_execution))
+}
+
+/// What a `ScheduleTask` command asks for, read and checked before anything
+/// is written.
+pub struct ScheduleTaskPlan<'a> {
+    attrs: &'a orcher_proto::orcher::v1::ScheduleTaskCommandAttributes,
+    retry_policy_json: Option<serde_json::Value>,
+    schedule_to_start_timeout_secs: Option<i32>,
+    start_to_close_timeout_secs: Option<i32>,
+    heartbeat_timeout_secs: Option<i32>,
+}
+
+/// Read a `ScheduleTask` command, or say why it cannot be applied: the same
+/// refusals [`handle_schedule_task_with_result`] gives, before it writes.
+pub fn plan_schedule_task(command: &Command) -> OrcherResult<ScheduleTaskPlan<'_>> {
+    let attrs = command
+        .attributes
+        .as_ref()
+        .and_then(|a| match a {
+            orcher_proto::orcher::v1::command::Attributes::ScheduleTask(attrs) => Some(attrs),
+            _ => None,
+        })
+        .ok_or_else(|| OrcherError::invalid_input("Missing ScheduleTask attributes"))?;
+    let retry_policy_json = attrs
+        .retry_policy
+        .as_ref()
+        .map(task_retry_policy)
+        .transpose()?;
+    Ok(ScheduleTaskPlan {
+        attrs,
+        retry_policy_json,
+        schedule_to_start_timeout_secs: attrs
+            .schedule_to_start_timeout
+            .as_ref()
+            .map(duration_to_timeout_secs),
+        start_to_close_timeout_secs: attrs
+            .start_to_close_timeout
+            .as_ref()
+            .map(duration_to_timeout_secs),
+        heartbeat_timeout_secs: attrs
+            .heartbeat_timeout
+            .as_ref()
+            .map(duration_to_timeout_secs),
+    })
+}
+
+/// Apply several `ScheduleTask` commands of one completion together: what
+/// [`handle_schedule_task_with_result`] does for each, in one transaction.
+///
+/// One at a time, each task cost two commits of its own, and its
+/// `TaskScheduled` entry waited for the execution's journal lock behind the
+/// completions of the tasks scheduled before it. A workflow that fans out to a
+/// hundred tasks spent most of its run scheduling them. Here every new row, its
+/// outbox dispatch and its `TaskScheduled` entry commit together, the entries
+/// in the commands' order, and the dispatches are announced once that commit
+/// is made.
+///
+/// Returns, for each plan in order, the task to hand out eagerly, or `None`
+/// when the command schedules nothing (its task is in flight, or was
+/// scheduled before). Nothing is written if any of it fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_schedule_tasks_with_result(
+    journal_service: &Arc<JournalService>,
+    task_execution_repository: &Arc<TaskExecutionRepository>,
+    coordinator: &Option<Arc<WorkflowCoordinator>>,
+    logs_repository: &Arc<WorkflowExecutionLogsRepository>,
+    workflow_id: &str,
+    execution_id: &str,
+    namespace: &str,
+    commands: &[&Command],
+    eager: Option<&EagerReturn>,
+) -> OrcherResult<Vec<Option<TaskExecution>>> {
+    // Without an outbox there is no transaction to share: each is applied on
+    // its own, as it always was.
+    let Some(coord) = coordinator else {
+        let mut scheduled = Vec::with_capacity(commands.len());
+        for command in commands {
+            scheduled.push(
+                handle_schedule_task_with_result(
+                    journal_service,
+                    task_execution_repository,
+                    coordinator,
+                    logs_repository,
+                    workflow_id,
+                    execution_id,
+                    namespace,
+                    command,
+                    eager,
+                )
+                .await?,
+            );
+        }
+        return Ok(scheduled);
+    };
+
+    let workflow_id_uuid = uuid::Uuid::parse_str(workflow_id)
+        .map_err(|e| OrcherError::invalid_input(format!("Invalid workflow_id UUID: {}", e)))?;
+    let execution_id_uuid = uuid::Uuid::parse_str(execution_id)
+        .map_err(|e| OrcherError::invalid_input(format!("Invalid execution_id UUID: {}", e)))?;
+    let plans = commands
+        .iter()
+        .map(|command| plan_schedule_task(command))
+        .collect::<OrcherResult<Vec<_>>>()?;
+
+    // The in-flight check of each command, as on its own (see
+    // `already_in_flight`): a task in flight is not scheduled again.
+    let mut to_record = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        to_record.push(
+            !already_in_flight(
+                task_execution_repository,
+                coordinator,
+                workflow_id_uuid,
+                execution_id_uuid,
+                &plan.attrs.task_id,
+            )
+            .await?,
+        );
+    }
+
+    let wf = orcher_common::types::identifiers::WorkflowId::from_uuid(workflow_id_uuid);
+    let exec = orcher_common::types::identifiers::ExecutionId::from_uuid(execution_id_uuid);
+    let mut scheduled: Vec<Option<TaskExecution>> = Vec::with_capacity(plans.len());
+    let mut dispatches = Vec::new();
+    // As in `record_and_dispatch`, nothing else takes a connection while this
+    // transaction holds one.
+    let mut tx = coord.begin_for(workflow_id_uuid).await?;
+    for (plan, record) in plans.iter().zip(&to_record) {
+        if !record {
+            scheduled.push(None);
+            continue;
+        }
+        let attrs = plan.attrs;
+        let created = task_execution_repository
+            .create_scheduled_once_in_tx(
+                &mut tx,
+                attrs.task_id.clone(),
+                attrs.task_type.clone(),
+                wf,
+                exec,
+                attrs.task_queue.clone(),
+                namespace.to_string(),
+                1, // Initial attempt
+                Some(attrs.input.clone()),
+                plan.retry_policy_json.clone(),
+                plan.schedule_to_start_timeout_secs,
+                plan.start_to_close_timeout_secs,
+                plan.heartbeat_timeout_secs,
+                crate::workflows::task_headers::to_stored(&attrs.headers),
+                task_metadata(attrs),
+                task_priority(attrs),
+            )
+            .await
+            .map_err(|e| {
+                error!(
+                    error = %e,
+                    workflow_id = %workflow_id,
+                    task_id = %attrs.task_id,
+                    "Failed to create task execution record"
+                );
+                OrcherError::internal(format!("Failed to create task execution record: {}", e))
+            })?;
+        let Some(task_execution) = created else {
+            info!(
+                workflow_id = %workflow_id,
+                execution_id = %execution_id,
+                task_id = %attrs.task_id,
+                "SCHEDULE_TASK_WITH_RESULT: task already scheduled by this workflow — not scheduling it again"
+            );
+            scheduled.push(None);
+            continue;
+        };
+        if let Some(dispatch) = coord
+            .dispatch_first_attempt_in_tx(&mut tx, &task_execution)
+            .await?
+        {
+            dispatches.push((task_execution.id, dispatch));
+        }
+        scheduled.push(Some(task_execution));
+    }
+
+    // The tasks going back with the completion, highest priority first and in
+    // the order scheduled within one, so a worker with fewer free slots than
+    // tasks takes the ones a poll would have handed out first. Each is
+    // started here, its dispatch settled, and announced to no poller.
+    let mark = eager.map(EagerReturn::mark);
+    let mut eagerly = Vec::new();
+    if let Some(eager) = eager {
+        let mut candidates: Vec<&TaskExecution> = scheduled.iter().flatten().collect();
+        candidates.sort_by_key(|task| std::cmp::Reverse(task.priority));
+        for task in candidates {
+            match eager.try_start(&mut tx, task).await {
+                Ok(true) => eagerly.push(task.id),
+                Ok(false) => {}
+                Err(e) => {
+                    eager.roll_back_to(mark.unwrap_or_default());
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    // The entries last, so the execution's journal lock, which every
+    // completion of its tasks takes too, is held only from here to the commit.
+    // One insert for them all, however wide the fan-out.
+    let entries: Vec<_> = plans
+        .iter()
+        .zip(&scheduled)
+        .filter(|(_, task)| task.is_some())
+        .map(|(plan, _)| {
+            orcher_storage::schema::types::journal::JournalEntry::new(
+                workflow_id.to_string(),
+                execution_id.to_string(),
+                0,
+                "TaskScheduled".to_string(),
+                task_scheduled_payload(plan.attrs),
+            )
+        })
+        .collect();
+    let committed =
+        match orcher_storage::repositories::domains::journal::JournalRepository::append_all_next_on(
+            &mut tx, &entries,
+        )
+        .await
+        {
+            Ok(_) => tx.commit().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to commit scheduled tasks: {}", e))
+            }),
+            Err(e) => Err(e),
+        };
+    if let Err(e) = committed {
+        if let (Some(eager), Some(mark)) = (eager, mark) {
+            eager.roll_back_to(mark);
+        }
+        return Err(e);
+    }
+
+    for (id, dispatch) in dispatches {
+        if !eagerly.contains(&id) {
+            coord.announce(dispatch).await;
+        }
+    }
+    for (plan, task) in plans.iter().zip(&scheduled) {
+        if let Some(task) = task {
+            debug!(
+                workflow_id = %workflow_id,
+                execution_id = %execution_id,
+                task_id = %plan.attrs.task_id,
+                task_execution_id = %task.id,
+                "SCHEDULE_TASK_WITH_RESULT: Task recorded, dispatched and journaled in its batch"
+            );
+            write_scheduled_log(logs_repository, execution_id, plan.attrs).await;
+        }
+    }
+    Ok(scheduled)
+}
+
+/// The payload of a `TaskScheduled` entry.
+fn task_scheduled_payload(
+    attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "task_id": attrs.task_id,
+        "task_type": attrs.task_type,
+        "input": {
+            "task_queue": attrs.task_queue,
+            "input": format!("{} bytes", attrs.input.len()),
+            // The input as the workflow's data converter wrote it, sealed if
+            // it is encrypted and a reference if external storage holds it,
+            // as a StepCompleted entry holds the task's result. Payload
+            // limits bound it when the workflow schedules the task.
+            "value": crate::workflows::journal::result_value(&attrs.input),
+        },
+    });
+    // The model call the task describes, unconverted, for an agent view.
+    if let Some(llm) = crate::workflows::journal::agent_view::llm_from_headers(&attrs.headers) {
+        payload[crate::workflows::journal::agent_view::LLM_FIELD] = llm;
+    }
+    payload
+}
+
+/// The user-facing log line of a task scheduled for eager hand-over.
+async fn write_scheduled_log(
+    logs_repository: &Arc<WorkflowExecutionLogsRepository>,
+    execution_id: &str,
+    attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes,
+) {
     let mut log = WorkflowExecutionLog::info(
         execution_id.to_string(),
         format!("Task '{}' scheduled (eager)", attrs.task_type),
@@ -364,16 +636,6 @@ pub async fn handle_schedule_task_with_result(
             "Failed to write task scheduled log"
         );
     }
-
-    debug!(
-        workflow_id = %workflow_id,
-        execution_id = %execution_id,
-        task_id = %attrs.task_id,
-        task_execution_id = %task_execution.id,
-        "SCHEDULE_TASK_WITH_RESULT: Returning task for eager dispatch"
-    );
-
-    Ok(Some(task_execution))
 }
 
 /// Whether the workflow already has this task in flight, in which case a
@@ -460,8 +722,10 @@ async fn already_in_flight(
 /// outbox to write to, and the row is recorded alone, as it always was.
 #[allow(clippy::too_many_arguments)]
 async fn record_and_dispatch(
+    journal_service: &Arc<JournalService>,
     task_execution_repository: &Arc<TaskExecutionRepository>,
     coordinator: &Option<Arc<WorkflowCoordinator>>,
+    (journal_workflow_id, journal_execution_id): (&str, &str),
     workflow_id: Uuid,
     execution_id: Uuid,
     namespace: &str,
@@ -470,6 +734,7 @@ async fn record_and_dispatch(
     schedule_to_start_timeout_secs: Option<i32>,
     start_to_close_timeout_secs: Option<i32>,
     heartbeat_timeout_secs: Option<i32>,
+    eager: Option<&EagerReturn>,
 ) -> OrcherResult<Option<TaskExecution>> {
     let record_failed = |e: OrcherError| {
         error!(
@@ -482,7 +747,6 @@ async fn record_and_dispatch(
     };
     let wf = orcher_common::types::identifiers::WorkflowId::from_uuid(workflow_id);
     let exec = orcher_common::types::identifiers::ExecutionId::from_uuid(execution_id);
-
     let Some(coord) = coordinator else {
         warn!(
             workflow_id = %workflow_id,
@@ -490,7 +754,7 @@ async fn record_and_dispatch(
             task_id = %attrs.task_id,
             "SCHEDULE_TASK: WorkflowCoordinator not available - task not queued"
         );
-        return task_execution_repository
+        let task_execution = task_execution_repository
             .create_scheduled_once(
                 attrs.task_id.clone(),
                 attrs.task_type.clone(),
@@ -504,11 +768,24 @@ async fn record_and_dispatch(
                 schedule_to_start_timeout_secs,
                 start_to_close_timeout_secs,
                 heartbeat_timeout_secs,
-                None, // headers
-                None, // metadata
+                crate::workflows::task_headers::to_stored(&attrs.headers),
+                task_metadata(attrs),
+                task_priority(attrs),
             )
             .await
-            .map_err(record_failed);
+            .map_err(record_failed)?;
+        // Nothing dispatches it here, so nothing completes it before this.
+        if task_execution.is_some() {
+            journal_service
+                .append_entry(
+                    journal_workflow_id,
+                    journal_execution_id,
+                    "TaskScheduled",
+                    task_scheduled_payload(attrs),
+                )
+                .await?;
+        }
+        return Ok(task_execution);
     };
 
     // Nothing else may take a connection while this transaction holds one:
@@ -530,8 +807,9 @@ async fn record_and_dispatch(
             schedule_to_start_timeout_secs,
             start_to_close_timeout_secs,
             heartbeat_timeout_secs,
-            None, // headers
-            None, // metadata
+            crate::workflows::task_headers::to_stored(&attrs.headers),
+            task_metadata(attrs),
+            task_priority(attrs),
         )
         .await
         .map_err(record_failed)?
@@ -541,10 +819,48 @@ async fn record_and_dispatch(
     let dispatch = coord
         .dispatch_first_attempt_in_tx(&mut tx, &task_execution)
         .await?;
-    tx.commit()
-        .await
-        .map_err(|e| OrcherError::internal(format!("Failed to commit scheduled task: {}", e)))?;
-    if let Some(dispatch) = dispatch {
+    // Going back with the completion: started now, with its dispatch
+    // settled, so no poll sees it and no poller is woken for it.
+    let mark = eager.map(EagerReturn::mark);
+    let eagerly = match eager {
+        Some(eager) => match eager.try_start(&mut tx, &task_execution).await {
+            Ok(started) => started,
+            Err(e) => {
+                eager.roll_back_to(mark.unwrap_or_default());
+                return Err(e);
+            }
+        },
+        None => false,
+    };
+    // The task's TaskScheduled entry is journaled with its row and dispatch,
+    // never after them: once dispatched, the task can run, complete and have
+    // its completion journaled before a later append took an event id, and a
+    // replay would then read the task's result before the task
+    // (orcher-io/orcher#210).
+    let scheduled = JournalEntry::new(
+        journal_workflow_id.to_string(),
+        journal_execution_id.to_string(),
+        0,
+        "TaskScheduled".to_string(),
+        task_scheduled_payload(attrs),
+    );
+    // Last, as in `handle_schedule_tasks_with_result`, so the execution's
+    // journal lock, which every completion of its tasks takes too, is held
+    // only from here to the commit.
+    let committed = match JournalRepository::append_next_on(&mut tx, scheduled).await {
+        Ok(_) => tx
+            .commit()
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to commit scheduled task: {}", e))),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = committed {
+        if let (Some(eager), Some(mark)) = (eager, mark) {
+            eager.roll_back_to(mark);
+        }
+        return Err(e);
+    }
+    if let Some(dispatch) = dispatch.filter(|_| !eagerly) {
         coord.announce(dispatch).await;
     }
     Ok(Some(task_execution))
@@ -819,6 +1135,34 @@ pub(crate) fn task_retry_policy(
     }))
 }
 
+/// The metadata a task is recorded with: the rate limit it counts against,
+/// which every attempt keeps (V112); `None` without one.
+fn task_metadata(
+    attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes,
+) -> Option<serde_json::Value> {
+    let limit = attrs.rate_limit.as_ref()?;
+    let key = limit.key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some(
+        orcher_storage::repositories::rate_limits::RateLimitUse {
+            key: key.chars().take(MAX_RATE_LIMIT_KEY_CHARS).collect(),
+            cost: limit.cost,
+        }
+        .to_metadata(),
+    )
+}
+
+/// The longest rate-limit key kept, in characters.
+const MAX_RATE_LIMIT_KEY_CHARS: usize = 255;
+
+/// A task's dispatch priority as the command asks for it, past `i32::MAX`
+/// taken as `i32::MAX`. 0 asks for none: the row takes its workflow's.
+fn task_priority(attrs: &orcher_proto::orcher::v1::ScheduleTaskCommandAttributes) -> i32 {
+    i32::try_from(attrs.priority).unwrap_or(i32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,6 +1186,51 @@ mod tests {
             let told = crate::retries::retry_policy::stored_to_proto(&stored);
             assert_eq!(told, scheduled);
         }
+    }
+
+    /// A task's `orcher.llm` header is shown on its TaskScheduled entry as
+    /// plain JSON, beside the input, which stays a byte count; a task without
+    /// one shows no `llm`.
+    #[test]
+    fn a_scheduled_task_shows_its_llm_header() {
+        let mut attrs = orcher_proto::orcher::v1::ScheduleTaskCommandAttributes {
+            task_id: "ask_0".to_string(),
+            task_type: "ask".to_string(),
+            input: b"secret".to_vec(),
+            ..Default::default()
+        };
+        assert!(task_scheduled_payload(&attrs).get("llm").is_none());
+
+        attrs.headers.insert(
+            "orcher.llm".to_string(),
+            br#"{"kind":"llm","provider":"anthropic","model":"m"}"#.to_vec(),
+        );
+        let payload = task_scheduled_payload(&attrs);
+        assert_eq!(
+            payload["llm"],
+            serde_json::json!({"kind": "llm", "provider": "anthropic", "model": "m"})
+        );
+        assert_eq!(payload["input"]["input"], "6 bytes");
+        assert_eq!(payload["input"]["value"], "secret");
+    }
+
+    /// A scheduled task's entry holds its input as written: JSON as JSON,
+    /// no input as `null`.
+    #[test]
+    fn a_scheduled_task_shows_its_input() {
+        let mut attrs = orcher_proto::orcher::v1::ScheduleTaskCommandAttributes {
+            input: br#"{"prompt":"hi","sealed":false}"#.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            task_scheduled_payload(&attrs)["input"]["value"],
+            serde_json::json!({"prompt": "hi", "sealed": false})
+        );
+        attrs.input.clear();
+        assert_eq!(
+            task_scheduled_payload(&attrs)["input"]["value"],
+            serde_json::Value::Null
+        );
     }
 
     fn dur(seconds: i64, nanos: i32) -> Duration {

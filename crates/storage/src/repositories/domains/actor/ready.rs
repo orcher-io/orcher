@@ -11,6 +11,10 @@ use orcher_common::{error::OrcherError, OrcherResult};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// The namespace of an actor request that names none, and of everything
+/// kept before actors were kept apart by namespace.
+pub const DEFAULT_NAMESPACE: &str = "default";
+
 /// The channel an offer is announced on, so that pollers waiting on any
 /// engine look again at once.
 pub const ACTOR_READY_CHANNEL: &str = "actor_ready";
@@ -24,6 +28,8 @@ pub struct ReadyOperationRow {
     pub owner_node: String,
     /// The organization that invoked it; `None` when the caller named none.
     pub organization_id: Option<Uuid>,
+    /// The namespace the actor instance is in.
+    pub namespace: String,
     /// Actor type name.
     pub actor_name: String,
     /// Operation name.
@@ -38,6 +44,12 @@ pub struct ReadyOperationRow {
     pub execution_id: String,
     /// The invoke's metadata.
     pub metadata: HashMap<String, String>,
+    /// Its dispatch priority; higher first.
+    pub priority: i32,
+    /// Its place in the queue, which the database gives it when it is
+    /// offered: `None` on an offer, set on a claim. An operation put back
+    /// keeps it, so it is not sent behind those offered after it.
+    pub seq: Option<i64>,
 }
 
 type Row = (
@@ -48,23 +60,31 @@ type Row = (
     String,
     String,
     String,
+    String,
     Vec<u8>,
     i32,
     String,
     serde_json::Value,
+    i32,
 );
 
 /// Reads and writes the actor operations waiting for a worker.
 #[derive(Debug, Clone)]
 pub struct ActorReadyOperationRepository {
     pool: PgPool,
+    /// Which claims take the oldest operations whatever their priority; see
+    /// [`crate::repositories::starvation`].
+    guard: crate::repositories::starvation::StarvationGuard,
 }
 
 impl ActorReadyOperationRepository {
     /// A repository on `pool`, which must be the primary database: every
     /// engine reads and writes the same rows.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            guard: Default::default(),
+        }
     }
 
     /// Offer `operation` to workers, and wake every engine's waiting polls.
@@ -79,8 +99,8 @@ impl ActorReadyOperationRepository {
             WITH offered AS (
                 INSERT INTO actor_ready_operations
                     (operation_id, owner_node, organization_id, actor_name, operation, key,
-                     payload, mode, execution_id, metadata)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                     payload, mode, execution_id, metadata, priority, namespace)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12, $13)
                 RETURNING 1
             )
             SELECT pg_notify($11, '') FROM offered
@@ -97,13 +117,16 @@ impl ActorReadyOperationRepository {
         .bind(&operation.execution_id)
         .bind(metadata)
         .bind(ACTOR_READY_CHANNEL)
+        .bind(operation.priority)
+        .bind(&operation.namespace)
         .execute(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to offer an actor operation: {e}")))?;
         Ok(())
     }
 
-    /// Claim, oldest first, up to `limit` operations of the given handlers
+    /// Claim, highest priority first and oldest first within one, up to
+    /// `limit` operations of the given handlers
     /// that a worker of `organization_id` may be handed, admitted by one of
     /// `live_owners`.
     ///
@@ -113,6 +136,7 @@ impl ActorReadyOperationRepository {
     pub async fn claim(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         handlers: &[(String, String)],
         live_owners: &[String],
         limit: i64,
@@ -122,43 +146,66 @@ impl ActorReadyOperationRepository {
         }
         let actors: Vec<&str> = handlers.iter().map(|(a, _)| a.as_str()).collect();
         let operations: Vec<&str> = handlers.iter().map(|(_, o)| o.as_str()).collect();
-        let mut rows: Vec<Row> = sqlx::query_as(
+        // One claim in N takes the oldest operations whatever their priority,
+        // so lower priorities are never starved. The rows are only those
+        // waiting for a worker, a handful per handler, so ordering them by age
+        // alone costs no more than by priority.
+        let oldest_first = self.guard.oldest_first();
+        let order = if oldest_first {
+            "seq"
+        } else {
+            "priority DESC, seq"
+        };
+        // The rows are picked once, apart from the delete. As a subquery of
+        // the delete, the planner may run the pick again for each row it
+        // scans, and with SKIP LOCKED each run picks another row, so a claim
+        // of one took several.
+        let sql = format!(
             r#"
-            DELETE FROM actor_ready_operations
-            WHERE operation_id IN (
+            WITH picked AS MATERIALIZED (
                 SELECT operation_id
                 FROM actor_ready_operations
                 WHERE ($1::uuid IS NULL OR organization_id = $1)
+                  AND namespace = $6
                   AND (actor_name, operation) IN (
                       SELECT a, o FROM unnest($2::text[], $3::text[]) AS h(a, o)
                   )
                   AND (cardinality($4::text[]) = 0 OR owner_node = ANY($4))
-                ORDER BY seq
+                ORDER BY {order}
                 LIMIT $5
                 FOR UPDATE SKIP LOCKED
             )
-            RETURNING seq, operation_id, owner_node, organization_id, actor_name, operation,
-                      key, payload, mode, execution_id, metadata
-            "#,
-        )
-        .bind(organization_id)
-        .bind(&actors)
-        .bind(&operations)
-        .bind(live_owners)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
+            DELETE FROM actor_ready_operations
+            WHERE operation_id IN (SELECT operation_id FROM picked)
+            RETURNING seq, operation_id, owner_node, organization_id, namespace, actor_name, operation,
+                      key, payload, mode, execution_id, metadata, priority
+            "#
+        );
+        let mut rows: Vec<Row> = sqlx::query_as(&sql)
+            .bind(organization_id)
+            .bind(&actors)
+            .bind(&operations)
+            .bind(live_owners)
+            .bind(limit)
+            .bind(namespace)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
         // RETURNING keeps no order.
-        rows.sort_by_key(|row| row.0);
+        if oldest_first {
+            rows.sort_by_key(|row| row.0);
+        } else {
+            rows.sort_by_key(|row| (std::cmp::Reverse(row.12), row.0));
+        }
         Ok(rows
             .into_iter()
             .map(
                 |(
-                    _,
+                    seq,
                     operation_id,
                     owner_node,
                     organization_id,
+                    namespace,
                     actor_name,
                     operation,
                     key,
@@ -166,10 +213,12 @@ impl ActorReadyOperationRepository {
                     mode,
                     execution_id,
                     metadata,
+                    priority,
                 )| ReadyOperationRow {
                     operation_id,
                     owner_node,
                     organization_id,
+                    namespace,
                     actor_name,
                     operation,
                     key,
@@ -177,9 +226,80 @@ impl ActorReadyOperationRepository {
                     mode,
                     execution_id,
                     metadata: serde_json::from_value(metadata).unwrap_or_default(),
+                    priority,
+                    seq: Some(seq),
                 },
             )
             .collect())
+    }
+
+    /// Put back operations claimed for a poll that could not be handed them,
+    /// in the places they were claimed from, and wake every engine's waiting
+    /// polls. An operation offered again under the same id since is kept as
+    /// it is.
+    pub async fn put_back(&self, operations: &[ReadyOperationRow]) -> OrcherResult<()> {
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let failed =
+            |e: String| OrcherError::internal(format!("Failed to put back actor operations: {e}"));
+        let mut metadata = Vec::with_capacity(operations.len());
+        for operation in operations {
+            metadata.push(
+                serde_json::to_value(&operation.metadata).map_err(|e| failed(e.to_string()))?,
+            );
+        }
+        let column = |f: fn(&ReadyOperationRow) -> String| -> Vec<String> {
+            operations.iter().map(f).collect()
+        };
+        sqlx::query(
+            r#"
+            WITH put_back AS (
+                INSERT INTO actor_ready_operations
+                    (seq, operation_id, owner_node, organization_id, actor_name, operation, key,
+                     payload, mode, execution_id, metadata, priority, namespace)
+                SELECT COALESCE(seq, nextval(pg_get_serial_sequence('actor_ready_operations', 'seq'))),
+                       operation_id, owner_node, organization_id, actor_name, operation, key,
+                       payload, mode, execution_id, metadata, priority, namespace
+                FROM unnest($1::bigint[], $2::text[], $3::text[], $4::uuid[], $5::text[],
+                            $6::text[], $7::text[], $8::bytea[], $9::int[], $10::text[],
+                            $11::jsonb[], $12::int[], $14::text[])
+                    AS o(seq, operation_id, owner_node, organization_id, actor_name, operation,
+                         key, payload, mode, execution_id, metadata, priority, namespace)
+                ON CONFLICT (operation_id) DO NOTHING
+                RETURNING 1
+            )
+            SELECT pg_notify($13, '') WHERE EXISTS (SELECT 1 FROM put_back)
+            "#,
+        )
+        .bind(operations.iter().map(|o| o.seq).collect::<Vec<_>>())
+        .bind(column(|o| o.operation_id.clone()))
+        .bind(column(|o| o.owner_node.clone()))
+        .bind(operations.iter().map(|o| o.organization_id).collect::<Vec<_>>())
+        .bind(column(|o| o.actor_name.clone()))
+        .bind(column(|o| o.operation.clone()))
+        .bind(column(|o| o.key.clone()))
+        .bind(operations.iter().map(|o| o.payload.clone()).collect::<Vec<_>>())
+        .bind(operations.iter().map(|o| o.mode).collect::<Vec<_>>())
+        .bind(column(|o| o.execution_id.clone()))
+        .bind(metadata)
+        .bind(operations.iter().map(|o| o.priority).collect::<Vec<_>>())
+        .bind(ACTOR_READY_CHANNEL)
+        .bind(column(|o| o.namespace.clone()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Wake every engine's waiting polls, so they look again at once.
+    pub async fn wake_polls(&self) -> OrcherResult<()> {
+        sqlx::query("SELECT pg_notify($1, '')")
+            .bind(ACTOR_READY_CHANNEL)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to wake actor polls: {e}")))?;
+        Ok(())
     }
 
     /// Take back an operation no worker has claimed. False when it was

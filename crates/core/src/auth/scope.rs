@@ -151,9 +151,10 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
             | "BatchSendEvent"
             | "BatchStartWorkflow",
         ) => WorkflowsWrite,
-        ("WorkflowService", "QueryWorkflow" | "GetWorkflowStatus" | "GetWorkflowResult") => {
-            WorkflowsRead
-        }
+        (
+            "WorkflowService",
+            "QueryWorkflow" | "GetWorkflowStatus" | "GetWorkflowResult" | "ReadRunStream",
+        ) => WorkflowsRead,
         ("ExecutionService", _) if EXECUTION_METHODS.contains(&method) => WorkersRun,
         ("QueryService", _) if QUERY_METHODS.contains(&method) => WorkflowsRead,
         ("NamespaceService", "GetNamespace" | "ListNamespaces") => WorkflowsRead,
@@ -161,8 +162,23 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
             "NamespaceService",
             "CreateNamespace" | "UpdateNamespace" | "DeprecateNamespace" | "DeleteNamespace",
         ) => NamespacesManage,
+        ("ReleaseService", "GetCurrentRelease" | "GetReleaseCheck" | "GetMovePolicy") => {
+            WorkflowsRead
+        }
+        (
+            "ReleaseService",
+            "SetCurrentRelease" | "StartReleaseCheck" | "SetMovePolicy" | "MoveRuns",
+        ) => WorkflowsWrite,
         ("WorkerService", "RegisterWorker" | "WorkerHeartbeat" | "DeregisterWorker") => WorkersRun,
+        // A session makes every call it carries with the stream's own
+        // credential, and each of those needs workers:run too.
+        ("WorkerSession", "Open") => WorkersRun,
+        // Clients store and read payloads too large to send inline, and so do
+        // workers: each also grants it (`also_granted_by`).
+        ("PayloadService", "DescribePayloadStorage" | "FetchPayload") => WorkflowsRead,
+        ("PayloadService", "StorePayload") => WorkflowsWrite,
         ("ActorService", "InvokeOperation") => WorkflowsWrite,
+        ("ActorService", "ReadActorStream") => WorkflowsRead,
         (
             "ActorService",
             "PollActorOperation"
@@ -172,13 +188,24 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
             | "DeleteState"
             | "ListStateKeys"
             | "RegisterHandlers"
+            | "DeregisterHandlers"
             | "Heartbeat",
         ) => WorkersRun,
         _ => return None,
     })
 }
 
-const EXECUTION_METHODS: [&str; 16] = [
+/// A second scope that grants a gRPC call besides [`for_grpc_method`]'s:
+/// for the calls both clients and workers make.
+pub fn also_granted_by(path: &str) -> Option<Scope> {
+    let (service, _) = path.strip_prefix('/')?.split_once('/')?;
+    match service.strip_prefix("orcher.v1.")? {
+        "PayloadService" => Some(Scope::WorkersRun),
+        _ => None,
+    }
+}
+
+const EXECUTION_METHODS: [&str; 18] = [
     "PollWorkflowExecution",
     "PollTaskExecution",
     "PollWorkflowExecutions",
@@ -195,12 +222,15 @@ const EXECUTION_METHODS: [&str; 16] = [
     "ReleaseWorkflowExecution",
     "CheckpointWorkflowExecution",
     "ShutdownWorker",
+    "RecordReplayVerdict",
+    "AppendRunStream",
 ];
 
-const QUERY_METHODS: [&str; 8] = [
+const QUERY_METHODS: [&str; 9] = [
     "ListWorkflows",
     "SearchWorkflows",
     "GetExecutionJournal",
+    "GetReplayActivation",
     "GetExecutionLogs",
     "GetTaskExecutions",
     "DescribeWorkflowExecution",
@@ -288,6 +318,21 @@ mod tests {
         assert_eq!(
             for_grpc_method("/orcher.v1.ExecutionService/PollTaskExecutions"),
             Some(Scope::WorkersRun)
+        );
+    }
+
+    /// Clients and workers both store and fetch large payloads.
+    #[test]
+    fn payloads_are_open_to_clients_and_to_workers() {
+        let store = "/orcher.v1.PayloadService/StorePayload";
+        assert_eq!(for_grpc_method(store), Some(Scope::WorkflowsWrite));
+        assert_eq!(also_granted_by(store), Some(Scope::WorkersRun));
+        let fetch = "/orcher.v1.PayloadService/FetchPayload";
+        assert_eq!(for_grpc_method(fetch), Some(Scope::WorkflowsRead));
+        assert_eq!(also_granted_by(fetch), Some(Scope::WorkersRun));
+        assert_eq!(
+            also_granted_by("/orcher.v1.WorkflowService/StartWorkflow"),
+            None
         );
     }
 

@@ -4,7 +4,7 @@
 
 pub mod repository;
 
-pub use repository::ScheduleRepository;
+pub use repository::{Registration, ScheduleRepository};
 
 #[cfg(test)]
 mod tests {

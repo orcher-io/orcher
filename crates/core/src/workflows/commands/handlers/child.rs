@@ -57,6 +57,9 @@ pub async fn handle_start_child_workflow(
         namespace,
         annotations,
         labels,
+        priority,
+        fairness_key,
+        fairness_weight,
     } = attrs;
 
     // Convert parent close policy from proto enum to ORCHER type
@@ -84,6 +87,29 @@ pub async fn handle_start_child_workflow(
     };
 
     let namespace = child_namespace(namespace, parent_namespace);
+
+    // 0 asks for none: the child takes its parent's.
+    let priority = match *priority {
+        0 => None,
+        asked => Some(crate::workflows::stored_priority(asked).ok_or_else(|| {
+            OrcherError::invalid_input(format!(
+                "child workflow '{}' ({}): priority {} is past the highest, {}",
+                child_workflow_id,
+                workflow_type,
+                asked,
+                crate::workflows::MAX_PRIORITY
+            ))
+        })?),
+    };
+
+    // Empty and 0 ask for none: the child takes its parent's.
+    let fairness = crate::fairness::StoredFairness::of_request(fairness_key, *fairness_weight)
+        .map_err(|e| {
+            OrcherError::invalid_input(format!(
+                "child workflow '{}' ({}): {}",
+                child_workflow_id, workflow_type, e
+            ))
+        })?;
 
     // The child's retry policy, converted exactly as a top-level start's is.
     // It used to be ignored, so every child ran with no retries whatever its
@@ -118,6 +144,8 @@ pub async fn handle_start_child_workflow(
                     run_timeout.as_ref(),
                     task_timeout.as_ref(),
                 ),
+                priority,
+                fairness,
             },
         )
         .await?;
@@ -130,15 +158,28 @@ pub async fn handle_start_child_workflow(
         "StartChildWorkflow command processed"
     );
 
+    let started = run
+        .as_ref()
+        .map(|run| (run.execution_id.clone(), run.organization_id));
     if let Some(run) = run.filter(was_refused_id_in_use) {
         return Ok(Some(run.execution_id));
     }
 
-    // Notify waiting services that new work is available on the child's task queue
+    // Notify waiting services that new work is available on the child's task
+    // queue: on the child's own database when the run is known.
     if let Some(ref polling_manager) = polling_manager {
-        polling_manager
-            .notify_work_available(&attrs.task_queue, namespace)
-            .await;
+        match started {
+            Some((child, organization_id)) => {
+                polling_manager
+                    .notify_run_ready(organization_id, &attrs.task_queue, namespace, &child)
+                    .await
+            }
+            None => {
+                polling_manager
+                    .notify_work_available(&attrs.task_queue, namespace)
+                    .await
+            }
+        }
 
         debug!(
             child_workflow_id = %attrs.workflow_id,

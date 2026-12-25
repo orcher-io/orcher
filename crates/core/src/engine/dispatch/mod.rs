@@ -17,6 +17,9 @@ pub mod converter;
 /// Waiters registry - sync-match dispatch with sub-ms latency
 pub mod waiters;
 
+/// Polls waiting for a run, which a woken run is handed to (#276).
+pub mod handoffs;
+
 /// Task polling manager - long-polling for task execution from outbox
 pub mod task_manager;
 
@@ -29,6 +32,6 @@ pub use converter::Converter;
 pub use dead_node_claims::{DeadNodeClaims, Swept};
 pub use delayed_starts::DelayedStarts;
 pub use lapsed_worker_claims::{LapsedSwept, LapsedWorkerClaims, LivenessSettings};
-pub use polling_manager::PollingManager;
+pub use polling_manager::{Polled, PollingManager};
 pub use task_manager::TaskPollingManager;
-pub use waiters::{RoutedTask, WaitersRegistry};
+pub use waiters::WaitersRegistry;

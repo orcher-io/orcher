@@ -134,7 +134,7 @@ authoritative makes that class of drift impossible.
   (kube-proxy/conntrack idle + host↔VM hop). The harness runs as an in-cluster Job
   against the orchestrator `ClusterIP`.
 - **DB pool sizing.** The default per-pod pool (max 80) exhausts Postgres's default
-  `max_connections=100` with 3 pods; the manifests cap it (`ORCHER_PG_MAX_CONNECTIONS=15`)
+  `max_connections=100` with 3 pods; the manifests cap it (`ORCHER_PG_MAX_CONNECTIONS=14`)
   and raise `max_connections=200`.
 - **Storage.** In-cluster Postgres on VM-backed `emptyDir` has slow fsync; the test
   DB disables it (`fsync=off`, safe for an ephemeral test DB, **never** in prod).

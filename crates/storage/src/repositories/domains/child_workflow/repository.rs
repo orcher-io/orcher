@@ -818,7 +818,7 @@ impl ChildWorkflowRepository {
 
     /// Delete a child workflow execution record
     ///
-    /// ⚠️ WARNING: This is a destructive operation. Use with caution.
+    /// This is a destructive operation. Use with caution.
     /// Typically only used for testing or data cleanup.
     ///
     /// # Arguments

@@ -4,6 +4,7 @@ use crate::engine::loops::Loops;
 use crate::engine::queues::{OutboxQueue, OutboxTask};
 use orcher_common::error::OrcherResult;
 use orcher_storage::repositories::domains::coordination::CoordinationRepository;
+use orcher_storage::sharding::work_signals::{PollClass, WorkKey, WorkSignals};
 use orcher_storage::traits::domain::CoordinationRepositoryTrait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -129,6 +130,10 @@ pub struct OutboxProcessor {
 
     /// The processing and cleanup loops, once started.
     loops: Loops,
+
+    /// Marks of which databases have new outbox rows, and this processor's
+    /// database among them (#251). Unset ⇒ it claims on every poll, as before.
+    work: std::sync::OnceLock<(Arc<WorkSignals>, usize)>,
 }
 
 /// The workflows whose outbox rows this processor is handling.
@@ -217,7 +222,15 @@ impl OutboxProcessor {
             shutdown: Arc::new(Mutex::new(false)),
             wake,
             loops: Loops::new(),
+            work: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Claim only when `signals` marks `database`, this processor's, as
+    /// having new rows, or on a full look, or when woken directly. A second
+    /// call is ignored.
+    pub fn set_work_signals(&self, signals: Arc<WorkSignals>, database: usize) {
+        let _ = self.work.set((signals, database));
     }
 
     /// Create with default configuration
@@ -273,6 +286,12 @@ impl OutboxProcessor {
         self.wake.notify_one();
     }
 
+    /// The processor's wake signal, for a caller that commits outbox rows
+    /// through a queue of its own (see `Coordinator::set_outbox_wake`).
+    pub fn wake_handle(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
     /// The processor's loops, to ask whether they still run.
     pub fn loops(&self) -> &Loops {
         &self.loops
@@ -297,8 +316,23 @@ impl OutboxProcessor {
             + 'static,
     {
         let mut poll_interval = interval(self.config.polling_interval);
-
         loop {
+            // Read each pass: the marks may be set after the loop starts.
+            let marks = self
+                .work
+                .get()
+                .map(|(signals, _)| signals.waiting(&WorkKey::Outbox));
+            let class = self
+                .work
+                .get()
+                .map(|(_, database)| PollClass::of(&("outbox", *database)));
+            // Rows marked on this processor's database wake it too.
+            let marked = marks.as_ref().map(|marks| marks.notified());
+            tokio::pin!(marked);
+            if let Some(marked) = marked.as_mut().as_pin_mut() {
+                marked.enable();
+            }
+            let mut woken = false;
             // Wait for either the poll interval OR an immediate wake-up signal.
             // This eliminates the 0-100ms latency when new tasks are inserted —
             // the caller notifies us via wake.notify_waiters().
@@ -311,7 +345,14 @@ impl OutboxProcessor {
                     // Brief yield to coalesce rapid successive inserts into a single batch
                     tokio::time::sleep(Duration::from_millis(1)).await;
                     poll_interval.reset();
+                    woken = true;
                 }
+                _ = async {
+                    match marked.as_mut().as_pin_mut() {
+                        Some(marked) => marked.await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
             }
 
             if *self.shutdown.lock().await {
@@ -341,6 +382,18 @@ impl OutboxProcessor {
             } else {
                 &["dispatch_task"]
             };
+            // With marks, the database is read only when it may have new
+            // rows, on a full look, or when woken directly; a poll between
+            // those runs no statement (#251).
+            let mut read = match (self.work.get(), class) {
+                (Some((signals, database)), Some(class)) => {
+                    Some(signals.read_database(&WorkKey::Outbox, class, *database))
+                }
+                _ => None,
+            };
+            if read.as_ref().is_some_and(|read| !read.is_due()) && !woken {
+                continue;
+            }
             let tasks = match self
                 .outbox
                 .claim_tasks_excluding_types(None, self.config.batch_size, excluded)
@@ -355,8 +408,12 @@ impl OutboxProcessor {
             };
 
             if tasks.is_empty() {
+                if let Some(read) = read.as_mut() {
+                    read.found_nothing();
+                }
                 continue;
             }
+            drop(read);
 
             // Filter tasks by partition if partitioning is enabled
             let tasks = self.filter_by_partition(tasks);
@@ -901,7 +958,12 @@ mod tests {
     }
 
     async fn create_test_pool() -> PgPool {
-        todo!("Test pool creation")
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        PgPool::connect(&url)
+            .await
+            .expect("connect to the test database")
     }
 
     #[tokio::test]

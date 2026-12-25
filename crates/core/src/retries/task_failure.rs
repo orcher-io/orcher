@@ -114,21 +114,28 @@ pub(crate) fn task_failed_entry(
     task: &TaskExecution,
     message: &str,
     details: Option<&serde_json::Value>,
+    usage: Option<&orcher_proto::orcher::v1::TaskUsage>,
     now: Timestamptz,
 ) -> JournalEntry {
+    let mut attributes = serde_json::json!({
+        "task_id": task.task_id,
+        "error_message": message,
+        "error_details": details,
+        "execution_attempt": task.attempt_number,
+        "duration_ms": duration_ms(task, now),
+        "failed_at": now.to_rfc3339(),
+    });
+    // What the attempt reported it used before failing, for an agent view.
+    if let Some(usage) = usage {
+        attributes[crate::workflows::journal::agent_view::USAGE_FIELD] =
+            crate::workflows::journal::agent_view::usage_to_json(usage);
+    }
     JournalEntry::new(
         task.workflow_id.to_string(),
         task.execution_id.to_string(),
         0,
         "TaskFailed".to_string(),
-        serde_json::json!({
-            "task_id": task.task_id,
-            "error_message": message,
-            "error_details": details,
-            "execution_attempt": task.attempt_number,
-            "duration_ms": duration_ms(task, now),
-            "failed_at": now.to_rfc3339(),
-        }),
+        attributes,
     )
 }
 

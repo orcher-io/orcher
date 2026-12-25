@@ -153,8 +153,8 @@ impl ExecutionServiceClient {
             task_queue, namespace
         );
 
-        // Note: Sharding is now handled server-side via Redis Streams consumer groups.
-        // Workers no longer need to configure sharding.
+        // Workers do not configure sharding: the engine decides which node
+        // serves a run.
         let request = PollWorkflowExecutionRequest {
             task_queue: task_queue.clone(),
             namespace: namespace.clone(),
@@ -403,6 +403,7 @@ impl ExecutionServiceClient {
                 .and_then(|h| h.into_string().ok())
                 .unwrap_or_else(|| "unknown".to_string()),
             result: result_bytes,
+            ..Default::default()
         };
 
         let mut client = self.client.clone();
@@ -528,6 +529,7 @@ impl ExecutionServiceClient {
                 details: vec![],
                 non_retryable: false,
             }),
+            ..Default::default()
         };
 
         let mut client = self.client.clone();

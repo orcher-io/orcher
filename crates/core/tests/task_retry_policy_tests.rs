@@ -67,12 +67,11 @@ fn create_test_task_execution(
         attempt_number,
         status: status.to_string(),
         scheduled_at: now,
-        started_at: if status == "started" { Some(now) } else { None },
-        completed_at: if status == "failed" || status == "completed" {
-            Some(now)
-        } else {
-            None
-        },
+        // As the table's checks require: every status but `scheduled` has
+        // started, and an ended task has completed.
+        started_at: (status != "scheduled").then_some(now),
+        completed_at: matches!(status, "completed" | "failed" | "timed_out" | "cancelled")
+            .then_some(now),
         task_token: None,
         schedule_to_start_timeout_secs: Some(30),
         start_to_close_timeout_secs: Some(60),
@@ -97,6 +96,9 @@ fn create_test_task_execution(
         heartbeat_details: None,
         created_at: now,
         updated_at: now,
+        priority: 0,
+        fairness_key: None,
+        fairness_weight: None,
     }
 }
 
@@ -110,9 +112,9 @@ async fn insert_task_execution(pool: &PgPool, task: &TaskExecution) -> Result<()
             schedule_to_start_timeout_secs, start_to_close_timeout_secs,
             heartbeat_timeout_secs, input, result, error_message, error_type,
             error_details, retry_policy, headers, metadata,
-            last_heartbeat_at, heartbeat_details, created_at, updated_at
+            last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
         "#,
     )
     .bind(task.id.as_uuid())
@@ -144,6 +146,7 @@ async fn insert_task_execution(pool: &PgPool, task: &TaskExecution) -> Result<()
     .bind(&task.heartbeat_details)
     .bind(task.created_at)
     .bind(task.updated_at)
+    .bind(task.priority)
     .execute(pool)
     .await?;
 
@@ -638,7 +641,7 @@ async fn test_scheduler_retry_stats() {
 
     assert_eq!(stats.total_tasks, 6); // 1 + 2 + 3 = 6 total attempts
     assert_eq!(stats.unique_tasks, 3); // 3 unique task IDs
-    assert_eq!(stats.retried_tasks, 4); // 4 attempts with attempt_number > 1
+    assert_eq!(stats.retried_tasks, 3); // task 2's 2nd attempt, task 3's 2nd and 3rd
     assert_eq!(stats.max_attempts, 3);
     assert_eq!(stats.dlq_tasks, 1); // Only task 3 attempt 3 has DLQ reason
 }

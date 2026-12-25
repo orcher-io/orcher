@@ -8,6 +8,9 @@
 //! another, so with clustering on the registrations are kept in the database
 //! ([`DbHandlerDirectory`]), where every engine sees the same ones.
 //!
+//! A worker is named by its organization, namespace and service id, and an
+//! invoke counts only the workers in its namespace.
+//!
 //! Both answer the same way: a worker counts until it has gone twice the
 //! heartbeat timeout without a heartbeat, only healthy workers vote on an
 //! operation's mode, and an invoke counts only the workers that would be
@@ -36,6 +39,7 @@ pub trait HandlerDirectory: Send + Sync {
     async fn heartbeat(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
         status: i32,
         metrics: Option<WorkerMetrics>,
@@ -46,6 +50,7 @@ pub trait HandlerDirectory: Send + Sync {
     async fn operations_of(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
     ) -> OrcherResult<Vec<(String, String)>>;
 
@@ -55,6 +60,7 @@ pub trait HandlerDirectory: Send + Sync {
     async fn operation_mode(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         operation: &str,
     ) -> OrcherResult<Option<OperationMode>>;
@@ -62,6 +68,26 @@ pub trait HandlerDirectory: Send + Sync {
     /// Forget the services gone twice the heartbeat timeout without a
     /// heartbeat. Returns how many were forgotten.
     async fn forget_gone(&self) -> OrcherResult<usize>;
+
+    /// The service's current registration; none when it is not registered.
+    async fn registration_of(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+    ) -> OrcherResult<Option<String>>;
+
+    /// End the service's registration `registration_id`, for a worker that
+    /// is shutting down. False when that is not its current registration:
+    /// it had already ended, or the service registered again since, and
+    /// that later registration is left as it is.
+    async fn deregister(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool>;
 }
 
 #[async_trait]
@@ -73,21 +99,23 @@ impl HandlerDirectory for ServiceRegistry {
     async fn heartbeat(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
         status: i32,
         metrics: Option<WorkerMetrics>,
     ) -> OrcherResult<bool> {
-        self.heartbeat_for(organization_id, service_id, status, metrics)
+        self.heartbeat_for(organization_id, namespace, service_id, status, metrics)
             .await
     }
 
     async fn operations_of(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
     ) -> OrcherResult<Vec<(String, String)>> {
         Ok(self
-            .get_service_for(organization_id, service_id)
+            .get_service_for(organization_id, namespace, service_id)
             .await
             .map(|service| {
                 service
@@ -102,23 +130,46 @@ impl HandlerDirectory for ServiceRegistry {
     async fn operation_mode(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         operation: &str,
     ) -> OrcherResult<Option<OperationMode>> {
         if !self
-            .has_handler_for(organization_id, actor_name, operation)
+            .has_handler_for(organization_id, namespace, actor_name, operation)
             .await
         {
             return Ok(None);
         }
         Ok(Some(
-            self.resolve_operation_mode_for(organization_id, actor_name, operation)
+            self.resolve_operation_mode_for(organization_id, namespace, actor_name, operation)
                 .await,
         ))
     }
 
     async fn forget_gone(&self) -> OrcherResult<usize> {
         Ok(self.cleanup_stale_services().await)
+    }
+
+    async fn registration_of(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+    ) -> OrcherResult<Option<String>> {
+        Ok(self
+            .registration_for(organization_id, namespace, service_id)
+            .await)
+    }
+
+    async fn deregister(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool> {
+        self.unregister_registration(organization_id, namespace, service_id, registration_id)
+            .await
     }
 }
 
@@ -177,6 +228,7 @@ impl HandlerDirectory for DbHandlerDirectory {
         self.repository
             .register(
                 organization_key(service.organization_id),
+                &service.namespace,
                 &service.service_id,
                 &registration_id,
                 service.status,
@@ -189,24 +241,32 @@ impl HandlerDirectory for DbHandlerDirectory {
     async fn heartbeat(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
         status: i32,
         _metrics: Option<WorkerMetrics>,
     ) -> OrcherResult<bool> {
         self.repository
-            .heartbeat(organization_key(organization_id), service_id, status)
+            .heartbeat(
+                organization_key(organization_id),
+                namespace,
+                service_id,
+                status,
+            )
             .await
     }
 
     async fn operations_of(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
     ) -> OrcherResult<Vec<(String, String)>> {
         Ok(self
             .repository
             .handlers_of(
                 organization_key(organization_id),
+                namespace,
                 service_id,
                 self.gone_after_secs(),
             )
@@ -219,6 +279,7 @@ impl HandlerDirectory for DbHandlerDirectory {
     async fn operation_mode(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         operation: &str,
     ) -> OrcherResult<Option<OperationMode>> {
@@ -231,6 +292,7 @@ impl HandlerDirectory for DbHandlerDirectory {
             .repository
             .declarations(
                 &organizations,
+                namespace,
                 actor_name,
                 operation,
                 self.healthy_within_secs(),
@@ -254,5 +316,38 @@ impl HandlerDirectory for DbHandlerDirectory {
             .repository
             .forget_older_than(self.gone_after_secs())
             .await? as usize)
+    }
+
+    async fn registration_of(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+    ) -> OrcherResult<Option<String>> {
+        self.repository
+            .registration_of(
+                organization_key(organization_id),
+                namespace,
+                service_id,
+                self.gone_after_secs(),
+            )
+            .await
+    }
+
+    async fn deregister(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        registration_id: &str,
+    ) -> OrcherResult<bool> {
+        self.repository
+            .deregister(
+                organization_key(organization_id),
+                namespace,
+                service_id,
+                registration_id,
+            )
+            .await
     }
 }

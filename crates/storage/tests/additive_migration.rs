@@ -4,10 +4,10 @@
 //! sqlx prepares each statement once per connection and keeps it, and
 //! Postgres refuses a kept statement whose result shape a migration changed
 //! ("cached plan must not change result type"). The engine's statements read
-//! `*` from the tables a migration extends, so while a new release rolled out
-//! and migrated, every engine still on the old build failed every claim until
-//! it was replaced. The statements now name their columns, which an added
-//! column does not change.
+//! `*` would break whenever a migration extended a table: while a new release
+//! rolled out and migrated, every engine still on the old build would fail
+//! every claim until it was replaced. So the statements name their columns,
+//! which an added column does not change.
 //!
 //! Everything here runs on one connection, so every statement the second
 //! round runs is one the first round prepared on the connection the columns
@@ -115,6 +115,7 @@ async fn run_the_engine(pool: &PgPool, repos: &Repositories, task_queue: &str, r
             None,
             Some("additive-migration-process"),
             &[],
+            false,
         )
         .await
         .unwrap_or_else(|e| panic!("{round}: claim a workflow activation: {e}"))

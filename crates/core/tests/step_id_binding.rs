@@ -114,9 +114,11 @@ async fn claim(
     queue: &str,
     schemes: &[i16],
 ) -> Option<WorkflowExecution> {
-    repo.claim_next_from(queue, NAMESPACE, "worker", 60, None, None, None, schemes)
-        .await
-        .expect("claim")
+    repo.claim_next_from(
+        queue, NAMESPACE, "worker", 60, None, None, None, schemes, false,
+    )
+    .await
+    .expect("claim")
 }
 
 fn queue(name: &str) -> String {
@@ -225,6 +227,8 @@ async fn the_batch_and_by_id_claims_route_and_bind_alike() {
             None,
             None,
             &[KERNEL, RUST_V0],
+            None,
+            false,
         )
         .await
         .expect("batch claim");
@@ -245,6 +249,8 @@ async fn the_batch_and_by_id_claims_route_and_bind_alike() {
             None,
             None,
             &[PYTHON_V0],
+            None,
+            false,
         )
         .await
         .expect("batch claim");

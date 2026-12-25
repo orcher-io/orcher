@@ -122,7 +122,12 @@ impl TimerExecutionService {
 
         // Notify waiting pollers that this task queue has work
         self.polling_manager
-            .notify_work_available(&execution.task_queue, &execution.namespace)
+            .notify_run_ready(
+                execution.organization_id,
+                &execution.task_queue,
+                &execution.namespace,
+                &execution.execution_id,
+            )
             .await;
 
         info!(

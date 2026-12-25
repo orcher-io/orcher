@@ -1,0 +1,1788 @@
+//! Worker sessions: the stream transport for workers (`WorkerSession.Open`).
+//!
+//! A worker process opens one stream, says who it is (`SessionHello`), and
+//! grants credits per kind of work and queue. The engine pushes work against
+//! those credits, and the worker sends its outcomes on the same stream.
+//!
+//! # One delivery path
+//!
+//! A session does not hand out work by a path of its own. For each kind of
+//! work and queue it has credit on, it keeps one request open on the very
+//! poll a polling worker would send (`PollWorkflowExecutions`,
+//! `PollTaskExecutions`, `PollActorOperation`), asking for as many items as
+//! the credit allows, and pushes what comes back. Every outcome is handed to
+//! the handler of the call of the same name. Both are made with the stream's
+//! own metadata and extensions, so authentication, the tenant, the fairness
+//! gate, claims, liveness and forwarding to a run's owner are exactly what
+//! they are for a poll, and whatever improves delivery improves it for both
+//! transports at once.
+//!
+//! What the session adds is that a worker holds one connection instead of a
+//! poll per queue and kind, that it asks for work only while it has room
+//! (credit), so the engine never parks a poll for a worker that cannot take
+//! anything, and that there is one request per queue and kind racing for new
+//! work per process rather than one per poller.
+//!
+//! # Liveness
+//!
+//! A session counts its worker process as polling every queue it has granted
+//! credit on, for as long as the stream is open, so a worker with every slot
+//! busy is not taken for gone. When the stream ends the counts end with it,
+//! and the existing disconnect handling releases what the process held, after
+//! the same grace as for a polling worker (reported to the worker as
+//! `resume_window`). Claims are the process's, not the stream's: a worker
+//! that reconnects within the window, to this engine or another, keeps them,
+//! and its hello names the session it resumes. It is told `resumed` true
+//! unless they were released after that session opened, which every engine
+//! can tell from the process's record (see
+//! `WorkerInstanceRepository::open_session`).
+//!
+//! Served only when the engine is configured to (off by default): an engine
+//! that does not serve it answers `Open` with UNIMPLEMENTED, and the worker
+//! polls.
+
+use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::{Stream, StreamExt};
+use orcher_proto::orcher::v1::{
+    actor_service_server::ActorService as _,
+    engine_message,
+    execution_service_server::ExecutionService as _,
+    session_reply, worker_message,
+    worker_service_server::WorkerService as _,
+    worker_session_server::{WorkerSession, WorkerSessionServer},
+    ActorOperation, CancelRequested, DeregisterHandlersRequest, DeregisterWorkerRequest,
+    EngineMessage, HeartbeatRequest, HeldRuns, PollActorOperationRequest, PollTaskExecutionRequest,
+    PollTaskExecutionResponse, PollTaskExecutionsRequest, PollWorkflowExecutionRequest,
+    PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest, Pong, RegisterHandlersRequest,
+    RegisterWorkerRequest, ReleaseTask, SessionAccepted, SessionError, SessionHello, SessionReply,
+    ShutdownWorkerRequest, WorkKind, WorkerHeartbeatRequest, WorkerLoadMetrics, WorkerMessage,
+    WorkerRegistrationStatus, WorkerStatus,
+};
+use orcher_proto::tonic::{
+    self, metadata::MetadataMap, Extensions, Request, Response, Status, Streaming,
+};
+use orcher_storage::repositories::domains::worker::{PollKind, WorkerInstanceRepository};
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use super::actor::ActorServiceImpl;
+use super::execution::ExecutionService;
+use super::worker::WorkerServiceImpl;
+use orcher_proto::orcher::v1::cancel_requested;
+
+mod cancels;
+use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
+use crate::worker::liveness::PollPresence;
+
+/// The session protocol version this engine speaks.
+pub const SESSION_VERSION: u32 = 1;
+
+/// The most items one request on the poll path asks for, as a poll's own cap.
+const MAX_ITEMS_PER_REQUEST: u32 = 16;
+
+/// The most requests on the poll path one ledger keeps open at once, each
+/// for its share of the credit: as many as a polling worker keeps polls per
+/// kind (sdk-core's default pollers). With one, a ledger under load claimed
+/// one batch at a time, where a polling worker claims four at once, and
+/// credit granted while that one request waited could not widen it.
+const CLAIMS_PER_LEDGER: usize = 4;
+
+/// The most held runs passed on to the poll path, as `HeldRuns` reads them.
+const MAX_HELD_RUNS: usize = 1000;
+
+/// Messages queued for the worker before the session stops reading more.
+const OUTBOUND_BUFFER: usize = 256;
+
+/// How a session is served.
+#[derive(Debug, Clone)]
+pub struct SessionSettings {
+    /// How often the worker should send something when idle.
+    pub keepalive: Duration,
+    /// How long a dropped session's claims are kept: the engine's disconnect
+    /// grace, reported to the worker.
+    pub resume_window: Duration,
+    /// How long each request on the poll path waits for work before it is
+    /// sent again.
+    pub poll_wait: Duration,
+    /// Where worker processes are recorded, which tells a worker that
+    /// reconnects whether its claims are still held, so it resumes its
+    /// session. `None`: every session is new, and `resumed` is false.
+    pub worker_instances: Option<WorkerInstanceRepository>,
+    /// How often a session keeps its actor handler registration alive: well
+    /// within the registry's heartbeat timeout (30 seconds by default), past
+    /// twice which a registration is removed.
+    pub actor_heartbeat: Duration,
+    /// How long to wait before asking again after the poll path failed with
+    /// an error worth retrying.
+    pub retry_after: Duration,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            keepalive: Duration::from_secs(30),
+            resume_window: Duration::from_secs(2),
+            poll_wait: Duration::from_secs(30),
+            retry_after: Duration::from_secs(1),
+            worker_instances: None,
+            actor_heartbeat: Duration::from_secs(10),
+        }
+    }
+}
+
+/// The stream's caller: its metadata and extensions, given to every request
+/// the session makes on its behalf, so each is authenticated, scoped to its
+/// tenant and tied to its connection as the worker's own call would be.
+#[derive(Clone)]
+pub(crate) struct Caller {
+    metadata: MetadataMap,
+    extensions: Extensions,
+}
+
+impl Caller {
+    fn request<T>(&self, message: T) -> Request<T> {
+        Request::from_parts(self.metadata.clone(), self.extensions.clone(), message)
+    }
+
+    fn organization_id(&self) -> Option<Uuid> {
+        crate::grpc::tenant::organization_from_metadata(&self.metadata)
+    }
+}
+
+/// What a session asks of the engine: the poll path, the outcome handlers
+/// and the registries. [`Engine`] is the real one; tests use their own.
+#[async_trait]
+pub(crate) trait Delivery: Send + Sync + 'static {
+    /// Up to `max` workflow activations, as `PollWorkflowExecutions`.
+    async fn activations(
+        &self,
+        caller: &Caller,
+        poll: PollWorkflowExecutionRequest,
+        max: u32,
+    ) -> Result<Vec<PollWorkflowExecutionResponse>, Status>;
+
+    /// Up to `max` tasks, as `PollTaskExecutions`.
+    async fn tasks(
+        &self,
+        caller: &Caller,
+        poll: PollTaskExecutionRequest,
+        max: u32,
+    ) -> Result<Vec<PollTaskExecutionResponse>, Status>;
+
+    /// Actor operations, as `PollActorOperation`.
+    async fn actor_operations(
+        &self,
+        caller: &Caller,
+        poll: PollActorOperationRequest,
+    ) -> Result<Vec<ActorOperation>, Status>;
+
+    /// Handle one outcome or state call, as the call of the same name, and
+    /// return its answer. Never given hello, credits, held, ping, drain or
+    /// load.
+    async fn handle(
+        &self,
+        caller: &Caller,
+        message: worker_message::Message,
+    ) -> Result<Option<session_reply::Answer>, Status>;
+
+    /// Register the worker's actor handlers, if it declared any.
+    async fn register_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+    ) -> Result<Option<String>, Status>;
+
+    /// Keep the actor handler registration `registration_id` alive, as a
+    /// polling worker's heartbeat does. False when it is no longer
+    /// registered (it lapsed, or was ended), and is to be made again.
+    async fn heartbeat_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+    ) -> bool;
+
+    /// End the actor handler registration `registration_id`: its polls end
+    /// at once, handed nothing.
+    async fn deregister_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+    );
+
+    /// Watch the task `token` names, sending the token to `to` once a
+    /// cancellation stops it, until the returned guard is dropped.
+    fn watch_cancel(
+        &self,
+        token: &[u8],
+        to: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> Option<cancels::Watching>;
+
+    /// Open the session `hello` asks for: its id, and whether it resumes
+    /// the earlier session `hello.resume_session_id` names, whose claims are
+    /// then still held for the worker. See [`session_id`].
+    async fn open_session(&self, caller: &Caller, hello: &SessionHello) -> (String, bool);
+
+    /// Register the worker as serving `task_queue` (empty for a worker that
+    /// serves only actors). Returns the registration's id, if it was
+    /// registered.
+    async fn register(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        task_queue: &str,
+    ) -> Result<Option<String>, Status>;
+
+    /// Report the worker's load against its registration.
+    async fn load(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+        load: WorkerLoadMetrics,
+        draining: bool,
+    );
+
+    /// The worker is shutting down: no more work to its polls.
+    async fn drain(&self, caller: &Caller, hello: &SessionHello);
+
+    /// The session ended: end the worker's registration.
+    async fn deregister(&self, caller: &Caller, hello: &SessionHello, registration_id: &str);
+
+    /// The task attempts the worker's process was handed before
+    /// `started_before` (microseconds since the epoch, by the database's
+    /// clock) and that are still started, as their task tokens.
+    async fn tasks_started_before(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        started_before: i64,
+    ) -> Result<Vec<Vec<u8>>, Status>;
+
+    /// Hand back a started task attempt, uncounted, for another worker.
+    async fn release_task(&self, caller: &Caller, task_token: Vec<u8>, reason: &str);
+
+    /// Hand out again, uncounted, the activations the worker's process was
+    /// handed before `claimed_before` (microseconds since the epoch, by the
+    /// database's clock) and has not answered, but for those of the runs in
+    /// `held`. How many were.
+    async fn release_unheld_activations(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status>;
+
+    /// Count the worker process as polling `task_queue` for `kind` until the
+    /// returned presence is dropped.
+    fn presence(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        task_queue: &str,
+        kind: PollKind,
+    ) -> Option<PollPresence>;
+}
+
+/// The engine's services, as a session uses them.
+pub(crate) struct Engine {
+    execution: Arc<ExecutionService>,
+    actors: Option<ActorServiceImpl>,
+    workers: Option<WorkerServiceImpl>,
+    cancels: Arc<cancels::CancelWatch>,
+    instances: Option<WorkerInstanceRepository>,
+}
+
+/// A session's id: a random part, then `@` and when it opened, by the
+/// database's clock, in microseconds since the Unix epoch. When the worker
+/// resumes it, the engine it reaches, whichever that is, compares that time
+/// with when the process's claims were last released. Opaque to the worker.
+mod session_id {
+    use uuid::Uuid;
+
+    /// A new session's id, for a session opened at `opened_at`.
+    pub(super) fn new(opened_at: i64) -> String {
+        format!("{}@{opened_at}", Uuid::new_v4().simple())
+    }
+
+    /// When the session `id` opened; `None` for an id this engine did not
+    /// issue, which then resumes nothing.
+    pub(super) fn opened_at(id: &str) -> Option<i64> {
+        let (random, opened_at) = id.split_once('@')?;
+        Uuid::try_parse(random).ok()?;
+        opened_at.parse().ok().filter(|at: &i64| *at > 0)
+    }
+}
+
+impl Engine {
+    fn actors(&self) -> Result<&ActorServiceImpl, Status> {
+        self.actors
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("this engine does not serve actors"))
+    }
+}
+
+#[async_trait]
+impl Delivery for Engine {
+    async fn activations(
+        &self,
+        caller: &Caller,
+        poll: PollWorkflowExecutionRequest,
+        max: u32,
+    ) -> Result<Vec<PollWorkflowExecutionResponse>, Status> {
+        let request = caller.request(PollWorkflowExecutionsRequest {
+            poll: Some(poll),
+            max_items: max,
+        });
+        Ok(self
+            .execution
+            .poll_workflow_executions(request)
+            .await?
+            .into_inner()
+            .executions)
+    }
+
+    async fn tasks(
+        &self,
+        caller: &Caller,
+        poll: PollTaskExecutionRequest,
+        max: u32,
+    ) -> Result<Vec<PollTaskExecutionResponse>, Status> {
+        let request = caller.request(PollTaskExecutionsRequest {
+            poll: Some(poll),
+            max_items: max,
+        });
+        Ok(self
+            .execution
+            .poll_task_executions(request)
+            .await?
+            .into_inner()
+            .tasks)
+    }
+
+    async fn actor_operations(
+        &self,
+        caller: &Caller,
+        poll: PollActorOperationRequest,
+    ) -> Result<Vec<ActorOperation>, Status> {
+        Ok(self
+            .actors()?
+            .poll_actor_operation(caller.request(poll))
+            .await?
+            .into_inner()
+            .operations)
+    }
+
+    async fn handle(
+        &self,
+        caller: &Caller,
+        message: worker_message::Message,
+    ) -> Result<Option<session_reply::Answer>, Status> {
+        use session_reply::Answer as A;
+        use worker_message::Message as M;
+        let exec = &self.execution;
+        let answer = match message {
+            M::CompleteWorkflow(m) => A::CompleteWorkflow(
+                exec.complete_workflow_execution(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::FailWorkflow(m) => A::FailWorkflow(
+                exec.fail_workflow_execution(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::ReleaseWorkflow(m) => A::ReleaseWorkflow(
+                exec.release_workflow_execution(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::CheckpointWorkflows(m) => A::CheckpointWorkflows(
+                exec.checkpoint_workflow_execution(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::RespondQuery(m) => A::RespondQuery(
+                exec.respond_query_task(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::RespondUpdate(m) => A::RespondUpdate(
+                exec.respond_update_task(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::ReplayVerdict(m) => A::ReplayVerdict(
+                exec.record_replay_verdict(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::CompleteTask(m) => A::CompleteTask(
+                exec.complete_task_execution(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::FailTask(m) => A::FailTask(
+                exec.fail_task_execution(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::CancelTask(m) => A::CancelTask(
+                exec.cancel_task_execution(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::TaskHeartbeats(m) => A::TaskHeartbeats(
+                exec.record_task_heartbeats(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::AppendStream(m) => A::AppendStream(
+                exec.append_run_stream(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::CompleteActorOperation(m) => A::CompleteActorOperation(
+                self.actors()?
+                    .complete_actor_operation(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::GetState(m) => A::GetState(
+                self.actors()?
+                    .get_state(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::SetState(m) => A::SetState(
+                self.actors()?
+                    .set_state(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::DeleteState(m) => A::DeleteState(
+                self.actors()?
+                    .delete_state(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::ListStateKeys(m) => A::ListStateKeys(
+                self.actors()?
+                    .list_state_keys(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
+            M::ReleaseTask(m) => {
+                exec.release_task_attempt(caller.request(m)).await?;
+                return Ok(None);
+            }
+            M::ReleaseActorOperation(m) => {
+                self.actors()?
+                    .release_actor_operation(caller.request(m))
+                    .await?;
+                return Ok(None);
+            }
+            M::Hello(_) | M::Credits(_) | M::Held(_) | M::Ping(_) | M::Drain(_) | M::Load(_) => {
+                return Ok(None)
+            }
+        };
+        Ok(Some(answer))
+    }
+
+    async fn register_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+    ) -> Result<Option<String>, Status> {
+        if hello.actor_handlers.is_empty() {
+            return Ok(None);
+        }
+        let registered = self
+            .actors()?
+            .register_handlers(caller.request(RegisterHandlersRequest {
+                service_id: hello.worker_instance_id.clone(),
+                handlers: hello.actor_handlers.clone(),
+                metadata: hello.metadata.clone(),
+                namespace: hello.namespace.clone(),
+            }))
+            .await?
+            .into_inner();
+        Ok(Some(registered.registration_id).filter(|id| registered.success && !id.is_empty()))
+    }
+
+    async fn heartbeat_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+    ) -> bool {
+        let Ok(actors) = self.actors() else {
+            return false;
+        };
+        match actors
+            .heartbeat(caller.request(HeartbeatRequest {
+                service_id: hello.worker_instance_id.clone(),
+                registration_id: registration_id.to_string(),
+                status: WorkerStatus::Healthy as i32,
+                metrics: None,
+                namespace: hello.namespace.clone(),
+            }))
+            .await
+        {
+            Ok(answer) => answer.into_inner().success,
+            Err(e) => {
+                // Not known to have lapsed: kept, and tried again.
+                debug!(error = %e, "worker session: the actor registration's heartbeat failed");
+                true
+            }
+        }
+    }
+
+    async fn deregister_handlers(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+    ) {
+        let Ok(actors) = self.actors() else {
+            return;
+        };
+        if let Err(e) = actors
+            .deregister_handlers(caller.request(DeregisterHandlersRequest {
+                service_id: hello.worker_instance_id.clone(),
+                registration_id: registration_id.to_string(),
+                namespace: hello.namespace.clone(),
+            }))
+            .await
+        {
+            debug!(error = %e, "worker session: ending the actor registration refused");
+        }
+    }
+
+    fn watch_cancel(
+        &self,
+        token: &[u8],
+        to: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> Option<cancels::Watching> {
+        self.cancels.watch(token, to)
+    }
+
+    async fn open_session(&self, caller: &Caller, hello: &SessionHello) -> (String, bool) {
+        let Some(instances) = &self.instances else {
+            return (Uuid::new_v4().to_string(), false);
+        };
+        let organization = crate::grpc::tenant::organization_from_metadata(&caller.metadata)
+            .unwrap_or_else(Uuid::nil);
+        let resumes = (!hello.resume_session_id.is_empty())
+            .then(|| session_id::opened_at(&hello.resume_session_id))
+            .flatten();
+        match instances
+            .open_session(
+                organization,
+                &hello.namespace,
+                &hello.worker_instance_id,
+                &hello.identity,
+                resumes,
+            )
+            .await
+        {
+            Ok((opened_at, resumed)) => (session_id::new(opened_at), resumed),
+            Err(e) => {
+                // Not known to be held, so not resumed: the worker drops
+                // what it held, and anything still held for it is released
+                // or times out as for any worker that went away.
+                warn!(error = %e, "worker session: could not record its opening");
+                (Uuid::new_v4().to_string(), false)
+            }
+        }
+    }
+
+    async fn register(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        task_queue: &str,
+    ) -> Result<Option<String>, Status> {
+        let Some(workers) = &self.workers else {
+            return Ok(None);
+        };
+        let registered = workers
+            .register_worker(caller.request(RegisterWorkerRequest {
+                service_id: hello.worker_instance_id.clone(),
+                identity: hello.identity.clone(),
+                task_queue: task_queue.to_string(),
+                namespace: hello.namespace.clone(),
+                capabilities: hello.capabilities.clone(),
+                metadata: hello.metadata.clone(),
+                version_id: hello.version_id.clone(),
+            }))
+            .await?
+            .into_inner();
+        Ok(Some(registered.registration_id).filter(|id| registered.success && !id.is_empty()))
+    }
+
+    async fn load(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        registration_id: &str,
+        load: WorkerLoadMetrics,
+        draining: bool,
+    ) {
+        let Some(workers) = &self.workers else {
+            return;
+        };
+        let status = if draining {
+            WorkerRegistrationStatus::Draining
+        } else {
+            WorkerRegistrationStatus::Healthy
+        };
+        if let Err(e) = workers
+            .worker_heartbeat(caller.request(WorkerHeartbeatRequest {
+                service_id: hello.worker_instance_id.clone(),
+                registration_id: registration_id.to_string(),
+                status: status.into(),
+                metrics: Some(load),
+            }))
+            .await
+        {
+            debug!(error = %e, "worker session: load report refused");
+        }
+    }
+
+    async fn drain(&self, caller: &Caller, hello: &SessionHello) {
+        if let Err(e) = self
+            .execution
+            .shutdown_worker(caller.request(ShutdownWorkerRequest {
+                namespace: hello.namespace.clone(),
+                identity: hello.identity.clone(),
+                worker_instance_id: hello.worker_instance_id.clone(),
+                task_queues: Vec::new(),
+            }))
+            .await
+        {
+            warn!(error = %e, "worker session: shutdown refused");
+        }
+    }
+
+    async fn tasks_started_before(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        started_before: i64,
+    ) -> Result<Vec<Vec<u8>>, Status> {
+        // No organization on an engine without authentication: its tasks
+        // carry none either.
+        let organization = caller.organization_id();
+        let Some(before) =
+            orcher_common::types::time::Timestamptz::from_microsecond(started_before)
+        else {
+            return Ok(Vec::new());
+        };
+        let tokens = self
+            .execution
+            .tasks_started_by_instance(organization, &hello.worker_instance_id, before)
+            .await?;
+        Ok(tokens.into_iter().map(String::into_bytes).collect())
+    }
+
+    async fn release_unheld_activations(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        let Some(before) =
+            orcher_common::types::time::Timestamptz::from_microsecond(claimed_before)
+        else {
+            return Ok(0);
+        };
+        self.execution
+            .release_unheld_activations(
+                caller.organization_id(),
+                &hello.namespace,
+                &hello.worker_instance_id,
+                before,
+                held,
+            )
+            .await
+    }
+
+    async fn release_task(&self, caller: &Caller, task_token: Vec<u8>, reason: &str) {
+        if let Err(e) = self
+            .execution
+            .release_task_attempt(caller.request(ReleaseTask {
+                task_token,
+                reason: reason.to_string(),
+            }))
+            .await
+        {
+            // Left as it is: it times out as for any worker that went away.
+            debug!(error = %e, "worker session: could not hand back a task the worker no longer holds");
+        }
+    }
+
+    async fn deregister(&self, caller: &Caller, hello: &SessionHello, registration_id: &str) {
+        let Some(workers) = &self.workers else {
+            return;
+        };
+        if let Err(e) = workers
+            .deregister_worker(caller.request(DeregisterWorkerRequest {
+                service_id: hello.worker_instance_id.clone(),
+                registration_id: registration_id.to_string(),
+            }))
+            .await
+        {
+            debug!(error = %e, "worker session: deregistration refused");
+        }
+    }
+
+    fn presence(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        task_queue: &str,
+        kind: PollKind,
+    ) -> Option<PollPresence> {
+        let connection = caller.request(()).remote_addr();
+        self.execution.worker_liveness().polling(
+            caller.organization_id(),
+            &hello.namespace,
+            task_queue,
+            kind,
+            &hello.worker_instance_id,
+            &hello.identity,
+            connection,
+        )
+    }
+}
+
+/// The `WorkerSession` service.
+pub struct WorkerSessionService {
+    delivery: Arc<dyn Delivery>,
+    settings: SessionSettings,
+}
+
+impl WorkerSessionService {
+    /// Serve sessions with the engine's own services: `execution` for
+    /// workflows and tasks, `actors` for actor operations, `workers` for the
+    /// registration the dashboard shows. Without `actors`, actor credits and
+    /// calls are refused; without `workers`, the worker is not registered.
+    pub fn new(
+        execution: Arc<ExecutionService>,
+        actors: Option<ActorServiceImpl>,
+        workers: Option<WorkerServiceImpl>,
+        settings: SessionSettings,
+    ) -> Self {
+        Self {
+            delivery: Arc::new(Engine {
+                cancels: cancels::CancelWatch::new(execution.task_executions()),
+                instances: settings.worker_instances.clone(),
+                execution,
+                actors,
+                workers,
+            }),
+            settings,
+        }
+    }
+
+    /// Serve sessions with another delivery, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_delivery(delivery: Arc<dyn Delivery>, settings: SessionSettings) -> Self {
+        Self { delivery, settings }
+    }
+
+    /// Create a gRPC server for this service.
+    pub fn into_server(self) -> WorkerSessionServer<Self> {
+        WorkerSessionServer::new(self)
+    }
+}
+
+type Outbound = Pin<Box<dyn Stream<Item = Result<EngineMessage, Status>> + Send + 'static>>;
+
+#[async_trait]
+impl WorkerSession for WorkerSessionService {
+    async fn open(
+        &self,
+        request: Request<Streaming<WorkerMessage>>,
+    ) -> Result<Response<Outbound>, Status> {
+        let (metadata, extensions, inbound) = request.into_parts();
+        let caller = Caller {
+            metadata,
+            extensions,
+        };
+        let (tx, rx) = mpsc::channel(OUTBOUND_BUFFER);
+        let session = Session::open(
+            Arc::clone(&self.delivery),
+            caller,
+            self.settings.clone(),
+            inbound,
+            tx,
+        )
+        .await?;
+        tokio::spawn(session.run());
+        Ok(Response::new(Box::pin(receiver_stream(rx))))
+    }
+}
+
+fn receiver_stream<T: Send + 'static>(
+    mut rx: mpsc::Receiver<T>,
+) -> impl Stream<Item = T> + Send + 'static {
+    futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+/// Check the hello and fill in its defaults.
+#[allow(clippy::result_large_err)]
+fn accept_hello(caller: &Caller, mut hello: SessionHello) -> Result<SessionHello, Status> {
+    if hello.session_version == 0 || hello.session_version > SESSION_VERSION {
+        return Err(Status::failed_precondition(format!(
+            "session_version {} is not spoken here: this engine speaks 1 to {SESSION_VERSION}",
+            hello.session_version
+        )));
+    }
+    if hello.namespace.is_empty() {
+        hello.namespace = "default".to_string();
+    }
+    if hello.identity.is_empty() {
+        return Err(Status::invalid_argument("hello: identity is required"));
+    }
+    if crate::worker::liveness::tracked_instance(&hello.worker_instance_id).is_none() {
+        return Err(Status::invalid_argument(format!(
+            "hello: worker_instance_id is required, at most {} bytes",
+            crate::worker::liveness::MAX_INSTANCE_ID_BYTES
+        )));
+    }
+    if let Some(identity) = caller.extensions.get::<ServiceIdentity>() {
+        crate::grpc::auth::check_operation(identity, ServiceOperation::PollWorkflowSteps).or_else(
+            |_| crate::grpc::auth::check_operation(identity, ServiceOperation::PollActivityTasks),
+        )?;
+        crate::grpc::auth::check_namespace(identity, &hello.namespace)?;
+    }
+    Ok(hello)
+}
+
+/// Fill a message's namespace, identity and process from the session where
+/// it leaves them empty, and refuse one that names another.
+#[allow(clippy::result_large_err)]
+fn fill_from_session(
+    hello: &SessionHello,
+    message: &mut worker_message::Message,
+) -> Result<(), Status> {
+    use worker_message::Message as M;
+    fn same(field: &mut String, session: &str, name: &str) -> Result<(), Status> {
+        if field.is_empty() {
+            *field = session.to_string();
+            Ok(())
+        } else if field == session {
+            Ok(())
+        } else {
+            Err(Status::invalid_argument(format!(
+                "{name} {field:?} is not this session's ({session:?})"
+            )))
+        }
+    }
+    let ns = hello.namespace.as_str();
+    let id = hello.identity.as_str();
+    let instance = hello.worker_instance_id.as_str();
+    match message {
+        M::CompleteWorkflow(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")?;
+            same(&mut m.worker_instance_id, instance, "worker_instance_id")
+        }
+        M::FailWorkflow(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")
+        }
+        M::ReleaseWorkflow(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")
+        }
+        M::CheckpointWorkflows(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")?;
+            same(&mut m.worker_instance_id, instance, "worker_instance_id")
+        }
+        M::RespondQuery(m) => same(&mut m.namespace, ns, "namespace"),
+        M::RespondUpdate(m) => same(&mut m.namespace, ns, "namespace"),
+        M::ReplayVerdict(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")
+        }
+        M::CompleteTask(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")
+        }
+        M::FailTask(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")
+        }
+        M::CancelTask(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")
+        }
+        M::TaskHeartbeats(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")
+        }
+        M::AppendStream(m) => {
+            same(&mut m.namespace, ns, "namespace")?;
+            same(&mut m.identity, id, "identity")?;
+            if let Some(actor) = m.actor.as_mut() {
+                same(&mut actor.service_id, instance, "service_id")?;
+            }
+            Ok(())
+        }
+        M::CompleteActorOperation(m) => same(&mut m.service_id, instance, "service_id"),
+        M::GetState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::SetState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::DeleteState(m) => same(&mut m.namespace, ns, "namespace"),
+        M::ListStateKeys(m) => same(&mut m.namespace, ns, "namespace"),
+        _ => Ok(()),
+    }
+}
+
+/// The credit of one kind of work on one queue, and the request that serves
+/// it.
+#[derive(Default)]
+struct Ledger {
+    state: Mutex<LedgerState>,
+    /// Woken when credit is granted.
+    granted: Notify,
+}
+
+#[derive(Default, Clone, Copy)]
+struct LedgerState {
+    credit: u32,
+    /// Of the credit, how much the requests now open asked for.
+    claiming: u32,
+    held_runs_only: bool,
+    or_journal_up_to: u32,
+}
+
+impl Ledger {
+    /// Set aside for one more request as much of the credit no request has
+    /// asked for as one may ask for, if any is left; with the state it is
+    /// made under.
+    fn reserve(&self) -> Option<(u32, LedgerState)> {
+        let mut state = self.state.lock().expect("ledger lock");
+        let free = state.credit.saturating_sub(state.claiming);
+        if free == 0 {
+            return None;
+        }
+        let max = free.min(MAX_ITEMS_PER_REQUEST);
+        state.claiming += max;
+        Some((max, *state))
+    }
+
+    /// A request that asked for `max` has been answered (what it was handed
+    /// is already taken from the credit). What it did not use is free again,
+    /// for whichever request asks next.
+    fn answered(&self, max: u32) {
+        let free = {
+            let mut state = self.state.lock().expect("ledger lock");
+            state.claiming = state.claiming.saturating_sub(max);
+            state.credit > state.claiming
+        };
+        if free {
+            self.granted.notify_waiters();
+        }
+    }
+
+    /// Take `n` from the credit: `n` items were pushed.
+    fn used(&self, n: usize) {
+        let mut state = self.state.lock().expect("ledger lock");
+        state.credit = state
+            .credit
+            .saturating_sub(n.try_into().unwrap_or(u32::MAX));
+    }
+}
+
+/// What a session shares with the tasks that serve its credits.
+struct Shared {
+    delivery: Arc<dyn Delivery>,
+    caller: Caller,
+    hello: SessionHello,
+    settings: SessionSettings,
+    out: mpsc::Sender<Result<EngineMessage, Status>>,
+    held_runs: Mutex<HashSet<String>>,
+    /// The actor handler registration the session made from its hello, if
+    /// it declared handlers: polled under, kept alive while the stream is
+    /// open, made again should it lapse, and ended with the session.
+    actor_registration: Mutex<Option<String>>,
+    /// The tasks pushed and not yet reported, watched for cancellation.
+    running_tasks: Mutex<HashMap<Vec<u8>, cancels::Watching>>,
+    /// When the session opened, by the database's clock, in microseconds
+    /// since the epoch; `None` when the engine keeps no record of sessions.
+    opened_at: Option<i64>,
+    /// Where the watch sends the token of a task a cancellation stopped.
+    stopped_tasks: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl Shared {
+    /// Hand back, uncounted, every task the worker's process was handed
+    /// before this session opened that it no longer holds (`held` lists all
+    /// it does): a task pushed on a stream that dropped before the worker
+    /// read it, which would otherwise wait for its timeout. Tasks pushed on
+    /// this session are not touched, whatever the clocks say.
+    async fn release_unheld(self: Arc<Self>, held: Vec<Vec<u8>>) {
+        let Some(opened_at) = self.opened_at else {
+            return;
+        };
+        let started = match self
+            .delivery
+            .tasks_started_before(&self.caller, &self.hello, opened_at)
+            .await
+        {
+            Ok(started) => started,
+            Err(e) => {
+                debug!(error = %e, "worker session: could not read the tasks the worker was handed");
+                return;
+            }
+        };
+        let held: HashSet<Vec<u8>> = held.into_iter().collect();
+        let unheld: Vec<Vec<u8>> = {
+            let pushed = self.running_tasks.lock().expect("running tasks lock");
+            started
+                .into_iter()
+                .filter(|token| !held.contains(token) && !pushed.contains_key(token))
+                .collect()
+        };
+        if !unheld.is_empty() {
+            info!(
+                worker_instance_id = %self.hello.worker_instance_id,
+                tasks = unheld.len(),
+                "worker session: handing back tasks the resuming worker never received"
+            );
+        }
+        for token in unheld {
+            self.delivery
+                .release_task(&self.caller, token, "not received by the worker")
+                .await;
+        }
+    }
+
+    /// Hand out again, uncounted, every activation the worker's process was
+    /// handed before this session opened and has not answered, but for those
+    /// of the runs it says it holds one of (`held`): one pushed on a stream
+    /// that dropped before the worker read it, which would otherwise wait for
+    /// its claim to time out. A run it only caches is not in `held`, and its
+    /// claim, with no activation out, is not touched.
+    async fn release_unheld_activations(self: Arc<Self>, held: Vec<String>) {
+        let Some(opened_at) = self.opened_at else {
+            return;
+        };
+        match self
+            .delivery
+            .release_unheld_activations(&self.caller, &self.hello, opened_at, &held)
+            .await
+        {
+            Ok(0) => {}
+            Ok(released) => info!(
+                worker_instance_id = %self.hello.worker_instance_id,
+                activations = released,
+                "worker session: handing out again activations the resuming worker never received"
+            ),
+            Err(e) => debug!(
+                error = %e,
+                "worker session: could not hand out again the activations the worker never received"
+            ),
+        }
+    }
+
+    /// Send to the worker. False once the stream has ended.
+    async fn send(&self, message: engine_message::Message) -> bool {
+        self.out
+            .send(Ok(EngineMessage {
+                message: Some(message),
+            }))
+            .await
+            .is_ok()
+    }
+
+    fn held_runs(&self, or_journal_up_to: u32) -> HeldRuns {
+        let held = self.held_runs.lock().expect("held runs lock");
+        HeldRuns {
+            execution_ids: held.iter().take(MAX_HELD_RUNS).cloned().collect(),
+            or_journal_up_to,
+        }
+    }
+
+    /// The actor handler registration the session polls under, if any.
+    fn actor_registration(&self) -> Option<String> {
+        self.actor_registration
+            .lock()
+            .expect("actor registration lock")
+            .clone()
+    }
+
+    /// Keep the session's actor handler registration alive, and make it
+    /// again if it has lapsed.
+    async fn keep_actor_registration(&self) {
+        let Some(registration_id) = self.actor_registration() else {
+            return;
+        };
+        if !self
+            .delivery
+            .heartbeat_handlers(&self.caller, &self.hello, &registration_id)
+            .await
+        {
+            self.renew_actor_registration(Some(&registration_id)).await;
+        }
+    }
+
+    /// Register the session's actor handlers again, under a new
+    /// registration, after the one it polled under ended.
+    ///
+    /// `ended`, when given, is the registration found ended: only it is
+    /// made again, so that several requests that found it ended at once
+    /// make it again once, not each.
+    async fn renew_actor_registration(&self, ended: Option<&str>) {
+        match self.actor_registration() {
+            None => return,
+            Some(current) if ended.is_some_and(|ended| ended != current) => return,
+            Some(_) => {}
+        }
+        match self
+            .delivery
+            .register_handlers(&self.caller, &self.hello)
+            .await
+        {
+            Ok(Some(registration_id)) => {
+                info!(
+                    worker_instance_id = %self.hello.worker_instance_id,
+                    "worker session: actor handlers registered again"
+                );
+                let ended = {
+                    let mut slot = self
+                        .actor_registration
+                        .lock()
+                        .expect("actor registration lock");
+                    match slot.as_mut() {
+                        Some(current) => {
+                            *current = registration_id;
+                            None
+                        }
+                        // The session ended it meanwhile: so is this one.
+                        None => Some(registration_id),
+                    }
+                };
+                if let Some(registration_id) = ended {
+                    self.delivery
+                        .deregister_handlers(&self.caller, &self.hello, &registration_id)
+                        .await;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(error = %e, "worker session: could not register the actor handlers again");
+            }
+        }
+    }
+
+    /// Serve one ledger until the session ends: while it has credit, keep a
+    /// request open on the poll path for as many items as it allows, and
+    /// push what comes back.
+    async fn serve(self: Arc<Self>, kind: WorkKind, task_queue: String, ledger: Arc<Ledger>) {
+        let wait = prost_types::Duration::try_from(self.settings.poll_wait).unwrap_or_default();
+        loop {
+            let (max, state) = loop {
+                let granted = ledger.granted.notified();
+                if let Some(reserved) = ledger.reserve() {
+                    break reserved;
+                }
+                granted.await;
+            };
+            let pushed = self
+                .claim(kind, &task_queue, &ledger, wait, max, state)
+                .await;
+            ledger.answered(max);
+            match pushed {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(status) if retryable(&status) => {
+                    debug!(
+                        error = %status,
+                        task_queue = %task_queue,
+                        "worker session: the poll path failed; asking again"
+                    );
+                    tokio::time::sleep(self.settings.retry_after).await;
+                }
+                Err(status) => {
+                    // Refused for good (a queue the credential may not poll,
+                    // a malformed setting): end the session with it, as the
+                    // poll would have answered.
+                    let _ = self.out.send(Err(status)).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One request on the poll path for up to `max` items of `kind` on
+    /// `task_queue`, and the push of what it was handed. False once the
+    /// stream has ended.
+    async fn claim(
+        &self,
+        kind: WorkKind,
+        task_queue: &str,
+        ledger: &Ledger,
+        wait: prost_types::Duration,
+        max: u32,
+        state: LedgerState,
+    ) -> Result<bool, Status> {
+        let task_queue = task_queue.to_string();
+        {
+            let hello = &self.hello;
+            let pushed = match kind {
+                WorkKind::WorkflowActivation => {
+                    let poll = PollWorkflowExecutionRequest {
+                        task_queue: task_queue.clone(),
+                        namespace: hello.namespace.clone(),
+                        identity: hello.identity.clone(),
+                        poll_timeout: Some(wait),
+                        version_id: hello.version_id.clone(),
+                        worker_instance_id: hello.worker_instance_id.clone(),
+                        supported_step_ids: hello.supported_step_ids.clone(),
+                        history_cached: hello.history_cached,
+                        verify_activations: hello.verify_activations,
+                        only_held_runs: state
+                            .held_runs_only
+                            .then(|| self.held_runs(state.or_journal_up_to)),
+                        renews_claims: hello.renews_claims,
+                        candidate_activations: hello.candidate_activations,
+                    };
+                    match self.delivery.activations(&self.caller, poll, max).await {
+                        Ok(items) => {
+                            self.push(ledger, items, engine_message::Message::Activation)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                WorkKind::Task => {
+                    let poll = PollTaskExecutionRequest {
+                        task_queue: task_queue.clone(),
+                        namespace: hello.namespace.clone(),
+                        identity: hello.identity.clone(),
+                        poll_timeout: Some(wait),
+                        task_queue_metadata: Default::default(),
+                        worker_instance_id: hello.worker_instance_id.clone(),
+                        task_capabilities: hello.task_capabilities,
+                    };
+                    match self.delivery.tasks(&self.caller, poll, max).await {
+                        Ok(items) => {
+                            self.watch_tasks(&items);
+                            self.push(ledger, items, engine_message::Message::Task)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                WorkKind::ActorOperation => {
+                    let polled_under = self.actor_registration();
+                    let poll = PollActorOperationRequest {
+                        service_id: hello.worker_instance_id.clone(),
+                        max_operations: max,
+                        timeout_ms: self.settings.poll_wait.as_millis() as u64,
+                        registration_id: polled_under.clone().unwrap_or_default(),
+                        namespace: hello.namespace.clone(),
+                    };
+                    let asked = tokio::time::Instant::now();
+                    match self.delivery.actor_operations(&self.caller, poll).await {
+                        Ok(items)
+                            if items.is_empty()
+                                && asked.elapsed() < self.settings.poll_wait / 2 =>
+                        {
+                            // Answered at once with nothing: the registration
+                            // it was made under has ended. Made again, and
+                            // asked again only after a pause, so a
+                            // registration that cannot be made again is
+                            // never asked under in a loop.
+                            self.renew_actor_registration(polled_under.as_deref()).await;
+                            tokio::time::sleep(self.settings.retry_after).await;
+                            Ok(true)
+                        }
+                        Ok(items) => {
+                            self.push(ledger, items, engine_message::Message::ActorOperation)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                WorkKind::Unspecified => Ok(false),
+            };
+            pushed
+        }
+    }
+
+    /// Watch the tasks about to be pushed for cancellation, until the worker
+    /// reports them.
+    fn watch_tasks(&self, tasks: &[PollTaskExecutionResponse]) {
+        let mut running = self.running_tasks.lock().expect("running tasks lock");
+        for task in tasks {
+            if let Some(watching) = self
+                .delivery
+                .watch_cancel(&task.task_token, self.stopped_tasks.clone())
+            {
+                running.insert(task.task_token.clone(), watching);
+            }
+        }
+    }
+
+    /// Push `items` and take them from the credit. False once the stream has
+    /// ended.
+    async fn push<T>(
+        &self,
+        ledger: &Ledger,
+        items: Vec<T>,
+        wrap: fn(T) -> engine_message::Message,
+    ) -> Result<bool, Status> {
+        ledger.used(items.len());
+        for item in items {
+            if !self.send(wrap(item)).await {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Whether the poll path failing with `status` is worth asking again.
+fn retryable(status: &Status) -> bool {
+    use tonic::Code;
+    matches!(
+        status.code(),
+        Code::Unavailable
+            | Code::DeadlineExceeded
+            | Code::Aborted
+            | Code::ResourceExhausted
+            | Code::Internal
+            | Code::Unknown
+            | Code::Cancelled
+    )
+}
+
+/// An open session.
+struct Session<S> {
+    shared: Arc<Shared>,
+    inbound: S,
+    /// The worker's registration: made at its first credit, under the queue
+    /// that credit names, as a polling worker registers under the queue it
+    /// polls. `None` until then, or when the engine keeps no registry.
+    registration_id: Option<String>,
+    /// Whether the worker has been registered (or registering was tried).
+    registered: bool,
+    ledgers: HashMap<(WorkKind, String), Arc<Ledger>>,
+    presences: Vec<PollPresence>,
+    serving: JoinSet<()>,
+    replies: JoinSet<()>,
+    draining: bool,
+    /// Tokens of the session's tasks a cancellation stopped.
+    stopped: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl<S> Session<S>
+where
+    S: Stream<Item = Result<WorkerMessage, Status>> + Send + Unpin + 'static,
+{
+    /// Read the hello, register the worker's actor handlers and send
+    /// `accepted`.
+    async fn open(
+        delivery: Arc<dyn Delivery>,
+        caller: Caller,
+        settings: SessionSettings,
+        mut inbound: S,
+        out: mpsc::Sender<Result<EngineMessage, Status>>,
+    ) -> Result<Self, Status> {
+        let first = inbound
+            .next()
+            .await
+            .ok_or_else(|| Status::invalid_argument("the stream ended before its hello"))??;
+        let Some(worker_message::Message::Hello(hello)) = first.message else {
+            return Err(Status::invalid_argument(
+                "the first message of a session must be its hello",
+            ));
+        };
+        let hello = accept_hello(&caller, hello)?;
+        let actor_registration = delivery.register_handlers(&caller, &hello).await?;
+        let (stopped_tasks, stopped) = mpsc::unbounded_channel();
+        let (session_id, resumed) = delivery.open_session(&caller, &hello).await;
+        let accepted = SessionAccepted {
+            session_id,
+            resumed,
+            resume_window: prost_types::Duration::try_from(settings.resume_window).ok(),
+            keepalive_interval: prost_types::Duration::try_from(settings.keepalive).ok(),
+            session_version: hello.session_version,
+        };
+        info!(
+            session_id = %accepted.session_id,
+            resumed = accepted.resumed,
+            namespace = %hello.namespace,
+            identity = %hello.identity,
+            worker_instance_id = %hello.worker_instance_id,
+            "worker session opened"
+        );
+        let shared = Arc::new(Shared {
+            delivery,
+            caller,
+            hello,
+            settings,
+            out,
+            held_runs: Mutex::new(HashSet::new()),
+            actor_registration: Mutex::new(actor_registration),
+            running_tasks: Mutex::new(HashMap::new()),
+            opened_at: session_id::opened_at(&accepted.session_id),
+            stopped_tasks,
+        });
+        if !shared
+            .send(engine_message::Message::Accepted(accepted))
+            .await
+        {
+            return Err(Status::cancelled("the worker went away"));
+        }
+        Ok(Self {
+            shared,
+            inbound,
+            registration_id: None,
+            registered: false,
+            ledgers: HashMap::new(),
+            presences: Vec::new(),
+            serving: JoinSet::new(),
+            replies: JoinSet::new(),
+            draining: false,
+            stopped,
+        })
+    }
+
+    /// The session's actor handler registration, taken to be ended: from
+    /// then on it is neither kept alive nor made again.
+    fn take_actor_registration(&self) -> Option<String> {
+        self.shared
+            .actor_registration
+            .lock()
+            .expect("actor registration lock")
+            .take()
+    }
+
+    /// Read the worker's messages until the stream ends, then wind down.
+    async fn run(mut self) {
+        // The stream is the session's liveness: while it is open, its actor
+        // handler registration is kept alive here, as a polling worker's
+        // heartbeats keep its own.
+        let mut actor_heartbeat = tokio::time::interval(self.shared.settings.actor_heartbeat);
+        actor_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        actor_heartbeat.reset();
+        let ended = loop {
+            tokio::select! {
+                _ = actor_heartbeat.tick() => {
+                    self.shared.keep_actor_registration().await;
+                }
+                message = self.inbound.next() => match message {
+                    Some(Ok(message)) => {
+                        if let Err(status) = self.receive(message).await {
+                            break Some(status);
+                        }
+                    }
+                    Some(Err(status)) => {
+                        debug!(error = %status, "worker session: the stream failed");
+                        break None;
+                    }
+                    None => break None,
+                },
+                Some(_) = self.serving.join_next(), if !self.serving.is_empty() => {}
+                Some(_) = self.replies.join_next(), if !self.replies.is_empty() => {}
+                Some(token) = self.stopped.recv() => {
+                    self.shared.running_tasks.lock().expect("running tasks lock").remove(&token);
+                    self.shared
+                        .send(engine_message::Message::Cancel(CancelRequested {
+                            target: Some(cancel_requested::Target::TaskToken(token)),
+                            reason: String::new(),
+                        }))
+                        .await;
+                }
+                () = self.shared.out.closed() => break None,
+            }
+        };
+        if let Some(status) = ended {
+            let _ = self.shared.out.send(Err(status)).await;
+        }
+        self.serving.abort_all();
+        self.presences.clear();
+        self.shared
+            .running_tasks
+            .lock()
+            .expect("running tasks lock")
+            .clear();
+        if let Some(registration_id) = self.take_actor_registration() {
+            self.shared
+                .delivery
+                .deregister_handlers(&self.shared.caller, &self.shared.hello, &registration_id)
+                .await;
+        }
+        if let Some(registration_id) = &self.registration_id {
+            self.shared
+                .delivery
+                .deregister(&self.shared.caller, &self.shared.hello, registration_id)
+                .await;
+        }
+        info!(
+            identity = %self.shared.hello.identity,
+            worker_instance_id = %self.shared.hello.worker_instance_id,
+            "worker session closed"
+        );
+    }
+
+    /// Handle one message from the worker. An error ends the session.
+    async fn receive(&mut self, message: WorkerMessage) -> Result<(), Status> {
+        use worker_message::Message as M;
+        let request_id = message.request_id;
+        let Some(message) = message.message else {
+            return Ok(());
+        };
+        match message {
+            M::Hello(_) => Err(Status::invalid_argument("a session has one hello")),
+            M::Credits(grant) => {
+                for credit in grant.credits {
+                    if !self.registered && credit.grant > 0 {
+                        self.registered = true;
+                        self.registration_id = self
+                            .shared
+                            .delivery
+                            .register(&self.shared.caller, &self.shared.hello, &credit.task_queue)
+                            .await?;
+                    }
+                    self.credit(credit)?;
+                }
+                Ok(())
+            }
+            M::Held(held) => {
+                {
+                    let mut runs = self.shared.held_runs.lock().expect("held runs lock");
+                    if held.replace {
+                        runs.clear();
+                    }
+                    for run in held.runs_dropped {
+                        runs.remove(&run);
+                    }
+                    runs.extend(held.runs_held);
+                }
+                if let Some(tasks) = held.tasks_held {
+                    self.replies
+                        .spawn(Arc::clone(&self.shared).release_unheld(tasks.task_tokens));
+                }
+                if let Some(activations) = held.activations_held {
+                    self.replies.spawn(
+                        Arc::clone(&self.shared)
+                            .release_unheld_activations(activations.execution_ids),
+                    );
+                }
+                Ok(())
+            }
+            M::Ping(ping) => {
+                self.shared
+                    .send(engine_message::Message::Pong(Pong { nonce: ping.nonce }))
+                    .await;
+                Ok(())
+            }
+            M::Drain(_) => {
+                self.draining = true;
+                for ledger in self.ledgers.values() {
+                    ledger.state.lock().expect("ledger lock").credit = 0;
+                }
+                self.serving.abort_all();
+                self.shared
+                    .delivery
+                    .drain(&self.shared.caller, &self.shared.hello)
+                    .await;
+                if let Some(registration_id) = self.take_actor_registration() {
+                    self.shared
+                        .delivery
+                        .deregister_handlers(
+                            &self.shared.caller,
+                            &self.shared.hello,
+                            &registration_id,
+                        )
+                        .await;
+                }
+                reply_to(&self.shared, request_id, Ok(None)).await;
+                Ok(())
+            }
+            M::Load(load) => {
+                if let Some(registration_id) = &self.registration_id {
+                    self.shared
+                        .delivery
+                        .load(
+                            &self.shared.caller,
+                            &self.shared.hello,
+                            registration_id,
+                            load,
+                            self.draining,
+                        )
+                        .await;
+                }
+                Ok(())
+            }
+            mut message => {
+                if let Some(token) = reported_task(&message) {
+                    self.shared
+                        .running_tasks
+                        .lock()
+                        .expect("running tasks lock")
+                        .remove(token);
+                }
+                let shared = Arc::clone(&self.shared);
+                self.replies.spawn(async move {
+                    let answer = match fill_from_session(&shared.hello, &mut message) {
+                        Ok(()) => shared.delivery.handle(&shared.caller, message).await,
+                        Err(status) => Err(status),
+                    };
+                    reply_to(&shared, request_id, answer).await;
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply one credit change, starting the request that serves its ledger
+    /// the first time.
+    #[allow(clippy::result_large_err)]
+    fn credit(&mut self, credit: orcher_proto::orcher::v1::Credit) -> Result<(), Status> {
+        let kind = WorkKind::try_from(credit.kind).unwrap_or(WorkKind::Unspecified);
+        let task_queue = match kind {
+            WorkKind::Unspecified => {
+                return Err(Status::invalid_argument("credit: kind is required"))
+            }
+            WorkKind::ActorOperation => String::new(),
+            WorkKind::WorkflowActivation | WorkKind::Task => {
+                if credit.task_queue.is_empty() {
+                    return Err(Status::invalid_argument("credit: task_queue is required"));
+                }
+                credit.task_queue
+            }
+        };
+        if self.draining && credit.grant > 0 {
+            return Err(Status::failed_precondition(
+                "the session is draining: it takes no more credit",
+            ));
+        }
+        if kind != WorkKind::ActorOperation {
+            if let Some(identity) = self.shared.caller.extensions.get::<ServiceIdentity>() {
+                crate::grpc::auth::check_task_queue(identity, &task_queue)?;
+            }
+        }
+        let key = (kind, task_queue);
+        let ledger = match self.ledgers.get(&key) {
+            Some(ledger) => Arc::clone(ledger),
+            None => {
+                let ledger = Arc::new(Ledger::default());
+                self.ledgers.insert(key.clone(), Arc::clone(&ledger));
+                let poll_kind = match kind {
+                    WorkKind::WorkflowActivation => Some(PollKind::Workflow),
+                    WorkKind::Task => Some(PollKind::Task),
+                    _ => None,
+                };
+                if let Some(presence) = poll_kind.and_then(|poll_kind| {
+                    self.shared.delivery.presence(
+                        &self.shared.caller,
+                        &self.shared.hello,
+                        &key.1,
+                        poll_kind,
+                    )
+                }) {
+                    self.presences.push(presence);
+                }
+                for _ in 0..CLAIMS_PER_LEDGER {
+                    self.serving.spawn(Arc::clone(&self.shared).serve(
+                        kind,
+                        key.1.clone(),
+                        Arc::clone(&ledger),
+                    ));
+                }
+                ledger
+            }
+        };
+        {
+            let mut state = ledger.state.lock().expect("ledger lock");
+            state.credit = state
+                .credit
+                .saturating_sub(credit.withdraw)
+                .saturating_add(credit.grant);
+            if kind == WorkKind::WorkflowActivation {
+                state.held_runs_only = credit.held_runs_only;
+                state.or_journal_up_to = credit.or_journal_up_to;
+            }
+        }
+        if credit.grant > 0 {
+            ledger.granted.notify_waiters();
+        }
+        Ok(())
+    }
+}
+
+/// The task an outcome reports the end of, if it reports one.
+fn reported_task(message: &worker_message::Message) -> Option<&Vec<u8>> {
+    use worker_message::Message as M;
+    match message {
+        M::CompleteTask(m) => Some(&m.task_token),
+        M::FailTask(m) => Some(&m.task_token),
+        M::CancelTask(m) => Some(&m.task_token),
+        M::ReleaseTask(m) => Some(&m.task_token),
+        _ => None,
+    }
+}
+
+/// Answer `request_id`, if the worker asked for an answer.
+async fn reply_to(
+    shared: &Shared,
+    request_id: u64,
+    answer: Result<Option<session_reply::Answer>, Status>,
+) {
+    if request_id != 0 {
+        // Tasks handed out eagerly in the answer run on this session as
+        // pushed ones do, and are watched for cancellation as they are.
+        match &answer {
+            Ok(Some(session_reply::Answer::CompleteWorkflow(done))) => {
+                shared.watch_tasks(&done.eager_tasks)
+            }
+            Ok(Some(session_reply::Answer::CompleteTask(done))) => {
+                shared.watch_tasks(&done.eager_tasks)
+            }
+            _ => {}
+        }
+        shared
+            .send(engine_message::Message::Reply(reply(request_id, answer)))
+            .await;
+    }
+}
+
+fn reply(request_id: u64, answer: Result<Option<session_reply::Answer>, Status>) -> SessionReply {
+    match answer {
+        Ok(answer) => SessionReply {
+            request_id,
+            error: None,
+            answer,
+        },
+        Err(status) => SessionReply {
+            request_id,
+            error: Some(SessionError {
+                code: status.code() as u32,
+                message: status.message().to_string(),
+            }),
+            answer: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;

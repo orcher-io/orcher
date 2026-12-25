@@ -211,13 +211,34 @@ impl WorkflowPatterns {
         predictions
     }
 
+    /// Brings the pattern count back under `MAX_PATTERNS_PER_WORKFLOW`.
+    ///
+    /// Patterns not seen for a day go first. If that is not enough, the ones
+    /// seen least often (then least recently) go, down to three quarters of
+    /// the cap, so the next prune is a quarter of the cap's records away
+    /// rather than on every record: a prune walks every pattern under the
+    /// predictor's write lock.
     fn prune_old_patterns(&mut self) {
-        let cutoff = Instant::now() - Duration::from_secs(3600 * 24); // 24 hours
-        let min_occurrences = 2u64;
+        let cutoff = Instant::now()
+            .checked_sub(Duration::from_secs(3600 * 24))
+            .unwrap_or_else(Instant::now);
+        self.patterns
+            .retain(|_, pattern| pattern.last_seen > cutoff);
 
-        self.patterns.retain(|_, pattern| {
-            pattern.last_seen > cutoff || pattern.occurrence_count >= min_occurrences
-        });
+        let keep = MAX_PATTERNS_PER_WORKFLOW * 3 / 4;
+        if self.patterns.len() <= keep {
+            return;
+        }
+        let mut ranked: Vec<(u64, Instant, String)> = self
+            .patterns
+            .iter()
+            .map(|(key, p)| (p.occurrence_count, p.last_seen, key.clone()))
+            .collect();
+        let excess = ranked.len() - keep;
+        ranked.select_nth_unstable(excess - 1);
+        for (_, _, key) in ranked.into_iter().take(excess) {
+            self.patterns.remove(&key);
+        }
     }
 
     fn clear_sequence(&mut self) {
@@ -390,6 +411,36 @@ mod tests {
         assert_eq!(pred.confidence, 0.85);
         assert_eq!(pred.task_queue, Some("payments".to_string()));
         assert_eq!(pred.expected_delay, Some(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn test_patterns_stay_bounded_with_unique_task_types() {
+        let predictor = WorkflowPredictor::new();
+        for i in 0..10_000 {
+            predictor.record_task("OrderWorkflow", &format!("task-{i}"));
+        }
+        assert!(predictor.pattern_count("OrderWorkflow") <= MAX_PATTERNS_PER_WORKFLOW + 1);
+    }
+
+    #[test]
+    fn test_prune_keeps_frequent_patterns() {
+        let predictor = WorkflowPredictor::with_config(PredictorConfig {
+            min_confidence: 0.0,
+            ..PredictorConfig::default()
+        });
+        for _ in 0..50 {
+            predictor.record_task("OrderWorkflow", "validate_order");
+            predictor.record_task("OrderWorkflow", "process_payment");
+            predictor.record_workflow_completion("OrderWorkflow");
+        }
+        for i in 0..1_000 {
+            predictor.record_task("OrderWorkflow", &format!("one-off-{i}"));
+        }
+        predictor.record_workflow_completion("OrderWorkflow");
+        predictor.record_task("OrderWorkflow", "validate_order");
+
+        let predictions = predictor.predict_next_tasks("OrderWorkflow", 1);
+        assert_eq!(predictions[0].task_type, "process_payment");
     }
 
     #[test]

@@ -6,11 +6,27 @@ use orcher_common::types::dispatch::{GlobalCapacityStats, QueueCapacityStats, Ta
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
+use uuid::Uuid;
 
-/// Tracks worker permits across all task queues.
+/// A task queue as one organization polls it: (organization, task_queue,
+/// namespace). Namespace names are unique only within an organization, so
+/// two organizations can use the same queue, namespace and worker identity
+/// names; without the organization in the key one's pollers would take, and
+/// use up, the other's permits.
+type QueueKey = (Option<Uuid>, String, String);
+
+fn queue_key(organization_id: Option<Uuid>, task_queue: &str, namespace: &str) -> QueueKey {
+    (
+        organization_id,
+        task_queue.to_string(),
+        namespace.to_string(),
+    )
+}
+
+/// Tracks worker permits across all task queues, per organization.
 pub struct CapacityRegistry {
-    /// (task_queue, namespace) -> worker_identity -> permits
-    workers: DashMap<(String, String), DashMap<String, Arc<TaskPermits>>>,
+    /// (organization, task_queue, namespace) -> worker_identity -> permits
+    workers: DashMap<QueueKey, DashMap<String, Arc<TaskPermits>>>,
     default_capacity: usize,
     idle_timeout: Duration,
 }
@@ -37,12 +53,13 @@ impl CapacityRegistry {
     /// Returns existing permits if the worker is already registered.
     pub fn register(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         namespace: &str,
         identity: &str,
         max_permits: usize,
     ) -> Arc<TaskPermits> {
-        let key = (task_queue.to_string(), namespace.to_string());
+        let key = queue_key(organization_id, task_queue, namespace);
         let effective_permits = if max_permits == 0 {
             self.default_capacity
         } else {
@@ -77,11 +94,12 @@ impl CapacityRegistry {
 
     pub fn get(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         namespace: &str,
         identity: &str,
     ) -> Option<Arc<TaskPermits>> {
-        let key = (task_queue.to_string(), namespace.to_string());
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers
             .get(&key)
             .and_then(|queue_workers| queue_workers.get(identity).map(|p| Arc::clone(p.value())))
@@ -101,17 +119,32 @@ impl CapacityRegistry {
 
     pub fn get_or_register(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         namespace: &str,
         identity: &str,
         max_permits: usize,
     ) -> Arc<TaskPermits> {
-        self.get(task_queue, namespace, identity)
-            .unwrap_or_else(|| self.register(task_queue, namespace, identity, max_permits))
+        self.get(organization_id, task_queue, namespace, identity)
+            .unwrap_or_else(|| {
+                self.register(
+                    organization_id,
+                    task_queue,
+                    namespace,
+                    identity,
+                    max_permits,
+                )
+            })
     }
 
-    pub fn unregister(&self, task_queue: &str, namespace: &str, identity: &str) -> bool {
-        let key = (task_queue.to_string(), namespace.to_string());
+    pub fn unregister(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+        identity: &str,
+    ) -> bool {
+        let key = queue_key(organization_id, task_queue, namespace);
         if let Some(queue_workers) = self.workers.get(&key) {
             let removed = queue_workers.remove(identity).is_some();
             if removed {
@@ -127,40 +160,65 @@ impl CapacityRegistry {
         false
     }
 
-    pub fn total_available(&self, task_queue: &str, namespace: &str) -> usize {
-        let key = (task_queue.to_string(), namespace.to_string());
+    pub fn total_available(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> usize {
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers
             .get(&key)
             .map(|queue_workers| queue_workers.iter().map(|w| w.value().available()).sum())
             .unwrap_or(0)
     }
 
-    pub fn total_capacity(&self, task_queue: &str, namespace: &str) -> usize {
-        let key = (task_queue.to_string(), namespace.to_string());
+    pub fn total_capacity(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> usize {
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers
             .get(&key)
             .map(|queue_workers| queue_workers.iter().map(|w| w.value().capacity()).sum())
             .unwrap_or(0)
     }
 
-    pub fn total_used(&self, task_queue: &str, namespace: &str) -> usize {
-        let key = (task_queue.to_string(), namespace.to_string());
+    pub fn total_used(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> usize {
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers
             .get(&key)
             .map(|queue_workers| queue_workers.iter().map(|w| w.value().used()).sum())
             .unwrap_or(0)
     }
 
-    pub fn worker_count(&self, task_queue: &str, namespace: &str) -> usize {
-        let key = (task_queue.to_string(), namespace.to_string());
+    pub fn worker_count(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> usize {
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers
             .get(&key)
             .map(|queue_workers| queue_workers.len())
             .unwrap_or(0)
     }
 
-    pub fn available_worker_count(&self, task_queue: &str, namespace: &str) -> usize {
-        let key = (task_queue.to_string(), namespace.to_string());
+    pub fn available_worker_count(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> usize {
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers
             .get(&key)
             .map(|queue_workers| {
@@ -174,10 +232,11 @@ impl CapacityRegistry {
 
     pub fn most_available_worker(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         namespace: &str,
     ) -> Option<Arc<TaskPermits>> {
-        let key = (task_queue.to_string(), namespace.to_string());
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers.get(&key).and_then(|queue_workers| {
             queue_workers
                 .iter()
@@ -193,18 +252,37 @@ impl CapacityRegistry {
     /// belongs to another; `false` when none is held here.
     pub fn release_activation(
         &self,
+        organization_id: Option<Uuid>,
         task_queue: &str,
         namespace: &str,
         execution_id: &str,
         activation: i64,
     ) -> bool {
-        self.workers(task_queue, namespace)
+        self.workers(organization_id, task_queue, namespace)
             .iter()
             .any(|permits| permits.release_for_activation(execution_id, activation))
     }
 
-    pub fn workers(&self, task_queue: &str, namespace: &str) -> Vec<Arc<TaskPermits>> {
-        let key = (task_queue.to_string(), namespace.to_string());
+    /// [`release_activation`](Self::release_activation) under any queue:
+    /// for an activation completed on another engine, which says only which
+    /// run and activation it was. `false` when this replica holds none.
+    pub fn release_activation_anywhere(&self, execution_id: &str, activation: i64) -> bool {
+        self.workers.iter().any(|queue| {
+            queue.value().iter().any(|permits| {
+                permits
+                    .value()
+                    .release_for_activation(execution_id, activation)
+            })
+        })
+    }
+
+    pub fn workers(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> Vec<Arc<TaskPermits>> {
+        let key = queue_key(organization_id, task_queue, namespace);
         self.workers
             .get(&key)
             .map(|queue_workers| {
@@ -216,8 +294,13 @@ impl CapacityRegistry {
             .unwrap_or_default()
     }
 
-    pub fn queue_stats(&self, task_queue: &str, namespace: &str) -> QueueCapacityStats {
-        let workers = self.workers(task_queue, namespace);
+    pub fn queue_stats(
+        &self,
+        organization_id: Option<Uuid>,
+        task_queue: &str,
+        namespace: &str,
+    ) -> QueueCapacityStats {
+        let workers = self.workers(organization_id, task_queue, namespace);
         let worker_stats: Vec<TaskPermitStats> = workers.iter().map(|w| w.stats()).collect();
 
         let total_capacity: usize = worker_stats.iter().map(|s| s.max_permits).sum();
@@ -258,8 +341,9 @@ impl CapacityRegistry {
                 if !keep {
                     warn!(
                         identity = %permits.identity(),
-                        task_queue = %key.0,
-                        namespace = %key.1,
+                        organization_id = ?key.0,
+                        task_queue = %key.1,
+                        namespace = %key.2,
                         idle_secs = last_activity.as_secs(),
                         "Removing idle worker from capacity registry"
                     );
@@ -337,51 +421,51 @@ mod tests {
     fn test_capacity_registry_register() {
         let registry = CapacityRegistry::new();
 
-        let permits = registry.register("queue", "ns", "worker-1", 100);
+        let permits = registry.register(None, "queue", "ns", "worker-1", 100);
         assert_eq!(permits.capacity(), 100);
         assert_eq!(permits.identity(), "worker-1");
 
-        let permits2 = registry.register("queue", "ns", "worker-1", 50);
+        let permits2 = registry.register(None, "queue", "ns", "worker-1", 50);
         assert_eq!(permits2.capacity(), 100);
 
-        let permits3 = registry.register("queue", "ns", "worker-2", 50);
+        let permits3 = registry.register(None, "queue", "ns", "worker-2", 50);
         assert_eq!(permits3.capacity(), 50);
 
-        assert_eq!(registry.worker_count("queue", "ns"), 2);
+        assert_eq!(registry.worker_count(None, "queue", "ns"), 2);
     }
 
     #[test]
     fn test_capacity_registry_totals() {
         let registry = CapacityRegistry::new();
 
-        registry.register("queue", "ns", "worker-1", 100);
-        registry.register("queue", "ns", "worker-2", 100);
+        registry.register(None, "queue", "ns", "worker-1", 100);
+        registry.register(None, "queue", "ns", "worker-2", 100);
 
-        assert_eq!(registry.total_capacity("queue", "ns"), 200);
-        assert_eq!(registry.total_available("queue", "ns"), 200);
-        assert_eq!(registry.total_used("queue", "ns"), 0);
+        assert_eq!(registry.total_capacity(None, "queue", "ns"), 200);
+        assert_eq!(registry.total_available(None, "queue", "ns"), 200);
+        assert_eq!(registry.total_used(None, "queue", "ns"), 0);
 
-        let permits = registry.get("queue", "ns", "worker-1").unwrap();
+        let permits = registry.get(None, "queue", "ns", "worker-1").unwrap();
         permits.try_acquire_many(30);
 
-        assert_eq!(registry.total_capacity("queue", "ns"), 200);
-        assert_eq!(registry.total_available("queue", "ns"), 170);
-        assert_eq!(registry.total_used("queue", "ns"), 30);
+        assert_eq!(registry.total_capacity(None, "queue", "ns"), 200);
+        assert_eq!(registry.total_available(None, "queue", "ns"), 170);
+        assert_eq!(registry.total_used(None, "queue", "ns"), 30);
     }
 
     #[test]
     fn test_capacity_registry_most_available() {
         let registry = CapacityRegistry::new();
 
-        let w1 = registry.register("queue", "ns", "worker-1", 100);
-        let _w2 = registry.register("queue", "ns", "worker-2", 100);
+        let w1 = registry.register(None, "queue", "ns", "worker-1", 100);
+        let _w2 = registry.register(None, "queue", "ns", "worker-2", 100);
 
-        let most = registry.most_available_worker("queue", "ns");
+        let most = registry.most_available_worker(None, "queue", "ns");
         assert!(most.is_some());
 
         w1.try_acquire_many(80);
 
-        let most = registry.most_available_worker("queue", "ns").unwrap();
+        let most = registry.most_available_worker(None, "queue", "ns").unwrap();
         assert_eq!(most.identity(), "worker-2");
     }
 
@@ -389,23 +473,23 @@ mod tests {
     fn test_capacity_registry_unregister() {
         let registry = CapacityRegistry::new();
 
-        registry.register("queue", "ns", "worker-1", 100);
-        assert_eq!(registry.worker_count("queue", "ns"), 1);
+        registry.register(None, "queue", "ns", "worker-1", 100);
+        assert_eq!(registry.worker_count(None, "queue", "ns"), 1);
 
-        registry.unregister("queue", "ns", "worker-1");
-        assert_eq!(registry.worker_count("queue", "ns"), 0);
+        registry.unregister(None, "queue", "ns", "worker-1");
+        assert_eq!(registry.worker_count(None, "queue", "ns"), 0);
     }
 
     #[test]
     fn test_queue_stats() {
         let registry = CapacityRegistry::new();
 
-        let w1 = registry.register("queue", "ns", "worker-1", 100);
-        let _w2 = registry.register("queue", "ns", "worker-2", 50);
+        let w1 = registry.register(None, "queue", "ns", "worker-1", 100);
+        let _w2 = registry.register(None, "queue", "ns", "worker-2", 50);
 
         w1.try_acquire_many(30);
 
-        let stats = registry.queue_stats("queue", "ns");
+        let stats = registry.queue_stats(None, "queue", "ns");
         assert_eq!(stats.worker_count, 2);
         assert_eq!(stats.total_capacity, 150);
         assert_eq!(stats.total_used, 30);
@@ -413,12 +497,73 @@ mod tests {
         assert!((stats.utilization - 0.2).abs() < 0.001);
     }
 
+    /// An activation completed on another engine names only its run and
+    /// activation; whichever queue and worker hold its permit return it, and
+    /// only that activation's.
+    #[test]
+    fn an_activation_completed_elsewhere_returns_its_permit_from_any_queue() {
+        let registry = CapacityRegistry::new();
+        let permits = registry.get_or_register(Some(Uuid::new_v4()), "queue", "ns", "worker-1", 2);
+        permits
+            .try_acquire_guard()
+            .expect("a permit")
+            .keep_activation("run", 2);
+        assert_eq!(permits.available(), 1);
+
+        assert!(
+            !registry.release_activation_anywhere("run", 1),
+            "not that activation"
+        );
+        assert!(!registry.release_activation_anywhere("other-run", 2));
+        assert!(registry.release_activation_anywhere("run", 2));
+        assert_eq!(permits.available(), 2);
+        assert!(
+            !registry.release_activation_anywhere("run", 2),
+            "returned once"
+        );
+    }
+
+    /// Namespace names are unique only within an organization, so two
+    /// organizations can poll the same queue and namespace names as the same
+    /// worker identity. Each gets its own permits: one using all of its own
+    /// up leaves the other's untouched, and an activation is returned only
+    /// to the organization that holds it.
+    #[test]
+    fn organizations_with_the_same_names_keep_their_own_permits() {
+        let registry = CapacityRegistry::new();
+        let (a, b) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+
+        let b_permits = registry.get_or_register(b, "queue", "ns", "worker-1", 2);
+        for run in ["run-b1", "run-b2"] {
+            b_permits
+                .try_acquire_guard()
+                .expect("b has a permit")
+                .keep_activation(run, 1);
+        }
+        assert!(b_permits.is_saturated());
+
+        let a_permits = registry.get_or_register(a, "queue", "ns", "worker-1", 2);
+        assert!(!Arc::ptr_eq(&a_permits, &b_permits));
+        assert_eq!(a_permits.available(), 2, "a's permits are its own");
+        assert!(registry.get(None, "queue", "ns", "worker-1").is_none());
+
+        assert!(!registry.release_activation(a, "queue", "ns", "run-b1", 1));
+        assert!(b_permits.is_saturated(), "a cannot return b's permit");
+        assert!(registry.release_activation(b, "queue", "ns", "run-b1", 1));
+        assert_eq!(b_permits.available(), 1);
+
+        assert_eq!(registry.worker_count(a, "queue", "ns"), 1);
+        assert_eq!(registry.total_used(a, "queue", "ns"), 0);
+        assert_eq!(registry.total_used(b, "queue", "ns"), 1);
+        assert_eq!(registry.global_stats().queue_count, 2);
+    }
+
     #[test]
     fn test_global_stats() {
         let registry = CapacityRegistry::new();
 
-        registry.register("queue1", "ns", "worker-1", 100);
-        registry.register("queue2", "ns", "worker-2", 50);
+        registry.register(None, "queue1", "ns", "worker-1", 100);
+        registry.register(None, "queue2", "ns", "worker-2", 50);
 
         let stats = registry.global_stats();
         assert_eq!(stats.queue_count, 2);

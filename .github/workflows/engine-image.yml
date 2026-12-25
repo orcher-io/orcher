@@ -107,7 +107,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ steps.meta.outputs.ref }}
 
@@ -127,9 +127,11 @@ jobs:
           fi
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Both platforms for an image that is pushed. A pull request's check
       # packages and smoke-tests only the runner's own, so it compiles only
@@ -177,7 +179,7 @@ jobs:
       # A hosted runner's Docker cannot hold a multi-platform image; a builder
       # in a container can.
       - name: Set up buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Show the builder
         run: |
@@ -219,10 +221,13 @@ jobs:
             postgres:17-alpine
           # The engine refuses to serve without authentication off loopback,
           # and in a container it listens on every interface, so it is started
-          # the way docker/engine/README.md tells a user to start it.
+          # the way docker/engine/README.md tells a user to start it. Without
+          # sign-in it answers only names it is told, and this job reaches it
+          # by its container name.
           docker run -d --name "$NAME-engine" --network "$NAME" \
             -e DATABASE_URL="postgresql://orcher:orcher@$NAME-pg:5432/orcher" \
             -e ORCHER_INSECURE=true \
+            -e ORCHER_ALLOWED_HOSTS="$NAME-engine" \
             "$LOCAL"
 
           fail() {
@@ -296,7 +301,7 @@ jobs:
           done
           docker exec "$NAME-engine" grep -q 'ORCHER dashboard' /NOTICE \
             || fail "/NOTICE does not mention the dashboard"
-          grep -q 'endpoints="health,metrics,api/v1,dashboard"' <<<"$logs" \
+          grep -q 'endpoints="health,api/v1,dashboard"' <<<"$logs" \
             || fail "the engine did not report serving the dashboard"
           # Not just present: the notices of crates every build links, and the
           # standard library's.
@@ -321,7 +326,7 @@ jobs:
 
       - name: Log in to GHCR
         if: steps.meta.outputs.push == 'true'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

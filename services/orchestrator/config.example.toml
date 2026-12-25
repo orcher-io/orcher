@@ -6,8 +6,12 @@
 # This machine only. To serve other machines, listen on 0.0.0.0 and set
 # [security] auth_mode (or pass --insecure to run open on purpose).
 grpc_addr = "127.0.0.1:50051"
-# HTTP server bind address (for health checks and metrics)
+# HTTP server bind address (REST API, dashboard and health checks)
 http_addr = "127.0.0.1:8080"
+# Prometheus metrics, apart from the API: they name every organization's
+# namespaces and workflow types. The same address as http_addr serves them
+# beside the API.
+metrics_addr = "127.0.0.1:9464"
 # Maximum concurrent gRPC streams
 max_concurrent_streams = 1000
 
@@ -73,7 +77,7 @@ reclaim_interval_secs = 10
 
 # Enable notification-based wake-ups for efficient polling
 # When enabled, Services are notified immediately when work becomes available,
-# reducing latency from poll_timeout_secs to <100ms (600x improvement).
+# instead of when their poll times out (poll_timeout_secs).
 # Disable for testing or if you suspect notification issues.
 # Default: true
 enable_notifications = true
@@ -107,9 +111,10 @@ enabled = true
 
 # How often to check for timeouts (seconds)
 # Lower values = faster detection, higher database load
-# Recommended: 30 seconds for production, 10 seconds for low-latency requirements
-# Default: 30
-poll_interval_secs = 30
+# A timeout fires up to this long (plus the grace period) after it expires, which
+# bounds how late a step whose worker crashed is retried.
+# Default: 5
+poll_interval_secs = 5
 
 # Maximum number of tasks to process per poll iteration
 # Higher values = more efficient batch processing but longer query times
@@ -142,8 +147,8 @@ grace_period_secs = 5
 # retried this long after its last heartbeat, even with no timeouts configured.
 # Workers that do not heartbeat on their own are never held to it. 0 disables.
 # Overridden by ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS.
-# Default: 60
-default_heartbeat_timeout_secs = 60
+# Default: 30
+default_heartbeat_timeout_secs = 30
 
 # Releasing what a dead worker process held
 # Every engine records, each refresh_interval_secs, the worker processes it has
@@ -174,67 +179,66 @@ refresh_interval_secs = 5
 # Default: 3
 missed_refreshes = 3
 
-# Queue Configuration (Optional)
-# Uncomment and configure to enable queue-based task dispatch
-# This allows workers to consume tasks from message queues instead of direct dispatch
+# Milliseconds a process whose every connection to this engine has closed has to
+# poll again, here or on another engine, before what it held is released: its
+# activations handed out again, and its task attempts that have not heartbeated
+# since timed out and retried. A killed worker's connections close at once, so
+# this is how soon its work is picked up again; a live worker whose connection
+# breaks reconnects well within it. 0 turns it off, leaving only the lapse above.
+# Overridden by ORCHER_WORKER_DISCONNECT_GRACE_MS.
+# Default: 2000
+disconnect_grace_ms = 2000
 
-# [queue]
-# # Enable queue-based dispatch
-# enabled = true
-#
-# # Dispatch strategy: "direct", "queue", or "hybrid"
-# # - direct: Tasks dispatched directly to workers (default, no queue)
-# # - queue: All tasks go through message queue
-# # - hybrid: Dynamic routing based on task characteristics
-# dispatch_strategy = "queue"
-#
-# # Queue provider configuration
-# # Option 1: In-Memory (for development/testing)
-# [queue.provider]
-# type = "inmemory"
+# Workflow Retry Configuration
+# Automatically schedules retries for failed workflows
+[workflow_retry]
+# Enable automatic workflow retry scheduling
+enabled = true
+# How often to poll for failed workflows (seconds)
+poll_interval_secs = 30
+# Maximum number of workflows to process per poll
+batch_size = 50
+# Schedule a retry as soon as a workflow fails, as well as at each poll.
+# Default: false
+enable_realtime_notifications = false
+# Default maximum retry attempts for workflows
+default_max_attempts = 3
+# Default initial backoff duration (seconds)
+default_initial_backoff_secs = 1
+# Default backoff multiplier for exponential backoff
+default_backoff_multiplier = 2.0
+# Default maximum backoff duration (seconds)
+default_max_backoff_secs = 300
 
-# # Option 2: Redis Streams
-# [queue.provider]
-# type = "redis"
-# url = "redis://localhost:6379"
-# pool_size = 10
-# consumer_group = "orchestrator"
-# # Optional: unique consumer ID (auto-generated if not set)
-# # consumer_id = "orchestrator-1"
+# Child Reconciler Configuration
+# Reports every child workflow's ending to its parent (cancellations, timeouts
+# and terminations included) and applies parent close policies
+[child_reconciler]
+# Enable the sweep
+enabled = true
+# Seconds between passes
+poll_interval_secs = 5
+# Open children examined per pass
+batch_size = 500
 
-# # Option 3: RabbitMQ
-# [queue.provider]
-# type = "rabbitmq"
-# url = "amqp://guest:guest@localhost:5672"
-# exchange = "orcher"
-# vhost = "/"
+# Background Jobs Configuration
+[background_jobs]
+# Enable metrics aggregation job
+metrics_enabled = true
+# Interval between metrics aggregation runs (seconds)
+metrics_interval_secs = 3600
+# Enable data retention job
+retention_enabled = true
+# Interval between retention runs (seconds)
+retention_interval_secs = 86400
 
-# # Option 4: PostgreSQL-based queue
-# [queue.provider]
-# type = "postgres"
-# url = "postgresql://postgres:postgres@localhost:5432/orcher"
-# pool_size = 10
-# table_name = "task_queue"
-
-# # Option 5: AWS SQS
-# [queue.provider]
-# type = "sqs"
-# region = "us-east-1"
-# # Optional: custom endpoint for LocalStack
-# # endpoint = "http://localhost:4566"
-# # Optional: queue name prefix
-# # queue_prefix = "orcher-"
-
-# # Option 6: Apache Kafka
-# [queue.provider]
-# type = "kafka"
-# brokers = ["localhost:9092"]
-# group_id = "orchestrator-group"
-# # Optional: SASL configuration
-# # [queue.provider.sasl_config]
-# # mechanism = "plain"
-# # username = "user"
-# # password = "pass"
+# Data retention periods (in days)
+[background_jobs.retention_days]
+workflow_executions = 90
+execution_logs = 30
+journal_entries = 90
+task_executions = 90
+outbox_queue = 7
 
 # How large a gRPC message and a single payload may be.
 [limits]
@@ -249,6 +253,25 @@ grpc_max_message_bytes = 33554432
 # never accepted and then stuck. Must be below grpc_max_message_bytes.
 # ORCHER_PAYLOAD_MAX_BYTES overrides it. Default 8 MiB.
 payload_max_bytes = 8388608
+
+[payload_storage]
+# Where payloads too large to travel inline are stored, outside the journal:
+# "off" (the default), "postgres" (the primary database), or an object store
+# URL: s3://bucket/prefix (also R2 and MinIO, with AWS_ENDPOINT),
+# gs://bucket/prefix, az://container/prefix or file:///path. Object stores take
+# credentials from the provider's usual AWS_*, GOOGLE_* or AZURE_* variables.
+# Every worker and client must run an SDK that reads stored payloads before
+# this is turned on. ORCHER_PAYLOAD_STORAGE_BACKEND overrides it.
+backend = "off"
+# SDKs store a payload once its encoded size passes this. Default 512 KiB.
+offload_above_bytes = 524288
+# Largest payload the engine stores. Default 2 GiB.
+max_payload_bytes = 2147483648
+# How long a payload nothing refers to is kept: an upload whose run has not
+# started yet, or a query's arguments. Default 24 hours.
+unreferenced_grace_secs = 86400
+# How often payloads nothing refers to are collected. Default 15 minutes.
+collect_every_secs = 900
 
 # Authentication. Off by default, which the engine allows only on 127.0.0.1.
 # [security]
@@ -276,7 +299,7 @@ payload_max_bytes = 8388608
 # ca_cert_path = "/etc/orcher/tls/ca.crt"
 # require_client_cert = true
 
-# The dashboard, served on http_addr after the REST API, health and metrics:
+# The dashboard, served on http_addr after the REST API and health:
 # any other path is the dashboard, which calls the REST API from the browser
 # with the same credentials the API asks for. The engine image installs it in
 # /usr/share/orcher/ui; with no index.html there, the engine serves the API
@@ -285,3 +308,12 @@ payload_max_bytes = 8388608
 # [ui]
 # enabled = true
 # dir = "/usr/share/orcher/ui"
+
+[actor_streams]
+# An actor instance never ends, so its streams are trimmed instead: a chunk
+# older than keep_for_secs goes, and a stream keeps at most its last
+# keep_chunks chunks. A read from below the trimmed point starts at the first
+# chunk still held, and says so. ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS and
+# ORCHER_ACTOR_STREAMS_KEEP_CHUNKS override them. Defaults 7 days and 10000.
+keep_for_secs = 604800
+keep_chunks = 10000

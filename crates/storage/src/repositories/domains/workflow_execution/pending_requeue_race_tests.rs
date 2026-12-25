@@ -8,7 +8,7 @@
 //! 3. The claim release must capture the pending_requeue flag atomically
 //!
 //! Without the CTE-based atomic read-and-clear, workflows can become orphaned with
-//! `pending_requeue=true` but no process to push them to Redis.
+//! `pending_requeue=true` but no process to re-queue them.
 //!
 //! ## Test Scenarios
 //!
@@ -116,12 +116,14 @@ async fn cleanup_test_executions(pool: &PgPool) {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_release_claim_and_check_requeue_atomic_read_clear() {
+    // A queue of its own: rows other tests left are not on it.
+    let queue = format!("test-queue-{}", Uuid::new_v4().simple());
     let pool = create_test_pool().await;
     let repo = WorkflowExecutionRepository::new(pool.clone());
     cleanup_test_executions(&pool).await;
 
     // Create a claimed execution with pending_requeue=true
-    let execution = setup_claimed_execution(&pool, &repo, "test-queue", "test").await;
+    let execution = setup_claimed_execution(&pool, &repo, &queue, "test").await;
 
     // Set pending_requeue=true manually
     sqlx::query(
@@ -150,7 +152,7 @@ async fn test_release_claim_and_check_requeue_atomic_read_clear() {
         info.pending_requeue,
         "Should report pending_requeue was true"
     );
-    assert_eq!(info.task_queue, "test-queue");
+    assert_eq!(info.task_queue, queue);
     assert_eq!(info.namespace, "test");
 
     // Verify the flag was cleared in the database
@@ -188,12 +190,14 @@ async fn test_release_claim_and_check_requeue_atomic_read_clear() {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_release_claim_and_check_requeue_no_pending() {
+    // A queue of its own: rows other tests left are not on it.
+    let queue = format!("test-queue-{}", Uuid::new_v4().simple());
     let pool = create_test_pool().await;
     let repo = WorkflowExecutionRepository::new(pool.clone());
     cleanup_test_executions(&pool).await;
 
     // Create a claimed execution WITHOUT pending_requeue
-    let execution = setup_claimed_execution(&pool, &repo, "test-queue", "test").await;
+    let execution = setup_claimed_execution(&pool, &repo, &queue, "test").await;
 
     // Call the atomic release_claim_and_check_requeue
     let result = repo
@@ -310,7 +314,7 @@ async fn test_concurrent_set_and_release_race_condition() {
             info!(
                 iteration = i,
                 exec_id = %exec_id,
-                "🔴 RACE DETECTED: pending_requeue=true, claimed_by=None (would be orphaned without Reclaimer)"
+                "Race detected: pending_requeue=true, claimed_by=None (would be orphaned without Reclaimer)"
             );
         }
 
@@ -464,7 +468,7 @@ async fn test_clear_pending_requeue_after_recovery() {
     let pending = repo.find_pending_requeues(1, 10).await.unwrap();
     assert_eq!(pending.len(), 1);
 
-    // Clear the flag (simulating successful Redis push)
+    // Clear the flag (simulating a successful re-queue)
     let cleared = repo
         .clear_pending_requeue(&created.execution_id)
         .await

@@ -17,6 +17,7 @@
 //! sharding/
 //! ├── pool_routing.rs   # ShardPoolResolver — shard → database pool (writes)
 //! ├── claim_scope.rs    # ClaimScope        — node → owned shards (claims)
+//! ├── scoped_pools.rs   # the databases a claim or sweep reads
 //! └── write_fence.rs    # WriteFence        — shard → generation (authority)
 //! ```
 //!
@@ -50,8 +51,13 @@
 
 pub mod claim_scope;
 pub mod pool_routing;
+pub mod scoped_pools;
+pub mod work_signals;
 pub mod write_fence;
 
-pub use claim_scope::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope};
+pub use claim_scope::{
+    shard_predicate, workflow_shard_predicate, ClaimBounds, ClaimParams, ClaimScope,
+};
 pub use pool_routing::ShardPoolResolver;
+pub use scoped_pools::{ScopedPools, SweepCursor};
 pub use write_fence::{is_ownership_lost, FenceToken, WriteFence, OWNERSHIP_LOST};

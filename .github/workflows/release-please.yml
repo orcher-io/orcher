@@ -49,7 +49,7 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
         id: release
         with:
           config-file: .github/release-please-config.json
@@ -67,23 +67,27 @@ jobs:
     if: needs.release-please.outputs.pr_branch != ''
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.release-please.outputs.pr_branch }}
 
       - name: Put the released version on every workspace member
         run: python3 .github/scripts/sync_lockfile_version.py
 
-      - name: Commit the lockfile if it moved
+      # Upgrade notes land under "## Unreleased"; the release names them.
+      - name: Name the Unreleased upgrade notes with the released version
+        run: python3 .github/scripts/name_upgrading_release.py
+
+      - name: Commit what moved
         run: |
-          if git diff --quiet Cargo.lock; then
-            echo "Cargo.lock already matches the release."
+          if git diff --quiet Cargo.lock UPGRADING.md; then
+            echo "Cargo.lock and UPGRADING.md already match the release."
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add Cargo.lock
-          git commit -m 'chore: sync Cargo.lock with the released version'
+          git add Cargo.lock UPGRADING.md
+          git commit -m 'chore: carry the released version into Cargo.lock and UPGRADING.md'
           git push
 
       # Prove the release resolves before anyone merges it.

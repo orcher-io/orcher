@@ -90,9 +90,19 @@ use crate::migrations::sql::postgres::{
     V088_TASK_SCHEDULED_THROUGH_ENTRY, V089_OUTBOX_ANALYZED_AFTER_A_THOUSAND_CHANGES,
     V090_SCHEDULE_FIRES_LINK_THEIR_RUNS, V091_TIMERS_RETRIED_UNTIL_THEY_FIRE,
     V092_RUNS_REFERENCE_RUNS_BY_ID_ONLY, V093_ACTOR_HANDLER_REGISTRATIONS,
-    V094_ACTIVATION_CLAIM_RENEWAL, V095_ACTOR_READY_OPERATIONS,
+    V094_ACTIVATION_CLAIM_RENEWAL, V095_ACTOR_READY_OPERATIONS, V096_HOT_TABLE_INDEX_DIET,
+    V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW, V098_TASK_DISPATCH_PRIORITY,
+    V099_LONG_JOURNALS_READ_ONE_ENTRY, V100_RELEASE_CHECKS, V101_ACTOR_OPERATION_PRIORITY,
+    V102_ACTIVATION_REFUSALS, V103_TASK_QUEUE_POLLERS, V104_FAIRNESS_KEYS,
+    V105_OPEN_TASK_LOOKUP_BY_TASK, V106_IN_FLIGHT_BY_KEY, V107_TASK_EXECUTIONS_INDEX_DIET,
+    V108_KEYED_TASK_LOOKUPS, V109_CLAIM_BY_FAIRNESS_KEY, V110_ADMISSION_QUOTAS, V111_RUN_STREAMS,
+    V112_TASK_RATE_LIMITS, V113_PAYLOAD_STORAGE, V114_ACTOR_STREAMS,
+    V115_OUTBOX_CLAIM_READS_PENDING_ROWS, V116_SWEEPS_READ_OPEN_RUNS, V117_RUN_MIGRATION,
+    V118_ACTOR_NAMESPACES, V119_WORKER_INSTANCE_RELEASES, V120_NAMESPACE_RETENTION_APPLIES,
+    V121_SCHEDULE_NAME_PER_NAMESPACE, V122_RUN_READY_AT,
 };
 use crate::OrcherResult;
+use orcher_common::error::OrcherError;
 use sqlx::migrate::MigrateDatabase;
 use sqlx::Executor;
 use tracing::{debug, error, info, warn};
@@ -840,6 +850,141 @@ fn get_migrations() -> Vec<MigrationDef> {
             description: "actor_ready_operations",
             sql: V095_ACTOR_READY_OPERATIONS,
         },
+        MigrationDef {
+            version: 96,
+            description: "hot_table_index_diet",
+            sql: V096_HOT_TABLE_INDEX_DIET,
+        },
+        MigrationDef {
+            version: 97,
+            description: "once_checks_read_their_own_workflow",
+            sql: V097_ONCE_CHECKS_READ_THEIR_OWN_WORKFLOW,
+        },
+        MigrationDef {
+            version: 98,
+            description: "task_dispatch_priority",
+            sql: V098_TASK_DISPATCH_PRIORITY,
+        },
+        MigrationDef {
+            version: 99,
+            description: "long_journals_read_one_entry",
+            sql: V099_LONG_JOURNALS_READ_ONE_ENTRY,
+        },
+        MigrationDef {
+            version: 100,
+            description: "release_checks",
+            sql: V100_RELEASE_CHECKS,
+        },
+        MigrationDef {
+            version: 101,
+            description: "actor_operation_priority",
+            sql: V101_ACTOR_OPERATION_PRIORITY,
+        },
+        MigrationDef {
+            version: 102,
+            description: "activation_refusals",
+            sql: V102_ACTIVATION_REFUSALS,
+        },
+        MigrationDef {
+            version: 103,
+            description: "task_queue_pollers",
+            sql: V103_TASK_QUEUE_POLLERS,
+        },
+        MigrationDef {
+            version: 104,
+            description: "fairness_keys",
+            sql: V104_FAIRNESS_KEYS,
+        },
+        MigrationDef {
+            version: 105,
+            description: "open_task_lookup_by_task",
+            sql: V105_OPEN_TASK_LOOKUP_BY_TASK,
+        },
+        MigrationDef {
+            version: 106,
+            description: "in_flight_by_key",
+            sql: V106_IN_FLIGHT_BY_KEY,
+        },
+        MigrationDef {
+            version: 107,
+            description: "task_executions_index_diet",
+            sql: V107_TASK_EXECUTIONS_INDEX_DIET,
+        },
+        MigrationDef {
+            version: 108,
+            description: "keyed_task_lookups",
+            sql: V108_KEYED_TASK_LOOKUPS,
+        },
+        MigrationDef {
+            version: 109,
+            description: "claim_by_fairness_key",
+            sql: V109_CLAIM_BY_FAIRNESS_KEY,
+        },
+        MigrationDef {
+            version: 110,
+            description: "admission_quotas",
+            sql: V110_ADMISSION_QUOTAS,
+        },
+        MigrationDef {
+            version: 111,
+            description: "run_streams",
+            sql: V111_RUN_STREAMS,
+        },
+        MigrationDef {
+            version: 112,
+            description: "task_rate_limits",
+            sql: V112_TASK_RATE_LIMITS,
+        },
+        MigrationDef {
+            version: 113,
+            description: "payload_storage",
+            sql: V113_PAYLOAD_STORAGE,
+        },
+        MigrationDef {
+            version: 114,
+            description: "actor_streams",
+            sql: V114_ACTOR_STREAMS,
+        },
+        MigrationDef {
+            version: 115,
+            description: "outbox_claim_reads_pending_rows",
+            sql: V115_OUTBOX_CLAIM_READS_PENDING_ROWS,
+        },
+        MigrationDef {
+            version: 116,
+            description: "sweeps_read_open_runs",
+            sql: V116_SWEEPS_READ_OPEN_RUNS,
+        },
+        MigrationDef {
+            version: 117,
+            description: "run_migration",
+            sql: V117_RUN_MIGRATION,
+        },
+        MigrationDef {
+            version: 118,
+            description: "actor_namespaces",
+            sql: V118_ACTOR_NAMESPACES,
+        },
+        MigrationDef {
+            version: 119,
+            description: "worker_instance_releases",
+            sql: V119_WORKER_INSTANCE_RELEASES,
+        },
+        MigrationDef {
+            version: 120,
+            description: "namespace_retention_applies",
+            sql: V120_NAMESPACE_RETENTION_APPLIES,
+        },
+        MigrationDef {
+            version: 121,
+            description: "schedule_name_per_namespace",
+            sql: V121_SCHEDULE_NAME_PER_NAMESPACE,
+        },
+        MigrationDef {
+            version: 122,
+            description: "run_ready_at",
+            sql: V122_RUN_READY_AT,
+        },
     ]
 }
 
@@ -999,6 +1144,60 @@ fn runs_outside_a_transaction(sql: &str) -> bool {
 /// registered is skipped silently, which is what
 /// `every_migration_file_is_registered` exists to catch.
 pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
+    // One runner at a time. Replicas starting together each migrate, and
+    // several runners at once collided every time: duplicate keys in the
+    // migrations table, deadlocks between their schema changes. The lock is
+    // held by one connection for the whole run, and is let go if the process
+    // dies, as its connection closes with it. A runner that waited finds the
+    // migrations applied, and applies nothing.
+    // A connection of its own, not one of the pool's: the migrations take
+    // the pool's, and a pool of one would otherwise wait on itself.
+    let mut holder =
+        <sqlx::PgConnection as sqlx::Connection>::connect_with(&pool.connect_options())
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to connect to take the migration lock: {e}"))
+            })?;
+    // Asked for again and again rather than waited on: a runner waiting in
+    // `pg_advisory_lock` sits in an open statement, and the holder's
+    // `CREATE INDEX CONCURRENTLY` waits for every open statement to end, so
+    // the two waited on each other for ever.
+    let mut waited = false;
+    loop {
+        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .fetch_one(&mut holder)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to take the migration lock: {e}"))
+            })?;
+        if taken {
+            break;
+        }
+        if !waited {
+            info!("Another migration runner is at work; waiting for it to finish");
+            waited = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let result = apply_migrations(pool).await;
+    if let Err(e) = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(MIGRATION_LOCK)
+        .execute(&mut holder)
+        .await
+    {
+        // Closing the connection lets the lock go instead.
+        warn!(error = %e, "Could not let go of the migration lock; closing its connection");
+    }
+    let _ = sqlx::Connection::close(holder).await;
+    result
+}
+
+/// The advisory lock key every migration runner takes: "orchmigr" in ASCII,
+/// apart from any key an application would choose.
+const MIGRATION_LOCK: i64 = 0x6f72_6368_6d69_6772;
+
+async fn apply_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
     info!("Applying database migrations...");
 
     ensure_migrations_table(pool).await?;
@@ -1031,13 +1230,12 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
         // path — which would break a plpgsql $$...$$ body.
         let outside_a_transaction = runs_outside_a_transaction(migration.sql);
 
-        // Any failure stops the run. Errors mentioning "already exists" or
-        // "duplicate key" used to be logged as ignorable and the migration
-        // reported as skipped — but a skipped migration was never recorded, and
-        // in the transactional path the whole migration was rolled back, so
-        // every statement after the one that tripped never ran, on every boot,
-        // silently. Migrations here are written to be re-runnable; one that
-        // collides with existing schema is drift, and drift has to be seen.
+        // Any failure stops the run, "already exists" and "duplicate key"
+        // included. Skipping such a migration would leave it unrecorded, and in
+        // the transactional path rolled back, so every statement after the one
+        // that tripped would silently never run. Migrations here are written to
+        // be re-runnable; one that collides with existing schema is drift, and
+        // drift has to be seen.
         let failed = |e: sqlx::Error| {
             error!("Migration V{:03} failed: {}", migration.version, e);
             orcher_common::error::OrcherError::internal(format!(
@@ -1072,7 +1270,7 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
                 if is_comment_only {
                     continue;
                 }
-                conn.execute(stmt).await.map_err(&failed)?;
+                conn.execute(stmt).await.map_err(failed)?;
             }
 
             // A CONCURRENTLY build that fails partway leaves an INVALID index
@@ -1087,7 +1285,7 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
             )
             .fetch_all(&mut *conn)
             .await
-            .map_err(&failed)?;
+            .map_err(failed)?;
             if !invalid.is_empty() {
                 return Err(orcher_common::error::OrcherError::internal(format!(
                     "Migration V{:03} left invalid indexes {:?}. A concurrent index build \
@@ -1109,7 +1307,7 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
             sqlx::raw_sql(migration.sql)
                 .execute(&mut *tx)
                 .await
-                .map_err(&failed)?;
+                .map_err(failed)?;
             record_migration(&mut tx, migration).await?;
 
             tx.commit().await.map_err(|e| {
@@ -1305,9 +1503,8 @@ pub async fn run_migrations_with_config(config: &PostgresConfig) -> OrcherResult
 /// Refuse to run against a schema this build does not match.
 ///
 /// Migrations are applied by the `orcher-migrate` tool (and by the k8s bundle's
-/// migration Job), not by the engine at startup. Nothing previously checked
-/// that they had actually been run, so a service would boot happily against a
-/// schema missing the columns its code expects and fail later at the point of
+/// migration Job), not by the engine at startup. Without this check a service
+/// would boot happily against a schema missing the columns its code expects and fail later at the point of
 /// use — as a query error, a missing table, or a feature that silently does
 /// nothing. Those look exactly like product defects and cost hours to
 /// misdiagnose as such.
@@ -1806,7 +2003,7 @@ mod tests {
 
     /// A shard database behind this build refuses the start, as the primary
     /// does, and says which database it is; once it is migrated, the start
-    /// goes ahead. Only the primary used to be checked.
+    /// goes ahead.
     #[tokio::test]
     #[ignore] // Requires PostgreSQL: TEST_DATABASE_URL
     async fn a_shard_behind_this_build_refuses_the_start() {
@@ -1872,34 +2069,51 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    #[ignore] // Run only with --ignored flag and a test database
-    async fn test_database_setup_development() {
-        let config =
-            SetupConfig::development("postgresql://orcher:orcher@localhost:5432/orcher_test_dev");
-        let result = setup_database(config).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    #[ignore] // Run only with --ignored flag and a test database
-    async fn test_migration_status_check() {
-        let config = PostgresConfig {
-            url: "postgresql://orcher:orcher@localhost:5432/orcher_test".to_string(),
-            ..Default::default()
-        };
-
-        let backend = PostgresBackend::new(config).await.unwrap();
-        let status = check_migration_status(backend.pool()).await;
-
-        // Should succeed or fail gracefully
-        match status {
-            Ok(s) => {
-                println!("Migration status: {:?}", s);
-            }
-            Err(e) => {
-                println!("Expected error (no migrations table): {}", e);
+    /// The test database's URL, or, given `database`, the URL of that
+    /// database on the same server.
+    fn test_url_for(database: Option<&str>) -> String {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5432/orcher_test".into());
+        match database {
+            None => url,
+            Some(database) => {
+                let (server, _) = url
+                    .rsplit_once('/')
+                    .expect("a database URL names a database");
+                format!("{server}/{database}")
             }
         }
+    }
+
+    /// A development setup creates its database when it is missing, and
+    /// brings it to the current schema.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL: TEST_DATABASE_URL
+    async fn a_development_setup_creates_and_migrates_its_database() {
+        let name = format!("orcher_setup_dev_{}", uuid::Uuid::new_v4().simple());
+        let url = test_url_for(Some(&name));
+        let result = setup_database(SetupConfig::development(url.as_str())).await;
+        let admin = sqlx::PgPool::connect(&test_url_for(None))
+            .await
+            .expect("connect to the test database");
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+            .execute(&admin)
+            .await;
+        result.expect("set up a development database");
+    }
+
+    /// The migration status of a migrated database reads.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL: TEST_DATABASE_URL
+    async fn the_migration_status_of_a_migrated_database_reads() {
+        let config = PostgresConfig {
+            url: test_url_for(None),
+            ..Default::default()
+        };
+        let backend = PostgresBackend::new(config).await.unwrap();
+        run_migrations(backend.pool()).await.expect("migrate");
+        check_migration_status(backend.pool())
+            .await
+            .expect("read the migration status");
     }
 }

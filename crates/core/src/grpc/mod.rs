@@ -1,7 +1,6 @@
 //! gRPC service layer.
 
 pub mod service_auth;
-pub mod streaming;
 
 /// Cached authentication validator for API key validation
 pub mod auth;
@@ -30,6 +29,9 @@ pub mod forward;
 pub mod loopback;
 
 pub mod payload_limits;
+
+/// Run streams: append limits, and how a waiting read is woken.
+pub mod run_streams;
 
 /// The run a request names: one scoped resolution for every RPC that
 /// addresses a workflow run.

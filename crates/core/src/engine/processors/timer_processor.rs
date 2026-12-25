@@ -2,6 +2,7 @@
 
 use crate::engine::loops::Loops;
 use crate::engine::queues::{TimerQueue, TimerTask};
+use futures::StreamExt;
 use orcher_common::error::OrcherResult;
 use orcher_common::types::time::Timestamptz;
 use std::sync::Arc;
@@ -15,6 +16,11 @@ use tracing::{debug, error, info, warn};
 pub struct TimerProcessorConfig {
     /// Number of timers to claim per batch
     pub batch_size: usize,
+
+    /// How many timers of a batch fire at once. Fired one after another, a
+    /// burst of timers falling due together queued behind each other's round
+    /// trips: about 160 a second, so the thousandth fired six seconds late.
+    pub concurrency: usize,
 
     /// Maximum sleep duration between checks.
     ///
@@ -38,6 +44,7 @@ impl Default for TimerProcessorConfig {
     fn default() -> Self {
         Self {
             batch_size: 100,
+            concurrency: 16,
             max_sleep_duration: Duration::from_secs(1),
             min_sleep_duration: Duration::from_millis(10),
             stuck_threshold_secs: 300, // 5 minutes
@@ -204,21 +211,29 @@ impl TimerProcessor {
             if !timers.is_empty() {
                 debug!(count = timers.len(), "Processing expired timers");
 
-                // Process all expired timers
-                for timer in timers {
-                    if *self.shutdown.lock().await {
-                        break;
-                    }
-
-                    if let Err(e) = self.execute_timer(&timer, executor.clone()).await {
-                        error!(
-                            timer_id = %timer.task_id,
-                            workflow_id = %timer.workflow_id,
-                            error = %e,
-                            "Timer execution failed"
-                        );
-                    }
-                }
+                // Fire the batch's timers concurrently, a few at a time. Each
+                // is its own workflow's (or another timer of the same one,
+                // which its journal lock orders), so nothing here depends on
+                // the order they fire in.
+                let this = &self;
+                futures::stream::iter(timers)
+                    .for_each_concurrent(self.config.concurrency.max(1), |timer| {
+                        let executor = executor.clone();
+                        async move {
+                            if *this.shutdown.lock().await {
+                                return;
+                            }
+                            if let Err(e) = this.execute_timer(&timer, executor).await {
+                                error!(
+                                    timer_id = %timer.task_id,
+                                    workflow_id = %timer.workflow_id,
+                                    error = %e,
+                                    "Timer execution failed"
+                                );
+                            }
+                        }
+                    })
+                    .await;
 
                 // After processing, immediately check for more expired timers
                 continue;
@@ -460,7 +475,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn create_test_pool() -> PgPool {
-        todo!("Test pool creation")
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        PgPool::connect(&url)
+            .await
+            .expect("connect to the test database")
     }
 
     #[tokio::test]

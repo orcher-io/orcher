@@ -130,6 +130,11 @@ pub fn workflow_routes() -> Router<AppState> {
             "/executions/:id/logs",
             get(handlers::workflows::get_execution_logs),
         )
+        // What a running execution waits on
+        .route(
+            "/executions/:id/pending",
+            get(handlers::workflows::get_execution_pending),
+        )
         // Execution journal (event-sourced history)
         .route(
             "/executions/:id/journal",
@@ -220,9 +225,14 @@ pub fn registry_routes() -> Router<AppState> {
         .route("/registry/health", get(handlers::registry::health_check))
 }
 
-/// Worker management routes
+/// Worker management routes, and who polls a task queue
 pub fn worker_routes() -> Router<AppState> {
-    Router::new().route("/workers", get(handlers::workers::list_workers))
+    Router::new()
+        .route("/workers", get(handlers::workers::list_workers))
+        .route(
+            "/task-queues/:task_queue",
+            get(handlers::task_queues::get_task_queue),
+        )
 }
 
 /// Release management routes.
@@ -242,6 +252,26 @@ pub fn release_routes() -> Router<AppState> {
         .route(
             "/task-queues/:task_queue/releases",
             get(handlers::releases::list_waiting_releases),
+        )
+        .route(
+            "/task-queues/:task_queue/releases/:version_id/checks",
+            post(handlers::releases::start_release_check),
+        )
+        .route(
+            "/task-queues/:task_queue/releases/:version_id/check",
+            get(handlers::releases::get_release_check),
+        )
+        .route(
+            "/task-queues/:task_queue/releases/:version_id/move",
+            post(handlers::releases::move_runs),
+        )
+        .route(
+            "/task-queues/:task_queue/move-policy",
+            get(handlers::releases::get_move_policy),
+        )
+        .route(
+            "/task-queues/:task_queue/move-policy",
+            put(handlers::releases::set_move_policy),
         )
         .route(
             "/executions/:execution_id/rebind",

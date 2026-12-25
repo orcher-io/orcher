@@ -85,7 +85,7 @@ impl Schedule {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: ScheduleId::new_v4(),
+            id: ScheduleId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id: None,
             name,
             description: None,
@@ -123,7 +123,7 @@ impl Schedule {
     ) -> Self {
         let now = Timestamptz::now();
         Self {
-            id: ScheduleId::new_v4(),
+            id: ScheduleId::from_uuid(orcher_common::types::identifiers::new_record_id()),
             organization_id: Some(organization_id),
             name,
             description: None,

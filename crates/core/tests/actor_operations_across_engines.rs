@@ -25,18 +25,20 @@ use std::time::Duration;
 
 use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardId, ShardMap, StaticCluster};
 use orcher_core::actor::{
-    ActorRouter, ActorStateStorage, DbHandlerDirectory, DbReadyOperations, ReadyOperations,
+    ActorRouter, ActorStateStorage, ActorStreamSettings, ActorStreams, DbHandlerDirectory,
+    DbReadyOperations, Poll, ReadyOperations,
 };
 use orcher_core::grpc::forward::{ForwardConfig, OwnerForwarder};
 use orcher_core::grpc::services::ActorServiceImpl;
 use orcher_proto::orcher::v1::actor_service_server::ActorService;
 use orcher_proto::orcher::v1::{
     ActorHandler, ActorOperation, CompleteActorOperationRequest, CompleteActorOperationResponse,
-    DeleteStateRequest, ExecutionStatus, InvokeOperationRequest, InvokeOperationResponse,
-    OperationMode, PollActorOperationRequest, RegisterHandlersRequest, SetStateRequest,
+    DeleteStateRequest, DeregisterHandlersRequest, ExecutionStatus, GetStateRequest,
+    InvokeOperationRequest, InvokeOperationResponse, ListStateKeysRequest, OperationMode,
+    PollActorOperationRequest, RegisterHandlersRequest, SetStateRequest,
 };
 use orcher_storage::repositories::domains::actor::{
-    ActorReadyOperationRepository, ReadyOperationRow,
+    ActorReadyOperationRepository, ActorStreamRepository, ReadyOperationRow,
 };
 use sqlx::PgPool;
 use tonic::Request;
@@ -110,6 +112,7 @@ struct Engine {
     view: Arc<View>,
     service: ActorServiceImpl,
     ready: Arc<DbReadyOperations>,
+    streams: Arc<ActorStreams>,
 }
 
 /// Two engines sharing the database, and the rows of one test's
@@ -157,19 +160,27 @@ impl Pair {
             let ready = DbReadyOperations::start(pool.clone(), view.clone())
                 .await
                 .expect("start the shared queue");
+            let router = Arc::new(
+                ActorRouter::new()
+                    .with_completion_timeout(completion_timeout)
+                    .with_ready_operations(ready.clone()),
+            );
+            let forwarder = Arc::new(OwnerForwarder::new(view.clone(), ForwardConfig::default()));
+            let streams = Arc::new(
+                ActorStreams::new(
+                    router.clone(),
+                    ActorStreamRepository::new(pool.clone()),
+                    ActorStreamSettings::default(),
+                )
+                .with_owner_forwarder(forwarder.clone()),
+            );
             let service = ActorServiceImpl::new(
-                Arc::new(
-                    ActorRouter::new()
-                        .with_completion_timeout(completion_timeout)
-                        .with_ready_operations(ready.clone()),
-                ),
+                router,
                 Arc::new(ActorStateStorage::new(pool.clone())),
                 Arc::new(DbHandlerDirectory::new(pool.clone())),
             )
-            .with_owner_forwarder(Arc::new(OwnerForwarder::new(
-                view.clone(),
-                ForwardConfig::default(),
-            )));
+            .with_owner_forwarder(forwarder)
+            .with_streams(streams.clone());
             let incoming =
                 tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
                     .expect("incoming");
@@ -186,6 +197,7 @@ impl Pair {
                 view,
                 service,
                 ready,
+                streams,
             });
         }
         let b = engines.pop().unwrap();
@@ -209,12 +221,13 @@ impl Pair {
         request
     }
 
-    async fn register(&self, engine: &Engine, service_id: &str) {
+    /// Register `service_id` on `engine`; returns the registration.
+    async fn register(&self, engine: &Engine, service_id: &str) -> String {
         self.register_as(self.organization, engine, service_id)
-            .await;
+            .await
     }
 
-    async fn register_as(&self, organization: Uuid, engine: &Engine, service_id: &str) {
+    async fn register_as(&self, organization: Uuid, engine: &Engine, service_id: &str) -> String {
         let registered = engine
             .service
             .register_handlers(self.request_as(
@@ -242,6 +255,45 @@ impl Pair {
             .expect("register handlers")
             .into_inner();
         assert!(registered.success, "{}", registered.error_message);
+        registered.registration_id
+    }
+
+    /// End `service_id`'s registration `registration_id` on `engine`.
+    async fn deregister(&self, engine: &Engine, service_id: &str, registration_id: &str) -> bool {
+        engine
+            .service
+            .deregister_handlers(self.request(DeregisterHandlersRequest {
+                service_id: service_id.to_string(),
+                registration_id: registration_id.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .expect("deregister handlers")
+            .into_inner()
+            .ended
+    }
+
+    /// Poll `engine` as `service_id`, under `registration_id`.
+    async fn poll_under(
+        &self,
+        engine: &Engine,
+        service_id: &str,
+        registration_id: &str,
+        wait: Duration,
+    ) -> Vec<ActorOperation> {
+        engine
+            .service
+            .poll_actor_operation(self.request(PollActorOperationRequest {
+                service_id: service_id.to_string(),
+                max_operations: 10,
+                timeout_ms: wait.as_millis() as u64,
+                registration_id: registration_id.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .expect("poll")
+            .into_inner()
+            .operations
     }
 
     /// A key of this test's actor whose instance `engine` owns.
@@ -249,7 +301,8 @@ impl Pair {
         (0..10_000)
             .map(|i| format!("account-{i}"))
             .find(|key| {
-                let instance = ActorRouter::instance_key(Some(self.organization), &self.actor, key);
+                let instance =
+                    ActorRouter::instance_key(Some(self.organization), "default", &self.actor, key);
                 let view = &engine.view;
                 view.owner_of(view.shard_of(&instance)).as_ref() == Some(&engine.node)
             })
@@ -316,6 +369,7 @@ impl Pair {
                     service_id: service_id.to_string(),
                     max_operations: 10,
                     timeout_ms: wait.as_millis() as u64,
+                    ..Default::default()
                 },
             ))
             .await
@@ -626,6 +680,7 @@ async fn operations_of_an_engine_that_left_are_not_handed_out() {
             operation_id: format!("{gone}.{}", Uuid::new_v4()),
             owner_node: gone,
             organization_id: Some(pair.organization),
+            namespace: "default".to_string(),
             actor_name: pair.actor.clone(),
             operation: OPERATION.to_string(),
             key: "account-1".to_string(),
@@ -633,6 +688,8 @@ async fn operations_of_an_engine_that_left_are_not_handed_out() {
             mode: OperationMode::Exclusive as i32,
             execution_id: Uuid::new_v4().to_string(),
             metadata: Default::default(),
+            priority: 0,
+            seq: None,
         })
         .await
         .expect("offer");
@@ -659,6 +716,7 @@ async fn an_engine_forgets_its_own_operations_when_it_starts() {
         .ready
         .offer(
             Some(pair.organization),
+            "default",
             ActorOperation {
                 operation_id: pair.a.ready.new_operation_id(),
                 actor_name: pair.actor.clone(),
@@ -848,6 +906,8 @@ async fn an_invoke_is_made_where_it_arrived_when_the_instance_owner_is_gone() {
             ForwardConfig::default(),
         ))),
         ready,
+        // Unused here: the streams of the engine this one stands in for.
+        streams: pair.a.streams.clone(),
     };
     pair.register(&cut_off, "worker-on-a").await;
 
@@ -872,6 +932,488 @@ async fn an_invoke_is_made_where_it_arrived_when_the_instance_owner_is_gone() {
         .expect("invoke task");
     assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
 
+    pair.cleanup().await;
+}
+
+/// A read narrowed to one operation that reaches another engine is answered
+/// by the engine that admitted the operation, which alone knows when it ends:
+/// it reports the operation closed only once its completion, answered on yet
+/// another engine, has been relayed there.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_narrowed_stream_read_is_answered_where_the_operation_was_admitted() {
+    use orcher_proto::orcher::v1::{
+        ActorWriter, AppendRunStreamRequest, Payload, ReadActorStreamRequest, RunStreamAppend,
+    };
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.b);
+    pair.register(&pair.a, "worker-on-a").await;
+
+    let invoked = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.a, "worker-on-a").await;
+    let operation_id = handed[0].operation_id.clone();
+
+    // The admitting engine stores the chunk.
+    let offsets = pair
+        .b
+        .streams
+        .append(
+            Some(pair.organization),
+            &tonic::metadata::MetadataMap::new(),
+            AppendRunStreamRequest {
+                actor: Some(ActorWriter {
+                    service_id: "worker-on-a".to_string(),
+                    operation_id: operation_id.clone(),
+                    attempt: 1,
+                }),
+                appends: vec![RunStreamAppend {
+                    stream: String::new(),
+                    sequence: 1,
+                    data: Some(Payload {
+                        data: b"\"Hi\"".to_vec(),
+                        ..Default::default()
+                    }),
+                }],
+                ..Default::default()
+            },
+            std::time::Instant::now(),
+        )
+        .await
+        .expect("append on the admitting engine");
+    assert_eq!(offsets.offsets, [0]);
+
+    let read = |engine: &Engine| {
+        let service = engine.service.clone();
+        let request = pair.request(ReadActorStreamRequest {
+            actor_name: pair.actor.clone(),
+            key: key.clone(),
+            operation_id: operation_id.clone(),
+            ..Default::default()
+        });
+        async move {
+            service
+                .read_actor_stream(request)
+                .await
+                .expect("read")
+                .into_inner()
+        }
+    };
+    let running = read(&pair.a).await;
+    assert_eq!(running.chunks.len(), 1);
+    assert_eq!(running.chunks[0].operation_id, operation_id);
+    assert!(
+        !running.operation_closed,
+        "engine a relays the read: it does not know the operation, but b does"
+    );
+
+    assert!(pair.complete(&pair.a, &operation_id, b"done").await.success);
+    tokio::time::timeout(Duration::from_secs(5), invoked)
+        .await
+        .expect("the invoke must be answered")
+        .expect("invoke task");
+    assert!(read(&pair.a).await.operation_closed);
+
+    let _ = sqlx::query("DELETE FROM actor_streams WHERE actor_name = $1")
+        .bind(&pair.actor)
+        .execute(&pair.pool)
+        .await;
+    pair.cleanup().await;
+}
+
+/// A worker that is shutting down ends its registration, and its open poll
+/// on another engine ends at once, handed nothing. The operation invoked
+/// after goes to the worker still running. Before, the open poll went on
+/// waiting with the handlers it had read when it started, was handed the
+/// operation, and the operation was lost until the completion timeout.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_that_deregisters_is_handed_nothing_and_the_other_runs_the_operation() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
+    let stopping = pair.register(&pair.a, "worker-stopping").await;
+    pair.register(&pair.b, "worker-running").await;
+
+    let open_poll = {
+        let engine = pair.b.service.clone();
+        let request = pair.request(PollActorOperationRequest {
+            service_id: "worker-stopping".to_string(),
+            max_operations: 10,
+            timeout_ms: 30_000,
+            registration_id: stopping.clone(),
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            engine
+                .poll_actor_operation(request)
+                .await
+                .expect("poll")
+                .into_inner()
+                .operations
+        })
+    };
+    // Let the poll start waiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(pair.deregister(&pair.a, "worker-stopping", &stopping).await);
+    let handed = tokio::time::timeout(Duration::from_secs(3), open_poll)
+        .await
+        .expect("the open poll must end when its registration does")
+        .expect("poll task");
+    assert!(
+        handed.is_empty(),
+        "the stopping worker was handed {handed:?}"
+    );
+
+    let invoked = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.b, "worker-running").await;
+    assert_eq!(handed.len(), 1, "the running worker must be handed it");
+    assert!(
+        pair.complete(&pair.b, &handed[0].operation_id, b"ok")
+            .await
+            .success
+    );
+    let answer = invoked.await.expect("invoke task");
+    assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
+
+    pair.cleanup().await;
+}
+
+/// A poll under a registration the worker has since replaced, by
+/// registering again, is answered at once with nothing; a notice ending the
+/// replaced registration leaves the current one alone.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_replaced_registration_is_handed_nothing_and_cannot_end_the_current_one() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
+    let first = pair.register(&pair.a, "worker").await;
+    let second = pair.register(&pair.b, "worker").await;
+    assert_ne!(first, second);
+
+    let started = tokio::time::Instant::now();
+    assert!(pair
+        .poll_under(&pair.b, "worker", &first, Duration::from_secs(10))
+        .await
+        .is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a poll under a replaced registration must not wait"
+    );
+    assert!(
+        !pair.deregister(&pair.a, "worker", &first).await,
+        "the replaced registration had already ended"
+    );
+
+    let invoked = pair.invoke(&pair.a, &key);
+    let handed = pair
+        .poll_under(&pair.b, "worker", &second, Duration::from_secs(5))
+        .await;
+    assert_eq!(handed.len(), 1, "the current registration is still served");
+    assert!(
+        pair.complete(&pair.b, &handed[0].operation_id, b"ok")
+            .await
+            .success
+    );
+    invoked.await.expect("invoke task");
+
+    pair.cleanup().await;
+}
+
+/// A poll that stops being wanted once it has claimed an operation, as when
+/// its registration ends during the claim.
+struct WantedOnce(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl Poll for WantedOnce {
+    async fn abandoned(&self) {
+        std::future::pending::<()>().await
+    }
+
+    async fn wanted(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// An operation claimed for a poll that is no longer wanted goes back, ahead
+/// of those offered after it, and the next poll takes it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_operation_claimed_for_an_unwanted_poll_goes_back_in_its_place() {
+    let pair = Pair::new().await;
+    let offer = |id: String| {
+        let ready = pair.a.ready.clone();
+        let operation = ActorOperation {
+            operation_id: id,
+            actor_name: pair.actor.clone(),
+            operation: OPERATION.to_string(),
+            key: "account-1".to_string(),
+            ..Default::default()
+        };
+        let organization = Some(pair.organization);
+        async move {
+            ready
+                .offer(organization, "default", operation)
+                .await
+                .expect("offer")
+        }
+    };
+    let first = pair.a.ready.new_operation_id();
+    let second = pair.a.ready.new_operation_id();
+    offer(first.clone()).await;
+    offer(second.clone()).await;
+    let handlers: orcher_core::actor::ready_operations::Handlers =
+        [(pair.actor.clone(), OPERATION.to_string())].into();
+
+    let taken = pair
+        .b
+        .ready
+        .take(
+            Some(pair.organization),
+            "default",
+            &handlers,
+            1,
+            Duration::from_millis(500),
+            &WantedOnce(Default::default()),
+        )
+        .await
+        .expect("take");
+    assert!(taken.is_empty(), "an unwanted poll is handed nothing");
+    assert_eq!(
+        pair.waiting_rows().await,
+        2,
+        "the claimed operation went back"
+    );
+
+    let taken = pair
+        .b
+        .ready
+        .take(
+            Some(pair.organization),
+            "default",
+            &handlers,
+            1,
+            Duration::from_millis(500),
+            &orcher_core::actor::ready_operations::UntilTimeout,
+        )
+        .await
+        .expect("take");
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].operation.operation_id, first,
+        "it went back ahead of the operation offered after it"
+    );
+
+    pair.cleanup().await;
+}
+
+/// Register `service_id` on `engine` in `namespace`; returns the
+/// registration.
+async fn register_in(pair: &Pair, engine: &Engine, namespace: &str, service_id: &str) -> String {
+    let registered = engine
+        .service
+        .register_handlers(pair.request(RegisterHandlersRequest {
+            service_id: service_id.to_string(),
+            namespace: namespace.to_string(),
+            handlers: vec![ActorHandler {
+                actor_name: pair.actor.clone(),
+                operation: OPERATION.to_string(),
+                mode: OperationMode::Exclusive as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .expect("register handlers")
+        .into_inner();
+    assert!(registered.success, "{}", registered.error_message);
+    registered.registration_id
+}
+
+/// Poll `engine` as `service_id` in `namespace`.
+async fn poll_in(
+    pair: &Pair,
+    engine: &Engine,
+    namespace: &str,
+    service_id: &str,
+    wait: Duration,
+) -> Vec<ActorOperation> {
+    engine
+        .service
+        .poll_actor_operation(pair.request(PollActorOperationRequest {
+            service_id: service_id.to_string(),
+            namespace: namespace.to_string(),
+            max_operations: 10,
+            timeout_ms: wait.as_millis() as u64,
+            ..Default::default()
+        }))
+        .await
+        .expect("poll")
+        .into_inner()
+        .operations
+}
+
+/// Invoke on `engine` in `namespace`, in the background.
+fn invoke_in(
+    pair: &Pair,
+    engine: &Engine,
+    namespace: &str,
+    key: &str,
+) -> tokio::task::JoinHandle<InvokeOperationResponse> {
+    let service = engine.service.clone();
+    let request = pair.request(InvokeOperationRequest {
+        actor_name: pair.actor.clone(),
+        key: key.to_string(),
+        operation: OPERATION.to_string(),
+        namespace: namespace.to_string(),
+        payload: b"credit 10".to_vec(),
+        ..Default::default()
+    });
+    tokio::spawn(async move {
+        service
+            .invoke_operation(request)
+            .await
+            .expect("invoke")
+            .into_inner()
+    })
+}
+
+/// An operation invoked in one namespace goes to a worker of that namespace
+/// only, though a worker of another namespace of the same organization runs
+/// the same actor. Before, either was handed it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_operation_goes_to_a_worker_of_its_own_namespace() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
+    register_in(&pair, &pair.b, "production", "prod-worker").await;
+    register_in(&pair, &pair.b, "staging", "staging-worker").await;
+
+    let invoked = invoke_in(&pair, &pair.a, "staging", &key);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        poll_in(
+            &pair,
+            &pair.b,
+            "production",
+            "prod-worker",
+            Duration::from_millis(500)
+        )
+        .await
+        .is_empty(),
+        "a production worker was handed a staging operation"
+    );
+    let handed = poll_in(
+        &pair,
+        &pair.b,
+        "staging",
+        "staging-worker",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(handed.len(), 1, "the staging worker must be handed it");
+    assert!(
+        pair.complete(&pair.b, &handed[0].operation_id, b"ok")
+            .await
+            .success
+    );
+    let answer = invoked.await.expect("invoke task");
+    assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
+
+    // A namespace with no worker of its own has no handler, whatever other
+    // namespaces run.
+    let refused = invoke_in(&pair, &pair.a, "qa", &key)
+        .await
+        .expect("invoke task");
+    assert_eq!(refused.error_code, "NO_HANDLER", "{refused:?}");
+
+    // A service id serves one namespace at a time: registered in another,
+    // it moves there.
+    register_in(&pair, &pair.a, "qa", "prod-worker").await;
+    let answer = invoke_in(&pair, &pair.a, "production", &key)
+        .await
+        .expect("invoke task");
+    assert_eq!(answer.error_code, "NO_HANDLER", "{answer:?}");
+
+    pair.cleanup().await;
+}
+
+/// One actor instance's state in two namespaces is two states. A request
+/// naming no namespace is in "default".
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn actor_state_is_kept_apart_by_namespace() {
+    let pair = Pair::new().await;
+    let write = |namespace: &str, value: &[u8]| {
+        let service = pair.a.service.clone();
+        let request = pair.request(SetStateRequest {
+            actor_name: pair.actor.clone(),
+            key: "account-1".to_string(),
+            state_key: "balance".to_string(),
+            value: value.to_vec(),
+            namespace: namespace.to_string(),
+            ..Default::default()
+        });
+        async move {
+            assert!(
+                service
+                    .set_state(request)
+                    .await
+                    .expect("set state")
+                    .into_inner()
+                    .success
+            )
+        }
+    };
+    let read = |namespace: &str| {
+        let service = pair.b.service.clone();
+        let request = pair.request(GetStateRequest {
+            actor_name: pair.actor.clone(),
+            key: "account-1".to_string(),
+            state_key: "balance".to_string(),
+            namespace: namespace.to_string(),
+            ..Default::default()
+        });
+        async move {
+            let state = service
+                .get_state(request)
+                .await
+                .expect("get state")
+                .into_inner();
+            state.exists.then_some(state.value)
+        }
+    };
+    let list = |namespace: &str| {
+        let service = pair.b.service.clone();
+        let request = pair.request(ListStateKeysRequest {
+            actor_name: pair.actor.clone(),
+            key: "account-1".to_string(),
+            namespace: namespace.to_string(),
+            ..Default::default()
+        });
+        async move {
+            service
+                .list_state_keys(request)
+                .await
+                .expect("list state keys")
+                .into_inner()
+                .keys
+        }
+    };
+
+    write("", b"10").await;
+    write("staging", b"99").await;
+    assert_eq!(read("").await.as_deref(), Some(&b"10"[..]));
+    assert_eq!(read("default").await.as_deref(), Some(&b"10"[..]));
+    assert_eq!(read("staging").await.as_deref(), Some(&b"99"[..]));
+    assert_eq!(read("production").await, None);
+    assert_eq!(list("staging").await, ["balance"]);
+    assert_eq!(list("default").await, ["balance"]);
+    assert!(list("production").await.is_empty());
+
+    let _ = sqlx::query("DELETE FROM actor_state WHERE key LIKE $1")
+        .bind(format!("org:{}:%", pair.organization))
+        .execute(&pair.pool)
+        .await;
     pair.cleanup().await;
 }
 

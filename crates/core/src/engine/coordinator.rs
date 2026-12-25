@@ -1,11 +1,11 @@
 //! Workflow task coordinator — claims, executes, and completes workflow tasks.
 
 use crate::engine::queues::{
-    OutboxQueue, OutboxTask, OutboxTaskType, TimerQueue, TimerTask, TimerTaskType,
+    OutboxQueue, OutboxTask, OutboxTaskType, TaskStatus, TimerQueue, TimerTask, TimerTaskType,
 };
 use crate::engine::state::{
-    CacheConfig, CacheInvalidator, CacheStats, EventType, InvalidatorConfig, LockConfig,
-    StateReconstructor, WorkflowExecutionState, WorkflowStateCache, WorkflowStateLock,
+    CacheConfig, CacheInvalidator, CacheStats, InvalidatorConfig, LockConfig, StateReconstructor,
+    WorkflowExecutionState, WorkflowStateCache, WorkflowStateLock,
 };
 use jiff::SignedDuration;
 use orcher_common::error::{OrcherError, OrcherResult};
@@ -64,18 +64,6 @@ impl Default for CoordinatorConfig {
 /// Metrics for the coordinator
 #[derive(Debug, Clone)]
 pub struct CoordinatorMetrics {
-    /// Number of workflows started
-    pub workflows_started: u64,
-
-    /// Number of workflows completed
-    pub workflows_completed: u64,
-
-    /// Number of workflows failed
-    pub workflows_failed: u64,
-
-    /// Number of steps completed
-    pub steps_completed: u64,
-
     /// Number of timers scheduled
     pub timers_scheduled: u64,
 
@@ -101,10 +89,6 @@ pub struct CoordinatorMetrics {
 impl Default for CoordinatorMetrics {
     fn default() -> Self {
         Self {
-            workflows_started: 0,
-            workflows_completed: 0,
-            workflows_failed: 0,
-            steps_completed: 0,
             timers_scheduled: 0,
             tasks_dispatched: 0,
             cache_hits: 0,
@@ -179,6 +163,20 @@ pub struct WorkflowCoordinator {
     /// stop waiting out its idle sleep. Absent → the processor still picks the
     /// timer up on its next poll, just later.
     timer_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+
+    /// Signals the outbox processor that a task dispatch was just committed, so
+    /// it moves the dispatch to the task pollers at once. Absent → the dispatch
+    /// waits for the processor's next poll (up to its polling interval).
+    outbox_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    /// Marks of which databases have new outbox rows (#251): a committed
+    /// dispatch marks its own database, here or, announced, on the engine
+    /// that claims from it. Unset ⇒ the first database's processor is woken.
+    work_signals: std::sync::OnceLock<Arc<orcher_storage::sharding::work_signals::WorkSignals>>,
+
+    /// Whether a task dispatch is put in its matching partition by the
+    /// transaction that schedules it; see
+    /// [`set_dispatch_into_matching`](Self::set_dispatch_into_matching).
+    dispatch_into_matching: Arc<std::sync::atomic::AtomicBool>,
 
     /// Shard-ownership fencing (set once at startup when clustering is enabled).
     /// When present, per-shard state transitions are committed only if this node
@@ -261,6 +259,9 @@ impl WorkflowCoordinator {
             workflow_retry_scheduler: None,
             task_dispatch_service: std::sync::OnceLock::new(),
             timer_wake: std::sync::OnceLock::new(),
+            outbox_wake: std::sync::OnceLock::new(),
+            work_signals: std::sync::OnceLock::new(),
+            dispatch_into_matching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shard_ownership: std::sync::OnceLock::new(),
             shard_router: std::sync::OnceLock::new(),
             outbox_retention_days: std::sync::OnceLock::new(),
@@ -291,112 +292,8 @@ impl WorkflowCoordinator {
     }
 
     // ========================================================================
-    // Workflow Lifecycle Operations
+    // Workflow State
     // ========================================================================
-
-    /// Start a new workflow execution
-    ///
-    /// Creates a new workflow execution record and initializes its state.
-    /// This operation is atomic and durable.
-    pub async fn start_workflow(
-        &self,
-        workflow_name: String,
-        namespace: String,
-        input: Option<Value>,
-    ) -> OrcherResult<Uuid> {
-        let workflow_id = Uuid::new_v4();
-
-        info!(
-            workflow_id = %workflow_id,
-            workflow_name = %workflow_name,
-            namespace = %namespace,
-            "Starting workflow"
-        );
-
-        // Create initial state
-        let state = WorkflowExecutionState::new(
-            workflow_id,
-            workflow_name.clone(),
-            namespace.clone(),
-            input.clone(),
-        );
-
-        // Begin transaction
-        let mut tx =
-            self.pool_for(workflow_id)
-                .begin()
-                .await
-                .map_err(|e| OrcherError::Internal {
-                    message: format!("Failed to begin transaction: {}", e),
-                    source: None,
-                })?;
-
-        // Insert workflow execution record
-        sqlx::query(
-            r#"
-            INSERT INTO workflow_executions (
-                id, execution_id, workflow_name, namespace, status,
-                parameters, submitted_at, started_at, created_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            "#,
-        )
-        .bind(workflow_id)
-        .bind(workflow_id.to_string())
-        .bind(&workflow_name)
-        .bind(&namespace)
-        .bind("running")
-        .bind(&input)
-        .bind(Timestamptz::now())
-        .bind(Timestamptz::now())
-        .bind(Timestamptz::now())
-        .bind(Timestamptz::now())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| OrcherError::Internal {
-            message: format!("Failed to insert workflow execution: {}", e),
-            source: None,
-        })?;
-
-        // Note: WorkflowStarted event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        // Commit transaction
-        tx.commit().await.map_err(|e| OrcherError::Internal {
-            message: format!("Failed to commit transaction: {}", e),
-            source: None,
-        })?;
-
-        // Cache the initial state
-        self.cache.insert(state).await?;
-
-        // Update metrics
-        let mut metrics = self.metrics.write().await;
-        metrics.workflows_started += 1;
-        drop(metrics);
-
-        info!(
-            workflow_id = %workflow_id,
-            "Workflow started successfully"
-        );
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "info",
-                format!("Workflow '{}' started", workflow_name),
-                None,
-                None,
-                Some(serde_json::json!({
-                    "workflow_name": workflow_name,
-                    "namespace": namespace,
-                })),
-            )
-            .await;
-
-        Ok(workflow_id)
-    }
 
     /// Get workflow state
     ///
@@ -544,6 +441,17 @@ impl WorkflowCoordinator {
             }
         };
 
+        // What the row holds of the state, to tell an update that changes the
+        // row from one that only changes the cached state.
+        let row_of = |state: &WorkflowExecutionState| {
+            (
+                state.status.to_string(),
+                state.current_step.clone(),
+                state.completed_steps.len(),
+            )
+        };
+        let row_before = row_of(&state);
+
         // Apply update
         update_fn(&mut state)?;
 
@@ -551,9 +459,15 @@ impl WorkflowCoordinator {
         state.version += 1;
         state.last_updated = Timestamptz::now();
 
-        // Update workflow execution record
-        sqlx::query(
-            r#"
+        // Update workflow execution record, if the update changed what it
+        // holds. Bookkeeping that only the cached state keeps, such as the
+        // list of pending timers, leaves the row alone: rewritten with the
+        // same values it cost a write to every index of the table and a WAL
+        // flush, and wrote the cached status over whatever the row had come
+        // to hold since.
+        if row_of(&state) != row_before {
+            sqlx::query(
+                r#"
             UPDATE workflow_executions
             SET
                 status = $2,
@@ -562,18 +476,19 @@ impl WorkflowCoordinator {
                 updated_at = $5
             WHERE id = $1
             "#,
-        )
-        .bind(workflow_id)
-        .bind(state.status.to_string())
-        .bind(&state.current_step)
-        .bind(state.completed_steps.len() as i32)
-        .bind(state.last_updated)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| OrcherError::Internal {
-            message: format!("Failed to update workflow execution: {}", e),
-            source: None,
-        })?;
+            )
+            .bind(workflow_id)
+            .bind(state.status.to_string())
+            .bind(&state.current_step)
+            .bind(state.completed_steps.len() as i32)
+            .bind(state.last_updated)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| OrcherError::Internal {
+                message: format!("Failed to update workflow execution: {}", e),
+                source: None,
+            })?;
+        }
 
         // Cached before the commit releases the lock, so the next update of
         // this workflow reads what this one wrote — but distrusted until the
@@ -609,172 +524,9 @@ impl WorkflowCoordinator {
         Ok(state)
     }
 
-    /// Complete a workflow step
-    ///
-    /// Records step completion and optionally schedules follow-up tasks.
-    pub async fn complete_step(
-        &self,
-        workflow_id: Uuid,
-        step_name: String,
-        _result: Value,
-    ) -> OrcherResult<()> {
-        info!(
-            workflow_id = %workflow_id,
-            step_name = %step_name,
-            "Completing workflow step"
-        );
-
-        self.update_state(workflow_id, |state| {
-            state.completed_steps.insert(step_name.clone());
-            state.pending_steps.remove(&step_name);
-            state.current_step = None;
-            Ok(())
-        })
-        .await?;
-
-        // Record event
-        let tx = self
-            .pool_for(workflow_id)
-            .begin()
-            .await
-            .map_err(|e| OrcherError::Internal {
-                message: format!("Failed to begin transaction: {}", e),
-                source: None,
-            })?;
-
-        // Note: StepCompleted event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        tx.commit().await.map_err(|e| OrcherError::Internal {
-            message: format!("Failed to commit transaction: {}", e),
-            source: None,
-        })?;
-
-        let mut metrics = self.metrics.write().await;
-        metrics.steps_completed += 1;
-        drop(metrics);
-
-        info!(
-            workflow_id = %workflow_id,
-            step_name = %step_name,
-            "Step completed successfully"
-        );
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "info",
-                format!("Step '{}' completed", step_name),
-                Some(step_name.clone()),
-                None,
-                None,
-            )
-            .await;
-
-        Ok(())
-    }
-
-    /// Complete a workflow (success)
-    pub async fn complete_workflow(&self, workflow_id: Uuid, result: Value) -> OrcherResult<()> {
-        info!(workflow_id = %workflow_id, "Completing workflow");
-
-        self.update_state(workflow_id, |state| {
-            state.complete(Some(result.clone()));
-            Ok(())
-        })
-        .await?;
-
-        // Note: WorkflowCompleted event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        let mut metrics = self.metrics.write().await;
-        metrics.workflows_completed += 1;
-        drop(metrics);
-
-        info!(workflow_id = %workflow_id, "Workflow completed successfully");
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "info",
-                "Workflow completed successfully".to_string(),
-                None,
-                None,
-                Some(serde_json::json!({
-                    "result": result,
-                })),
-            )
-            .await;
-
-        Ok(())
-    }
-
-    /// Fail a workflow
-    pub async fn fail_workflow(&self, workflow_id: Uuid, error: String) -> OrcherResult<()> {
-        warn!(workflow_id = %workflow_id, error = %error, "Failing workflow");
-
-        self.update_state(workflow_id, |state| {
-            state.fail(error.clone());
-            Ok(())
-        })
-        .await?;
-
-        // Note: WorkflowFailed event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        let mut metrics = self.metrics.write().await;
-        metrics.workflows_failed += 1;
-        drop(metrics);
-
-        // Write user-facing log
-        let _ = self
-            .write_execution_log(
-                workflow_id,
-                "error",
-                format!("Workflow failed: {}", error),
-                None,
-                None,
-                Some(serde_json::json!({
-                    "error": error,
-                })),
-            )
-            .await;
-
-        // Trigger workflow retry evaluation if scheduler is configured
-        if let Some(_scheduler) = &self.workflow_retry_scheduler {
-            debug!(
-                workflow_id = %workflow_id,
-                "Evaluating workflow for automatic retry"
-            );
-
-            // Load workflow execution record
-            // Note: We need to load the full execution record from the database
-            // This will be implemented when the workflow_execution_repository is added to coordinator
-            // For now, retry evaluation happens in ExecutionService::fail_workflow_execution
-        }
-
-        Ok(())
-    }
-
     // ========================================================================
     // Timer Operations
     // ========================================================================
-
-    /// Schedule a timer for a workflow
-    ///
-    /// Timers are durable and will fire even if the coordinator crashes.
-    pub async fn schedule_timer(
-        &self,
-        workflow_id: Uuid,
-        timer_name: String,
-        duration: SignedDuration,
-    ) -> OrcherResult<Uuid> {
-        self.schedule_timer_inner(workflow_id, timer_name, duration, false)
-            .await
-            .map(|scheduled| scheduled.expect("an unconditional schedule always creates a timer"))
-    }
 
     /// Schedule a timer unless this workflow execution already has one with
     /// this business name. Returns `None` when it did.
@@ -788,17 +540,6 @@ impl WorkflowCoordinator {
         timer_name: String,
         duration: SignedDuration,
     ) -> OrcherResult<Option<Uuid>> {
-        self.schedule_timer_inner(workflow_id, timer_name, duration, true)
-            .await
-    }
-
-    async fn schedule_timer_inner(
-        &self,
-        workflow_id: Uuid,
-        timer_name: String,
-        duration: SignedDuration,
-        only_if_new: bool,
-    ) -> OrcherResult<Option<Uuid>> {
         let fire_at = Timestamptz::now() + duration;
 
         info!(
@@ -808,7 +549,7 @@ impl WorkflowCoordinator {
             "Scheduling timer"
         );
 
-        let timer_id = Uuid::new_v4();
+        let timer_id = orcher_common::types::identifiers::new_record_id();
 
         // Begin transaction
         let mut tx =
@@ -820,11 +561,10 @@ impl WorkflowCoordinator {
                     source: None,
                 })?;
 
-        if only_if_new
-            && self
-                .timers
-                .fire_timer_exists_in_tx(&mut tx, workflow_id, &timer_name)
-                .await?
+        if self
+            .timers
+            .fire_timer_exists_in_tx(&mut tx, workflow_id, &timer_name)
+            .await?
         {
             debug!(
                 workflow_id = %workflow_id,
@@ -936,47 +676,6 @@ impl WorkflowCoordinator {
         Ok(cancelled)
     }
 
-    /// Handle timer fire event
-    ///
-    /// Called by the TimerProcessor when a timer fires.
-    pub async fn handle_timer_fire(
-        &self,
-        workflow_id: Uuid,
-        timer_name: String,
-    ) -> OrcherResult<()> {
-        info!(
-            workflow_id = %workflow_id,
-            timer_name = %timer_name,
-            "Handling timer fire"
-        );
-
-        self.update_state(workflow_id, |state| {
-            state.remove_timer(&timer_name);
-            Ok(())
-        })
-        .await?;
-
-        // Record event
-        let tx = self
-            .pool_for(workflow_id)
-            .begin()
-            .await
-            .map_err(|e| OrcherError::Internal {
-                message: format!("Failed to begin transaction: {}", e),
-                source: None,
-            })?;
-
-        // Note: TimerFired event is recorded in workflow_execution_journal
-        // We do NOT write orchestration events to execution_log
-
-        tx.commit().await.map_err(|e| OrcherError::Internal {
-            message: format!("Failed to commit transaction: {}", e),
-            source: None,
-        })?;
-
-        Ok(())
-    }
-
     // ========================================================================
     // Task Operations
     // ========================================================================
@@ -1003,7 +702,7 @@ impl WorkflowCoordinator {
         let mut tx = self.begin_for(workflow_id).await?;
         let task = self.outbox_task(workflow_id, task_type, &payload);
         let task_id = task.task_id;
-        self.outbox.create_task(&mut tx, task).await?;
+        self.write_dispatch(&mut tx, task).await?;
 
         debug!(
             workflow_id = %workflow_id,
@@ -1084,8 +783,7 @@ impl WorkflowCoordinator {
         let payload = Self::task_dispatch_payload(task);
         let outbox_task = self.outbox_task(workflow_id, OutboxTaskType::DispatchTask, &payload);
         Ok(self
-            .outbox
-            .create_task_if_new(tx, outbox_task)
+            .write_dispatch(tx, outbox_task)
             .await?
             .map(|outbox_id| TaskDispatch {
                 workflow_id,
@@ -1123,11 +821,25 @@ impl WorkflowCoordinator {
             "start_to_close_timeout_secs": task.start_to_close_timeout_secs,
             "heartbeat_timeout_secs": task.heartbeat_timeout_secs,
             "retry_policy": task.retry_policy,
+            // As task_executions keeps them; see workflows::task_headers.
+            "headers": task.headers,
             "task_execution_id": task.id.as_uuid().to_string(),
             "attempt_number": task.attempt_number,
             // Carried so the dispatch is stamped with its organization, which
             // the claims that hand it to a worker are scoped by.
             "organization_id": task.organization_id,
+            // What the claims hand a queue's dispatches out by, highest first
+            // (V098), and what the poll tells the worker.
+            "priority": task.priority,
+            // The key the claims count the task under, and its weight
+            // (V104); absent for the organization's and 1.
+            "fairness_key": task.fairness_key,
+            "fairness_weight": task.fairness_weight,
+            // The rate limit the task counts against, if any (V112): what
+            // the claims hold the task back by once the key's limit is
+            // spent, and what the poll tells the worker.
+            "rate_limit_key": orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(&task.metadata).map(|limit| limit.key),
+            "rate_limit_cost": orcher_storage::repositories::rate_limits::RateLimitUse::of_metadata(&task.metadata).map(|limit| limit.cost),
         })
     }
 
@@ -1189,7 +901,7 @@ impl WorkflowCoordinator {
             .unwrap_or(1);
 
         let mut task = OutboxTask::new(workflow_id, task_type, payload.clone(), None);
-        task.task_id = Uuid::new_v4();
+        task.task_id = orcher_common::types::identifiers::new_record_id();
         // The organization the work belongs to. A worker acting for an
         // organization claims only its own organization's dispatches, from the
         // outbox and from the matching partitions alike; one left unstamped
@@ -1223,6 +935,25 @@ impl WorkflowCoordinator {
         task_id: Uuid,
         payload: &Value,
     ) {
+        // The dispatch row is committed: have the outbox processor move it to
+        // the task pollers now instead of on its next poll. `notify_one` keeps
+        // the signal if the processor is mid-cycle, as for the timer wake.
+        // Unless it is already in its matching partition, where the pollers
+        // woken below take it.
+        if !self.dispatches_into_matching(task_type) {
+            match self.work_signals.get() {
+                Some(signals) => signals.signal(
+                    signals.database_of_run(workflow_id),
+                    orcher_storage::sharding::work_signals::WorkKey::Outbox,
+                ),
+                None => {
+                    if let Some(wake) = self.outbox_wake.get() {
+                        wake.notify_one();
+                    }
+                }
+            }
+        }
+
         // Write user-facing log. After the commit: it goes through the pool,
         // and taking a second connection while the transaction held the first
         // is how concurrent dispatches exhausted it — each holding one, all
@@ -1252,24 +983,23 @@ impl WorkflowCoordinator {
             "COORDINATOR: Task dispatched successfully"
         );
 
-        // Wake one waiting task poller (notify_one, not notify_all)
-        // Sync-match (direct task delivery) is disabled — it caused task loss
-        // under high concurrency. Wake-match is safe: poller wakes and claims
-        // from the outbox, which has durability guarantees.
+        // Wake one waiting task poll that can claim the task from the outbox,
+        // by the organization the dispatch row was stamped with (see
+        // `outbox_task`): a poll of another organization's queue of the same
+        // name could not claim it.
         let task_manager_guard = self.task_polling_manager.read().await;
         if let Some(ref task_manager) = *task_manager_guard {
             if let (Some(queue), Some(ns)) = (
                 payload.get("task_queue").and_then(|v| v.as_str()),
                 payload.get("namespace").and_then(|v| v.as_str()),
             ) {
-                let woken = task_manager.waiters_registry().wake_waiters(ns, queue);
-                if woken == 0 {
-                    // No waiters — fall back to broadcast notifier
-                    task_manager
-                        .notifier()
-                        .notify_work_available(queue, ns)
-                        .await;
-                }
+                let organization_id = payload
+                    .get("organization_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| Uuid::parse_str(v).ok());
+                task_manager
+                    .notify_work_available(organization_id, queue, ns)
+                    .await;
                 debug!(
                     task_queue = queue,
                     namespace = ns,
@@ -1418,30 +1148,6 @@ impl WorkflowCoordinator {
     // Helper Methods
     // ========================================================================
 
-    /// DEPRECATED: This method is no longer used.
-    ///
-    /// Orchestration events (WorkflowStarted, TaskScheduled, etc.) are now written
-    /// ONLY to workflow_execution_journal, not to execution_log.
-    ///
-    /// execution_log is now used exclusively for step result caching:
-    /// - Task results (from ctx.execute_task)
-    /// - Closure results (from ctx.execute)
-    ///
-    /// This prevents dual-write complexity and aligns with event sourcing best practices.
-    #[deprecated(note = "Orchestration events should only go to workflow_execution_journal")]
-    #[allow(dead_code)]
-    async fn record_event(
-        &self,
-        _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        _workflow_id: Uuid,
-        _event_type: EventType,
-        _payload: Option<Value>,
-    ) -> OrcherResult<()> {
-        // No-op: orchestration events are now written directly to workflow_execution_journal
-        // by the respective coordinator methods (via journal.append or outbox operations)
-        Ok(())
-    }
-
     /// Write a user-facing log entry to workflow_execution_logs
     ///
     /// This provides observability for end users streaming workflow progress.
@@ -1472,6 +1178,43 @@ impl WorkflowCoordinator {
         // run's too unless runs are spread over several databases; then the
         // lookup and the write are two statements on two databases.
         let run_pool = self.pool_for(workflow_id);
+        // Where log lines go to the async writer, this one does too: looked
+        // up, then queued for its next multi-row insert, rather than a
+        // commit of its own on the way to the step's completion.
+        if orcher_storage::repositories::domains::workflow_execution::async_log_writer_installed() {
+            let execution_id: Option<String> =
+                sqlx::query_scalar("SELECT execution_id FROM workflow_executions WHERE id = $1")
+                    .bind(workflow_id)
+                    .fetch_optional(run_pool)
+                    .await
+                    .map_err(failed)?;
+            let Some(execution_id) = execution_id else {
+                debug!(
+                    workflow_id = %workflow_id,
+                    "Execution log skipped: no matching workflow_executions row"
+                );
+                return Ok(());
+            };
+            let mut log = orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionLog::new(
+                execution_id,
+                level.to_string(),
+                message,
+            )
+            .with_metadata(metadata)
+            .with_source(source.to_string());
+            if let Some(step) = step {
+                log = log.with_step(step);
+            }
+            if let Some(task_id) = task_id {
+                log = log.with_task_id(task_id);
+            }
+            orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionLogsRepository::new(
+                (*self.pool).clone(),
+            )
+            .add_log(&log)
+            .await?;
+            return Ok(());
+        }
         let written = if std::ptr::eq(run_pool, &*self.pool) {
             sqlx::query(
                 r#"
@@ -1586,6 +1329,84 @@ impl WorkflowCoordinator {
         let _ = self.timer_wake.set(wake);
     }
 
+    /// Let the coordinator wake the outbox processor when it commits a task
+    /// dispatch (called once at startup). Until set, a dispatch waits for the
+    /// processor's next poll.
+    pub fn set_outbox_wake(&self, wake: Arc<tokio::sync::Notify>) {
+        let _ = self.outbox_wake.set(wake);
+    }
+
+    /// Mark a committed dispatch's own database with `signals` instead of
+    /// waking the first database's processor (#251).
+    pub fn set_work_signals(
+        &self,
+        signals: Arc<orcher_storage::sharding::work_signals::WorkSignals>,
+    ) {
+        let _ = self.work_signals.set(signals);
+    }
+
+    /// Put each task dispatch in its matching partition in the transaction
+    /// that schedules it (called once at startup), rather than leaving it in
+    /// the outbox for the outbox processor to transfer.
+    ///
+    /// The partition row commits with the task's: the matching store keeps
+    /// each task on its workflow's database, the one this transaction writes
+    /// to, with or without shard databases (orcher-io/orcher#18). The transfer
+    /// took the processor's wake-up, a claim of the outbox row and a commit of
+    /// its completion, one dispatch at a time per workflow, and the pollers
+    /// woken at the dispatch found nothing until it was done. The outbox row
+    /// is still written, for the idempotency key that keeps an attempt from
+    /// being dispatched twice, but written completed.
+    pub fn set_dispatch_into_matching(&self) {
+        self.dispatch_into_matching
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn dispatches_into_matching(&self, task_type: OutboxTaskType) -> bool {
+        task_type == OutboxTaskType::DispatchTask
+            && self
+                .dispatch_into_matching
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Write `task`'s outbox row inside `tx`, unless one with its idempotency
+    /// key exists; and, for a dispatch delivered through matching, put it in
+    /// its partition too, the outbox row written completed. Returns the new
+    /// row's id, or `None` when the dispatch already existed.
+    async fn write_dispatch(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        mut task: OutboxTask,
+    ) -> OrcherResult<Option<Uuid>> {
+        let into_matching = self.dispatches_into_matching(task.task_type);
+        let text = |key: &str| {
+            task.payload
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let match_task =
+            into_matching.then(
+                || orcher_storage::repositories::domains::matching::MatchTask {
+                    task_id: task.task_id,
+                    namespace: text("namespace"),
+                    task_queue: text("task_queue"),
+                    workflow_id: task.workflow_id,
+                    payload: task.payload.clone(),
+                    organization_id: task.organization_id,
+                },
+            );
+        if into_matching {
+            task.status = TaskStatus::Completed;
+        }
+        let created = self.outbox.create_task_if_new(tx, task).await?;
+        if let (Some(_), Some(match_task)) = (created, match_task) {
+            orcher_storage::repositories::domains::matching::enqueue_in_tx(tx, &match_task).await?;
+        }
+        Ok(created)
+    }
+
     /// Enable shard-ownership fencing on the write path (called once at startup by
     /// the orchestrator when clustering is enabled). Until set, writes are unguarded.
     pub fn set_shard_ownership(&self, ownership: Arc<orcher_cluster::ShardOwnership>) {
@@ -1689,6 +1510,21 @@ impl Clone for WorkflowCoordinator {
                 }
                 lock
             },
+            outbox_wake: {
+                let lock = std::sync::OnceLock::new();
+                if let Some(wake) = self.outbox_wake.get() {
+                    let _ = lock.set(wake.clone());
+                }
+                lock
+            },
+            work_signals: {
+                let lock = std::sync::OnceLock::new();
+                if let Some(signals) = self.work_signals.get() {
+                    let _ = lock.set(signals.clone());
+                }
+                lock
+            },
+            dispatch_into_matching: self.dispatch_into_matching.clone(),
             shard_ownership: {
                 let lock = std::sync::OnceLock::new();
                 if let Some(own) = self.shard_ownership.get() {
@@ -1776,8 +1612,8 @@ mod tests {
     #[test]
     fn test_coordinator_metrics_default() {
         let metrics = CoordinatorMetrics::default();
-        assert_eq!(metrics.workflows_started, 0);
-        assert_eq!(metrics.workflows_completed, 0);
+        assert_eq!(metrics.timers_scheduled, 0);
+        assert_eq!(metrics.tasks_dispatched, 0);
         assert_eq!(metrics.cache_hits, 0);
     }
 

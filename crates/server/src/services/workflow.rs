@@ -9,7 +9,7 @@
 //! ```text
 //! API Handlers → WorkflowService → Repositories → Database
 //!                              ↓
-//!                         gRPC Client → Orchestrator Service (Week 2)
+//!                         gRPC Client → Orchestrator Service
 //! ```
 //!
 //! The service layer:
@@ -19,19 +19,21 @@
 //! - Manages workflow execution lifecycle with database persistence
 
 use crate::api::rest::v1::models::workflows::{
-    CancelExecutionResponse, ExecuteWorkflowRequest, ExecuteWorkflowResponse,
-    ExecutionCountsResponse, ExecutionProgress, ExecutionResultResponse, ExecutionStatistics,
-    ExecutionStatus, ExecutionStatusResponse, ExecutionSummary, ListExecutionsResponse, LogEntry,
-    LogLevel, ResetExecutionRequest, ResetExecutionResponse,
+    ActivationRefusal, CancelExecutionResponse, Divergence, ExecuteWorkflowRequest,
+    ExecuteWorkflowResponse, ExecutionCountsResponse, ExecutionPendingResponse, ExecutionProgress,
+    ExecutionResultResponse, ExecutionStatistics, ExecutionStatus, ExecutionStatusResponse,
+    ExecutionSummary, ListExecutionsResponse, LogEntry, LogLevel, PendingTask, PendingTimer,
+    ResetExecutionRequest, ResetExecutionResponse, WorkflowTypeCounts,
 };
 use crate::error::{Result, ServerError};
 use crate::grpc::clients::workflow::WorkflowServiceClient;
 use orcher_common::types::time::Timestamptz;
+use orcher_storage::repositories::domains::coordination::TimerRepository;
 use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
 };
 use orcher_storage::repositories::domains::workflow_execution::repository::{
-    ListExecutionsFilters, WorkflowExecutionRepository,
+    ActivationRefusal as StoredRefusal, ListExecutionsFilters, WorkflowExecutionRepository,
 };
 use orcher_storage::schema::types::execution::WorkflowExecution;
 use std::collections::HashMap;
@@ -53,8 +55,8 @@ pub struct LogStreamFilters {
 ///
 /// This service manages workflow execution operations including submission,
 /// status tracking, result retrieval, and cancellation. It uses database
-/// repositories for persistence and will integrate with the orchestrator
-/// gRPC service in Week 2.
+/// repositories for persistence and, when a client is configured, the
+/// orchestrator's gRPC service.
 #[derive(Clone)]
 pub struct WorkflowService {
     /// Repository for workflow execution persistence
@@ -62,6 +64,9 @@ pub struct WorkflowService {
 
     /// Repository for execution logs
     logs_repository: Arc<WorkflowExecutionLogsRepository>,
+
+    /// The engine's timers, to say what a run waits on
+    timer_repository: Arc<TimerRepository>,
 
     /// Modern workflow service gRPC client
     workflow_client: Option<Arc<WorkflowServiceClient>>,
@@ -83,11 +88,13 @@ impl WorkflowService {
     pub fn new(
         execution_repository: Arc<WorkflowExecutionRepository>,
         logs_repository: Arc<WorkflowExecutionLogsRepository>,
+        timer_repository: Arc<TimerRepository>,
         workflow_client: Arc<WorkflowServiceClient>,
     ) -> Self {
         Self {
             execution_repository,
             logs_repository,
+            timer_repository,
             workflow_client: Some(workflow_client),
         }
     }
@@ -106,10 +113,12 @@ impl WorkflowService {
     pub fn new_stub(
         execution_repository: Arc<WorkflowExecutionRepository>,
         logs_repository: Arc<WorkflowExecutionLogsRepository>,
+        timer_repository: Arc<TimerRepository>,
     ) -> Self {
         Self {
             execution_repository,
             logs_repository,
+            timer_repository,
             workflow_client: None,
         }
     }
@@ -161,14 +170,8 @@ impl WorkflowService {
             "Received workflow execution request"
         );
 
-        // Refused rather than ignored: the engine has no way to honour either,
-        // and a caller who set one would otherwise believe it took effect.
-        if request.priority.is_some() {
-            return Err(ServerError::validation(
-                "priority is not supported: runs are handed to workers in the order they \
-                 become ready",
-            ));
-        }
+        // Refused rather than ignored: the engine has no way to honour it, and
+        // a caller who set one would otherwise believe it took effect.
         if request.workflow_version != "latest" {
             return Err(ServerError::validation(
                 "workflowVersion is not chosen at start: a run is bound to the release of \
@@ -185,6 +188,15 @@ impl WorkflowService {
                 "Orchestrator is unavailable; the workflow was not submitted. \
                  Ensure the orchestrator is running and try again.",
             ));
+        };
+
+        // The engine refuses one past its highest; a negative one is refused
+        // here, as no priority is below 0.
+        let priority = match request.priority {
+            None => 0,
+            Some(priority) => u32::try_from(priority).map_err(|_| {
+                ServerError::validation(format!("priority is {priority}; the lowest is 0"))
+            })?,
         };
 
         let input = serde_json::to_vec(&request.parameters)
@@ -207,6 +219,10 @@ impl WorkflowService {
                 // A repeat with the same key answers the run the first one
                 // started.
                 request_id: request.idempotency_key.clone().unwrap_or_default(),
+                priority,
+                // Checked by the engine, which refuses one out of range.
+                fairness_key: request.fairness_key.clone().unwrap_or_default(),
+                fairness_weight: request.fairness_weight.unwrap_or(0.0),
                 ..Default::default()
             })
             .await
@@ -287,8 +303,89 @@ impl WorkflowService {
         debug!(execution_id = %execution_id, "Getting execution status");
 
         let execution = self.owned_execution(execution_id).await?;
+        let refusal = self
+            .execution_repository
+            .activation_refusal(&execution)
+            .await
+            .map_err(|e| ServerError::internal(format!("Failed to read the run's refusal: {e}")))?;
 
-        Ok(Self::entity_to_status_response(&execution))
+        let mut response = Self::entity_to_status_response(&execution);
+        response.refusal = refusal.map(Self::refusal_to_api_model);
+        Ok(response)
+    }
+
+    /// What a run is waiting on: its timers that have not fired, soonest
+    /// first, and its tasks that have not finished, oldest first. A run that
+    /// has finished waits on nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the execution is not found or not the caller's, or
+    /// if its timers or tasks cannot be read. Its tasks need the engine: with
+    /// no connection to it, the answer is 503.
+    pub async fn get_execution_pending(
+        &self,
+        execution_id: &str,
+    ) -> Result<ExecutionPendingResponse> {
+        debug!(execution_id = %execution_id, "Getting what an execution waits on");
+
+        let execution = self.owned_execution(execution_id).await?;
+        let status = Self::parse_status(&execution.status);
+        let finished = status.is_terminal();
+        let mut pending = ExecutionPendingResponse {
+            execution_id: execution.execution_id.clone(),
+            status,
+            timers: Vec::new(),
+            tasks: Vec::new(),
+        };
+        if finished {
+            return Ok(pending);
+        }
+
+        let timers = self
+            .timer_repository
+            .list_workflow_timers(execution.id.as_uuid(), false)
+            .await
+            .map_err(|e| ServerError::internal(format!("Failed to read timers: {e}")))?;
+        pending.timers = timers
+            .into_iter()
+            .map(|timer| PendingTimer {
+                kind: timer.task_type.to_string(),
+                name: timer
+                    .payload
+                    .get("timer_name")
+                    .and_then(|name| name.as_str())
+                    .map(str::to_string),
+                fires_at: timer.fire_at,
+            })
+            .collect();
+
+        let client = self.workflow_client.as_ref().ok_or_else(|| {
+            ServerError::ServiceUnavailable(
+                "A run's tasks need the engine, and this server has no connection to it"
+                    .to_string(),
+            )
+        })?;
+        let tasks = client
+            .task_executions(&execution.execution_id, &execution.namespace)
+            .await
+            .map_err(ServerError::from)?;
+        pending.tasks = tasks
+            .into_iter()
+            .filter(|task| task.status == "scheduled" || task.status == "started")
+            .map(|task| PendingTask {
+                task_id: task.task_id,
+                task_type: task.task_type,
+                task_queue: task.task_queue,
+                status: task.status,
+                attempt: task.attempt,
+                scheduled_at: task.scheduled_at.and_then(timestamp),
+                started_at: task.started_at.and_then(timestamp),
+                service_identity: Some(task.service_identity).filter(|s| !s.is_empty()),
+            })
+            .collect();
+
+        Ok(pending)
     }
 
     /// Get execution result
@@ -517,6 +614,8 @@ impl WorkflowService {
     ///
     /// * `workflow_name` - Optional filter by workflow name
     /// * `status` - Optional filter by execution status
+    /// * `namespace` - Optional filter by namespace
+    /// * `task_queue` - Optional filter by task queue
     /// * `search` - Optional text the workflow name, workflow id or execution id contains
     /// * `tags` - Optional filter by tags
     /// * `limit` - Maximum number of results per page
@@ -531,6 +630,7 @@ impl WorkflowService {
         workflow_name: Option<String>,
         status: Option<ExecutionStatus>,
         namespace: Option<String>,
+        task_queue: Option<String>,
         search: Option<String>,
         tags: HashMap<String, String>,
         limit: u32,
@@ -541,6 +641,7 @@ impl WorkflowService {
             workflow_name = ?workflow_name,
             status = ?status,
             ?namespace,
+            ?task_queue,
             limit = limit,
             offset = offset,
             "Listing executions"
@@ -551,7 +652,7 @@ impl WorkflowService {
             workflow_name,
             workflow_version: None,
             namespace,
-            task_queue: None,
+            task_queue,
             status: status.map(|s| Self::status_to_string(&s)),
             user_id: None,
             // Only this caller's executions.
@@ -568,13 +669,17 @@ impl WorkflowService {
             // filtering on NULL would return nothing at all.
             organization_id: orcher_core::grpc::tenant::current_organization(),
             parent_execution_id: None,
-            labels: None,
+            // A run's tags are the labels it was started with: the database
+            // keeps only the runs carrying every one asked for.
+            labels: (!tags.is_empty()).then(|| serde_json::json!(tags)),
             search,
             submitted_after,
+            submitted_before: None,
+            statuses: Vec::new(),
+            order: Default::default(),
+            cursor: None,
             limit: i64::from(limit),
             offset: i64::from(offset),
-            cursor_execution_id: None,
-            cursor_submitted_at: None,
         };
 
         // Fetch from database (paginated). Keep a copy of the filters for the
@@ -585,40 +690,36 @@ impl WorkflowService {
             ServerError::internal(format!("Failed to list executions: {e}"))
         })?;
 
-        // Filter by tags if provided (database doesn't support JSONB tag filtering yet)
-        let filtered_executions: Vec<_> = if tags.is_empty() {
-            executions
-        } else {
-            executions
-                .into_iter()
-                .filter(|e| {
-                    let exec_tags = Self::parse_tags(&e.tags);
-                    tags.iter().all(|(k, v)| exec_tags.get(k) == Some(v))
-                })
-                .collect()
-        };
-
         // Total number of executions matching the query, across all pages.
-        // Tag filtering happens in-app (the DB has no JSONB tag filtering yet),
-        // so when tags are requested the DB-side COUNT can't reflect them — fall
-        // back to the filtered length in that case. Making `total` exact for
-        // tag-filtered lists needs tag filtering pushed into the query.
-        let total = if tags.is_empty() {
-            self.execution_repository
-                .count(count_filters)
-                .await
-                .map_err(|e| {
-                    error!(error = %e, "Failed to count executions from database");
-                    ServerError::internal(format!("Failed to count executions: {e}"))
-                })? as u64
-        } else {
-            filtered_executions.len() as u64
-        };
+        let total = self
+            .execution_repository
+            .count(count_filters)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to count executions from database");
+                ServerError::internal(format!("Failed to count executions: {e}"))
+            })? as u64;
 
         // Convert to summaries
-        let summaries: Vec<ExecutionSummary> = filtered_executions
+        // Each open run with the refusal that stands on it. The page is still
+        // answered if they cannot be read; they are left out, and why logged.
+        let mut refusals = self
+            .execution_repository
+            .activation_refusals(&executions)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "Could not read the page's activation refusals");
+                Default::default()
+            });
+        let summaries: Vec<ExecutionSummary> = executions
             .iter()
-            .map(Self::entity_to_summary)
+            .map(|execution| {
+                let mut summary = Self::entity_to_summary(execution);
+                summary.refusal = refusals
+                    .remove(&execution.execution_id)
+                    .map(Self::refusal_to_api_model);
+                summary
+            })
             .collect();
 
         let count = summaries.len() as u32;
@@ -636,30 +737,76 @@ impl WorkflowService {
     /// The same filters as [`Self::list_executions`], less status and paging,
     /// scoped to the caller's organization the same way. Stored statuses are
     /// folded into the list's (`claimed` and `retrying` count as running).
+    #[allow(clippy::too_many_arguments)]
     pub async fn count_executions(
         &self,
         workflow_name: Option<String>,
         namespace: Option<String>,
+        task_queue: Option<String>,
         search: Option<String>,
         submitted_after: Option<Timestamptz>,
+        by_workflow: bool,
     ) -> Result<ExecutionCountsResponse> {
         let filters = ListExecutionsFilters {
             workflow_name,
             namespace,
+            task_queue,
             search,
             submitted_after,
             organization_id: orcher_core::grpc::tenant::current_organization(),
             ..Default::default()
         };
+        if !by_workflow {
+            let stored = self
+                .execution_repository
+                .count_by_status(filters)
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to count executions by status");
+                    ServerError::internal(format!("Failed to count executions: {e}"))
+                })?;
+            return Ok(Self::fold_status_counts(stored));
+        }
+
+        // One query, split by workflow type; the overall counts are their sum
         let stored = self
             .execution_repository
-            .count_by_status(filters)
+            .count_by_workflow_and_status(filters)
             .await
             .map_err(|e| {
-                error!(error = %e, "Failed to count executions by status");
+                error!(error = %e, "Failed to count executions by workflow type");
                 ServerError::internal(format!("Failed to count executions: {e}"))
             })?;
-        Ok(Self::fold_status_counts(stored))
+        let mut per_type: std::collections::BTreeMap<String, Vec<(String, i64)>> =
+            Default::default();
+        for (workflow_type, status, n) in &stored {
+            per_type
+                .entry(workflow_type.clone())
+                .or_default()
+                .push((status.clone(), *n));
+        }
+        let mut overall = Self::fold_status_counts(
+            stored
+                .into_iter()
+                .map(|(_, status, n)| (status, n))
+                .collect(),
+        );
+        overall.by_workflow = Some(
+            per_type
+                .into_iter()
+                .map(|(workflow_type, rows)| {
+                    let counts = Self::fold_status_counts(rows);
+                    (
+                        workflow_type,
+                        WorkflowTypeCounts {
+                            total: counts.total,
+                            by_status: counts.by_status,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        Ok(overall)
     }
 
     /// Stored-status counts as the list names statuses, with their total
@@ -675,7 +822,11 @@ impl WorkflowService {
             *by_status.entry(key).or_insert(0) += n;
             total += n;
         }
-        ExecutionCountsResponse { total, by_status }
+        ExecutionCountsResponse {
+            total,
+            by_status,
+            by_workflow: None,
+        }
     }
 
     /// Get execution logs
@@ -944,13 +1095,15 @@ impl WorkflowService {
             workflow_version: entity.workflow_version.clone(),
             namespace: entity.namespace.clone(),
             task_queue: entity.task_queue.clone(),
+            bound_version_id: entity.bound_version_id.clone(),
             status: Self::parse_status(&entity.status),
             submitted_at: entity.submitted_at,
             started_at: entity.started_at,
             completed_at: entity.completed_at,
             progress: entity.progress.as_ref().map(Self::parse_progress),
             error: entity.error.clone(),
-            tags: Self::parse_tags(&entity.tags),
+            refusal: None,
+            tags: Self::parse_tags(&entity.labels),
         }
     }
 
@@ -984,7 +1137,27 @@ impl WorkflowService {
             duration_ms: entity.duration_ms.map(|d| d as u64),
             namespace: Some(entity.namespace.clone()),
             task_queue: Some(entity.task_queue.clone()),
-            tags: Self::parse_tags(&entity.tags),
+            refusal: None,
+            tags: Self::parse_tags(&entity.labels),
+        }
+    }
+
+    /// A run's standing refusal, as the REST API shows it.
+    fn refusal_to_api_model(refusal: StoredRefusal) -> ActivationRefusal {
+        ActivationRefusal {
+            divergence: Divergence {
+                kind: refusal.kind,
+                step_id: refusal.step_id,
+                entry_id: refusal.entry_id,
+                description: refusal.description,
+                expected: refusal.expected,
+                actual: refusal.actual,
+            },
+            attempts: refusal.attempts.max(0) as u32,
+            first_refused_at: refusal.first_refused_at,
+            last_refused_at: refusal.last_refused_at,
+            worker_identity: refusal.worker_identity,
+            version_id: refusal.version_id,
         }
     }
 
@@ -1118,6 +1291,12 @@ fn reset_error(status: &tonic::Status) -> ServerError {
         tonic::Code::FailedPrecondition => ServerError::Conflict(message),
         _ => ServerError::internal(format!("Failed to reset execution: {message}")),
     }
+}
+
+/// A protobuf timestamp as the REST API's
+fn timestamp(at: prost_types::Timestamp) -> Option<Timestamptz> {
+    chrono::DateTime::from_timestamp(at.seconds, u32::try_from(at.nanos).ok()?)
+        .map(Timestamptz::from)
 }
 
 #[cfg(test)]
@@ -1279,5 +1458,20 @@ mod tests {
         let tags = serde_json::Value::Null;
         let parsed = WorkflowService::parse_tags(&tags);
         assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn a_protobuf_timestamp_keeps_its_instant() {
+        let at = prost_types::Timestamp {
+            seconds: 1_766_224_780,
+            nanos: 807_319_000,
+        };
+        let converted = super::timestamp(at).expect("a valid timestamp");
+        assert_eq!(converted.to_string(), "2025-12-20T09:59:40.807319Z");
+        assert!(super::timestamp(prost_types::Timestamp {
+            seconds: 0,
+            nanos: -1
+        })
+        .is_none());
     }
 }

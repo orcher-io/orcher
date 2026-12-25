@@ -51,6 +51,9 @@ on:
   schedule:
     - cron: '17 4 * * 1'
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -124,18 +127,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt,clippy
+          rustup default stable
 
       # The contract suite drives real workflows through the Rust SDK, whose
       # repository it needs beside this one. Checked out before the cache is
       # restored, so the cache can cover its build too.
       - name: Checkout the Rust SDK for the contract suite
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: orcher-io/sdk-rust
           path: sdk-rust
@@ -147,7 +150,7 @@ jobs:
       # checkout gives every file a new mtime, which is all Cargo judges a
       # local crate's freshness by, so a cached build of one is always stale;
       # and setting mtimes back to commit times could pass one off as fresh.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
@@ -172,7 +175,25 @@ jobs:
       - name: Database guards
         run: scripts/ci.sh guards
 
+      # The contract suite's run.sh installs orcher-verify, sdk-core's
+      # scenario runner, from the sdk-core commit sdk-rust pins in
+      # contract/orcher-verify.rev, under ~/.cache/orcher-verify/<rev>. Kept
+      # by that commit, so it is compiled once per pin, not on every run.
+      - name: Cache orcher-verify
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/orcher-verify
+          key: orcher-verify-${{ runner.os }}-${{ hashFiles('sdk-rust/contract/orcher-verify.rev') }}
+
       - name: Contract suite and tenancy checks
         env:
           CONTRACT_SDK_RUST_DIR: ${{ github.workspace }}/sdk-rust
         run: scripts/ci.sh contract
+
+      # Two engines of the previous release, migrated under load, replaced by
+      # this build one at a time, then rolled back the same way. Its binaries
+      # come from the release's published image.
+      - name: Rolling upgrade and rollback
+        env:
+          CONTRACT_SDK_RUST_DIR: ${{ github.workspace }}/sdk-rust
+        run: scripts/ci.sh upgrade

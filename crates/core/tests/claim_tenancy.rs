@@ -72,6 +72,15 @@ async fn pool() -> PgPool {
 /// with a prefetch buffer when `prefetch`, which is where a batch claimed for
 /// one poll is handed to the next.
 async fn engine(pool: &PgPool, prefetch: bool) -> (Arc<ExecutionService>, Arc<PollingManager>) {
+    engine_with_capacity(pool, prefetch, 100).await
+}
+
+/// [`engine`], with `capacity` activations at a time for each worker.
+async fn engine_with_capacity(
+    pool: &PgPool,
+    prefetch: bool,
+    capacity: usize,
+) -> (Arc<ExecutionService>, Arc<PollingManager>) {
     let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
     let journal_service = Arc::new(JournalService::new(journal_repo.clone()));
     let exec_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
@@ -126,7 +135,8 @@ async fn engine(pool: &PgPool, prefetch: bool) -> (Arc<ExecutionService>, Arc<Po
         task_execution_repo,
         pool.clone(),
     )
-    .with_task_polling_manager(Arc::new(TaskPollingManager::new(outbox_queue)));
+    .with_task_polling_manager(Arc::new(TaskPollingManager::new(outbox_queue)))
+    .with_default_worker_capacity(capacity);
     (Arc::new(service), polling_manager)
 }
 
@@ -203,10 +213,22 @@ async fn poll_as(
     task_queue: &str,
     timeout_secs: i64,
 ) -> PollWorkflowExecutionResponse {
+    let identity = format!("worker-{}", Uuid::new_v4().simple());
+    poll_as_identity(service, organization, task_queue, &identity, timeout_secs).await
+}
+
+/// [`poll_as`], by the worker `identity`.
+async fn poll_as_identity(
+    service: &ExecutionService,
+    organization: Option<Uuid>,
+    task_queue: &str,
+    identity: &str,
+    timeout_secs: i64,
+) -> PollWorkflowExecutionResponse {
     let mut request = Request::new(PollWorkflowExecutionRequest {
         task_queue: task_queue.to_string(),
         namespace: NAMESPACE.to_string(),
-        identity: format!("worker-{}", Uuid::new_v4().simple()),
+        identity: identity.to_string(),
         poll_timeout: Some(orcher_proto::prost_types::Duration {
             seconds: timeout_secs,
             nanos: 0,
@@ -280,6 +302,40 @@ async fn a_worker_is_not_handed_another_organizations_execution() {
 
     let polled = poll_as(&service, Some(a), &task_queue, 2).await;
     assert_eq!(polled.execution_id, execution_id, "its owner's worker is");
+
+    cleanup(&pool, &task_queue, &[a, b]).await;
+}
+
+/// Two organizations can name their queue, namespace and worker alike. Each
+/// worker's capacity is its own organization's: one using all of its own up
+/// leaves the other's worker of the same name free to take its work.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_of_the_same_name_keeps_its_own_capacity() {
+    let pool = pool().await;
+    let (service, _) = engine_with_capacity(&pool, false, 1).await;
+    let (a, b) = (organization(&pool).await, organization(&pool).await);
+    let task_queue = queue();
+    let b_first = workflow_of(&pool, &task_queue, Some(b)).await;
+    let _b_second = workflow_of(&pool, &task_queue, Some(b)).await;
+
+    let polled = poll_as_identity(&service, Some(b), &task_queue, "worker-1", 2).await;
+    assert_eq!(
+        polled.execution_id, b_first,
+        "b's worker takes its one permit"
+    );
+    let polled = poll_as_identity(&service, Some(b), &task_queue, "worker-1", 1).await;
+    assert!(
+        polled.execution_id.is_empty(),
+        "b's worker is at its capacity"
+    );
+
+    let a_run = workflow_of(&pool, &task_queue, Some(a)).await;
+    let polled = poll_as_identity(&service, Some(a), &task_queue, "worker-1", 2).await;
+    assert_eq!(
+        polled.execution_id, a_run,
+        "a's worker of the same name was held back by b's"
+    );
 
     cleanup(&pool, &task_queue, &[a, b]).await;
 }

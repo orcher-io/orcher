@@ -14,7 +14,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
@@ -87,6 +87,9 @@ pub struct ScheduleProcessor {
     shutdown: Arc<Mutex<bool>>,
     /// The processing and cleanup loops, once started.
     loops: Loops,
+    /// Woken when a schedule is created, changed or resumed, on any engine,
+    /// so a sleep until the next fire known before it ends at once.
+    changed: Arc<Notify>,
 }
 
 impl ScheduleProcessor {
@@ -98,6 +101,7 @@ impl ScheduleProcessor {
             metrics: Arc::new(Mutex::new(ScheduleMetrics::default())),
             shutdown: Arc::new(Mutex::new(false)),
             loops: Loops::new(),
+            changed: Arc::new(Notify::new()),
         }
     }
 
@@ -160,6 +164,12 @@ impl ScheduleProcessor {
         );
 
         let executor = Arc::new(executor);
+
+        // Hear of schedules created or changed, here or on another engine.
+        let listening = self.clone();
+        self.loops.spawn("schedule changes", async move {
+            listening.run_change_listener().await;
+        });
 
         // Spawn cleanup loop
         let cleanup_self = self.clone();
@@ -248,13 +258,20 @@ impl ScheduleProcessor {
                 "Sleeping until next schedule"
             );
 
-            // Interruptible sleep
+            // Interruptible sleep: ended by shutdown, or by a schedule that
+            // may fire sooner than the one slept for.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let _ = timeout(sleep_duration, async {
                 loop {
                     if *self.shutdown.lock().await {
                         break;
                     }
-                    sleep(Duration::from_millis(100)).await;
+                    tokio::select! {
+                        () = &mut changed => break,
+                        () = sleep(Duration::from_millis(100)) => {}
+                    }
                 }
             })
             .await;
@@ -457,6 +474,32 @@ impl ScheduleProcessor {
     }
 
     /// Cleanup loop: recovers stuck schedules and completes exhausted ones.
+    /// Wake the processing loop each time a schedule change is announced.
+    /// A lost connection is made again; a change announced meanwhile is
+    /// found by the next read, within the longest sleep.
+    async fn run_change_listener(self: Arc<Self>) {
+        loop {
+            if *self.shutdown.lock().await {
+                return;
+            }
+            match self.schedule_queue.listen_for_changes().await {
+                Ok(mut listener) => loop {
+                    match listener.recv().await {
+                        Ok(_) => self.changed.notify_one(),
+                        Err(e) => {
+                            warn!(error = %e, "Lost the schedule change listener; connecting again");
+                            break;
+                        }
+                    }
+                },
+                Err(e) => warn!(error = %e, "Could not listen for schedule changes"),
+            }
+            // Anything announced while not listening.
+            self.changed.notify_one();
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     async fn run_cleanup_loop(self: Arc<Self>) {
         let mut last_cleanup = std::time::Instant::now();
 

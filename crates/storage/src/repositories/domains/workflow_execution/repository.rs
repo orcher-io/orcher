@@ -5,35 +5,59 @@
 //!
 //! This repository maps to the V003 workflow_executions table schema.
 
-use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_common::{error::OrcherError, types::identifiers::ExecutionId, OrcherResult};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::schema::types::execution::WorkflowExecution;
 use crate::sharding::pool_routing::ShardPoolResolver;
-use crate::sharding::{shard_predicate, ClaimBounds, ClaimParams, ClaimScope, WriteFence};
+use crate::sharding::scoped_pools;
+use crate::sharding::work_signals::{PollClass, Read, WorkKey, WorkSignals};
+use crate::sharding::{shard_predicate, ClaimScope, ScopedPools, SweepCursor, WriteFence};
 use crate::stale_plan::retry_on_stale_plan;
+
+mod activation_refusals;
+pub use activation_refusals::{ActivationRefusal, Refusal};
+mod release_checks;
+mod run_migration;
+pub use run_migration::{MovePolicies, MovePolicy, MovedRuns};
+mod run_streams;
+pub use release_checks::{
+    ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReplayJudgement, VerifyLease,
+    VERIFY_LEASE_SECS,
+};
+pub use run_streams::{
+    AppendOutcome, StreamAppend, StreamChunk, StreamRead, StreamWriter, RUN_STREAM_CHANNEL,
+};
 
 /// Claim-time release routing, shared by every path that can claim work.
 ///
-/// Two rules in one predicate:
+/// Three rules in one predicate:
 ///
 /// * a **bound** execution goes only to a worker declaring the same release, so
-///   it never replays against code its journal was not written by
+///   it never replays against code its journal was not written by — unless it
+///   is moving (below), when its own release leaves it to the current one
 /// * an **unbound** execution goes to the queue's *current* release, so a
 ///   rollout is steerable and the outgoing release drains monotonically rather
 ///   than taking new work until the moment its workers stop
+/// * an execution bound to an **older** release may go to a worker of the
+///   current release that answers candidate activations (`candidates`, an SQL
+///   boolean), when the move policy of its queue and workflow type is
+///   `checked` and it is not pinned to its release against the current one
+///   (V117). Such a claim is a candidate activation: its completion moves the
+///   run, its refusal pins it. While such workers poll the queue (within
+///   [`CANDIDATE_LIVENESS_SECS`]), the run's own release does not take it, so
+///   it moves at its next activation; when none do, its own release serves
+///   it, so a current release without them stalls nothing
 ///
 /// With no current release configured the second rule disappears: the COALESCE
 /// falls back to the caller's own release, which trivially matches, so a queue
 /// that never sets one behaves exactly as before.
 ///
-/// Built once and shared on purpose. This filter previously lived in one of
-/// three claim queries, which made it enforced in tests and bypassable in
-/// production; a single builder makes that divergence hard to reintroduce.
+/// Built once and shared on purpose: every claim query uses this builder, so
+/// none of them can enforce the filter in tests and skip it in production.
 ///
 /// The first branch is guarded on `bound_version_id IS NOT NULL` deliberately.
 /// A worker that declares nothing binds `version` to NULL, and
@@ -50,9 +74,40 @@ use crate::stale_plan::retry_on_stale_plan;
 /// carries an `organization_id` of its own, so an unqualified reference inside
 /// the subquery would resolve to the policy row's owner and compare it with
 /// itself — always true, and silently back to matching any tenant's policy.
-fn release_predicate(version: &str, ns: &str, queue: &str) -> String {
+fn release_predicate(version: &str, ns: &str, queue: &str, candidates: &str) -> String {
+    let policy = |release: &str| {
+        format!(
+            "COALESCE( \
+               (SELECT p.move_policy FROM workflow_type_move_policies p \
+                 WHERE p.namespace = {ns} AND p.task_queue = {queue} \
+                   AND p.workflow_type = workflow_executions.workflow_type \
+                   AND p.organization_id \
+                       IS NOT DISTINCT FROM workflow_executions.organization_id), \
+               {release}.move_policy) = 'checked'"
+        )
+    };
+    let unpinned = |release: &str| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM release_pins x \
+                          WHERE x.execution_id = workflow_executions.execution_id \
+                            AND x.version_id = {release}.current_version_id)"
+        )
+    };
+    let queue_release = |alias: &str| {
+        format!(
+            "task_queue_releases {alias} \
+              WHERE {alias}.namespace = {ns} AND {alias}.task_queue = {queue} \
+                AND {alias}.organization_id \
+                    IS NOT DISTINCT FROM workflow_executions.organization_id"
+        )
+    };
     format!(
-        "((bound_version_id IS NOT NULL AND {version} IS NOT DISTINCT FROM bound_version_id) \
+        "((bound_version_id IS NOT NULL AND {version} IS NOT DISTINCT FROM bound_version_id \
+           AND NOT EXISTS (SELECT 1 FROM {moving_on} \
+                             AND m.current_version_id IS NOT NULL \
+                             AND m.current_version_id <> workflow_executions.bound_version_id \
+                             AND m.candidates_seen_at > NOW() - make_interval(secs => {liveness}) \
+                             AND {moving_policy} AND {moving_unpinned})) \
            OR (bound_version_id IS NULL \
                AND COALESCE( \
                      (SELECT r.current_version_id FROM task_queue_releases r \
@@ -60,7 +115,47 @@ fn release_predicate(version: &str, ns: &str, queue: &str) -> String {
                          AND r.organization_id \
                              IS NOT DISTINCT FROM workflow_executions.organization_id), \
                      {version} \
-                   ) IS NOT DISTINCT FROM {version}))"
+                   ) IS NOT DISTINCT FROM {version}) \
+           OR ({candidates} AND bound_version_id IS NOT NULL AND {version} IS NOT NULL \
+               AND {version} <> bound_version_id \
+               AND EXISTS (SELECT 1 FROM {candidate_on} \
+                             AND c.current_version_id = {version} \
+                             AND {candidate_policy} AND {candidate_unpinned})))",
+        moving_on = queue_release("m"),
+        moving_policy = policy("m"),
+        moving_unpinned = unpinned("m"),
+        candidate_on = queue_release("c"),
+        candidate_policy = policy("c"),
+        candidate_unpinned = unpinned("c"),
+        liveness = CANDIDATE_LIVENESS_SECS,
+    )
+}
+
+/// How recently a worker of a queue's current release that answers candidate
+/// activations must have polled for runs on older releases to wait for it
+/// (V117). Past it, their own release serves them, so a current release with
+/// no such workers stalls nothing.
+pub const CANDIDATE_LIVENESS_SECS: i64 = 30;
+
+/// `b` as an SQL literal.
+fn sql_bool(b: bool) -> &'static str {
+    if b {
+        "TRUE"
+    } else {
+        "FALSE"
+    }
+}
+
+/// The `SET` assignment that records, on a claim by a worker of the release
+/// bound at `version`, the release the activation would move the run to: the
+/// worker's, when the run is bound to another (a candidate activation, which
+/// only [`release_predicate`] lets through), and none otherwise. Applying the
+/// activation's completion rebinds the run to it ([`ActivationFence::applied`]).
+fn moving_to(version: &str, row: &str) -> String {
+    format!(
+        "moving_to = CASE WHEN {row}bound_version_id IS NOT NULL \
+                           AND {version} IS DISTINCT FROM {row}bound_version_id \
+                      THEN {version} ELSE NULL END"
     )
 }
 
@@ -123,7 +218,7 @@ pub struct CancelRequestTarget {
 /// Information about pending requeue status after claim release
 #[derive(Debug, Clone)]
 pub struct PendingRequeueInfo {
-    /// Whether the workflow needs to be re-queued to Redis
+    /// Whether the workflow needs to be re-queued once its claim is released
     pub pending_requeue: bool,
     /// Task queue for routing the workflow
     pub task_queue: String,
@@ -180,10 +275,9 @@ pub struct PendingRequeueWorkflow {
 /// Intermediate type for deserializing from SQL (sqlx::FromRow)
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct WorkflowExecutionRow {
-    /// The release this execution is pinned to (V034). Previously absent here,
-    /// so the column was write-only: the claim statement set and filtered it,
-    /// but nothing in Rust could read it back.
+    /// The release this execution is pinned to (V034).
     bound_version_id: Option<String>,
+    moving_to: Option<String>,
     // Identifiers
     id: Uuid,
     execution_id: String,
@@ -229,6 +323,12 @@ struct WorkflowExecutionRow {
 
     // Execution metadata
     priority: i32,
+    // The fairness key and weight (V104). Absent from queries that name
+    // their columns.
+    #[sqlx(default)]
+    fairness_key: Option<String>,
+    #[sqlx(default)]
+    fairness_weight: Option<f32>,
     timeout_secs: Option<i32>,
     // The run and task timeouts (V065). Absent from queries that name their
     // columns.
@@ -323,6 +423,10 @@ struct WorkflowExecutionRow {
     claimed_through_entry: Option<i64>,
     #[sqlx(default)]
     observed_through_entry: Option<i64>,
+    // When the run last became ready (V122). Absent from queries that name
+    // their columns.
+    #[sqlx(default)]
+    ready_at: Option<Timestamptz>,
 }
 
 impl From<WorkflowExecutionRow> for WorkflowExecution {
@@ -330,6 +434,7 @@ impl From<WorkflowExecutionRow> for WorkflowExecution {
         WorkflowExecution {
             id: ExecutionId::from_uuid(row.id),
             bound_version_id: row.bound_version_id,
+            moving_to: row.moving_to,
             execution_id: row.execution_id,
             workflow_id: row.workflow_id,
             registry_id: row.registry_id,
@@ -357,6 +462,8 @@ impl From<WorkflowExecutionRow> for WorkflowExecution {
             average_step_duration_ms: row.average_step_duration_ms,
             idempotency_key: row.idempotency_key,
             priority: row.priority,
+            fairness_key: row.fairness_key,
+            fairness_weight: row.fairness_weight,
             timeout_secs: row.timeout_secs,
             run_timeout_secs: row.run_timeout_secs,
             task_timeout_secs: row.task_timeout_secs,
@@ -400,6 +507,7 @@ impl From<WorkflowExecutionRow> for WorkflowExecution {
             step_results_journaled: row.step_results_journaled,
             claimed_through_entry: row.claimed_through_entry,
             observed_through_entry: row.observed_through_entry,
+            ready_at: row.ready_at,
         }
     }
 }
@@ -436,6 +544,9 @@ macro_rules! bind_count_filters {
         if let Some(ref status) = $filters.status {
             $q = $q.bind(status);
         }
+        if !$filters.statuses.is_empty() {
+            $q = $q.bind(&$filters.statuses);
+        }
         if let Some(user_id) = $filters.user_id {
             $q = $q.bind(user_id);
         }
@@ -453,6 +564,9 @@ macro_rules! bind_count_filters {
         }
         if let Some(submitted_after) = $filters.submitted_after {
             $q = $q.bind(submitted_after);
+        }
+        if let Some(submitted_before) = $filters.submitted_before {
+            $q = $q.bind(submitted_before);
         }
         $q
     }};
@@ -486,6 +600,10 @@ fn count_conditions(filters: &ListExecutionsFilters) -> String {
         query.push_str(&format!(" AND status = ${}", bind_index));
         bind_index += 1;
     }
+    if !filters.statuses.is_empty() {
+        query.push_str(&format!(" AND status = ANY(${})", bind_index));
+        bind_index += 1;
+    }
     if filters.user_id.is_some() {
         query.push_str(&format!(" AND user_id = ${}", bind_index));
         bind_index += 1;
@@ -508,6 +626,10 @@ fn count_conditions(filters: &ListExecutionsFilters) -> String {
     }
     if filters.submitted_after.is_some() {
         query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
+        bind_index += 1;
+    }
+    if filters.submitted_before.is_some() {
+        query.push_str(&format!(" AND submitted_at < ${}", bind_index));
     }
 
     query
@@ -544,6 +666,9 @@ pub struct ListExecutionsFilters {
     pub task_queue: Option<String>,
     /// Filter by execution status
     pub status: Option<String>,
+    /// Keep runs in any of these statuses; empty keeps every status. Applied
+    /// with `status` when both are set.
+    pub statuses: Vec<String>,
     /// Filter by user ID
     pub user_id: Option<Uuid>,
     /// Filter by organization ID
@@ -561,10 +686,110 @@ pub struct ListExecutionsFilters {
     pub offset: i64,
     /// Only return executions submitted at or after this timestamp
     pub submitted_after: Option<orcher_common::types::time::Timestamptz>,
-    /// Keyset cursor: last seen submitted_at (exclusive upper bound for next page)
-    pub cursor_submitted_at: Option<orcher_common::types::time::Timestamptz>,
-    /// Keyset cursor: last seen execution_id (tiebreaker, lexicographic)
-    pub cursor_execution_id: Option<String>,
+    /// Only return executions submitted before this timestamp
+    pub submitted_before: Option<orcher_common::types::time::Timestamptz>,
+    /// The order runs are listed in
+    pub order: ListOrder,
+    /// Keyset cursor: list the runs after this one in `order`. Takes the
+    /// place of `offset`.
+    pub cursor: Option<ListCursor>,
+}
+
+/// The order [`WorkflowExecutionRepository::list`] returns runs in. Ties are
+/// broken by execution id, in the same direction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ListOrder {
+    /// Newest submission first
+    #[default]
+    SubmittedDesc,
+    /// Oldest submission first
+    SubmittedAsc,
+    /// Earliest close first; runs still open come last
+    ClosedAsc,
+    /// Latest close first; runs still open come last
+    ClosedDesc,
+}
+
+impl ListOrder {
+    fn column(self) -> &'static str {
+        match self {
+            Self::SubmittedDesc | Self::SubmittedAsc => "submitted_at",
+            Self::ClosedAsc | Self::ClosedDesc => "completed_at",
+        }
+    }
+
+    fn descending(self) -> bool {
+        matches!(self, Self::SubmittedDesc | Self::ClosedDesc)
+    }
+
+    /// The value `execution` is ordered by: its submission or its close
+    /// time, which an open run doesn't have.
+    pub fn key_of(
+        self,
+        execution: &WorkflowExecution,
+    ) -> Option<orcher_common::types::time::Timestamptz> {
+        match self {
+            Self::SubmittedDesc | Self::SubmittedAsc => Some(execution.submitted_at),
+            Self::ClosedAsc | Self::ClosedDesc => execution.completed_at,
+        }
+    }
+
+    /// The SQL ordering: the key in this direction with runs that have no
+    /// key last, then the execution id in the same direction.
+    fn order_by(self) -> String {
+        let direction = if self.descending() { "DESC" } else { "ASC" };
+        format!(
+            " ORDER BY {column} {direction} NULLS LAST, execution_id {direction}",
+            column = self.column()
+        )
+    }
+
+    /// The condition keeping the runs after the cursor: the key bound to
+    /// `$key` (when the cursor has one) and the execution id to `$id`.
+    fn after_cursor(self, cursor: &ListCursor, key: usize, id: usize) -> String {
+        let column = self.column();
+        let beyond = if self.descending() { "<" } else { ">" };
+        match cursor.key {
+            Some(_) => format!(
+                " AND ({column} {beyond} ${key} \
+                 OR ({column} = ${key} AND execution_id {beyond} ${id}) \
+                 OR {column} IS NULL)"
+            ),
+            None => format!(" AND ({column} IS NULL AND execution_id {beyond} ${id})"),
+        }
+    }
+
+    /// Whether `a` comes before `b` in this order, as the SQL orders them.
+    fn compare(self, a: &WorkflowExecutionRow, b: &WorkflowExecutionRow) -> std::cmp::Ordering {
+        let key = |row: &WorkflowExecutionRow| match self {
+            Self::SubmittedDesc | Self::SubmittedAsc => Some(row.submitted_at),
+            Self::ClosedAsc | Self::ClosedDesc => row.completed_at,
+        };
+        let by_key = match (key(a), key(b)) {
+            (Some(x), Some(y)) if self.descending() => y.cmp(&x),
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let by_id = if self.descending() {
+            b.execution_id.cmp(&a.execution_id)
+        } else {
+            a.execution_id.cmp(&b.execution_id)
+        };
+        by_key.then(by_id)
+    }
+}
+
+/// Where a page of [`WorkflowExecutionRepository::list`] ended: the last
+/// run's key in the listing's order (none for an open run listed by close
+/// time) and its execution id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListCursor {
+    /// The last run's key
+    pub key: Option<orcher_common::types::time::Timestamptz>,
+    /// The last run's execution id
+    pub execution_id: String,
 }
 
 /// What [`WorkflowExecutionRepository::reset_run`] did.
@@ -591,6 +816,12 @@ pub struct WorkflowExecutionRepository {
     /// Restricts workflow claims to this node's shards. Absent ⇒ claim
     /// everything, which is every single-node deployment.
     claim_scope: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ClaimScope>>>,
+    /// Which other database the next sweep poll reads.
+    sweep_cursor: SweepCursor,
+    /// Which databases have new runs for each queue, so a poll reads only
+    /// those (#251). Absent ⇒ every poll reads every database it claims
+    /// from, as before.
+    work_signals: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<WorkSignals>>>,
     /// Refuses status writes from an owner that has been superseded. Absent ⇒
     /// writes are unguarded, which is every single-node deployment.
     write_fence: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn WriteFence>>>,
@@ -610,14 +841,69 @@ pub struct WorkflowExecutionRepository {
     /// single-node deployment. See
     /// [`WorkflowExecutionRepository::release_claims_of_dead_nodes`].
     claim_node: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// Which claims take from the priority tier holding the queue's oldest
+    /// run; see [`crate::repositories::starvation`].
+    starvation_guard: crate::repositories::starvation::StarvationGuard,
+    /// The fairness gate its claims consult; open until the engine sets it.
+    handout_gate: crate::repositories::handout_gate::GateSlot,
+    /// Turns between fairness keys on each queue with a backlog, shared by
+    /// the repository's clones.
+    fair_turns: std::sync::Arc<crate::repositories::fair_turns::FairTurns>,
+    /// When this engine last recorded, per queue and release, that workers
+    /// answering candidate activations poll it (V117): so it records that at
+    /// most every few seconds, however often they poll.
+    candidates_seen: std::sync::Arc<run_migration::CandidatesSeen>,
+}
+
+/// The rows a claim on queue `$3` in namespace `$4` may take, as
+/// `idx_workflow_executions_claim` holds them, under the alias `t`: what the
+/// starvation guard walks for the tier holding the oldest.
+const CLAIMABLE_ON_QUEUE: &str = "t.task_queue = $3 AND t.namespace = $4 \
+     AND t.status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+     AND t.claimed_at IS NULL AND t.cancelled_at IS NULL AND NOT t.awaiting_start";
+
+/// The clause choosing which keys' runs a claim may take: one key's, on its
+/// turn, bound as the one element of `$13`; or any key's but the blocked
+/// ones in `$13`, in the queue's plain order.
+fn key_filter(one_key: bool) -> String {
+    let key = crate::repositories::handout_gate::effective_key_sql("");
+    if one_key {
+        format!("{key} = ($13::text[])[1]")
+    } else {
+        format!("{key} <> ALL($13::text[])")
+    }
+}
+
+/// How many times one claim, in a namespace that caps its keys' work in
+/// flight, is undone because its run's key filled meanwhile and made again,
+/// before it answers with none.
+const CLAIMS_PAST_FILLED_KEYS: usize = 4;
+
+/// The clause narrowing a claim to the priority tier holding its queue's
+/// oldest claimable run, for the claims the starvation guard picks; empty for
+/// any other.
+fn starvation_tier(oldest_tier_only: bool) -> String {
+    if !oldest_tier_only {
+        return String::new();
+    }
+    format!(
+        "AND priority = {}",
+        crate::repositories::starvation::oldest_tier(
+            "workflow_executions",
+            "t",
+            "t.priority",
+            "t.submitted_at",
+            CLAIMABLE_ON_QUEUE,
+        )
+    )
 }
 
 /// Connections the engine holds for good on a pool: the change listeners
 /// (`PgListener::connect_with` takes a pool connection and keeps it) of the
-/// state cache invalidator, the workflow retry scheduler and the worker
-/// shutdowns. Not available to anything else, so not counted as room for
-/// activation fences.
-pub const LISTENER_CONNECTIONS: u32 = 3;
+/// state cache invalidator, the workflow retry scheduler, the worker
+/// shutdowns and the work signals (#251). Not available to anything else, so
+/// not counted as room for activation fences.
+pub const LISTENER_CONNECTIONS: u32 = 4;
 
 /// How many activation fences a pool of `max_connections` may hold at once.
 ///
@@ -639,6 +925,59 @@ fn activation_slots_for(max_connections: u32) -> usize {
 /// milliseconds to seconds; a minute is far beyond any healthy one.
 pub const DEFAULT_IN_FLIGHT_BOUND_SECS: i64 = 60;
 
+/// The statement counting a namespace's open runs not awaiting their start,
+/// and its held runs, each up to `$3`.
+fn open_and_held_sql(organization_id: Option<Uuid>) -> String {
+    let organization = match organization_id {
+        Some(_) => "organization_id = $1",
+        None => "organization_id IS NULL AND $1::uuid IS NULL",
+    };
+    format!(
+        "SELECT \
+           (SELECT COUNT(*) FROM (SELECT 1 FROM workflow_executions \
+              WHERE {organization} AND namespace = $2 \
+                AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+                AND NOT awaiting_start LIMIT $3) o)::bigint, \
+           (SELECT COUNT(*) FROM (SELECT 1 FROM workflow_executions \
+              WHERE {organization} AND namespace = $2 \
+                AND awaiting_start AND start_after IS NULL LIMIT $3) h)::bigint"
+    )
+}
+
+async fn open_and_held_on(
+    pool: &PgPool,
+    organization_id: Option<Uuid>,
+    namespace: &str,
+    up_to: i64,
+) -> OrcherResult<(i64, i64)> {
+    sqlx::query_as(&open_and_held_sql(organization_id))
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(up_to)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to count the namespace's open runs: {e}"))
+        })
+}
+
+async fn open_and_held_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: Option<Uuid>,
+    namespace: &str,
+    up_to: i64,
+) -> OrcherResult<(i64, i64)> {
+    sqlx::query_as(&open_and_held_sql(organization_id))
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(up_to)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to count the namespace's open runs: {e}"))
+        })
+}
+
 /// SQL predicate: the run is not waiting out a start delay (V069), so a claim
 /// may hand it out. Every statement that hands out an activation —
 /// `claim_next_from`, `claim_batch_with_offset`, `claim_execution_by_id_from`
@@ -659,6 +998,33 @@ fn holder_predicate(t: &str, instance: &str) -> String {
         "({t}.preferred_until IS NULL OR {t}.preferred_until <= NOW() \
           OR {t}.claimed_by_instance = {instance})"
     )
+}
+
+/// The most runs a poll that takes only the runs its worker holds is looked
+/// at for (`HeldRuns.execution_ids`); ids past it are not.
+pub const MAX_HELD_RUNS_PER_POLL: usize = 1000;
+
+/// The most runs not held, the longest waiting first, that such a poll looks
+/// at for one whose journal is short enough (`HeldRuns.or_journal_up_to`):
+/// each costs one index probe of the journal, so a deep backlog of long runs
+/// costs a poll no more than this many. A short run further back waits its
+/// turn in the queue, as with any other claim.
+pub const MAX_UNHELD_RUNS_LOOKED_AT: i64 = 64;
+
+/// How a claim by id picks its run.
+enum ClaimedBy<'a> {
+    /// The run `execution_id`, wherever it is queued.
+    Id(&'a str),
+    /// The first ready, by priority and then the longest waiting, of the runs
+    /// `execution_ids` queued on `task_queue` in `namespace`; failing that,
+    /// when `or_journal_up_to` is not 0, the first ready of the others whose
+    /// journal has at most that many entries.
+    OneOf {
+        execution_ids: &'a [String],
+        task_queue: &'a str,
+        namespace: &'a str,
+        or_journal_up_to: u32,
+    },
 }
 
 /// How long a run released to resume is held for the worker process that
@@ -727,8 +1093,8 @@ const WAKING_OUTCOMES: &[&str] = &[
 /// running the activation, so the activation is not lost, however long ago it
 /// was handed out. It keeps the claim, and the wake-up is deferred to it, for
 /// as long as the renewals keep coming.
-pub async fn release_claim_to_resume_on(
-    pool: &PgPool,
+pub async fn release_claim_to_resume_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     key_predicate: &str,
     key: &str,
     in_flight_secs: i64,
@@ -746,6 +1112,14 @@ pub async fn release_claim_to_resume_on(
             pending_requeue_at = CASE WHEN {in_flight} THEN NOW() ELSE pending_requeue_at END,
             claimed_by = CASE WHEN {in_flight} THEN claimed_by ELSE NULL END,
             claimed_at = CASE WHEN {in_flight} THEN claimed_at ELSE NULL END,
+            -- Released, it is ready from now, or from when a wake-up was
+            -- deferred to its last activation; one not claimed has been
+            -- ready since before (V122).
+            ready_at = CASE
+                WHEN {in_flight} OR claimed_at IS NULL THEN ready_at
+                WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW())
+                ELSE NOW()
+            END,
             claim_timeout_at = CASE WHEN {in_flight} THEN claim_timeout_at ELSE NULL END,
             claim_renewed_at = CASE WHEN {in_flight} THEN claim_renewed_at ELSE NULL END,
             claimed_on_node = CASE WHEN {in_flight} THEN claimed_on_node ELSE NULL END,
@@ -767,7 +1141,7 @@ pub async fn release_claim_to_resume_on(
         .bind(key)
         .bind(in_flight_secs as f64)
         .bind(hold_for.as_secs_f64())
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .map_err(|e| {
             OrcherError::internal(format!("Failed to release the claim to resume: {e}"))
@@ -797,6 +1171,7 @@ pub struct ActivationFence {
     organization_id: Option<Uuid>,
     namespace: String,
     cancel_requested_at: Option<Timestamptz>,
+    workflow_id: Option<String>,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -823,6 +1198,8 @@ pub struct DeferredResume {
     pub task_queue: String,
     /// The execution's namespace, for the continuation.
     pub namespace: String,
+    /// The organization the execution belongs to, whose polls may take it.
+    pub organization_id: Option<Uuid>,
 }
 
 /// An engine whose heartbeat has gone stale, as
@@ -876,6 +1253,43 @@ pub enum Resume {
     NotFound,
 }
 
+/// What waking a parked execution for one waiting poll did; see
+/// [`WorkflowExecutionRepository::resume_for`].
+#[derive(Debug)]
+pub enum HandOver {
+    /// Claimed for the poll in the transaction that released it: no other
+    /// claim saw it released.
+    Claimed(Box<WorkflowExecution>),
+    /// Released, but not claimable by the poll (its organization, release,
+    /// step ids, or the process the run is held for): it waits for another
+    /// claim, as one woken with
+    /// [`release_claim_to_resume`](WorkflowExecutionRepository::release_claim_to_resume).
+    Released,
+    /// An activation is in flight: the wake-up was recorded for its
+    /// completion, as [`Resume::Deferred`].
+    Deferred,
+    /// No such execution.
+    NotFound,
+}
+
+/// What a poll may claim, as a claim of one run takes it; see
+/// [`WorkflowExecutionRepository::resume_for`].
+#[derive(Debug, Clone, Copy)]
+pub struct ClaimFor<'a> {
+    /// The worker the run is claimed for.
+    pub identity: &'a str,
+    /// How long the claim lasts, for a run without a task timeout of its own.
+    pub claim_timeout_secs: i64,
+    /// The release the poll's worker runs.
+    pub version_id: Option<&'a str>,
+    /// The organization the poll was made for.
+    pub organization_id: Option<Uuid>,
+    /// The worker process polling.
+    pub worker_instance_id: Option<&'a str>,
+    /// The step-id scheme the worker numbers steps with.
+    pub step_ids: &'a [i16],
+}
+
 impl ActivationFence {
     /// The number of the activation most recently handed out.
     pub fn current(&self) -> i64 {
@@ -923,6 +1337,27 @@ impl ActivationFence {
         self.cancel_requested_at
     }
 
+    /// The workflow id the run was started under, if it was given one.
+    pub fn workflow_id(&self) -> Option<&str> {
+        self.workflow_id.as_deref()
+    }
+
+    /// The id a client knows the run by: its workflow id, or its execution
+    /// id when it has none, as [`WorkflowExecution::client_workflow_id`].
+    pub fn client_workflow_id(&self) -> &str {
+        self.workflow_id.as_deref().unwrap_or(&self.execution_id)
+    }
+
+    /// Leave the fence having changed nothing, and wait until the lock is
+    /// released. Dropping a fence also releases it, but only once its
+    /// connection is next used, so a caller that must see the row unlocked
+    /// straight after leaves it this way.
+    pub async fn leave(self) -> OrcherResult<()> {
+        self.tx.rollback().await.map_err(|e| {
+            OrcherError::internal(format!("Failed to leave the activation fence: {e}"))
+        })
+    }
+
     /// Give up on applying the completion of `activation`, which failed
     /// partway or not at all, and let the workflow be handed out again.
     ///
@@ -939,11 +1374,15 @@ impl ActivationFence {
     /// acknowledged without being applied; the newer activation replays what
     /// the journal holds, which includes whatever part of the batch went in.
     pub async fn abandon(mut self, activation: i64) -> OrcherResult<Option<DeferredResume>> {
+        let organization_id = self.organization_id;
         let released: Option<(String, String, String)> = sqlx::query_as(
             r#"
             UPDATE workflow_executions
             SET claimed_by = NULL,
                 claimed_at = NULL,
+                -- Ready from now, or from when its wake-up was deferred; one
+                -- not claimed has been ready since before (V122).
+                ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
                 claim_timeout_at = NULL,
                 claim_renewed_at = NULL,
                 claimed_on_node = NULL,
@@ -973,6 +1412,7 @@ impl ActivationFence {
             .then_some(DeferredResume {
                 task_queue,
                 namespace,
+                organization_id,
             })
         }))
     }
@@ -980,9 +1420,11 @@ impl ActivationFence {
     /// Renew the claim of `activation`, which its worker says it is still
     /// running, and let the next completion of this execution in.
     ///
-    /// The claim's term starts again now: the run's own task timeout if it
-    /// has one, `claim_timeout_secs` otherwise, as a claim's first term is
-    /// set. And the renewal is recorded (`claim_renewed_at`), so a wake-up
+    /// The claim's term starts again now, as long as it was: the run's own
+    /// task timeout if it has one, otherwise the term the claim was given,
+    /// which is short for a worker that said it renews its claims and the
+    /// engine's claim timeout for any other. `claim_timeout_secs` only for a
+    /// claim that has no term. And the renewal is recorded (`claim_renewed_at`), so a wake-up
     /// that finds the activation in flight counts it from now and keeps the
     /// claim (see [`release_claim_to_resume_on`]).
     ///
@@ -1007,8 +1449,16 @@ impl ActivationFence {
         let renewed: Option<Timestamptz> = sqlx::query_scalar(
             r#"
             UPDATE workflow_executions
-            SET claim_timeout_at =
-                    NOW() + make_interval(secs => COALESCE(task_timeout_secs, $3)),
+            -- Renewed for the term the claim was given: the run's own task
+            -- timeout, else the term of the claim as it stands, which is
+            -- short for a worker that said it renews its claims and the
+            -- claim timeout for any other; $3 only for a claim with no term.
+            SET claim_timeout_at = NOW() + COALESCE(
+                    make_interval(secs => task_timeout_secs),
+                    NULLIF(GREATEST(
+                        claim_timeout_at - COALESCE(claim_renewed_at, claimed_at),
+                        INTERVAL '0'), INTERVAL '0'),
+                    make_interval(secs => $3)),
                 claim_renewed_at = NOW()
             WHERE execution_id = $1
               AND activation_seq = $2
@@ -1070,14 +1520,40 @@ impl ActivationFence {
     /// once this commits the execution is claimable whatever happens to the
     /// caller afterwards, and the returned [`DeferredResume`] is only for
     /// queueing the continuation promptly.
+    ///
+    /// An outcome the activation did not read is taken the same way, deferred
+    /// or not. The claim reads where the activation's journal ends
+    /// (`claimed_through_entry`) from its statement's snapshot, but finds the
+    /// execution's row as it is once the row's lock is free. An outcome
+    /// committed in between — whose wake-up found the execution parked and
+    /// released it, the claim then taking it — was neither in the activation
+    /// nor deferred to it, and the workflow stayed parked on an outcome it had
+    /// never seen until its claim timed out. Read here, from a statement that
+    /// starts after the completion, it is seen. A task's outcome counts only
+    /// once the task has no attempt still open, as for the ordinary wake-up.
     pub async fn applied(mut self, activation: i64) -> OrcherResult<Option<DeferredResume>> {
+        let organization_id = self.organization_id;
         let deferred: Option<(bool, String, String)> = sqlx::query_as(
             r#"
             WITH before AS (
-                SELECT pending_requeue
-                FROM workflow_executions
-                WHERE execution_id = $1
-                FOR UPDATE
+                SELECT w.pending_requeue
+                    OR (w.activation_seq = $2
+                        AND w.claimed_through_entry IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM workflow_execution_journal j
+                            WHERE j.execution_id = w.execution_id
+                              AND j.event_id > w.claimed_through_entry
+                              AND j.event_type = ANY($3)
+                              AND (j.event_type NOT LIKE 'Task%'
+                                   OR NOT EXISTS (
+                                       SELECT 1 FROM task_executions t
+                                       WHERE t.workflow_id = w.id
+                                         AND t.task_id = j.payload->>'task_id'
+                                         AND (t.status IN ('scheduled', 'started')) IS TRUE))))
+                    AS pending_requeue
+                FROM workflow_executions w
+                WHERE w.execution_id = $1
+                FOR UPDATE OF w
             )
             UPDATE workflow_executions we
             SET completed_activation = GREATEST(COALESCE(we.completed_activation, 0), $2),
@@ -1098,7 +1574,17 @@ impl ActivationFence {
                 claimed_on_node =
                     CASE WHEN before.pending_requeue THEN NULL ELSE we.claimed_on_node END,
                 pending_requeue = FALSE,
-                pending_requeue_at = NULL
+                pending_requeue_at = NULL,
+                -- A candidate activation applied: its worker's code replayed
+                -- the run's history and went on from it, so the run moves to
+                -- that worker's release, in the statement that records the
+                -- activation (V117). Only the current claim's: one recorded
+                -- after a newer claim moved nothing.
+                bound_version_id = CASE
+                    WHEN we.activation_seq = $2 AND we.moving_to IS NOT NULL THEN we.moving_to
+                    ELSE we.bound_version_id
+                END,
+                moving_to = CASE WHEN we.activation_seq = $2 THEN NULL ELSE we.moving_to END
             FROM before
             WHERE we.execution_id = $1
             RETURNING before.pending_requeue, we.task_queue, we.namespace
@@ -1106,6 +1592,7 @@ impl ActivationFence {
         )
         .bind(&self.execution_id)
         .bind(activation)
+        .bind(WAKING_OUTCOMES)
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record the activation: {e}")))?;
@@ -1117,6 +1604,7 @@ impl ActivationFence {
             pending.then_some(DeferredResume {
                 task_queue,
                 namespace,
+                organization_id,
             })
         }))
     }
@@ -1165,6 +1653,17 @@ fn organization_predicate(organization_id: Option<Uuid>, param: &str) -> String 
 }
 
 /// Whichever of two rows was submitted later.
+/// What [`WorkflowExecutionRepository::start_lookups`] found.
+#[derive(Debug, Default)]
+pub struct StartLookups {
+    /// The run an earlier start with the same request id made.
+    pub by_request: Option<WorkflowExecution>,
+    /// The open run holding the workflow id.
+    pub holder: Option<WorkflowExecution>,
+    /// The latest run of the workflow id, open or closed.
+    pub latest: Option<WorkflowExecution>,
+}
+
 fn later_submitted(
     a: Option<WorkflowExecutionRow>,
     b: Option<WorkflowExecutionRow>,
@@ -1202,6 +1701,16 @@ pub const STILL_LIVE: &str = "(status NOT IN ('completed', 'failed', 'cancelled'
      'timed_out', 'restarted_fresh', 'reset') \
      OR (status IN ('failed', 'timed_out') AND retries_settled_at IS NULL \
          AND retry_count < max_retries AND next_retry_at IS NOT NULL))";
+
+/// SQL list: the statuses of a run that has not ended, every status V003's
+/// check allows but the seven a run ends in (completed, failed, cancelled,
+/// terminated, timed_out, restarted_fresh, reset). Sweeps that run every few
+/// seconds name these, as `status IN {OPEN_RUN_STATUSES}`, rather than leave
+/// the ended ones out: Postgres reads the statuses named through an index on
+/// status, and a `NOT IN` it can only check row by row, so a sweep phrased
+/// that way read every run the database ever held (V116).
+pub const OPEN_RUN_STATUSES: &str =
+    "('pending', 'queued', 'running', 'paused', 'retrying', 'waiting')";
 
 /// SQL expression: when the workflow's execution timeout runs out, NULL if it
 /// has none. The deadline every run of the workflow shares (V067); a run
@@ -1326,9 +1835,11 @@ async fn insert_new_run(
             step_id_scheme, history_lineage, activated_without_scheme,
             -- Whether its history holds its step results, also carried by a
             -- reset: the copied history holds them only if the old run's did.
-            step_results_journaled
+            step_results_journaled,
+            -- The fairness key and weight (V104), carried by every successor.
+            fairness_key, fairness_weight
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44)
         RETURNING "#, crate::repositories::columns::workflow_executions!(), r#"
         "#),
     )
@@ -1375,6 +1886,8 @@ async fn insert_new_run(
     .bind(&execution.history_lineage)
     .bind(execution.activated_without_scheme)
     .bind(execution.step_results_journaled)
+    .bind(&execution.fairness_key)
+    .bind(execution.fairness_weight)
     .fetch_one(&mut **tx)
     .await
     .map_err(|e| {
@@ -1387,7 +1900,7 @@ async fn insert_new_run(
     let created: WorkflowExecution = execution_row.into();
 
     // 2. Its first dispatch.
-    let task_id = Uuid::new_v4();
+    let task_id = orcher_common::types::identifiers::new_record_id();
     let task_id = sqlx::query_scalar::<_, Uuid>(
         r#"
         INSERT INTO outbox_queue (
@@ -1435,6 +1948,14 @@ async fn insert_new_run(
     // creating the row, so event 1 already exists — and the copied entry is the
     // one replay must see, carrying the original run's parameters. Yield to it
     // rather than failing the create; on a normal start nothing can conflict.
+    //
+    // The payloads the input refers to are recorded first, as the journal's
+    // own statements record them.
+    let refs = crate::repositories::domains::payload::run_refs([(
+        created.execution_id.as_str(),
+        &execution.parameters,
+    )]);
+    crate::repositories::domains::payload::record_run_refs(tx, &refs).await?;
     sqlx::query(
         r#"
         INSERT INTO workflow_execution_journal (
@@ -1474,8 +1995,14 @@ impl WorkflowExecutionRepository {
             pool,
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
+            sweep_cursor: SweepCursor::default(),
+            work_signals: std::sync::Arc::new(std::sync::OnceLock::new()),
             write_fence: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_node: std::sync::Arc::new(std::sync::OnceLock::new()),
+            starvation_guard: Default::default(),
+            handout_gate: Default::default(),
+            fair_turns: Default::default(),
+            candidates_seen: Default::default(),
         }
     }
 
@@ -1483,6 +2010,52 @@ impl WorkflowExecutionRepository {
     /// call is ignored. Wired once at startup after the router is built.
     pub fn set_shard_resolver(&self, resolver: std::sync::Arc<dyn ShardPoolResolver>) {
         let _ = self.shard_resolver.set(resolver);
+    }
+
+    /// Consult `gate` on every claim from now on: a run whose fairness key
+    /// it blocks waits, and every run claimed is counted by it. Shared by the
+    /// repository's clones.
+    pub fn set_handout_gate(
+        &self,
+        gate: std::sync::Arc<dyn crate::repositories::handout_gate::HandoutGate>,
+    ) {
+        self.handout_gate.set(gate);
+    }
+
+    /// Read, on each poll, only the databases `signals` has marked for the
+    /// poll's queue, and every one of them each full look (#251). Shared by
+    /// the repository's clones; a second call is ignored.
+    pub fn set_work_signals(&self, signals: std::sync::Arc<WorkSignals>) {
+        let _ = self.work_signals.set(signals);
+    }
+
+    /// The work signals set with [`Self::set_work_signals`].
+    pub fn work_signals(&self) -> Option<&std::sync::Arc<WorkSignals>> {
+        self.work_signals.get()
+    }
+
+    /// An outbox row for the run whose routing id is `routing_id` is
+    /// committed: mark its database for the outbox processor that claims
+    /// from it, here or on another engine (#251).
+    fn outbox_written(&self, routing_id: Uuid) {
+        if let Some(signals) = self.work_signals.get() {
+            signals.signal(signals.database_of_run(routing_id), WorkKey::Outbox);
+        }
+    }
+
+    /// Of `pools`, the databases a poll of `class` for `task_queue` reads
+    /// now: those marked for it, or every one without work signals.
+    fn read_for<'p>(
+        &self,
+        namespace: &str,
+        task_queue: &str,
+        class: PollClass,
+        pools: Vec<&'p PgPool>,
+    ) -> Read<'p> {
+        match self.work_signals.get() {
+            Some(signals) => signals.read(&WorkKey::runs(namespace, task_queue), class, pools),
+            None => Read::every(pools),
+        }
     }
 
     /// Restrict this repository's workflow claims to the shards `scope` reports.
@@ -1541,17 +2114,100 @@ impl WorkflowExecutionRepository {
         }
     }
 
-    /// Bind values for this poll's shard filter, or all-`None` to run unfiltered.
-    fn claim_bounds(&self) -> ClaimParams {
-        ClaimBounds::params(ClaimBounds::for_poll(self.claim_scope.get()).as_ref())
+    /// This poll's shard filter, and the databases it reads: those holding
+    /// this engine's shards, plus one other in turn on a sweep poll.
+    /// Unfiltered over every database when there is no scope.
+    /// The shards outside this engine's own ranges that hold runs a poll of
+    /// `task_queue` in `namespace`, for `organization_id` when it names one,
+    /// could claim now, at most `limit` of them; empty when this engine's
+    /// ranges are not known, for then its polls claim everywhere.
+    ///
+    /// A poll waiting here claims only this engine's shards, and is relayed to
+    /// another engine when that one announces ready runs (#283). Runs made
+    /// ready while no poll here could be relayed, or before their shard
+    /// changed hands (an engine stopping, or joining), are announced to no
+    /// one again: their owner, with no worker of the queue polling it, would
+    /// leave them to the occasional sweep. Asked while polls wait here, this
+    /// finds them, so a poll is relayed to their owner.
+    pub async fn ready_shards_elsewhere(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+        limit: i64,
+    ) -> OrcherResult<Vec<i32>> {
+        let Some(bounds) =
+            crate::sharding::claim_scope::ClaimBounds::for_owned(self.claim_scope.get())
+        else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            r#"
+            SELECT DISTINCT shard_id FROM (
+                SELECT shard_id
+                FROM workflow_executions
+                WHERE task_queue = $1
+                  AND namespace = $2
+                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                  AND claimed_at IS NULL
+                  AND cancelled_at IS NULL
+                  AND {due}
+                  {organization}
+                  AND shard_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM unnest($3::int[], $4::int[]) AS _r(lo, hi)
+                                  WHERE shard_id BETWEEN _r.lo AND _r.hi)
+                LIMIT $5
+            ) AS ready
+            "#,
+            due = START_DUE,
+            organization = organization_predicate(organization_id, "$6"),
+        );
+        let pools = match self.shard_resolver.get() {
+            Some(resolver) => resolver.all_pools(),
+            None => vec![&self.pool],
+        };
+        let mut shards = Vec::new();
+        for pool in pools {
+            let mut query = sqlx::query_scalar::<_, i32>(&sql)
+                .bind(task_queue)
+                .bind(namespace)
+                .bind(&bounds.los)
+                .bind(&bounds.his)
+                .bind(limit);
+            if let Some(organization_id) = organization_id {
+                query = query.bind(organization_id);
+            }
+            let found = query.fetch_all(pool).await.map_err(|e| {
+                OrcherError::internal(format!("Failed to look for ready runs elsewhere: {e}"))
+            })?;
+            shards.extend(found);
+            if shards.len() as i64 >= limit {
+                shards.truncate(limit as usize);
+                break;
+            }
+        }
+        Ok(shards)
     }
 
-    /// Bind values restricting a scan to exactly this node's shards, or
-    /// all-`None` when there is no scope or ownership is unknown. For the
-    /// retry passes: a retry writes under the fence, so on a node that does not
-    /// own the run it could only be refused.
-    fn owned_bounds(&self) -> ClaimParams {
-        ClaimBounds::params(ClaimBounds::for_owned(self.claim_scope.get()).as_ref())
+    fn poll_scope(&self) -> ScopedPools<'_> {
+        scoped_pools::for_poll(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+            &self.sweep_cursor,
+        )
+    }
+
+    /// A filter to exactly this node's shards and the databases holding them,
+    /// or unfiltered over every database when there is no scope or ownership
+    /// is unknown. For the retry passes: a retry writes under the fence, so on
+    /// a node that does not own the run it could only be refused.
+    fn owned_scope(&self) -> ScopedPools<'_> {
+        scoped_pools::for_owned(
+            self.shard_resolver.get().map(|r| r.as_ref()),
+            &self.pool,
+            self.claim_scope.get(),
+        )
     }
 
     /// The pool that owns `workflow_id`'s shard (the resolver's pick if set, else the
@@ -1562,6 +2218,73 @@ impl WorkflowExecutionRepository {
             Some(resolver) => resolver.pool_for_workflow(namespace_id, workflow_id),
             None => &self.pool,
         }
+    }
+
+    /// The databases to try for the run `execution_id` names, in order: the
+    /// one it routes to first, then the rest. A run's routing id is its
+    /// execution id ([`WorkflowExecution::new`], [`Self::new_run_id`]), so the
+    /// first is the run's own database and the rest are only tried when the
+    /// row isn't there: a run made before runs were routed by their execution
+    /// id, or one whose execution id isn't a UUID. Trying every database in
+    /// turn put a statement on each database before the run's own, and every
+    /// run's statements on the first database (#245).
+    fn pools_for_execution(&self, execution_id: &str) -> Vec<&PgPool> {
+        let pools = self.scan_pools();
+        let Some(routed) = Uuid::parse_str(execution_id)
+            .ok()
+            .filter(|_| pools.len() > 1)
+            .map(|id| self.pool_for(None, id))
+        else {
+            return pools;
+        };
+        let mut ordered = Vec::with_capacity(pools.len());
+        ordered.push(routed);
+        ordered.extend(
+            pools
+                .into_iter()
+                .filter(|pool| !std::ptr::eq(*pool, routed)),
+        );
+        ordered
+    }
+
+    /// The databases a claim by execution ids reads, in order.
+    ///
+    /// A claim of one run reads its own database first
+    /// ([`Self::pools_for_execution`]). A claim of one of a worker's held runs
+    /// reads the databases of those runs, and, when it may take an unheld run
+    /// instead, the databases this engine claims from
+    /// ([`Self::poll_scope`]): those holding its shards, and another in turn
+    /// on a sweep poll. It read every database, from the first, on every
+    /// poll of every engine (#245). A held run made before runs were routed
+    /// by their execution id may be on another database than its id names;
+    /// such a run is still handed out, by the claims that read its database.
+    fn pools_for_claim(&self, claimed: &ClaimedBy<'_>) -> Vec<&PgPool> {
+        let (execution_ids, or_journal_up_to) = match claimed {
+            ClaimedBy::Id(id) => return self.pools_for_execution(id),
+            ClaimedBy::OneOf {
+                execution_ids,
+                or_journal_up_to,
+                ..
+            } => (*execution_ids, *or_journal_up_to),
+        };
+        if self.scan_pools().len() <= 1 {
+            return self.scan_pools();
+        }
+        let mut pools: Vec<&PgPool> = Vec::new();
+        for id in execution_ids {
+            if let Ok(id) = Uuid::parse_str(id) {
+                crate::sharding::pool_routing::push_distinct(&mut pools, self.pool_for(None, id));
+            }
+        }
+        if or_journal_up_to > 0 {
+            for pool in self.poll_scope().pools {
+                crate::sharding::pool_routing::push_distinct(&mut pools, pool);
+            }
+        }
+        if pools.is_empty() {
+            return self.scan_pools();
+        }
+        pools
     }
 
     /// Pools to scan for a lookup that isn't keyed by the routing id (e.g. by
@@ -1598,9 +2321,11 @@ impl WorkflowExecutionRepository {
                 -- the history copied to it, keyed by the step ids it was
                 -- written with.
                 step_id_scheme, history_lineage, activated_without_scheme,
-                step_results_journaled
+                step_results_journaled,
+                -- The fairness key and weight (V104).
+                fairness_key, fairness_weight
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41)
             RETURNING "#, crate::repositories::columns::workflow_executions!(), r#"
             "#),
         )
@@ -1643,6 +2368,8 @@ impl WorkflowExecutionRepository {
         .bind(&execution.history_lineage)
         .bind(execution.activated_without_scheme)
         .bind(execution.step_results_journaled)
+        .bind(&execution.fairness_key)
+        .bind(execution.fairness_weight)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -1726,6 +2453,8 @@ impl WorkflowExecutionRepository {
             );
             OrcherError::internal(format!("Failed to commit transaction: {}", e))
         })?;
+
+        self.outbox_written(routed_id);
 
         info!(
             execution_id = %created_execution.execution_id,
@@ -1841,6 +2570,7 @@ impl WorkflowExecutionRepository {
         tx.commit()
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to commit the reset: {}", e)))?;
+        self.outbox_written(successor.id.as_uuid());
         Ok(ResetOutcome::Reset { copied })
     }
 
@@ -1908,8 +2638,8 @@ impl WorkflowExecutionRepository {
     }
 
     /// Batch-create multiple workflow executions with outbox tasks and journal entries
-    /// in a single database transaction. This is 5-10x faster than calling
-    /// `create_with_outbox_task` N times because it uses 1 commit instead of N.
+    /// in a single database transaction: one commit instead of the N that calling
+    /// `create_with_outbox_task` N times takes.
     ///
     /// Each run is written exactly as [`create_with_outbox_task`] writes one
     /// — the same statements, through [`insert_new_run`] — on its own task
@@ -1990,6 +2720,9 @@ impl WorkflowExecutionRepository {
             tx.commit().await.map_err(|e| {
                 OrcherError::internal(format!("Failed to commit batch transaction: {}", e))
             })?;
+            if let Some(&first) = idxs.first() {
+                self.outbox_written(executions[first].id.as_uuid());
+            }
         }
 
         let results: Vec<(WorkflowExecution, Uuid)> = ordered
@@ -2032,7 +2765,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<Option<WorkflowExecution>> {
         debug!(execution_id = %execution_id, "Finding workflow execution by execution_id");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let row = sqlx::query_as::<_, WorkflowExecutionRow>(concat!(
                 "SELECT ",
                 crate::repositories::columns::workflow_executions!(),
@@ -2226,6 +2959,82 @@ impl WorkflowExecutionRepository {
         Ok(found.map(Into::into))
     }
 
+    /// What a start looks up before it starts a run, in one statement per
+    /// database: the run the start with request id `request_id` made
+    /// ([`Self::find_by_start_request`]), the open run holding `workflow_id`
+    /// ([`Self::open_run_holding`]) and the latest run of it
+    /// ([`Self::latest_run_named`]). Each was a statement on every database
+    /// of its own, so a start under a workflow id with a request id cost
+    /// three statements a database (#266). Those not given are not looked
+    /// up.
+    pub async fn start_lookups(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        workflow_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> OrcherResult<StartLookups> {
+        let mut found = StartLookups::default();
+        if workflow_id.is_none() && request_id.is_none() {
+            return Ok(found);
+        }
+        #[derive(sqlx::FromRow)]
+        struct Found {
+            looked_for: String,
+            #[sqlx(flatten)]
+            row: WorkflowExecutionRow,
+        }
+        let sql = format!(
+            concat!(
+                "(SELECT 'request' AS looked_for, ",
+                crate::repositories::columns::workflow_executions!(),
+                " FROM workflow_executions \
+                 WHERE $4::text IS NOT NULL \
+                   AND COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid) \
+                       = COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid) \
+                   AND namespace = $2 AND start_request_id = $4 \
+                 LIMIT 1) \
+                 UNION ALL \
+                 (SELECT 'holder' AS looked_for, ",
+                crate::repositories::columns::workflow_executions!(),
+                " FROM workflow_executions \
+                 WHERE $3::text IS NOT NULL AND {HOLD_SCOPE} AND {HOLDS_OPEN} \
+                 ORDER BY submitted_at DESC LIMIT 1) \
+                 UNION ALL \
+                 (SELECT 'latest' AS looked_for, ",
+                crate::repositories::columns::workflow_executions!(),
+                " FROM workflow_executions \
+                 WHERE $3::text IS NOT NULL AND {HOLD_SCOPE} \
+                   AND (holds_workflow_id OR parent_execution_id IS NULL) \
+                 ORDER BY submitted_at DESC LIMIT 1)"
+            ),
+            HOLD_SCOPE = HOLD_SCOPE,
+            HOLDS_OPEN = HOLDS_OPEN,
+        );
+        let (mut by_request, mut holder, mut latest) = (None, None, None);
+        for pool in self.scan_pools() {
+            let rows: Vec<Found> = sqlx::query_as(&sql)
+                .bind(organization_id)
+                .bind(namespace)
+                .bind(workflow_id)
+                .bind(request_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("Failed to look up a start: {}", e)))?;
+            for Found { looked_for, row } in rows {
+                match looked_for.as_str() {
+                    "request" => by_request = by_request.or(Some(row)),
+                    "holder" => holder = later_submitted(holder, Some(row)),
+                    _ => latest = later_submitted(latest, Some(row)),
+                }
+            }
+        }
+        found.by_request = by_request.map(Into::into);
+        found.holder = holder.map(Into::into);
+        found.latest = latest.map(Into::into);
+        Ok(found)
+    }
+
     /// The run the start with request id `request_id` made in
     /// `organization_id`'s `namespace`, on any shard, whatever has become of
     /// it since.
@@ -2280,7 +3089,10 @@ impl WorkflowExecutionRepository {
     /// cancelled or terminated before it was due is not claimable for those
     /// reasons, and releasing it only takes it out of the delayed set.
     pub async fn release_due_starts(&self, limit: i64) -> OrcherResult<Vec<DueStart>> {
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             r#"
             UPDATE workflow_executions we
@@ -2301,7 +3113,7 @@ impl WorkflowExecutionRepository {
             shard = shard_predicate("workflow_executions", 2),
         );
         let mut released = Vec::new();
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             let rows: Vec<(String, String, String)> = sqlx::query_as(&sql)
                 .bind(limit)
                 .bind(los.clone())
@@ -2329,14 +3141,17 @@ impl WorkflowExecutionRepository {
     /// waiting: what [`release_due_starts`](Self::release_due_starts) sleeps
     /// until.
     pub async fn next_start_due(&self) -> OrcherResult<Option<Timestamptz>> {
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             "SELECT MIN(start_after) FROM workflow_executions \
              WHERE awaiting_start AND {shard}",
             shard = shard_predicate("workflow_executions", 1),
         );
         let mut next: Option<Timestamptz> = None;
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             let due: Option<Timestamptz> = sqlx::query_scalar(&sql)
                 .bind(los.clone())
                 .bind(his.clone())
@@ -2356,6 +3171,136 @@ impl WorkflowExecutionRepository {
             };
         }
         Ok(next)
+    }
+
+    /// How many of `organization_id`'s runs in `namespace` are open and not
+    /// awaiting their start, and how many are held for admission, on every
+    /// pool: each counted only up to `up_to`, which is all a quota needs to
+    /// know, so the count costs no more than the cap however many runs there
+    /// are (`idx_workflow_executions_open_by_namespace`,
+    /// `idx_workflow_executions_held_for_admission`, V110).
+    pub async fn open_and_held(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        up_to: i64,
+    ) -> OrcherResult<(i64, i64)> {
+        let mut open = 0i64;
+        let mut held = 0i64;
+        for pool in self.scan_pools() {
+            let (o, h) = open_and_held_on(pool, organization_id, namespace, up_to).await?;
+            open += o;
+            held += h;
+        }
+        Ok((open.min(up_to), held.min(up_to)))
+    }
+
+    /// Release `organization_id`'s runs in `namespace` held for admission,
+    /// oldest first, as far as its open runs leave room under `max_open`.
+    ///
+    /// Each pool's release takes an advisory lock on the namespace and counts
+    /// its open runs again under it, so two engines releasing at once do not
+    /// both spend the same room. A released run's clocks start now: its
+    /// execution deadline moves on by the time it was held, as a delayed
+    /// start's is fixed from when it is due. Held runs closed meanwhile
+    /// (cancelled or terminated) are let go without taking room. The caller
+    /// wakes the queues the returned runs are on.
+    pub async fn release_held(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        max_open: i64,
+    ) -> OrcherResult<Vec<DueStart>> {
+        let pools = self.scan_pools();
+        // What the other pools hold open; this pool's is counted under the lock.
+        let mut open_by_pool = Vec::with_capacity(pools.len());
+        for pool in &pools {
+            open_by_pool.push(
+                open_and_held_on(pool, organization_id, namespace, max_open)
+                    .await?
+                    .0,
+            );
+        }
+        let organization = match organization_id {
+            Some(_) => "organization_id = $1",
+            None => "organization_id IS NULL AND $1::uuid IS NULL",
+        };
+        let held =
+            format!("{organization} AND namespace = $2 AND awaiting_start AND start_after IS NULL");
+        let mut released = Vec::new();
+        for (i, pool) in pools.iter().enumerate() {
+            let mut tx = pool.begin().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to begin the release of held starts: {e}"))
+            })?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended(\
+                 'orcher.admission:' || COALESCE($1::text, '') || ':' || $2, 0))",
+            )
+            .bind(organization_id)
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to lock the namespace's admissions: {e}"))
+            })?;
+            // Closed while held: no longer awaiting anything.
+            sqlx::query(&format!(
+                "UPDATE workflow_executions SET awaiting_start = FALSE, updated_at = NOW() \
+                 WHERE {held} AND status NOT IN ('pending', 'queued', 'running', 'retrying', 'waiting')"
+            ))
+            .bind(organization_id)
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to let closed held starts go: {e}")))?;
+            let elsewhere: i64 = open_by_pool
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, open)| *open)
+                .sum();
+            let (here, _) = open_and_held_in(&mut tx, organization_id, namespace, max_open).await?;
+            let room = max_open - elsewhere - here;
+            if room > 0 {
+                let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+                    r#"
+                    UPDATE workflow_executions we
+                    SET awaiting_start = FALSE,
+                        start_after = NOW(),
+                        execution_deadline = we.execution_deadline + (NOW() - we.submitted_at),
+                        updated_at = NOW()
+                    WHERE we.id IN (
+                        SELECT id FROM workflow_executions
+                        WHERE {held}
+                        ORDER BY submitted_at
+                        LIMIT $3
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING we.execution_id, we.namespace, we.task_queue
+                    "#
+                ))
+                .bind(organization_id)
+                .bind(namespace)
+                .bind(room)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to release held starts: {e}"))
+                })?;
+                released.extend(
+                    rows.into_iter()
+                        .map(|(execution_id, namespace, task_queue)| DueStart {
+                            execution_id,
+                            namespace,
+                            task_queue,
+                        }),
+                );
+            }
+            tx.commit().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to commit the release of held starts: {e}"))
+            })?;
+        }
+        Ok(released)
     }
 
     /// The latest run started under `workflow_id` in `organization_id`'s
@@ -2427,6 +3372,26 @@ impl WorkflowExecutionRepository {
             .as_bytes(),
         );
         self.id_beside(anchor, candidate)
+    }
+
+    /// An execution id for a new run, which is also its routing id: one that
+    /// lands beside the runs of `workflow_id` when the run will hold it (see
+    /// [`Self::id_beside_workflow_id`]), else a fresh one. Every run made with
+    /// one is found on its own database, without trying the others (#245).
+    pub fn new_run_id(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        workflow_id: Option<&str>,
+    ) -> Uuid {
+        match workflow_id {
+            Some(workflow_id) => {
+                self.id_beside_workflow_id(organization_id, namespace, workflow_id, |_| {
+                    orcher_common::types::identifiers::new_record_id()
+                })
+            }
+            None => orcher_common::types::identifiers::new_record_id(),
+        }
     }
 
     /// A routing id for a new run that lands on the database the run routed
@@ -2655,8 +3620,10 @@ impl WorkflowExecutionRepository {
             WHERE execution_id = $4
             "#
         );
-        for pool in self.scan_pools() {
-            sqlx::query(&sql)
+        // An execution id names one run, on one database: the rest are not
+        // tried once it is found.
+        for pool in self.pools_for_execution(execution_id) {
+            let done = sqlx::query(&sql)
                 .bind(status)
                 .bind(started_at)
                 .bind(completed_at)
@@ -2669,6 +3636,9 @@ impl WorkflowExecutionRepository {
                         e
                     ))
                 })?;
+            if done.rows_affected() > 0 {
+                break;
+            }
         }
 
         Ok(())
@@ -2682,7 +3652,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow execution progress");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done =
                 sqlx::query("UPDATE workflow_executions SET progress = $1 WHERE execution_id = $2")
                     .bind(&progress)
@@ -2713,7 +3683,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow execution result");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -2861,9 +3831,11 @@ impl WorkflowExecutionRepository {
             Option<Uuid>,
             String,
             Option<Timestamptz>,
+            Option<String>,
         )> = sqlx::query_as(
             "SELECT activation_seq, completed_activation, status, claimed_by, task_queue, \
-                 parent_execution_id, organization_id, namespace, cancel_requested_at \
+                 parent_execution_id, organization_id, namespace, cancel_requested_at, \
+                 workflow_id \
                  FROM workflow_executions WHERE execution_id = $1",
         )
         .bind(execution_id)
@@ -2882,6 +3854,7 @@ impl WorkflowExecutionRepository {
                 organization_id,
                 namespace,
                 cancel_requested_at,
+                workflow_id,
             )| {
                 ActivationFence {
                     tx,
@@ -2895,6 +3868,7 @@ impl WorkflowExecutionRepository {
                     organization_id,
                     namespace,
                     cancel_requested_at,
+                    workflow_id,
                     _slot: slot,
                 }
             },
@@ -3188,7 +4162,7 @@ impl WorkflowExecutionRepository {
               AND status NOT IN {ENDED}
             "#
         );
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(&sql)
                 .bind(execution_id)
                 .bind(error)
@@ -3214,7 +4188,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow execution step counts");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                         r#"
                         UPDATE workflow_executions
@@ -3243,50 +4217,11 @@ impl WorkflowExecutionRepository {
         Ok(())
     }
 
-    /// Update started_at timestamp
-    pub async fn update_started_at(
-        &self,
-        execution_id: &str,
-        started_at: Timestamptz,
-    ) -> OrcherResult<()> {
-        debug!(execution_id = %execution_id, "Updating workflow execution started_at timestamp");
-
-        // Only stamp started_at once. The poll path calls this on every activation
-        // delivery, but started_at must reflect the *first* start — the `IS NULL`
-        // guard makes repeat calls a cheap no-op (no row rewrite / WAL) and keeps
-        // the value stable instead of bumping it to the latest poll time.
-        for pool in self.scan_pools() {
-            let done = sqlx::query(
-                r#"
-                        UPDATE workflow_executions
-                        SET started_at = $1, updated_at = $2
-                        WHERE execution_id = $3 AND started_at IS NULL
-                        "#,
-            )
-            .bind(started_at)
-            .bind(Timestamptz::now())
-            .bind(execution_id)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!(
-                    "Failed to update workflow execution started_at: {}",
-                    e
-                ))
-            })?;
-            if done.rows_affected() > 0 {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
     /// Update workflow duration in milliseconds
     pub async fn update_duration(&self, execution_id: &str, duration_ms: i64) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, duration_ms = %duration_ms, "Updating workflow execution duration");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -3321,7 +4256,7 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         debug!(execution_id = %execution_id, "Updating workflow labels");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -3364,7 +4299,7 @@ impl WorkflowExecutionRepository {
         reason: &str,
         deadline: Option<Timestamptz>,
     ) -> OrcherResult<Option<CancelRequestTarget>> {
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             // `NOW()` is fixed for the transaction, so the request time equals it
             // exactly when this statement set it.
             let row: Option<(Uuid, String, String, bool)> = sqlx::query_as(
@@ -3467,7 +4402,7 @@ impl WorkflowExecutionRepository {
         info!(execution_id = %execution_id, "Cancelling workflow execution");
 
         let mut result = sqlx::postgres::PgQueryResult::default();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query(&format!(
                 r#"
                         UPDATE workflow_executions
@@ -3507,7 +4442,7 @@ impl WorkflowExecutionRepository {
     pub async fn terminate(&self, execution_id: &str) -> OrcherResult<bool> {
         info!(execution_id = %execution_id, "Terminating workflow execution");
 
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let result = sqlx::query(&format!(
                 r#"
                 UPDATE workflow_executions
@@ -3568,6 +4503,10 @@ impl WorkflowExecutionRepository {
             query.push_str(&format!(" AND status = ${}", bind_index));
             bind_index += 1;
         }
+        if !filters.statuses.is_empty() {
+            query.push_str(&format!(" AND status = ANY(${})", bind_index));
+            bind_index += 1;
+        }
         if filters.user_id.is_some() {
             query.push_str(&format!(" AND user_id = ${}", bind_index));
             bind_index += 1;
@@ -3592,22 +4531,28 @@ impl WorkflowExecutionRepository {
             query.push_str(&format!(" AND submitted_at >= ${}", bind_index));
             bind_index += 1;
         }
-
-        // Keyset cursor: when both cursor fields are set, use keyset pagination
-        // instead of offset to avoid skipping rows on concurrent inserts.
-        let use_keyset =
-            filters.cursor_submitted_at.is_some() && filters.cursor_execution_id.is_some();
-        if use_keyset {
-            query.push_str(&format!(
-                " AND (submitted_at < ${0} OR (submitted_at = ${0} AND execution_id < ${1}))",
-                bind_index,
-                bind_index + 1
-            ));
-            bind_index += 2;
+        if filters.submitted_before.is_some() {
+            query.push_str(&format!(" AND submitted_at < ${}", bind_index));
+            bind_index += 1;
         }
 
+        // Keyset cursor: with a cursor, the page starts after it rather than
+        // at an offset, so rows inserted meanwhile neither skip nor repeat.
+        let order = filters.order;
+        let use_keyset = filters.cursor.is_some();
+        if let Some(ref cursor) = filters.cursor {
+            if cursor.key.is_some() {
+                query.push_str(&order.after_cursor(cursor, bind_index, bind_index + 1));
+                bind_index += 2;
+            } else {
+                query.push_str(&order.after_cursor(cursor, 0, bind_index));
+                bind_index += 1;
+            }
+        }
+
+        query.push_str(&order.order_by());
         query.push_str(&format!(
-            " ORDER BY submitted_at DESC, execution_id DESC LIMIT ${} OFFSET ${}",
+            " LIMIT ${} OFFSET ${}",
             bind_index,
             bind_index + 1
         ));
@@ -3641,6 +4586,9 @@ impl WorkflowExecutionRepository {
             if let Some(ref status) = filters.status {
                 q = q.bind(status);
             }
+            if !filters.statuses.is_empty() {
+                q = q.bind(&filters.statuses);
+            }
             if let Some(user_id) = filters.user_id {
                 q = q.bind(user_id);
             }
@@ -3659,9 +4607,14 @@ impl WorkflowExecutionRepository {
             if let Some(submitted_after) = filters.submitted_after {
                 q = q.bind(submitted_after);
             }
-            if use_keyset {
-                q = q.bind(filters.cursor_submitted_at.unwrap());
-                q = q.bind(filters.cursor_execution_id.as_deref().unwrap_or(""));
+            if let Some(submitted_before) = filters.submitted_before {
+                q = q.bind(submitted_before);
+            }
+            if let Some(ref cursor) = filters.cursor {
+                if let Some(key) = cursor.key {
+                    q = q.bind(key);
+                }
+                q = q.bind(cursor.execution_id.as_str());
             }
 
             rows.extend(
@@ -3675,11 +4628,7 @@ impl WorkflowExecutionRepository {
             );
         }
         if pools.len() > 1 {
-            rows.sort_by(|a, b| {
-                b.submitted_at
-                    .cmp(&a.submitted_at)
-                    .then_with(|| b.execution_id.cmp(&a.execution_id))
-            });
+            rows.sort_by(|a, b| order.compare(a, b));
             rows = rows
                 .into_iter()
                 .skip(offset.max(0) as usize)
@@ -3742,6 +4691,44 @@ impl WorkflowExecutionRepository {
         }
 
         Ok(counts.into_iter().collect())
+    }
+
+    /// Matching executions per workflow type and stored status: the rows of
+    /// [`count_by_status`](Self::count_by_status), split by workflow type.
+    pub async fn count_by_workflow_and_status(
+        &self,
+        filters: ListExecutionsFilters,
+    ) -> OrcherResult<Vec<(String, String, i64)>> {
+        debug!(
+            ?filters,
+            "Counting workflow executions by workflow type and status"
+        );
+
+        let query = format!(
+            "SELECT workflow_type, status, COUNT(*) FROM workflow_executions WHERE 1=1{} \
+             GROUP BY workflow_type, status",
+            count_conditions(&filters)
+        );
+
+        let mut counts: std::collections::BTreeMap<(String, String), i64> = Default::default();
+        for pool in self.scan_pools() {
+            let mut q = sqlx::query_as::<_, (String, String, i64)>(&query);
+            q = bind_count_filters!(q, filters);
+            let rows = q.fetch_all(pool).await.map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count workflow executions by workflow type and status: {}",
+                    e
+                ))
+            })?;
+            for (workflow_type, status, n) in rows {
+                *counts.entry((workflow_type, status)).or_default() += n;
+            }
+        }
+
+        Ok(counts
+            .into_iter()
+            .map(|((workflow_type, status), n)| (workflow_type, status, n))
+            .collect())
     }
 
     /// Live runs a batch cancellation has not reached yet, up to `limit`: those
@@ -4171,7 +5158,11 @@ impl WorkflowExecutionRepository {
                  (organization_id, namespace, task_queue, current_version_id, updated_at) \
              VALUES ($1, $2, $3, $4, now()) \
              ON CONFLICT (organization_id, namespace, task_queue) \
-             DO UPDATE SET current_version_id = EXCLUDED.current_version_id, updated_at = now()",
+             DO UPDATE SET current_version_id = EXCLUDED.current_version_id, updated_at = now(), \
+                 candidates_seen_at = CASE \
+                     WHEN task_queue_releases.current_version_id \
+                          IS NOT DISTINCT FROM EXCLUDED.current_version_id \
+                     THEN task_queue_releases.candidates_seen_at END",
         )
         .bind(organization_id)
         .bind(namespace)
@@ -4212,7 +5203,7 @@ impl WorkflowExecutionRepository {
         let version_id = version_id.filter(|v| !v.trim().is_empty());
 
         let mut moved = false;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let result = sqlx::query(
                 "UPDATE workflow_executions SET bound_version_id = $1, updated_at = NOW() \
                  WHERE execution_id = $2 \
@@ -4295,6 +5286,101 @@ impl WorkflowExecutionRepository {
         Ok(rows)
     }
 
+    /// How many activations are out with workers now, by organization,
+    /// namespace and fairness key, on every pool: the runs claimed and not
+    /// yet answered. A run parked after its activation completed holds
+    /// nothing. Read by the fairness gate's refresh (#12); the rows read are
+    /// the in-flight ones only, through V106's partial index.
+    pub async fn in_flight_by_key(&self) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
+        let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
+            std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace,
+                       COALESCE(fairness_key, organization_id::text, ''), COUNT(*)
+                FROM workflow_executions
+                WHERE claimed_by IS NOT NULL
+                  AND activation_seq > COALESCE(completed_activation, 0)
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to count the activations in flight: {e}"))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((organization, namespace, key), count)| (organization, namespace, key, count))
+            .collect())
+    }
+
+    /// The runs a worker polling `task_queue` in `namespace` could claim now,
+    /// for `organization_id` (any organization when `None`), on every pool:
+    /// how many, up to [`BACKLOG_COUNT_CAP`](crate::repositories::domains::matching::BACKLOG_COUNT_CAP)
+    /// on each, and the oldest one's submission. There is no stamp for when a
+    /// run last became claimable, so a run claimable again after a timer
+    /// reads as old as its submission.
+    pub async fn claimable_backlog(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<uuid::Uuid>,
+    ) -> OrcherResult<crate::repositories::domains::matching::QueueBacklog> {
+        use crate::repositories::domains::matching::{QueueBacklog, BACKLOG_COUNT_CAP};
+        let claimable = "t.task_queue = $1 AND t.namespace = $2 \
+             AND ($3::uuid IS NULL OR t.organization_id = $3) \
+             AND t.status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+             AND t.claimed_at IS NULL AND t.cancelled_at IS NULL AND NOT t.awaiting_start";
+        // The oldest is the oldest of each priority tier's first row: the
+        // claim index orders a queue by priority, then submission, so a walk
+        // down the tiers reads one row per tier rather than the whole backlog.
+        let sql = format!(
+            r#"
+            WITH RECURSIVE tiers(priority) AS (
+                (SELECT t.priority FROM workflow_executions t WHERE {claimable}
+                 ORDER BY t.priority DESC LIMIT 1)
+                UNION ALL
+                SELECT (SELECT t.priority FROM workflow_executions t
+                        WHERE {claimable} AND t.priority < tiers.priority
+                        ORDER BY t.priority DESC LIMIT 1)
+                FROM tiers WHERE tiers.priority IS NOT NULL
+            )
+            SELECT
+                (SELECT COUNT(*) FROM (
+                    SELECT 1 FROM workflow_executions t WHERE {claimable} LIMIT $4) capped),
+                (SELECT MIN((SELECT t.submitted_at FROM workflow_executions t
+                             WHERE {claimable} AND t.priority = tiers.priority
+                             ORDER BY t.submitted_at LIMIT 1))
+                 FROM tiers WHERE tiers.priority IS NOT NULL)
+            "#
+        );
+        let mut backlog = QueueBacklog::default();
+        for pool in self.scan_pools() {
+            let (waiting, oldest): (i64, Option<Timestamptz>) = sqlx::query_as(&sql)
+                .bind(task_queue)
+                .bind(namespace)
+                .bind(organization_id)
+                .bind(BACKLOG_COUNT_CAP + 1)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to read the queue's claimable runs: {e}"))
+                })?;
+            backlog = backlog.and(QueueBacklog {
+                waiting: waiting.min(BACKLOG_COUNT_CAP),
+                capped: waiting > BACKLOG_COUNT_CAP,
+                oldest,
+            });
+        }
+        Ok(backlog)
+    }
+
     /// `version_id` is the code release of the claiming worker, or `None` when it
     /// declares none. It binds the execution on **first** claim only — see the
     /// COALESCE below.
@@ -4324,6 +5410,7 @@ impl WorkflowExecutionRepository {
             organization_id,
             None,
             &[],
+            false,
         )
         .await
     }
@@ -4338,6 +5425,11 @@ impl WorkflowExecutionRepository {
     /// `orcher.v1.StepIdScheme` numbers them; empty for a worker that reports
     /// none. They decide which runs it may claim and bind a run's scheme on
     /// its first claim ([`step_id_predicate`], [`step_id_binding`]).
+    ///
+    /// `candidates`: the worker answers candidate activations, so it may also
+    /// be handed a run bound to an older release when its own release is the
+    /// queue's current one and the move policy moves the run
+    /// ([`release_predicate`], V117).
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_next_from(
         &self,
@@ -4349,6 +5441,7 @@ impl WorkflowExecutionRepository {
         organization_id: Option<Uuid>,
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
+        candidates: bool,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         debug!(
             task_queue = %task_queue,
@@ -4358,16 +5451,65 @@ impl WorkflowExecutionRepository {
             "CLAIM_AND_GET_NEXT: Called"
         );
 
-        let claim_timeout = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is: an end
+        // read from this engine's clock could fall a second short of the term.
+        let claim_timeout = claim_timeout_secs as f64;
+        // The keys whose in-flight cap or handout rate is spent: their runs
+        // wait their turn. Empty when nothing is capped.
+        let blocked = self.handout_gate.blocked(organization_id, namespace);
 
         // The workflow queue is partitioned across shard pools (a workflow's row lives on
         // its shard). Scan pools in turn and claim the next available workflow from the
         // first pool that has one; FOR UPDATE SKIP LOCKED keeps concurrent pollers safe.
         // With no resolver this is a single pool — identical to before.
-        let (los, his, min, max) = self.claim_bounds();
-        let sql = format!(
-            concat!(
-                r#"
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.poll_scope();
+        // Of those, the databases that may have new runs for the queue: a
+        // database is read again only once work is made ready there (#251).
+        // Marks are kept per kind of poll: which runs this one may take.
+        let class = PollClass::of(&(
+            "next",
+            organization_id,
+            version_id,
+            step_ids,
+            worker_instance_id,
+            candidates,
+        ));
+        let mut read = self.read_for(namespace, task_queue, class, pools);
+        if read.is_empty() {
+            return Ok(None);
+        }
+        let pools = read.pools();
+        // One claim in N takes from the tier holding the queue's oldest run,
+        // so lower priorities are never starved; when that finds nothing,
+        // the claim is made as any other.
+        let turns: &[bool] = if self.starvation_guard.oldest_first() {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        // Which keys to try, in turn, when several have ready work on this
+        // queue; `None` for the queue's plain order.
+        let fair_order = self
+            .fair_order(task_queue, namespace, organization_id, &blocked, &pools)
+            .await;
+        for &oldest_tier_only in turns {
+            // A guard turn takes the oldest tier in the queue's plain order;
+            // any other tries the keys in turn, then the plain order, which
+            // finds work of a key the list hasn't seen yet.
+            let mut tries: Vec<Option<String>> = Vec::new();
+            if !oldest_tier_only {
+                if let Some(keys) = &fair_order {
+                    tries.extend(keys.iter().cloned().map(Some));
+                }
+            }
+            tries.push(None);
+            for key in tries {
+                let sql = format!(
+                    concat!(
+                        r#"
             WITH next_execution AS (
                 SELECT id
                 FROM workflow_executions
@@ -4396,6 +5538,8 @@ impl WorkflowExecutionRepository {
                   -- to the worker process that keeps its journal.
                   AND {holder}
                   AND {shard}
+                  AND {key_filter}
+                  {tier}
                 ORDER BY priority DESC, submitted_at
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -4406,7 +5550,8 @@ impl WorkflowExecutionRepository {
                 -- The run's own task timeout, if it was started with one
                 -- (V065); otherwise the engine's claim timeout.
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                    NOW() + make_interval(secs => we.task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 -- The engine handing the activation out, so that if it dies
@@ -4429,6 +5574,9 @@ impl WorkflowExecutionRepository {
                 -- release cannot move an in-flight execution onto new code —
                 -- which is the divergence the binding exists to prevent.
                 bound_version_id = COALESCE(we.bound_version_id, $9),
+                -- A run bound to another release is a candidate activation:
+                -- its completion moves the run to this worker's release.
+                {moving_to},
                 -- And bind the step-id scheme and history lineage, also on
                 -- first claim only.
                 {bind_step_ids},
@@ -4442,205 +5590,330 @@ impl WorkflowExecutionRepository {
                 -- wake-up deferred for the one before it is answered by it.
                 pending_requeue = FALSE,
                 pending_requeue_at = NULL,
+                -- The run starts when it is first handed out: stamped here,
+                -- by the claim, so every activation reports the same start.
+                started_at = COALESCE(we.started_at, NOW()),
                 updated_at = NOW()
             FROM next_execution ne
             WHERE we.id = ne.id
               AND {fence_free}
             RETURNING "#,
-                crate::repositories::columns::workflow_executions!("we"),
-                r#"
+                        crate::repositories::columns::workflow_executions!("we"),
+                        r#"
             "#
-            ),
-            shard = shard_predicate("workflow_executions", 5),
-            due = START_DUE,
-            release = release_predicate("$9", "$4", "$3"),
-            step_ids = step_id_predicate("$12"),
-            bind_step_ids = step_id_binding("$12", "we."),
-            fence_free = fence_free("we"),
-            organization = organization_predicate(organization_id, "$13"),
-            holder = holder_predicate("workflow_executions", "$11"),
-        );
-        for pool in self.scan_pools() {
-            let mut conn = pool.acquire().await.map_err(|e| {
-                OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
-            })?;
-            let row = retry_on_stale_plan!("workflow claim", conn => {
-                let row = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
-                    .bind(identity)
-                    .bind(claim_timeout)
-                    .bind(task_queue)
-                    .bind(namespace)
-                    .bind(los.clone())
-                    .bind(his.clone())
-                    .bind(min)
-                    .bind(max)
-                    .bind(version_id)
-                    .bind(self.claim_node())
-                    .bind(worker_instance_id)
-                    .bind(step_ids);
-                match organization_id {
-                    Some(organization_id) => row.bind(organization_id),
-                    None => row,
+                    ),
+                    shard = shard_predicate("workflow_executions", 5),
+                    due = START_DUE,
+                    release = release_predicate("$9", "$4", "$3", sql_bool(candidates)),
+                    moving_to = moving_to("$9", "we."),
+                    step_ids = step_id_predicate("$12"),
+                    bind_step_ids = step_id_binding("$12", "we."),
+                    fence_free = fence_free("we"),
+                    organization = organization_predicate(organization_id, "$14"),
+                    key_filter = key_filter(key.is_some()),
+                    holder = holder_predicate("workflow_executions", "$11"),
+                    tier = starvation_tier(oldest_tier_only),
+                );
+                // In a namespace that caps its keys' work in flight, the claim
+                // is made in a transaction and kept only once the gate admits
+                // the run's key: a claim racing this one may have taken the
+                // key's last place since the blocked keys were read. Refused,
+                // the claim is undone whole and, in the plain order, made
+                // again with that key left out.
+                let places = self
+                    .handout_gate
+                    .holds_places(organization_id, Some(namespace));
+                for &pool in &pools {
+                    let mut conn = pool.acquire().await.map_err(|e| {
+                        OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
+                    })?;
+                    let mut attempts = 0;
+                    // A run left for a key that filled: the database has runs.
+                    let mut refused = false;
+                    let row = loop {
+                        attempts += 1;
+                        // A key's turn binds the key alone; the plain order,
+                        // the keys it must pass over, read afresh for a claim
+                        // made again.
+                        let keys = match &key {
+                            Some(key) => vec![key.clone()],
+                            None if attempts == 1 => blocked.clone(),
+                            None => self.handout_gate.blocked(organization_id, namespace),
+                        };
+                        macro_rules! claim_query {
+                            () => {{
+                                let row = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+                                    .bind(identity)
+                                    .bind(claim_timeout)
+                                    .bind(task_queue)
+                                    .bind(namespace)
+                                    .bind(los.clone())
+                                    .bind(his.clone())
+                                    .bind(min)
+                                    .bind(max)
+                                    .bind(version_id)
+                                    .bind(self.claim_node())
+                                    .bind(worker_instance_id)
+                                    .bind(step_ids)
+                                    .bind(&keys);
+                                match organization_id {
+                                    Some(organization_id) => row.bind(organization_id),
+                                    None => row,
+                                }
+                            }};
+                        }
+                        let failed = |e: sqlx::Error| {
+                            warn!(
+                                error = %e,
+                                task_queue = %task_queue,
+                                namespace = %namespace,
+                                "Failed to claim workflow execution"
+                            );
+                            OrcherError::internal(format!(
+                                "Failed to claim workflow execution: {}",
+                                e
+                            ))
+                        };
+                        if !places {
+                            break retry_on_stale_plan!("workflow claim", conn => {
+                                claim_query!().fetch_optional(&mut *conn).await
+                            })
+                            .map_err(failed)?;
+                        }
+                        let mut tx = sqlx::Connection::begin(&mut *conn).await.map_err(failed)?;
+                        let Some(row) = claim_query!()
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(failed)?
+                        else {
+                            tx.commit().await.map_err(failed)?;
+                            break None;
+                        };
+                        let claimed_key = crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        );
+                        if self.handout_gate.admit(
+                            row.organization_id,
+                            &row.namespace,
+                            &claimed_key,
+                            row.fairness_weight,
+                        ) {
+                            if let Err(e) = tx.commit().await {
+                                self.handout_gate.take_back(
+                                    row.organization_id,
+                                    &row.namespace,
+                                    &claimed_key,
+                                );
+                                return Err(failed(e));
+                            }
+                            break Some(row);
+                        }
+                        tx.rollback().await.map_err(failed)?;
+                        refused = true;
+                        if key.is_some() || attempts >= CLAIMS_PAST_FILLED_KEYS {
+                            break None;
+                        }
+                    };
+                    if let Some(execution_row) = row {
+                        let claimed_key = crate::repositories::handout_gate::effective_key(
+                            execution_row.fairness_key.as_deref(),
+                            execution_row.organization_id,
+                        );
+                        if !places {
+                            self.handout_gate.handed_out(
+                                execution_row.organization_id,
+                                &execution_row.namespace,
+                                &claimed_key,
+                                execution_row.fairness_weight,
+                            );
+                        }
+                        self.fair_turns.served(
+                            organization_id,
+                            namespace,
+                            task_queue,
+                            &claimed_key,
+                            execution_row.fairness_weight,
+                        );
+                        debug!(
+                            execution_id = %execution_row.execution_id,
+                            workflow_name = %execution_row.workflow_name,
+                            claimed_by = %identity,
+                            "Claimed next workflow execution"
+                        );
+                        return Ok(Some(execution_row.into()));
+                    }
+                    // The plain order, untiered, takes any run this poll may:
+                    // finding none, the database has none for it.
+                    if key.is_none() && !oldest_tier_only && !refused {
+                        read.found_nothing(pool);
+                    }
                 }
-                .fetch_optional(&mut *conn)
-                .await
-            })
-            .map_err(|e| {
-                warn!(
-                    error = %e,
-                    task_queue = %task_queue,
-                    namespace = %namespace,
-                    "Failed to claim workflow execution"
-                );
-                OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
-            })?;
-            if let Some(execution_row) = row {
-                debug!(
-                    execution_id = %execution_row.execution_id,
-                    workflow_name = %execution_row.workflow_name,
-                    claimed_by = %identity,
-                    "Claimed next workflow execution"
-                );
-                return Ok(Some(execution_row.into()));
+                if let Some(key) = &key {
+                    self.fair_turns
+                        .found_none(organization_id, namespace, task_queue, key);
+                }
             }
         }
 
         Ok(None)
     }
 
-    /// Release a claim on a workflow execution
-    pub async fn release_claim(&self, execution_id: &str) -> OrcherResult<()> {
-        debug!(execution_id = %execution_id, "RELEASE_CLAIM: Starting release");
+    /// The keys to try, in turn order, for a claim on this queue, reading
+    /// the keys with ready work again when the list is old; `None` when
+    /// fewer than two have any, for the queue's plain order (#12).
+    async fn fair_order(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+        blocked: &[String],
+        pools: &[&PgPool],
+    ) -> Option<Vec<String>> {
+        if self
+            .fair_turns
+            .stale(organization_id, namespace, task_queue)
+        {
+            // From the databases the claim reads, which are those that may
+            // have runs for it: it takes no run elsewhere. Read from every
+            // database, the keys cost a statement on each per engine and
+            // queue at every refresh (#251). A key with runs only on others
+            // is served by the plain order until a refresh reads them.
+            match self
+                .ready_keys_in(task_queue, namespace, organization_id, pools)
+                .await
+            {
+                Ok(keys) => self
+                    .fair_turns
+                    .set_keys(organization_id, namespace, task_queue, keys),
+                // The plain order still serves every key; turns resume once
+                // the keys can be read.
+                Err(e) => {
+                    warn!(error = %e, task_queue, namespace, "Failed to read the queue's keys");
+                    return None;
+                }
+            }
+        }
+        self.fair_turns
+            .order(organization_id, namespace, task_queue, blocked)
+    }
 
-        // Keyed by the globally-unique execution_id, not the routing id: scan shard
-        // pools to find the one holding the row, then run every statement on it.
-        let mut owner_pool: Option<&PgPool> = None;
-        let mut before_state = None;
-        for pool in self.scan_pools() {
-            let row = sqlx::query(
+    /// The fairness keys with claimable runs on this queue, with the highest
+    /// priority each has ready, on every pool: a walk of
+    /// `idx_workflow_executions_claim_by_key` (V109) that reads one row per key, not
+    /// the backlog.
+    pub async fn ready_keys(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+    ) -> OrcherResult<Vec<(String, i32)>> {
+        self.ready_keys_in(task_queue, namespace, organization_id, &self.scan_pools())
+            .await
+    }
+
+    /// [`Self::ready_keys`] on `pools` only.
+    async fn ready_keys_in(
+        &self,
+        task_queue: &str,
+        namespace: &str,
+        organization_id: Option<Uuid>,
+        pools: &[&PgPool],
+    ) -> OrcherResult<Vec<(String, i32)>> {
+        let key = crate::repositories::handout_gate::effective_key_sql("t.");
+        // The queue's claimable runs, numbered for this statement: the
+        // queue $1, the namespace $2.
+        let claimable = CLAIMABLE_ON_QUEUE.replace("$3", "$1").replace("$4", "$2");
+        let organization = match organization_id {
+            Some(_) => "AND t.organization_id = $3",
+            None => "AND $3::uuid IS NULL",
+        };
+        let sql = format!(
+            r#"
+            WITH RECURSIVE keys(key) AS (
+                (SELECT {key} FROM workflow_executions t
+                 WHERE {claimable} {organization}
+                 ORDER BY {key} LIMIT 1)
+                UNION ALL
+                SELECT (SELECT {key} FROM workflow_executions t
+                        WHERE {claimable} {organization} AND {key} > keys.key
+                        ORDER BY {key} LIMIT 1)
+                FROM keys WHERE keys.key IS NOT NULL
+            )
+            SELECT k.key,
+                   (SELECT t.priority FROM workflow_executions t
+                    WHERE {claimable} {organization} AND {key} = k.key
+                    ORDER BY t.priority DESC LIMIT 1)
+            FROM keys k WHERE k.key IS NOT NULL
+            LIMIT $4
+            "#,
+        );
+        let mut found: std::collections::BTreeMap<String, i32> = Default::default();
+        for &pool in pools {
+            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(&sql)
+                .bind(task_queue)
+                .bind(namespace)
+                .bind(organization_id)
+                .bind(crate::repositories::fair_turns::MAX_KEYS)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
+                })?;
+            for (key, priority) in rows {
+                let priority = priority.unwrap_or(0);
+                found
+                    .entry(key)
+                    .and_modify(|p| *p = (*p).max(priority))
+                    .or_insert(priority);
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    /// Release a claim on a workflow execution
+    ///
+    /// One statement on whichever shard pool holds the row. It used to read
+    /// the row before and after the update only to log both, three round
+    /// trips for every finished run. A run no pool holds is still reported
+    /// as not found.
+    pub async fn release_claim(&self, execution_id: &str) -> OrcherResult<()> {
+        // Keyed by the globally-unique execution_id, not the routing id: try
+        // each shard pool until one holds the row.
+        for pool in self.pools_for_execution(execution_id) {
+            let released = sqlx::query(
                 r#"
-                SELECT execution_id, workflow_name, status, claimed_by, claimed_at, claim_timeout_at, task_queue, namespace
-                FROM workflow_executions
+                UPDATE workflow_executions
+                SET claimed_by = NULL,
+                    claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
+                    claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
+                    claimed_on_node = NULL,
+                    updated_at = NOW()
                 WHERE execution_id = $1
                 "#,
             )
             .bind(execution_id)
-            .fetch_optional(pool)
+            .execute(pool)
             .await
             .map_err(|e| {
-                warn!(error = %e, "Failed to query execution before release");
-                OrcherError::internal(format!("Failed to query execution: {}", e))
+                warn!(error = %e, "Failed to release claim");
+                OrcherError::internal(format!("Failed to release claim: {}", e))
             })?;
-            if let Some(row) = row {
-                owner_pool = Some(pool);
-                before_state = Some(row);
-                break;
-            }
-        }
-        let pool = match owner_pool {
-            Some(p) => p,
-            None => {
-                warn!(execution_id = %execution_id, "RELEASE_CLAIM: Execution not found in database!");
-                return Err(OrcherError::not_found(
-                    "workflow_execution",
-                    execution_id.to_string(),
-                ));
-            }
-        };
-
-        if let Some(row) = before_state {
-            let workflow_name: String = row.try_get("workflow_name").unwrap_or_default();
-            let status: String = row.try_get("status").unwrap_or_default();
-            let claimed_by: Option<String> = row.try_get("claimed_by").ok().flatten();
-            let task_queue: String = row.try_get("task_queue").unwrap_or_default();
-            let namespace: String = row.try_get("namespace").unwrap_or_default();
-
-            debug!(
-                execution_id = %execution_id,
-                workflow_name = %workflow_name,
-                status = %status,
-                claimed_by = ?claimed_by,
-                task_queue = %task_queue,
-                namespace = %namespace,
-                "RELEASE_CLAIM: BEFORE state"
-            );
-        } else {
-            warn!(execution_id = %execution_id, "RELEASE_CLAIM: Execution not found in database!");
-            return Err(OrcherError::not_found(
-                "workflow_execution",
-                execution_id.to_string(),
-            ));
-        }
-
-        let result = sqlx::query(
-            r#"
-            UPDATE workflow_executions
-            SET claimed_by = NULL,
-                claimed_at = NULL,
-                claim_timeout_at = NULL,
-                claim_renewed_at = NULL,
-                claimed_on_node = NULL,
-                updated_at = NOW()
-            WHERE execution_id = $1
-            "#,
-        )
-        .bind(execution_id)
-        .execute(pool)
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "Failed to release claim");
-            OrcherError::internal(format!("Failed to release claim: {}", e))
-        })?;
-
-        if result.rows_affected() == 0 {
-            warn!(execution_id = %execution_id, "RELEASE_CLAIM: No rows affected!");
-            return Err(OrcherError::not_found(
-                "workflow_execution",
-                execution_id.to_string(),
-            ));
-        }
-
-        // Verify the release by checking the state after
-        let after_state = sqlx::query(
-            r#"
-            SELECT execution_id, workflow_name, status, claimed_by, claimed_at, claim_timeout_at
-            FROM workflow_executions
-            WHERE execution_id = $1
-            "#,
-        )
-        .bind(execution_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "Failed to verify release");
-            OrcherError::internal(format!("Failed to verify release: {}", e))
-        })?;
-
-        if let Some(row) = after_state {
-            let claimed_by: Option<String> = row.try_get("claimed_by").ok().flatten();
-            let claimed_at: Option<Timestamptz> = row.try_get("claimed_at").ok().flatten();
-            let claim_timeout_at: Option<Timestamptz> =
-                row.try_get("claim_timeout_at").ok().flatten();
-
-            debug!(
-                execution_id = %execution_id,
-                claimed_by = ?claimed_by,
-                claimed_at = ?claimed_at,
-                claim_timeout_at = ?claim_timeout_at,
-                "RELEASE_CLAIM: AFTER state - claim released successfully"
-            );
-
-            // Validate that fields are actually NULL
-            if claimed_by.is_some() || claimed_at.is_some() || claim_timeout_at.is_some() {
-                warn!(
-                    execution_id = %execution_id,
-                    "RELEASE_CLAIM: WARNING - Some claim fields are still set!"
-                );
+            if released.rows_affected() > 0 {
+                debug!(execution_id = %execution_id, "RELEASE_CLAIM: Complete");
+                return Ok(());
             }
         }
 
-        debug!(execution_id = %execution_id, rows_affected = result.rows_affected(), "RELEASE_CLAIM: Complete");
-        Ok(())
+        warn!(execution_id = %execution_id, "RELEASE_CLAIM: Execution not found in database!");
+        Err(OrcherError::not_found(
+            "workflow_execution",
+            execution_id.to_string(),
+        ))
     }
 
     /// Release stale claims (from crashed services)
@@ -4655,6 +5928,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -4686,7 +5962,7 @@ impl WorkflowExecutionRepository {
     /// Set pending_requeue flag for a workflow execution
     ///
     /// Called when a task completes but the workflow is still claimed.
-    /// This defers the Redis re-queue until after the claim is released,
+    /// This defers the re-queue until after the claim is released,
     /// preventing the poll → fail-to-claim → re-push latency loop.
     ///
     /// # Arguments
@@ -4703,7 +5979,7 @@ impl WorkflowExecutionRepository {
         );
 
         let mut result = sqlx::postgres::PgQueryResult::default();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -4748,8 +6024,7 @@ impl WorkflowExecutionRepository {
 
     /// Clear pending_requeue flag for a workflow execution
     ///
-    /// Called after the workflow has been successfully re-queued to Redis
-    /// following a claim release.
+    /// Called after the workflow has been re-queued following a claim release.
     ///
     /// # Arguments
     /// * `execution_id` - The execution ID to clear the flag for
@@ -4765,7 +6040,7 @@ impl WorkflowExecutionRepository {
         );
 
         let mut result = sqlx::postgres::PgQueryResult::default();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query(
                 r#"
                         UPDATE workflow_executions
@@ -4825,7 +6100,7 @@ impl WorkflowExecutionRepository {
     /// next claim replays everything, wake-up included.
     pub async fn release_claim_to_resume(&self, execution_id: &str) -> OrcherResult<Resume> {
         let bound = self.in_flight_bound_secs();
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             match release_claim_to_resume_on(
                 pool,
                 "execution_id = $1",
@@ -4849,6 +6124,121 @@ impl WorkflowExecutionRepository {
             }
         }
         Ok(Resume::NotFound)
+    }
+
+    /// Wake the parked execution `execution_id` for one poll waiting for it,
+    /// `poll`: release its claim, as
+    /// [`release_claim_to_resume`](Self::release_claim_to_resume) does, and
+    /// claim it for the poll, as [`claim_execution_by_id_from`]
+    /// (Self::claim_execution_by_id_from) does, in one transaction. No other
+    /// claim sees the run released, so it is not claimed twice over, by the
+    /// poll it was meant for and by a scan (#276).
+    pub async fn resume_for(
+        &self,
+        execution_id: &str,
+        poll: ClaimFor<'_>,
+    ) -> OrcherResult<HandOver> {
+        let bound = self.in_flight_bound_secs();
+        let sql = Self::claim_by_ids_sql(&ClaimedBy::Id(execution_id));
+        // Seconds, added to the database's NOW() as `claimed_at` is.
+        let claim_timeout_at = poll.claim_timeout_secs as f64;
+        let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
+            .handout_gate
+            .blocked_anywhere(poll.organization_id)
+            .into_iter()
+            .unzip();
+        let failed =
+            |e: sqlx::Error| OrcherError::internal(format!("Failed to hand the run over: {e}"));
+        for pool in self.pools_for_execution(execution_id) {
+            let mut tx = pool.begin().await.map_err(failed)?;
+            match release_claim_to_resume_on(
+                &mut *tx,
+                "execution_id = $1",
+                execution_id,
+                bound,
+                self.journal_hold(),
+            )
+            .await?
+            {
+                Resume::NotFound => continue,
+                Resume::Deferred => {
+                    tx.commit().await.map_err(failed)?;
+                    return Ok(HandOver::Deferred);
+                }
+                Resume::Released => {}
+            }
+            // Where a namespace caps its keys' work in flight, the claim is
+            // kept only once the gate admits the run's key, as a claim from
+            // the queue is: refused, it is undone and the run left released.
+            let places = self.handout_gate.holds_places(poll.organization_id, None);
+            macro_rules! claim_query {
+                () => {
+                    sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+                        .bind(poll.identity)
+                        .bind(claim_timeout_at)
+                        .bind(execution_id)
+                        .bind(poll.version_id)
+                        .bind(self.claim_node())
+                        .bind(poll.organization_id)
+                        .bind(poll.worker_instance_id)
+                        .bind(poll.step_ids)
+                        .bind(&blocked_namespaces)
+                        .bind(&blocked_keys)
+                };
+            }
+            if !places {
+                let row = claim_query!()
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+                tx.commit().await.map_err(failed)?;
+                let Some(row) = row else {
+                    return Ok(HandOver::Released);
+                };
+                self.handout_gate.handed_out(
+                    row.organization_id,
+                    &row.namespace,
+                    &crate::repositories::handout_gate::effective_key(
+                        row.fairness_key.as_deref(),
+                        row.organization_id,
+                    ),
+                    row.fairness_weight,
+                );
+                return Ok(HandOver::Claimed(Box::new(row.into())));
+            }
+            let mut claim = sqlx::Connection::begin(&mut *tx).await.map_err(failed)?;
+            let row = claim_query!()
+                .fetch_optional(&mut *claim)
+                .await
+                .map_err(failed)?;
+            let Some(row) = row else {
+                claim.commit().await.map_err(failed)?;
+                tx.commit().await.map_err(failed)?;
+                return Ok(HandOver::Released);
+            };
+            let key = crate::repositories::handout_gate::effective_key(
+                row.fairness_key.as_deref(),
+                row.organization_id,
+            );
+            if !self.handout_gate.admit(
+                row.organization_id,
+                &row.namespace,
+                &key,
+                row.fairness_weight,
+            ) {
+                claim.rollback().await.map_err(failed)?;
+                tx.commit().await.map_err(failed)?;
+                return Ok(HandOver::Released);
+            }
+            claim.commit().await.map_err(failed)?;
+            if let Err(e) = tx.commit().await {
+                self.handout_gate
+                    .take_back(row.organization_id, &row.namespace, &key);
+                return Err(failed(e));
+            }
+            return Ok(HandOver::Claimed(Box::new(row.into())));
+        }
+        Ok(HandOver::NotFound)
     }
 
     /// Record that the claimed activation `activation` of `execution_id` is
@@ -4902,7 +6292,7 @@ impl WorkflowExecutionRepository {
                AND ($6::uuid IS NULL OR organization_id = $6) AND {}",
             fence_free("workflow_executions")
         );
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let moved = sqlx::query(&sql)
                 .bind(execution_id)
                 .bind(activation)
@@ -4978,7 +6368,7 @@ impl WorkflowExecutionRepository {
     ///
     /// This combines claim release with pending_requeue check in a single
     /// database round-trip for efficiency. Returns the pending_requeue state
-    /// so the caller knows whether to push to Redis.
+    /// so the caller knows whether to re-queue the workflow.
     ///
     /// # Arguments
     /// * `execution_id` - The execution ID to release claim for
@@ -4997,7 +6387,7 @@ impl WorkflowExecutionRepository {
         );
 
         // Atomically release claim, read AND clear pending_requeue flag using CTE
-        // This fixes a TOCTOU race where:
+        // Doing both in one statement closes a TOCTOU race where:
         // 1. complete_workflow_execution starts release_claim_and_check_requeue
         // 2. complete_task_execution sets pending_requeue = true (in another transaction)
         // 3. release_claim_and_check_requeue reads pending_requeue = false (before other tx commits)
@@ -5008,7 +6398,7 @@ impl WorkflowExecutionRepository {
         // If a concurrent transaction sets pending_requeue=true AFTER this runs,
         // the flag will remain true and be picked up by the background recovery job.
         let mut result: Option<(bool, String, String)> = None;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             result = sqlx::query_as(
                         r#"
                         WITH old_state AS (
@@ -5020,6 +6410,9 @@ impl WorkflowExecutionRepository {
                         UPDATE workflow_executions we
                         SET claimed_by = NULL,
                             claimed_at = NULL,
+                            -- Ready from now, or from when its wake-up was deferred; one
+                            -- not claimed has been ready since before (V122).
+                            ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
                             claim_timeout_at = NULL,
                             claim_renewed_at = NULL,
                             claimed_on_node = NULL,
@@ -5241,8 +6634,7 @@ impl WorkflowExecutionRepository {
     // ============================================================================
     // Polling-Friendly Method Aliases
     // ============================================================================
-    // These methods provide more intuitive names for the polling/queueing system
-    // while maintaining backward compatibility with existing claim methods.
+    // Polling names for the claim methods above.
 
     /// Claim an execution for polling (alias for claim_and_get_next)
     ///
@@ -5266,6 +6658,7 @@ impl WorkflowExecutionRepository {
         organization_id: Option<Uuid>,
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
+        candidates: bool,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         self.claim_next_from(
             task_queue,
@@ -5276,6 +6669,7 @@ impl WorkflowExecutionRepository {
             organization_id,
             worker_instance_id,
             step_ids,
+            candidates,
         )
         .await
     }
@@ -5283,8 +6677,7 @@ impl WorkflowExecutionRepository {
     /// Claim multiple executions in a single query (batch claiming)
     ///
     /// This method claims up to `limit` workflow executions atomically in a single
-    /// database round-trip. This dramatically reduces contention when multiple
-    /// workers are polling for work.
+    /// database round-trip, so workers polling together contend less for rows.
     ///
     /// ## Performance Impact
     ///
@@ -5353,8 +6746,91 @@ impl WorkflowExecutionRepository {
             version_id,
             organization_id,
             &[],
+            None,
+            false,
         )
         .await
+    }
+
+    /// A batch claim in a namespace that caps its keys' work in flight, on
+    /// `conn`: made in a transaction, kept only once the gate admits each of
+    /// its runs, and undone whole otherwise. A claim racing this one may have
+    /// taken a key's last place since `blocked` was read, or the batch holds
+    /// more of one key's runs than it has places. Undone, it is made again
+    /// for the runs before the first one refused, with the blocked keys read
+    /// afresh; a few times at most. Says, beside the runs, whether any was
+    /// refused: the database then has runs left for the queue.
+    async fn claim_batch_admitted<'q, F>(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        want: i32,
+        blocked: &[String],
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        query: F,
+    ) -> Result<(Vec<WorkflowExecutionRow>, bool), sqlx::Error>
+    where
+        F: Fn(
+            i32,
+            Vec<String>,
+        ) -> sqlx::query::QueryAs<
+            'q,
+            sqlx::Postgres,
+            WorkflowExecutionRow,
+            sqlx::postgres::PgArguments,
+        >,
+    {
+        let mut want = want;
+        let mut blocked = blocked.to_vec();
+        let mut refused = false;
+        for attempt in 1..=CLAIMS_PAST_FILLED_KEYS {
+            if attempt > 1 {
+                blocked = self.handout_gate.blocked(organization_id, namespace);
+            }
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            let batch = query(want, blocked.clone()).fetch_all(&mut *tx).await?;
+            let mut admitted = 0;
+            for row in &batch {
+                if !self.handout_gate.admit(
+                    row.organization_id,
+                    &row.namespace,
+                    &crate::repositories::handout_gate::effective_key(
+                        row.fairness_key.as_deref(),
+                        row.organization_id,
+                    ),
+                    row.fairness_weight,
+                ) {
+                    break;
+                }
+                admitted += 1;
+            }
+            let take_back = |rows: &[WorkflowExecutionRow]| {
+                for row in rows {
+                    self.handout_gate.take_back(
+                        row.organization_id,
+                        &row.namespace,
+                        &crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        ),
+                    );
+                }
+            };
+            if admitted == batch.len() {
+                if let Err(e) = tx.commit().await {
+                    take_back(&batch);
+                    return Err(e);
+                }
+                return Ok((batch, refused));
+            }
+            take_back(&batch[..admitted]);
+            tx.rollback().await?;
+            refused = true;
+            if admitted > 0 {
+                want = admitted as i32;
+            }
+        }
+        Ok((Vec::new(), refused))
     }
 
     /// Claim multiple executions with optional offset for spreading workers
@@ -5392,6 +6868,12 @@ impl WorkflowExecutionRepository {
     ///
     /// Scoped to `organization_id` and routed by `step_ids` as
     /// [`claim_next_from`](Self::claim_next_from) is.
+    ///
+    /// `worker_instance_id` is the process whose poll the batch is claimed
+    /// for, recorded on every claim of the batch (`claimed_by_instance`), so
+    /// that if that process dies they are released with its other claims
+    /// (`release_claims_of_lapsed_workers`). Each claim moves to the process
+    /// it is handed to as it is handed out (`hand_to`).
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_batch_with_offset(
         &self,
@@ -5404,10 +6886,12 @@ impl WorkflowExecutionRepository {
         version_id: Option<&str>,
         organization_id: Option<Uuid>,
         step_ids: &[i16],
+        worker_instance_id: Option<&str>,
+        candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
-        use orcher_common::types::time::Timestamptz;
-
-        let claim_timeout = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+        // Seconds, added to the database's NOW() as `claimed_at` is: an end
+        // read from this engine's clock could fall a second short of the term.
+        let claim_timeout = claim_timeout_secs as f64;
 
         debug!(
             task_queue = %task_queue,
@@ -5426,9 +6910,38 @@ impl WorkflowExecutionRepository {
         // The queue is partitioned across shard pools; scan pools and accumulate claims
         // up to `limit` so a poller drains work from every shard, not just the primary.
         // With no resolver this is a single pool — identical to before.
-        let sql = format!(
-            concat!(
-                r#"
+        //
+        // One batch in N first takes what it can from the tier holding the
+        // queue's oldest run, so lower priorities are never starved, then
+        // fills up as any other.
+        let turns: &[bool] = if self.starvation_guard.oldest_first() {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        // As for a single claim: a blocked key's runs wait their turn.
+        let blocked = self.handout_gate.blocked(organization_id, namespace);
+        // And as for a single claim, where the namespace caps its keys' work
+        // in flight, a batch is kept only once the gate admits every run in
+        // it ([`Self::claim_batch_admitted`]).
+        let places = self
+            .handout_gate
+            .holds_places(organization_id, Some(namespace));
+        // Only this engine's shards, in its own databases, as a single claim
+        // takes them: a run another engine owns would have its writes refused.
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.poll_scope();
+        // Of those, the databases that may have new runs for the queue (#251).
+        let class = PollClass::of(&("batch", organization_id, version_id, step_ids, candidates));
+        let mut read = self.read_for(namespace, task_queue, class, pools);
+        let pools = read.pools();
+        let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
+        for &oldest_tier_only in turns {
+            let sql = format!(
+                concat!(
+                    r#"
             WITH next_executions AS (
                 SELECT id
                 FROM workflow_executions
@@ -5447,6 +6960,9 @@ impl WorkflowExecutionRepository {
                   -- A batch is claimed for this engine's buffer, not for a
                   -- worker process, so it takes no run held for one.
                   AND {holder}
+                  AND {open_key} <> ALL($11::text[])
+                  AND {shard}
+                  {tier}
                 ORDER BY priority DESC, submitted_at
                 OFFSET $6
                 LIMIT $5
@@ -5460,17 +6976,21 @@ impl WorkflowExecutionRepository {
                 -- claimed it; the rest restart the clock as they are handed
                 -- out (hand_to).
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => we.task_timeout_secs), $2),
+                    NOW() + make_interval(secs => we.task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 -- A batch sits in this engine's prefetch buffer until a poll
                 -- takes it: if the engine dies first, nobody else knows the
                 -- claims are there, and only this says whose they were.
                 claimed_on_node = $8,
-                -- Held by this engine, not by the process whose poll filled
-                -- the buffer: the process each execution is handed to is
-                -- recorded as it is handed over (hand_to).
-                claimed_by_instance = NULL,
+                -- The process whose poll filled the buffer. Should it die
+                -- with the batch still buffered, and no other poll come for
+                -- the queue, its claims are released with the rest of what
+                -- it held, rather than when they time out. The process each
+                -- execution is handed to is recorded as it is handed over
+                -- (hand_to).
+                claimed_by_instance = $10,
                 preferred_until = NULL,
                 -- Where in its journal this activation reads to: its last
                 -- entry now. An outcome recorded after the claim finds the
@@ -5482,6 +7002,7 @@ impl WorkflowExecutionRepository {
                 -- Bind on first claim, never rebind. Also missing here before, so
                 -- anything claimed in a batch was never bound at all.
                 bound_version_id = COALESCE(we.bound_version_id, $7),
+                {moving_to},
                 {bind_step_ids},
                 -- A new activation, numbered as the single claim numbers it.
                 -- A prefetched execution keeps the number it was claimed
@@ -5492,64 +7013,117 @@ impl WorkflowExecutionRepository {
                 -- wake-up deferred for the one before it is answered by it.
                 pending_requeue = FALSE,
                 pending_requeue_at = NULL,
+                -- The run starts when it is first handed out: stamped here,
+                -- by the claim, so every activation reports the same start.
+                started_at = COALESCE(we.started_at, NOW()),
                 updated_at = NOW()
             FROM next_executions ne
             WHERE we.id = ne.id
               AND {fence_free}
             RETURNING "#,
-                crate::repositories::columns::workflow_executions!("we"),
-                r#"
+                    crate::repositories::columns::workflow_executions!("we"),
+                    r#"
             "#
-            ),
-            due = START_DUE,
-            release = release_predicate("$7", "$4", "$3"),
-            step_ids = step_id_predicate("$9"),
-            bind_step_ids = step_id_binding("$9", "we."),
-            fence_free = fence_free("we"),
-            organization = organization_predicate(organization_id, "$10"),
-            holder = holder_predicate("workflow_executions", "NULL::text"),
-        );
-        let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
-            if rows.len() >= limit as usize {
-                break;
-            }
-            let remaining = limit - rows.len() as i32;
-            let mut conn = pool.acquire().await.map_err(|e| {
-                OrcherError::internal(format!("Failed to batch claim workflow executions: {}", e))
-            })?;
-            let batch = retry_on_stale_plan!("workflow batch claim", conn => {
-                let batch = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
-                    .bind(identity)
-                    .bind(claim_timeout)
-                    .bind(task_queue)
-                    .bind(namespace)
-                    .bind(remaining)
-                    .bind(offset)
-                    .bind(version_id)
-                    .bind(self.claim_node())
-                    .bind(step_ids);
-                match organization_id {
-                    Some(organization_id) => batch.bind(organization_id),
-                    None => batch,
+                ),
+                due = START_DUE,
+                release = release_predicate("$7", "$4", "$3", sql_bool(candidates)),
+                moving_to = moving_to("$7", "we."),
+                step_ids = step_id_predicate("$9"),
+                bind_step_ids = step_id_binding("$9", "we."),
+                fence_free = fence_free("we"),
+                organization = organization_predicate(organization_id, "$16"),
+                shard = shard_predicate("workflow_executions", 12),
+                open_key = crate::repositories::handout_gate::effective_key_sql(""),
+                holder = holder_predicate("workflow_executions", "NULL::text"),
+                tier = starvation_tier(oldest_tier_only),
+            );
+            for &pool in &pools {
+                if rows.len() >= limit as usize {
+                    break;
                 }
-                .fetch_all(&mut *conn)
-                .await
-            })
-            .map_err(|e| {
-                error!(
-                    error = %e,
-                    task_queue = %task_queue,
-                    namespace = %namespace,
-                    limit = limit,
-                    offset = offset,
-                    "Failed to batch claim workflow executions"
-                );
-                OrcherError::internal(format!("Failed to batch claim workflow executions: {}", e))
-            })?;
-            rows.extend(batch);
+                let remaining = limit - rows.len() as i32;
+                let mut conn = pool.acquire().await.map_err(|e| {
+                    OrcherError::internal(format!(
+                        "Failed to batch claim workflow executions: {}",
+                        e
+                    ))
+                })?;
+                macro_rules! batch_query {
+                    ($want:expr, $blocked:expr) => {{
+                        let batch = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+                            .bind(identity)
+                            .bind(claim_timeout)
+                            .bind(task_queue)
+                            .bind(namespace)
+                            .bind($want)
+                            .bind(offset)
+                            .bind(version_id)
+                            .bind(self.claim_node())
+                            .bind(step_ids)
+                            .bind(worker_instance_id)
+                            .bind($blocked)
+                            .bind(los.clone())
+                            .bind(his.clone())
+                            .bind(min)
+                            .bind(max);
+                        match organization_id {
+                            Some(organization_id) => batch.bind(organization_id),
+                            None => batch,
+                        }
+                    }};
+                }
+                let failed = |e: sqlx::Error| {
+                    error!(
+                        error = %e,
+                        task_queue = %task_queue,
+                        namespace = %namespace,
+                        limit = limit,
+                        offset = offset,
+                        "Failed to batch claim workflow executions"
+                    );
+                    OrcherError::internal(format!(
+                        "Failed to batch claim workflow executions: {}",
+                        e
+                    ))
+                };
+                let (batch, refused) = if places {
+                    self.claim_batch_admitted(
+                        &mut conn,
+                        remaining,
+                        &blocked,
+                        organization_id,
+                        namespace,
+                        |want, blocked| batch_query!(want, blocked),
+                    )
+                    .await
+                    .map_err(failed)?
+                } else {
+                    let batch = retry_on_stale_plan!("workflow batch claim", conn => {
+                        batch_query!(remaining, &blocked).fetch_all(&mut *conn).await
+                    })
+                    .map_err(failed)?;
+                    (batch, false)
+                };
+                // Untiered and from the queue's head, an empty batch shows
+                // the database has nothing this poll may take.
+                if batch.is_empty() && !refused && !oldest_tier_only && offset == 0 {
+                    read.found_nothing(pool);
+                }
+                rows.extend(batch);
+            }
         }
 
+        for row in rows.iter().filter(|_| !places) {
+            self.handout_gate.handed_out(
+                row.organization_id,
+                &row.namespace,
+                &crate::repositories::handout_gate::effective_key(
+                    row.fairness_key.as_deref(),
+                    row.organization_id,
+                ),
+                row.fairness_weight,
+            );
+        }
         let claimed_count = rows.len();
 
         if claimed_count > 0 {
@@ -5587,7 +7161,7 @@ impl WorkflowExecutionRepository {
     /// it is waiting to be claimed; `None` if it is claimed, finished,
     /// cancelled or not found.
     pub async fn unclaimed_owner(&self, execution_id: &str) -> OrcherResult<Option<Option<Uuid>>> {
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let owner: Option<Option<Uuid>> = sqlx::query_scalar(
                 "SELECT organization_id FROM workflow_executions \
                  WHERE execution_id = $1 AND claimed_at IS NULL AND cancelled_at IS NULL \
@@ -5607,12 +7181,12 @@ impl WorkflowExecutionRepository {
         Ok(None)
     }
 
-    /// Claim a specific execution by execution_id (fast path for Redis-based matching)
+    /// Claim a specific execution by execution_id
     ///
-    /// This is a fast claim operation that directly claims a specific execution
-    /// by its execution_id. Used when the execution_id is already known (e.g., from Redis BRPOP).
+    /// Claims a specific execution directly by its execution_id. Used when the
+    /// execution_id is already known (e.g. from the continuation queue).
     ///
-    /// This is FAST (< 10ms) because it's a simple UPDATE by execution_id (indexed).
+    /// It is a single UPDATE by execution_id, which is indexed.
     ///
     /// # Arguments
     ///
@@ -5628,7 +7202,6 @@ impl WorkflowExecutionRepository {
     ///
     /// # ORCHER Terminology
     /// - "Service" claims work (not "Worker")
-    /// - Used with Redis matching layer for optimal performance
     ///
     /// Scoped to `organization_id` as [`claim_and_get_next`](Self::claim_and_get_next) is:
     /// a continuation names an execution, but not whose it is.
@@ -5667,21 +7240,119 @@ impl WorkflowExecutionRepository {
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
     ) -> OrcherResult<Option<WorkflowExecution>> {
-        use orcher_common::types::time::Timestamptz;
+        self.claim_by_ids(
+            ClaimedBy::Id(execution_id),
+            identity,
+            claim_timeout_secs,
+            version_id,
+            organization_id,
+            worker_instance_id,
+            step_ids,
+        )
+        .await
+    }
 
-        let claim_timeout_at = Timestamptz::now() + SignedDuration::from_secs(claim_timeout_secs);
+    /// The next activation, of the highest priority and then the longest
+    /// waiting, among the runs `execution_ids` that are ready on `task_queue`
+    /// in `namespace`, claimed for the worker process `worker_instance_id`
+    /// as [`claim_next_from`](Self::claim_next_from) claims; `None` when none
+    /// of them is ready. Every other run is left queued.
+    ///
+    /// For a poll that takes only the runs its worker holds live
+    /// (`PollWorkflowExecutionRequest.only_held_runs`): the worker continues
+    /// those without replaying their journals, and the runs it would have to
+    /// replay wait for a worker with room (orcher-io/orcher#208). Ids past
+    /// [`MAX_HELD_RUNS_PER_POLL`] are not looked at.
+    ///
+    /// When none of them is ready and `or_journal_up_to` is not 0, it claims
+    /// instead the first ready of the other runs on the queue whose journal
+    /// has at most that many entries, among the
+    /// [`MAX_UNHELD_RUNS_LOOKED_AT`] longest waiting: a run the worker can
+    /// replay about as cheaply as it continues one it holds.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_one_of_from(
+        &self,
+        execution_ids: &[String],
+        or_journal_up_to: u32,
+        task_queue: &str,
+        namespace: &str,
+        identity: &str,
+        claim_timeout_secs: i64,
+        version_id: Option<&str>,
+        organization_id: Option<Uuid>,
+        worker_instance_id: Option<&str>,
+        step_ids: &[i16],
+    ) -> OrcherResult<Option<WorkflowExecution>> {
+        let execution_ids = &execution_ids[..execution_ids.len().min(MAX_HELD_RUNS_PER_POLL)];
+        if execution_ids.is_empty() && or_journal_up_to == 0 {
+            return Ok(None);
+        }
+        self.claim_by_ids(
+            ClaimedBy::OneOf {
+                execution_ids,
+                task_queue,
+                namespace,
+                or_journal_up_to,
+            },
+            identity,
+            claim_timeout_secs,
+            version_id,
+            organization_id,
+            worker_instance_id,
+            step_ids,
+        )
+        .await
+    }
 
-        debug!(
-            execution_id = %execution_id,
-            identity = %identity,
-            claim_timeout_secs = claim_timeout_secs,
-            "Fast claim by execution_id"
+    /// Whether the run `execution_id` is on `pool`'s database.
+    async fn execution_is_on(&self, pool: &PgPool, execution_id: &str) -> OrcherResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE execution_id = $1)",
+        )
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to look for a run: {e}")))
+    }
+
+    /// The statement [`claim_by_ids`](Self::claim_by_ids) claims with.
+    fn claim_by_ids_sql(claimed: &ClaimedBy<'_>) -> String {
+        // What makes a run claimable here: the rules every claim keeps.
+        let claimable = format!(
+            "claimed_at IS NULL \
+              AND cancelled_at IS NULL \
+              AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+              AND {due} \
+              AND ($6::uuid IS NULL OR organization_id = $6) \
+              AND (namespace, {open_key}) NOT IN ( \
+                  SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key)) \
+              AND {release} \
+              AND {step_ids} \
+              AND {holder}",
+            due = START_DUE,
+            // Not a run of a key whose cap or rate is spent: it stays on its
+            // queue and waits its turn there.
+            open_key = crate::repositories::handout_gate::effective_key_sql(""),
+            // Targeted claims take the same routing rule as the scanning
+            // ones. A continuation is handed to a specific worker, so a
+            // mismatch is unlikely rather than impossible; guarding it keeps
+            // the rule true of every path that can claim.
+            // Never a candidate: a targeted claim continues a run where it
+            // is, and only a scanning claim offers a run to another release.
+            release = release_predicate(
+                "$4",
+                "workflow_executions.namespace",
+                "workflow_executions.task_queue",
+                "FALSE"
+            ),
+            step_ids = step_id_predicate("$8"),
+            // Held for the process that keeps its journal, as every claim.
+            holder = holder_predicate("workflow_executions", "$7"),
         );
-
         // Fast UPDATE by execution_id (indexed) with atomic claim check. Keyed by the
         // globally-unique execution_id, not the routing id, so scatter across shard
         // pools — the row lives on exactly one; others return no row.
-        let sql = format!(
+        format!(
             concat!(
                 r#"
             UPDATE workflow_executions
@@ -5689,7 +7360,8 @@ impl WorkflowExecutionRepository {
                 claimed_at = NOW(),
                 -- The run's own task timeout, as every claim takes it.
                 claim_timeout_at = COALESCE(
-                    NOW() + make_interval(secs => task_timeout_secs), $2),
+                    NOW() + make_interval(secs => task_timeout_secs),
+                    NOW() + make_interval(secs => $2)),
                 -- A new claim, not yet renewed.
                 claim_renewed_at = NULL,
                 claimed_on_node = $5,
@@ -5703,27 +7375,19 @@ impl WorkflowExecutionRepository {
                     SELECT MAX(j.event_id) FROM workflow_execution_journal j
                     WHERE j.execution_id = workflow_executions.execution_id),
                 bound_version_id = COALESCE(bound_version_id, $4),
+                {moving_to},
                 {bind_step_ids},
                 -- A new activation, numbered as every claim numbers it.
                 activation_seq = activation_seq + 1,
                 -- Answers any wake-up deferred for the activation before it.
                 pending_requeue = FALSE,
                 pending_requeue_at = NULL,
+                -- The run starts when it is first handed out: stamped here,
+                -- by the claim, so every activation reports the same start.
+                started_at = COALESCE(started_at, NOW()),
                 updated_at = NOW()
-            WHERE execution_id = $3
-              AND claimed_at IS NULL
-              AND cancelled_at IS NULL
-              AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
-              AND {due}
-              AND ($6::uuid IS NULL OR organization_id = $6)
-              -- Targeted claims take the same routing rule as the scanning ones.
-              -- A continuation is handed to a specific worker, so a mismatch is
-              -- unlikely rather than impossible; guarding it keeps the rule true
-              -- of every path that can claim, not merely most of them.
-              AND {release}
-              AND {step_ids}
-              -- Held for the process that keeps its journal, as every claim.
-              AND {holder}
+            WHERE {picked}
+              AND {claimable}
               -- Last, so the fence is tried on this row only if it is
               -- claimable at all.
               AND {fence_free}
@@ -5732,41 +7396,230 @@ impl WorkflowExecutionRepository {
                 r#"
             "#
             ),
-            due = START_DUE,
-            release = release_predicate(
-                "$4",
-                "workflow_executions.namespace",
-                "workflow_executions.task_queue"
-            ),
-            step_ids = step_id_predicate("$8"),
+            picked = match &claimed {
+                ClaimedBy::Id(_) => "execution_id = $3".to_string(),
+                // The run picked as a scanning claim picks: by priority, then
+                // the longest waiting, skipping one another claim holds.
+                //
+                // Failing a run held, one not held that is cheap to replay:
+                // of the longest waiting, the first whose journal is short.
+                // A journal's event ids run 1, 2, ... per run, so its last
+                // is its length, read off the index as the claim reads it
+                // for `claimed_through_entry`. COALESCE looks for it only
+                // when no run held is ready.
+                ClaimedBy::OneOf { .. } => format!(
+                    "id = COALESCE( \
+                       (SELECT id FROM workflow_executions \
+                        WHERE execution_id = ANY($3::text[]) \
+                          AND task_queue = $11 AND namespace = $12 \
+                          AND {claimable} \
+                        ORDER BY priority DESC, submitted_at \
+                        LIMIT 1 \
+                        FOR UPDATE SKIP LOCKED), \
+                       (SELECT id FROM workflow_executions \
+                        WHERE $13::bigint > 0 \
+                          AND id IN ( \
+                            SELECT id FROM workflow_executions \
+                            WHERE $13::bigint > 0 \
+                              AND task_queue = $11 AND namespace = $12 \
+                              AND execution_id <> ALL($3::text[]) \
+                              AND {claimable} \
+                            ORDER BY priority DESC, submitted_at \
+                            LIMIT {looked_at}) \
+                          AND {claimable} \
+                          AND COALESCE(( \
+                            SELECT MAX(j.event_id) FROM workflow_execution_journal j \
+                            WHERE j.execution_id = workflow_executions.execution_id), 0) \
+                              <= $13::bigint \
+                        ORDER BY priority DESC, submitted_at \
+                        LIMIT 1 \
+                        FOR UPDATE SKIP LOCKED))",
+                    looked_at = MAX_UNHELD_RUNS_LOOKED_AT,
+                ),
+            },
+            claimable = claimable,
+            moving_to = moving_to("$4", ""),
             bind_step_ids = step_id_binding("$8", ""),
             fence_free = fence_free("workflow_executions"),
-            holder = holder_predicate("workflow_executions", "$7"),
+        )
+    }
+
+    /// The claim of [`claim_execution_by_id_from`](Self::claim_execution_by_id_from)
+    /// and [`claim_one_of_from`](Self::claim_one_of_from): the same row
+    /// changes under the same rules, and only how the run is picked differs.
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_by_ids(
+        &self,
+        claimed: ClaimedBy<'_>,
+        identity: &str,
+        claim_timeout_secs: i64,
+        version_id: Option<&str>,
+        organization_id: Option<Uuid>,
+        worker_instance_id: Option<&str>,
+        step_ids: &[i16],
+    ) -> OrcherResult<Option<WorkflowExecution>> {
+        let execution_id = match &claimed {
+            ClaimedBy::Id(id) => (*id).to_string(),
+            ClaimedBy::OneOf {
+                execution_ids,
+                or_journal_up_to,
+                ..
+            } => format!(
+                "one of {} held runs, or one with at most {or_journal_up_to} entries",
+                execution_ids.len()
+            ),
+        };
+        let execution_id = execution_id.as_str();
+
+        // Seconds, added to the database's NOW() as `claimed_at` is.
+        let claim_timeout_at = claim_timeout_secs as f64;
+        // The keys blocked anywhere in the organization: a claim by id does
+        // not know the run's namespace until it has it.
+        let (blocked_namespaces, blocked_keys): (Vec<String>, Vec<String>) = self
+            .handout_gate
+            .blocked_anywhere(organization_id)
+            .into_iter()
+            .unzip();
+
+        debug!(
+            execution_id = %execution_id,
+            identity = %identity,
+            claim_timeout_secs = claim_timeout_secs,
+            "Fast claim by execution_id"
         );
+
+        let sql = Self::claim_by_ids_sql(&claimed);
+        let places = self.handout_gate.holds_places(organization_id, None);
         let mut execution: Option<WorkflowExecution> = None;
-        for pool in self.scan_pools() {
-            let row: Option<WorkflowExecutionRow> = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+        // A poll for held runs reads, of their databases and its own, those
+        // that may have new runs for its queue (#251); a claim of one run
+        // reads where that run is.
+        let pools = self.pools_for_claim(&claimed);
+        let mut read = match &claimed {
+            ClaimedBy::OneOf {
+                task_queue,
+                namespace,
+                or_journal_up_to,
+                ..
+            } => {
+                // Not the held runs themselves, which change from poll to
+                // poll: one becoming ready marks its database.
+                let class = PollClass::of(&(
+                    "one_of",
+                    organization_id,
+                    version_id,
+                    step_ids,
+                    worker_instance_id,
+                    *or_journal_up_to,
+                ));
+                self.read_for(namespace, task_queue, class, pools)
+            }
+            ClaimedBy::Id(_) => Read::every(pools),
+        };
+        for pool in read.pools() {
+            let query = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                 .bind(identity)
-                .bind(claim_timeout_at)
-                .bind(execution_id)
-                .bind(version_id)
-                .bind(self.claim_node())
-                .bind(organization_id)
-                .bind(worker_instance_id)
-                .bind(step_ids)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| {
-                    error!(
-                        error = %e,
-                        execution_id = %execution_id,
-                        "Failed to claim execution by ID"
-                    );
-                    OrcherError::internal(format!("Failed to claim execution by ID: {}", e))
-                })?;
+                .bind(claim_timeout_at);
+            let query = match &claimed {
+                ClaimedBy::Id(id) => query.bind(*id),
+                ClaimedBy::OneOf { execution_ids, .. } => query.bind(*execution_ids),
+            }
+            .bind(version_id)
+            .bind(self.claim_node())
+            .bind(organization_id)
+            .bind(worker_instance_id)
+            .bind(step_ids)
+            .bind(&blocked_namespaces)
+            .bind(&blocked_keys);
+            let query = match &claimed {
+                ClaimedBy::Id(_) => query,
+                ClaimedBy::OneOf {
+                    task_queue,
+                    namespace,
+                    or_journal_up_to,
+                    ..
+                } => query
+                    .bind(*task_queue)
+                    .bind(*namespace)
+                    .bind(i64::from(*or_journal_up_to)),
+            };
+            let failed = |e: sqlx::Error| {
+                error!(
+                    error = %e,
+                    execution_id = %execution_id,
+                    "Failed to claim execution by ID"
+                );
+                OrcherError::internal(format!("Failed to claim execution by ID: {}", e))
+            };
+            // Where a namespace caps its keys' work in flight, the claim is
+            // made in a transaction and kept only once the gate admits the
+            // run's key, as a claim from the queue is: refused, it is undone
+            // and the run waits, as a run of a blocked key does.
+            let row: Option<WorkflowExecutionRow> = if places {
+                let mut tx = pool.begin().await.map_err(failed)?;
+                match query.fetch_optional(&mut *tx).await.map_err(failed)? {
+                    Some(row) => {
+                        let key = crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        );
+                        if self.handout_gate.admit(
+                            row.organization_id,
+                            &row.namespace,
+                            &key,
+                            row.fairness_weight,
+                        ) {
+                            if let Err(e) = tx.commit().await {
+                                self.handout_gate.take_back(
+                                    row.organization_id,
+                                    &row.namespace,
+                                    &key,
+                                );
+                                return Err(failed(e));
+                            }
+                            Some(row)
+                        } else {
+                            tx.rollback().await.map_err(failed)?;
+                            return Ok(None);
+                        }
+                    }
+                    None => {
+                        tx.commit().await.map_err(failed)?;
+                        None
+                    }
+                }
+            } else {
+                query.fetch_optional(pool).await.map_err(failed)?
+            };
             if let Some(row) = row {
+                if !places {
+                    self.handout_gate.handed_out(
+                        row.organization_id,
+                        &row.namespace,
+                        &crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        ),
+                        row.fairness_weight,
+                    );
+                }
                 execution = Some(row.into());
                 break;
+            }
+            read.found_nothing(pool);
+            // A claim of one run that missed on the database its id names,
+            // where the run nearly always is, asks whether it is there:
+            // then it was not claimable, as when another poll took it first,
+            // and the other databases are not read for it. They were, one
+            // statement each, for every such miss (#266). A run whose id
+            // names another database than its own is still looked for there.
+            if let ClaimedBy::Id(id) = &claimed {
+                if std::ptr::eq(pool, *read.pools().first().expect("this pool"))
+                    && read.pools().len() > 1
+                    && self.execution_is_on(pool, id).await?
+                {
+                    break;
+                }
             }
         }
 
@@ -5814,7 +7667,7 @@ impl WorkflowExecutionRepository {
         }
 
         let mut row: Option<StateRow> = None;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             row = sqlx::query_as(
                 r#"
                 SELECT status, claimed_by, claim_timeout_at, cancelled_at
@@ -5903,6 +7756,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -6000,6 +7856,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions we
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -6075,9 +7934,12 @@ impl WorkflowExecutionRepository {
     /// completed, is released: the process got the activation and never
     /// answered it. A parked execution — its activation completed and its
     /// claim kept until what it waits for arrives — is left alone: what wakes
-    /// it does not depend on the process that ran it. A claim recorded against
-    /// no process (a poll that named none, or a batch still in an engine's
-    /// prefetch buffer) is never released here.
+    /// it does not depend on the process that ran it. A batch still in an
+    /// engine's prefetch buffer is recorded against the process whose poll
+    /// claimed it, and released here with that process's other claims: left
+    /// claimed, it waited for the claim timeout whenever no other poll came
+    /// for its queue. A claim recorded against no process (a poll that named
+    /// none) is never released here.
     ///
     /// The activation is voided as it is released: `activation_seq` moves on,
     /// so if the process was not dead after all, only slow or cut off, its
@@ -6126,6 +7988,9 @@ impl WorkflowExecutionRepository {
                 UPDATE workflow_executions we
                 SET claimed_by = NULL,
                     claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
                     claim_timeout_at = NULL,
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
@@ -6206,6 +8071,96 @@ impl WorkflowExecutionRepository {
         Ok(released)
     }
 
+    /// Release, uncounted, the activations worker process
+    /// `worker_instance_id` of `organization_id` (the nil UUID for none) in
+    /// `namespace` was handed before `claimed_before` and has not answered,
+    /// except those of the executions in `held`: what a resuming worker
+    /// session says it holds, so every other was lost on a stream that
+    /// dropped before the worker read it.
+    ///
+    /// Released as [`release_claims_of_lapsed_workers`](Self::release_claims_of_lapsed_workers)
+    /// releases a dead process's: the activation is voided, so a completion
+    /// of it that arrives after all is acknowledged without being applied,
+    /// and a row whose fence is held is left as it is. A claim made since
+    /// `claimed_before`, on the resumed session, is never released here.
+    pub async fn release_unheld_claims_of_instance(
+        &self,
+        organization_id: Uuid,
+        namespace: &str,
+        worker_instance_id: &str,
+        claimed_before: Timestamptz,
+        held: &[String],
+    ) -> OrcherResult<Vec<ReleasedClaim>> {
+        if worker_instance_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut released = Vec::new();
+        for pool in self.scan_pools() {
+            let rows = sqlx::query_as::<_, (String, String, String)>(&format!(
+                r#"
+                UPDATE workflow_executions we
+                SET claimed_by = NULL,
+                    claimed_at = NULL,
+                    -- Ready from now, or from when its wake-up was deferred; one
+                    -- not claimed has been ready since before (V122).
+                    ready_at = CASE WHEN we.claimed_at IS NULL THEN we.ready_at WHEN we.pending_requeue THEN COALESCE(we.pending_requeue_at, NOW()) ELSE NOW() END,
+                    claim_timeout_at = NULL,
+                    claim_renewed_at = NULL,
+                    claimed_on_node = NULL,
+                    claimed_by_instance = NULL,
+                    activation_seq = we.activation_seq + 1,
+                    pending_requeue = FALSE,
+                    pending_requeue_at = NULL,
+                    updated_at = NOW()
+                FROM (
+                    -- From the partial index over activations still out (V061).
+                    SELECT c.id
+                    FROM workflow_executions c
+                    WHERE c.claimed_by_instance = $3
+                      AND c.claimed_by IS NOT NULL
+                      AND c.activation_seq > COALESCE(c.completed_activation, 0)
+                      AND c.claimed_at < $4
+                      AND c.namespace = $2
+                      AND COALESCE(c.organization_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                          = $1
+                      AND c.execution_id <> ALL($5::text[])
+                    OFFSET 0
+                ) AS candidate
+                WHERE we.id = candidate.id
+                  AND we.claimed_by_instance = $3
+                  AND we.claimed_by IS NOT NULL
+                  AND we.claimed_at < $4
+                  AND we.activation_seq > COALESCE(we.completed_activation, 0)
+                  AND we.status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                  AND {fence_free}
+                RETURNING we.execution_id, we.task_queue, we.namespace
+                "#,
+                fence_free = fence_free("we"),
+            ))
+            .bind(organization_id)
+            .bind(namespace)
+            .bind(worker_instance_id)
+            .bind(claimed_before)
+            .bind(held)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to release the activations a worker did not receive: {e}"
+                ))
+            })?;
+            released.extend(
+                rows.into_iter()
+                    .map(|(execution_id, task_queue, namespace)| ReleasedClaim {
+                        execution_id,
+                        task_queue,
+                        namespace,
+                    }),
+            );
+        }
+        Ok(released)
+    }
+
     /// Wake the parked executions whose wake-up was lost: an outcome of
     /// something they wait on was recorded, and nothing released their claim.
     ///
@@ -6217,12 +8172,13 @@ impl WorkflowExecutionRepository {
     /// error. This finds those executions and releases them through
     /// [`release_claim_to_resume_on`], as the lost wake-up would have.
     ///
-    /// Read from the outcomes journaled between `since` and `grace_secs` ago,
-    /// through the journal's time index, rather than from every parked
+    /// Read from the outcomes journaled from `since` up to `until`, through
+    /// the journal's time index, rather than from every parked
     /// execution: a deployment can have hundreds of thousands parked, and only
     /// the few with a recent outcome can be waiting on a lost wake-up. An
-    /// outcome counts when it is newer than the execution's claim, since the
-    /// activation that parked it was handed out before the outcome existed;
+    /// outcome counts when the activation that parked the execution did not
+    /// read it: past where its journal ended (`observed_through_entry`), or,
+    /// where that is not recorded, newer than the execution's claim;
     /// one that arrived while an activation was out left its wake-up pending
     /// for that activation's completion, so a parked execution with such an
     /// outcome is one whose wake-up went missing. A task's outcome counts only
@@ -6231,22 +8187,24 @@ impl WorkflowExecutionRepository {
     /// failure whose retry is waiting does not wake the workflow, and another
     /// task still open does not hold it back. Timer, child and event outcomes
     /// count as they are.
-    /// `grace_secs`
-    /// leaves the ordinary wake-up, which follows its outcome by milliseconds,
-    /// time to happen first.
+    /// An outcome
+    /// counts only once it is `grace_secs` old, which leaves the ordinary
+    /// wake-up, following its outcome by milliseconds, time to happen first;
+    /// the caller keeps `until` at least that old.
     ///
     /// Safe on every replica at once: the release re-checks that the
     /// execution is still parked on the claim it had, so each is released —
     /// and returned for a continuation — by one caller.
     ///
-    /// At most `limit` candidates are taken, so that a sweep after an outage,
-    /// reading a whole claim timeout's outcomes, does not hold up the rest of
-    /// the reclaimer's tick with one release per candidate. The `bool` is true
-    /// when the limit was reached: the caller reads the same window again,
-    /// where the executions released this time are no longer parked.
+    /// At most `limit` candidates are taken, so that a window holding many
+    /// lost wake-ups does not hold up the rest of the reclaimer's tick with
+    /// one release per candidate. The `bool` is true when the limit was
+    /// reached: the caller reads the same window again, where the executions
+    /// released this time are no longer parked.
     pub async fn wake_parked_with_unconsumed_outcomes(
         &self,
         since: Timestamptz,
+        until: Timestamptz,
         grace_secs: i64,
         limit: i64,
     ) -> OrcherResult<(Vec<ReleasedClaim>, bool)> {
@@ -6264,7 +8222,7 @@ impl WorkflowExecutionRepository {
                     SELECT DISTINCT j.execution_id
                     FROM workflow_execution_journal j
                     WHERE j.timestamp >= $1
-                      AND j.timestamp < NOW() - make_interval(secs => $2)
+                      AND j.timestamp < $5
                       AND j.event_type = ANY($3)
                 ) recent
                 JOIN workflow_executions we ON we.execution_id = recent.execution_id
@@ -6273,14 +8231,24 @@ impl WorkflowExecutionRepository {
                       SELECT 1 FROM workflow_execution_journal j
                       WHERE j.execution_id = we.execution_id
                         AND j.event_type = ANY($3)
-                        AND j.timestamp > we.claimed_at
+                        -- Not read by the activation that parked it: past
+                        -- where that activation's journal ended, when that
+                        -- is known; recorded after its claim otherwise. An
+                        -- outcome's timestamp is its transaction's start, so
+                        -- one committed just after a claim can carry an
+                        -- earlier time than the claim and still be unread.
+                        AND CASE
+                            WHEN we.observed_through_entry IS NOT NULL
+                                THEN j.event_id > we.observed_through_entry
+                            ELSE j.timestamp > we.claimed_at
+                        END
                         AND j.timestamp < NOW() - make_interval(secs => $2)
                         AND (j.event_type NOT LIKE 'Task%'
                              OR NOT EXISTS (
                                  SELECT 1 FROM task_executions t
                                  WHERE t.workflow_id = we.id
                                    AND t.task_id = j.payload->>'task_id'
-                                   AND t.status IN ('scheduled', 'started')))
+                                   AND (t.status IN ('scheduled', 'started')) IS TRUE))
                   )
                 LIMIT $4
                 "#,
@@ -6290,6 +8258,7 @@ impl WorkflowExecutionRepository {
             .bind(grace_secs as f64)
             .bind(WAKING_OUTCOMES)
             .bind(remaining)
+            .bind(until)
             .fetch_all(pool)
             .await
             .map_err(|e| {
@@ -6342,23 +8311,23 @@ impl WorkflowExecutionRepository {
     /// claimed, its workflow waited until the claim timed out. Only while the
     /// claim is still exactly that one, the activation not completed; one
     /// taken back or handed on since is left alone. Returns the execution's
-    /// queue and namespace if it was released and its run has not ended, for
-    /// the caller to wake.
+    /// queue, namespace and organization if it was released and its run has
+    /// not ended, for the caller to wake.
     pub async fn release_undelivered(
         &self,
         execution_id: &str,
         activation: i64,
         claimed_by: &str,
-    ) -> OrcherResult<Option<(String, String)>> {
+    ) -> OrcherResult<Option<DeferredResume>> {
         for pool in self.scan_pools() {
-            let released: Option<(String, String, String)> = sqlx::query_as(
+            let released: Option<(String, String, String, Option<Uuid>)> = sqlx::query_as(
                 "UPDATE workflow_executions \
-                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
+                 SET claimed_by = NULL, claimed_at = NULL, ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END, claim_timeout_at = NULL, claim_renewed_at = NULL, \
                      claimed_on_node = NULL, claimed_by_instance = NULL, \
                      pending_requeue = FALSE, pending_requeue_at = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
                    AND COALESCE(completed_activation, 0) < activation_seq \
-                 RETURNING task_queue, namespace, status",
+                 RETURNING task_queue, namespace, status, organization_id",
             )
             .bind(execution_id)
             .bind(activation)
@@ -6368,12 +8337,16 @@ impl WorkflowExecutionRepository {
             .map_err(|e| {
                 OrcherError::internal(format!("Failed to release an undelivered claim: {e}"))
             })?;
-            if let Some((task_queue, namespace, status)) = released {
+            if let Some((task_queue, namespace, status, organization_id)) = released {
                 let ended = matches!(
                     status.as_str(),
                     "completed" | "failed" | "cancelled" | "terminated" | "timed_out"
                 );
-                return Ok((!ended).then_some((task_queue, namespace)));
+                return Ok((!ended).then_some(DeferredResume {
+                    task_queue,
+                    namespace,
+                    organization_id,
+                }));
             }
         }
         Ok(None)
@@ -6399,8 +8372,8 @@ impl WorkflowExecutionRepository {
         for pool in self.scan_pools() {
             let released = sqlx::query(
                 "UPDATE workflow_executions \
-                 SET claimed_by = NULL, claimed_at = NULL, claim_timeout_at = NULL, claim_renewed_at = NULL, \
-                     claimed_on_node = NULL, updated_at = NOW() \
+                 SET claimed_by = NULL, claimed_at = NULL, ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END, claim_timeout_at = NULL, claim_renewed_at = NULL, \
+                     claimed_on_node = NULL, claimed_by_instance = NULL, updated_at = NOW() \
                  WHERE execution_id = $1 AND activation_seq = $2 AND claimed_by = $3 \
                    AND claimed_on_node = $4",
             )
@@ -6449,7 +8422,10 @@ impl WorkflowExecutionRepository {
         // With clustering on, each node scans only its own shards: every node
         // runs this pass, and a retry of a run another node owns would only be
         // refused by the fence.
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             concat!(
                 r#"
@@ -6471,7 +8447,7 @@ impl WorkflowExecutionRepository {
             shard = shard_predicate("workflow_executions", 2),
         );
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             let batch = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                 .bind(limit as i32)
                 .bind(los.clone())
@@ -6521,7 +8497,7 @@ impl WorkflowExecutionRepository {
             WHERE execution_id = $3
             "#;
         let mut affected = 0u64;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let result = sqlx::query(sql)
                 .bind(retry_count)
                 .bind(next_retry_at)
@@ -6535,6 +8511,9 @@ impl WorkflowExecutionRepository {
                     ))
                 })?;
             affected += result.rows_affected();
+            if affected > 0 {
+                break;
+            }
         }
 
         if affected == 0 {
@@ -6584,7 +8563,7 @@ impl WorkflowExecutionRepository {
             )::text
             FROM due
             "#;
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let updated = sqlx::query(sql)
                 .bind(next_retry_at)
                 .bind(execution_id)
@@ -6674,7 +8653,10 @@ impl WorkflowExecutionRepository {
         limit: usize,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         // Scoped to this node's shards like the retry pass it recovers.
-        let (los, his, min, max) = self.owned_bounds();
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
         let sql = format!(
             concat!(
                 r#"
@@ -6692,7 +8674,7 @@ impl WorkflowExecutionRepository {
             shard = shard_predicate("workflow_executions", 3),
         );
         let mut rows: Vec<WorkflowExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
+        for &pool in &pools {
             rows.extend(
                 sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
                     .bind(grace_secs as f64)
@@ -6769,7 +8751,7 @@ impl WorkflowExecutionRepository {
     /// touching `max_retries`, which a reset carries forward as the policy.
     /// Only a failed or timed-out run is touched.
     pub async fn settle_failure(&self, execution_id: &str) -> OrcherResult<()> {
-        for pool in self.scan_pools() {
+        for pool in self.pools_for_execution(execution_id) {
             let done = sqlx::query(
                 r#"
                 UPDATE workflow_executions
@@ -6879,6 +8861,7 @@ impl WorkflowExecutionRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use sqlx::PgPool;
 
     #[test]
@@ -7447,7 +9430,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_atomic() {
-        // Task #5: Test atomic creation of workflow execution + outbox task
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test atomic creation of workflow execution + outbox task
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7465,7 +9450,7 @@ mod tests {
         });
 
         let idempotency_key = format!("test_key_{}", Uuid::new_v4());
-        let task_queue = "test-queue";
+        let task_queue = &queue;
 
         // Create execution and outbox task atomically
         let result = repo
@@ -7509,13 +9494,15 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_idempotency() {
-        // Task #5: Test idempotency - duplicate key should not fail
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test idempotency - duplicate key should not fail
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
         let execution_id = format!("test_exec_{}", Uuid::new_v4());
         let idempotency_key = format!("test_key_{}", Uuid::new_v4());
-        let task_queue = "test-queue";
+        let task_queue = &queue;
 
         let execution1 = WorkflowExecution::builder()
             .execution_id(execution_id.clone())
@@ -7558,7 +9545,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_rollback_on_error() {
-        // Task #5: Test transaction rollback if outbox creation fails
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test transaction rollback if outbox creation fails
         // This is harder to test directly, but we can verify that if the transaction
         // fails, neither the execution nor the outbox task are created
 
@@ -7582,7 +9571,7 @@ mod tests {
         let idempotency_key = format!("test_key_{}", Uuid::new_v4());
 
         let result = repo
-            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), "test-queue")
+            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), &queue)
             .await;
 
         // Should fail
@@ -7611,7 +9600,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_create_with_outbox_task_prevents_orphans() {
-        // Task #5: Verify that we cannot have orphan executions
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Verify that we cannot have orphan executions
         // (execution created but no outbox task) with the atomic approach
 
         let pool = create_test_pool().await;
@@ -7631,7 +9622,7 @@ mod tests {
 
         // Create atomically
         let result = repo
-            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), "test-queue")
+            .create_with_outbox_task(&execution, payload, idempotency_key.clone(), &queue)
             .await;
 
         assert!(result.is_ok());
@@ -7660,13 +9651,15 @@ mod tests {
     }
 
     // ========================================================================
-    // Task #9: Unit Tests for Claim/Release Operations
+    // Unit Tests for Claim/Release Operations
     // ========================================================================
 
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_success() {
-        // Task #9: Test successful claiming of next available execution
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test successful claiming of next available execution
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7679,14 +9672,14 @@ mod tests {
             .parameters(serde_json::json!({"key": "value"}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         let created = repo.create(&execution).await.unwrap();
 
         // Claim the execution
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -7702,7 +9695,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_skip_locked() {
-        // Task #9: Test that SELECT FOR UPDATE SKIP LOCKED works
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test that SELECT FOR UPDATE SKIP LOCKED works
         // When one service claims, another service should skip it
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -7716,14 +9711,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Service 1 claims
         let claimed1 = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -7731,7 +9726,7 @@ mod tests {
 
         // Service 2 tries to claim - should get nothing (execution already claimed)
         let claimed2 = repo
-            .claim_and_get_next("test-queue", "test", "service-2", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-2", 60, None, None)
             .await
             .unwrap();
 
@@ -7744,7 +9739,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_filters_by_task_queue() {
-        // Task #9: Test that claim filters by task queue
+        // Test that claim filters by task queue
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7796,7 +9791,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_and_get_next_respects_priority() {
-        // Task #9: Test that claims respect priority ordering
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test that claims respect priority ordering
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7810,7 +9807,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        low_priority.task_queue = "test-queue".to_string();
+        low_priority.task_queue = queue.clone();
         low_priority.status = "running".to_string();
 
         let mut high_priority = WorkflowExecution::builder()
@@ -7822,7 +9819,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        high_priority.task_queue = "test-queue".to_string();
+        high_priority.task_queue = queue.clone();
         high_priority.status = "running".to_string();
 
         // Create low priority first
@@ -7832,7 +9829,7 @@ mod tests {
 
         // Claim should get high priority first
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -7847,7 +9844,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_success() {
-        // Task #9: Test releasing a claim
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test releasing a claim
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7860,13 +9859,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -7892,7 +9891,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_allows_reclaim() {
-        // Task #9: Test that releasing allows another service to claim
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test that releasing allows another service to claim
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7904,14 +9905,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Service 1 claims
         let claimed1 = repo
-            .claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -7921,7 +9922,7 @@ mod tests {
 
         // Service 2 can now claim
         let claimed2 = repo
-            .claim_and_get_next("test-queue", "test", "service-2", 60, None, None)
+            .claim_and_get_next(&queue, "test", "service-2", 60, None, None)
             .await
             .unwrap();
 
@@ -7932,7 +9933,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims() {
-        // Task #9: Test releasing stale claims from crashed services
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test releasing stale claims from crashed services
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7945,7 +9948,7 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         let created = repo.create(&execution).await.unwrap();
@@ -7986,6 +9989,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_get_available_count() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -7999,7 +10004,7 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = if i == 0 { "pending" } else { "queued" }.to_string();
 
             repo.create(&execution).await.unwrap();
@@ -8014,11 +10019,11 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        claimed_exec.task_queue = "test-queue".to_string();
+        claimed_exec.task_queue = queue.clone();
         claimed_exec.status = "running".to_string();
 
         let _created = repo.create(&claimed_exec).await.unwrap();
-        repo.claim_and_get_next("test-queue", "test", "service-1", 60, None, None)
+        repo.claim_and_get_next(&queue, "test", "service-1", 60, None, None)
             .await
             .unwrap();
 
@@ -8031,21 +10036,18 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        completed_exec.task_queue = "test-queue".to_string();
+        completed_exec.task_queue = queue.clone();
         completed_exec.status = "completed".to_string();
         repo.create(&completed_exec).await.unwrap();
 
         // Count available (unclaimed, non-terminal)
-        let count = repo
-            .get_available_count("test-queue", "test")
-            .await
-            .unwrap();
+        let count = repo.get_available_count(&queue, "test").await.unwrap();
 
         assert_eq!(count, 3, "Should have 3 available executions");
 
         // Different namespace should have 0
         let count_other = repo
-            .get_available_count("test-queue", "other-namespace")
+            .get_available_count(&queue, "other-namespace")
             .await
             .unwrap();
 
@@ -8055,6 +10057,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_execution_for_poll_alias() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Verify the polling alias works correctly
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
@@ -8067,14 +10071,24 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Use the polling-friendly alias
         let claimed = repo
-            .claim_execution_for_poll("test-queue", "test", "service-1", 60, None, None, None, &[])
+            .claim_execution_for_poll(
+                &queue,
+                "test",
+                "service-1",
+                60,
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap();
 
@@ -8088,6 +10102,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_reclaim_expired_returns_execution_ids() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8102,7 +10118,7 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = "running".to_string();
 
             let created = repo.create(&execution).await.unwrap();
@@ -8134,11 +10150,11 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        active_exec.task_queue = "test-queue".to_string();
+        active_exec.task_queue = queue.clone();
         active_exec.status = "running".to_string();
 
         let active = repo.create(&active_exec).await.unwrap();
-        repo.claim_and_get_next("test-queue", "test", "active-service", 3600, None, None)
+        repo.claim_and_get_next(&queue, "test", "active-service", 3600, None, None)
             .await
             .unwrap();
 
@@ -8174,7 +10190,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims_preserves_active() {
-        // Task #9: Test that active claims are not released
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test that active claims are not released
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8186,14 +10204,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "running".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Claim with future timeout (active claim)
         let claimed = repo
-            .claim_and_get_next("test-queue", "test", "active-service", 3600, None, None)
+            .claim_and_get_next(&queue, "test", "active-service", 3600, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -8217,7 +10235,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_stale_claims_multiple() {
-        // Task #9: Test releasing multiple stale claims at once
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        // Test releasing multiple stale claims at once
         let pool = create_test_pool().await;
         let repo = WorkflowExecutionRepository::new(pool.clone());
 
@@ -8231,7 +10251,7 @@ mod tests {
                 .parameters(serde_json::json!({}))
                 .build();
 
-            execution.task_queue = "test-queue".to_string();
+            execution.task_queue = queue.clone();
             execution.status = "running".to_string();
 
             let created = repo.create(&execution).await.unwrap();

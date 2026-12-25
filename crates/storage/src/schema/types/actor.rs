@@ -84,7 +84,7 @@ impl ActorState {
     /// name and key wrote the same one — so a fallback would hand one
     /// tenant's old state to whichever asked first, the very leak the scoped
     /// key closes. The price is that an organisation starts from empty state
-    /// for keys it last wrote before the fix; an operator who knows the owner
+    /// for keys written before keys were scoped; an operator who knows the owner
     /// can move a row by rewriting its key.
     pub fn build_key(
         organization_id: Option<uuid::Uuid>,
@@ -92,13 +92,31 @@ impl ActorState {
         instance_key: &str,
         state_key: &str,
     ) -> String {
-        match organization_id {
-            Some(org) => format!(
-                "org:{}:actor:{}:{}:{}",
-                org, actor_name, instance_key, state_key
-            ),
-            None => format!("actor:{}:{}:{}", actor_name, instance_key, state_key),
-        }
+        Self::build_key_in(
+            organization_id,
+            crate::repositories::domains::actor::DEFAULT_NAMESPACE,
+            actor_name,
+            instance_key,
+            state_key,
+        )
+    }
+
+    /// [`build_key`](Self::build_key) for an instance in `namespace`.
+    ///
+    /// The key names the namespace only when it is not "default", so state
+    /// written before actors were kept apart by namespace (V118) is the
+    /// default namespace's as it is. A namespace is letters, digits, `-` and
+    /// `_`, and its segment comes where every other key has `actor`, so no
+    /// key of one namespace is a key of another.
+    pub fn build_key_in(
+        organization_id: Option<uuid::Uuid>,
+        namespace: &str,
+        actor_name: &str,
+        instance_key: &str,
+        state_key: &str,
+    ) -> String {
+        let prefix = Self::key_prefix_in(organization_id, namespace, actor_name, instance_key);
+        format!("{prefix}{state_key}")
     }
 
     /// The prefix every key of one actor instance shares, for listing.
@@ -107,10 +125,30 @@ impl ActorState {
         actor_name: &str,
         instance_key: &str,
     ) -> String {
-        match organization_id {
-            Some(org) => format!("org:{}:actor:{}:{}:", org, actor_name, instance_key),
-            None => format!("actor:{}:{}:", actor_name, instance_key),
-        }
+        Self::key_prefix_in(
+            organization_id,
+            crate::repositories::domains::actor::DEFAULT_NAMESPACE,
+            actor_name,
+            instance_key,
+        )
+    }
+
+    /// [`key_prefix`](Self::key_prefix) for an instance in `namespace`.
+    pub fn key_prefix_in(
+        organization_id: Option<uuid::Uuid>,
+        namespace: &str,
+        actor_name: &str,
+        instance_key: &str,
+    ) -> String {
+        let organization = organization_id
+            .map(|org| format!("org:{org}:"))
+            .unwrap_or_default();
+        let namespace = if namespace == crate::repositories::domains::actor::DEFAULT_NAMESPACE {
+            String::new()
+        } else {
+            format!("ns:{namespace}:")
+        };
+        format!("{organization}{namespace}actor:{actor_name}:{instance_key}:")
     }
 
     /// Returns (actor_name, instance_key, state_key) or None if invalid.
@@ -121,6 +159,10 @@ impl ActorState {
         let parts: Vec<&str> = key.split(':').collect();
         let parts = match parts.as_slice() {
             ["org", _, rest @ ..] => rest.to_vec(),
+            other => other.to_vec(),
+        };
+        let parts = match parts.as_slice() {
+            ["ns", _, rest @ ..] => rest.to_vec(),
             other => other.to_vec(),
         };
         if parts.len() == 4 && parts[0] == "actor" {
@@ -346,6 +388,28 @@ mod tenancy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default namespace's keys are those written before actors were
+    /// kept apart by namespace; another namespace's name it, and still parse.
+    #[test]
+    fn a_state_key_names_its_namespace_unless_default() {
+        let org = uuid::Uuid::nil();
+        assert_eq!(
+            ActorState::build_key_in(Some(org), "default", "Cart", "u1", "items"),
+            format!("org:{org}:actor:Cart:u1:items")
+        );
+        assert_eq!(
+            ActorState::build_key_in(None, "default", "Cart", "u1", "items"),
+            "actor:Cart:u1:items"
+        );
+        let staging = ActorState::build_key_in(Some(org), "staging", "Cart", "u1", "items");
+        assert_eq!(staging, format!("org:{org}:ns:staging:actor:Cart:u1:items"));
+        assert!(!staging.starts_with(&ActorState::key_prefix(Some(org), "Cart", "u1")));
+        assert_eq!(
+            ActorState::parse_key(&staging),
+            Some(("Cart".into(), "u1".into(), "items".into()))
+        );
+    }
 
     #[test]
     fn test_build_key() {

@@ -23,12 +23,14 @@ use orcher_common::OrcherResult;
 use orcher_proto::orcher::v1::{ActorOperation, ExecutionStatus, OperationMode};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-use super::ready_operations::{Handlers, InMemoryReadyOperations, ReadyOperations};
+use orcher_storage::repositories::domains::actor::DEFAULT_NAMESPACE;
+
+use super::ready_operations::{Handlers, InMemoryReadyOperations, Poll, ReadyOperations, Taken};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -82,6 +84,12 @@ struct PendingOperation {
     /// The organization that invoked the operation, if the caller declared one
     organization_id: Option<Uuid>,
 
+    /// The namespace the actor instance is in
+    namespace: String,
+
+    /// Its dispatch priority; higher first
+    priority: u32,
+
     /// Channel to send result back to client
     response_tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
 }
@@ -122,12 +130,29 @@ struct PendingEntry {
     /// answer the operation.
     organization_id: Option<Uuid>,
 
-    /// The actor instance the operation runs on, as
-    /// [`ActorRouter::instance_key`] names it.
-    actor_key: String,
+    /// The namespace the instance is in.
+    namespace: String,
 
-    /// Whether the operation is shared, and so may not write state.
-    shared: bool,
+    /// The actor type the operation runs on.
+    actor_name: String,
+
+    /// The instance's key.
+    key: String,
+
+    /// Whether the operation holds its instance alone. Only such an operation
+    /// may append to the instance's streams.
+    exclusive: bool,
+
+    /// What its stream appends and its end take turns on.
+    gate: Arc<OperationGate>,
+
+    /// The operation as it was offered, to offer it again when its worker
+    /// hands it back.
+    operation: ActorOperation,
+
+    /// Whether its worker has begun on it, which a hand-back must not undo;
+    /// see [`Handout`].
+    handout: Arc<AtomicU8>,
 }
 
 /// Why a state write to an actor instance is refused.
@@ -143,6 +168,99 @@ pub enum StateWriteRefusal {
     /// before it moved here), one that has finished, or one of another
     /// instance.
     NotAdmitted,
+}
+
+/// Where an operation handed to a worker is, as [`PendingEntry::handout`]
+/// holds it: handed out and not begun on, begun on (it has read or written
+/// its instance's state, or appended to its streams), or being handed back.
+struct Handout;
+
+impl Handout {
+    const HANDED: u8 = 0;
+    const BEGUN: u8 = 1;
+    const HANDING_BACK: u8 = 2;
+}
+
+/// Why an operation could not be handed back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandBackRefusal {
+    /// This engine has no running operation by that id for the caller: it
+    /// has ended, or another engine admitted it, or it never existed.
+    NotRunning,
+    /// Its worker has begun on it: it read or wrote its instance's state, or
+    /// appended to its streams. It is to be completed instead.
+    Begun,
+}
+
+/// What an operation's stream appends and its end take turns on, so that once
+/// the operation has ended no append of it is still being stored: an append
+/// holds the gate open while it stores its chunks, and ending the operation
+/// waits for those appends and then shuts the gate.
+#[derive(Debug)]
+pub struct OperationGate {
+    open: tokio::sync::RwLock<bool>,
+    ended: tokio::sync::Notify,
+}
+
+impl OperationGate {
+    fn new() -> Self {
+        Self {
+            open: tokio::sync::RwLock::new(true),
+            ended: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Hold the gate open while an append is stored. None once the operation
+    /// has ended.
+    pub async fn hold(&self) -> Option<tokio::sync::RwLockReadGuard<'_, bool>> {
+        let open = self.open.read().await;
+        (*open).then_some(open)
+    }
+
+    /// Whether the operation has ended. Once it has, every append it made is
+    /// committed.
+    pub async fn has_ended(&self) -> bool {
+        !*self.open.read().await
+    }
+
+    /// Wakes once the operation ends. Enable it before
+    /// [`has_ended`](Self::has_ended), so an end in between still wakes it.
+    pub fn ended(&self) -> tokio::sync::futures::Notified<'_> {
+        self.ended.notified()
+    }
+
+    /// End the operation: wait for its appends being stored, then refuse any
+    /// more.
+    async fn end(&self) {
+        *self.open.write().await = false;
+        self.ended.notify_waiters();
+    }
+}
+
+/// The instance an operation that may append to its streams runs on.
+#[derive(Debug, Clone)]
+pub struct StreamWriterGrant {
+    /// The instance's organization.
+    pub organization_id: Option<Uuid>,
+    /// The instance's namespace.
+    pub namespace: String,
+    /// The actor type.
+    pub actor_name: String,
+    /// The instance's key.
+    pub key: String,
+    /// The operation's gate: hold it while storing the append.
+    pub gate: Arc<OperationGate>,
+}
+
+/// Why an operation may not append to its instance's streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamWriterRefusal {
+    /// This engine has no running operation by that id for the caller: it
+    /// has ended, or another engine admitted it, or it never existed.
+    NotRunning,
+    /// The operation is shared: it runs alongside others on its instance, and
+    /// only one that holds the instance alone may write to its streams.
+    Shared,
 }
 
 /// Per-key queue handle
@@ -182,6 +300,10 @@ pub struct ActorRouter {
 
     /// How long to wait for a dispatched operation's completion.
     completion_timeout: Duration,
+
+    /// The operation each running operation's execution id names, as the
+    /// state calls name it.
+    by_execution: Arc<DashMap<String, String>>,
 }
 
 impl ActorRouter {
@@ -194,6 +316,7 @@ impl ActorRouter {
             shared_in_flight: Arc::new(DashMap::new()),
             queue_seq: Arc::new(AtomicU64::new(0)),
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
+            by_execution: Arc::new(DashMap::new()),
         }
     }
 
@@ -215,10 +338,15 @@ impl ActorRouter {
         self.completion_timeout
     }
 
-    /// The name of an actor instance of one organization: what its queue is
-    /// kept under, and what places it on a node of a cluster.
-    pub fn instance_key(organization_id: Option<Uuid>, actor_name: &str, key: &str) -> String {
-        Self::build_tenant_actor_key(organization_id, actor_name, key)
+    /// The name of an actor instance of one organization and namespace: what
+    /// its queue is kept under, and what places it on a node of a cluster.
+    pub fn instance_key(
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        actor_name: &str,
+        key: &str,
+    ) -> String {
+        Self::build_tenant_actor_key(organization_id, namespace, actor_name, key)
     }
 
     /// The queue key for an actor instance of one organization.
@@ -227,15 +355,25 @@ impl ActorRouter {
     /// different instances. Sharing a queue made one wait on the other: an
     /// exclusive operation for an organization with no worker online, which
     /// only its own workers may now take, held the key until it timed out.
+    ///
+    /// Two namespaces are kept apart the same way. The default namespace's
+    /// keys are those every instance had before namespaces kept actors apart,
+    /// so its instances stay where they were placed.
     fn build_tenant_actor_key(
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         key: &str,
     ) -> String {
-        match organization_id {
-            Some(organization_id) => format!("{}/{}:{}", organization_id, actor_name, key),
-            None => format!("{}:{}", actor_name, key),
-        }
+        let organization = organization_id
+            .map(|organization_id| format!("{organization_id}/"))
+            .unwrap_or_default();
+        let namespace = if namespace == DEFAULT_NAMESPACE {
+            String::new()
+        } else {
+            format!("ns:{namespace}/")
+        };
+        format!("{organization}{namespace}{actor_name}:{key}")
     }
 
     /// Invoke an operation (called by client via InvokeOperation RPC)
@@ -254,6 +392,7 @@ impl ActorRouter {
     ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
         self.invoke_operation_for(
             None,
+            DEFAULT_NAMESPACE,
             actor_name,
             key,
             operation,
@@ -261,17 +400,20 @@ impl ActorRouter {
             mode,
             execution_id,
             metadata,
+            0,
         )
         .await
     }
 
     /// [`invoke_operation`](Self::invoke_operation) on behalf of an
-    /// organization. The operation is then dispatched only to that
-    /// organization's workers, and only they may complete it.
+    /// organization, on an instance in `namespace`. The operation is then
+    /// dispatched only to that organization's workers in that namespace, and
+    /// only the organization's may complete it.
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_operation_for(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: String,
         key: String,
         operation: String,
@@ -279,6 +421,7 @@ impl ActorRouter {
         mode: OperationMode,
         execution_id: String,
         metadata: HashMap<String, String>,
+        priority: u32,
     ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
         debug!(
             "Invoking operation: actor={}, key={}, operation={}, mode={:?}, execution_id={}",
@@ -298,6 +441,8 @@ impl ActorRouter {
             execution_id,
             metadata,
             organization_id,
+            namespace: namespace.to_string(),
+            priority,
             response_tx,
         };
 
@@ -309,7 +454,12 @@ impl ActorRouter {
     /// Enqueue an operation onto its key's queue, retrying if the send races
     /// a dispatcher shutting the queue down.
     async fn enqueue(&self, mut op: PendingOperation) -> OrcherResult<()> {
-        let actor_key = Self::build_tenant_actor_key(op.organization_id, &op.actor_name, &op.key);
+        let actor_key = Self::build_tenant_actor_key(
+            op.organization_id,
+            &op.namespace,
+            &op.actor_name,
+            &op.key,
+        );
 
         for attempt in 0..ENQUEUE_ATTEMPTS {
             let queue = self.get_or_create_queue(&actor_key);
@@ -376,31 +526,96 @@ impl ActorRouter {
         timeout: Duration,
         handlers: &Handlers,
     ) -> OrcherResult<Vec<ActorOperation>> {
-        self.poll_operations_for(None, service_id, max_operations, timeout, handlers)
-            .await
+        self.poll_operations_for(
+            None,
+            DEFAULT_NAMESPACE,
+            service_id,
+            max_operations,
+            timeout,
+            handlers,
+        )
+        .await
     }
 
     /// [`poll_operations`](Self::poll_operations) for a worker of one
-    /// organization, which is handed only that organization's operations.
+    /// organization in `namespace`, which is handed only that organization's
+    /// operations invoked in that namespace.
     /// The queue is shared by every tenant, so without this a worker would be
     /// given another organization's payload and the invoker's answer would
     /// then be refused to it at completion.
     pub async fn poll_operations_for(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         service_id: &str,
         max_operations: usize,
         timeout: Duration,
         handlers: &Handlers,
     ) -> OrcherResult<Vec<ActorOperation>> {
+        self.poll_operations_under(
+            organization_id,
+            namespace,
+            service_id,
+            max_operations,
+            timeout,
+            handlers,
+            None,
+        )
+        .await
+    }
+
+    /// [`poll_operations_for`](Self::poll_operations_for) for a poll made
+    /// under `registration`, which ends, handed nothing, once that is no
+    /// longer the worker's current registration.
+    ///
+    /// The operations are taken apart from the caller, so a poll given up
+    /// while they are taken (its client gone, the stream reset) loses none:
+    /// what it is not handed goes back for another poll to take.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_operations_under(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        max_operations: usize,
+        timeout: Duration,
+        handlers: &Handlers,
+        registration: Option<Arc<dyn PollRegistration>>,
+    ) -> OrcherResult<Vec<ActorOperation>> {
         debug!(
             "Worker polling for operations: service_id={}, max_operations={}, timeout={:?}",
             service_id, max_operations, timeout
         );
-        let operations = self
-            .ready
-            .take(organization_id, handlers, max_operations, timeout)
-            .await?;
+        let handoff = Arc::new(Handoff::new(registration));
+        let _given_up = PutBackIfGivenUp {
+            handoff: handoff.clone(),
+            ready: self.ready.clone(),
+        };
+        let ready = self.ready.clone();
+        let taker = handoff.clone();
+        let handlers = handlers.clone();
+        let namespace = namespace.to_string();
+        tokio::spawn(async move {
+            let taken = ready
+                .take(
+                    organization_id,
+                    &namespace,
+                    &handlers,
+                    max_operations,
+                    timeout,
+                    taker.as_ref(),
+                )
+                .await;
+            if let Some(unwanted) = taker.deliver(taken) {
+                ready.put_back(unwanted).await;
+            }
+        });
+        let operations: Vec<ActorOperation> = handoff
+            .receive()
+            .await?
+            .into_iter()
+            .map(|taken| taken.operation)
+            .collect();
         if operations.is_empty() {
             debug!("Poll timeout: service_id={}", service_id);
         } else {
@@ -411,6 +626,12 @@ impl ActorRouter {
             );
         }
         Ok(operations)
+    }
+
+    /// Wake every waiting poll, so each asks again whether its registration
+    /// is current: one has just ended.
+    pub async fn wake_polls(&self) {
+        self.ready.wake_polls().await;
     }
 
     /// Complete an operation (called by worker via CompleteActorOperation RPC)
@@ -441,6 +662,16 @@ impl ActorRouter {
             operation_id, result.status
         );
 
+        // Appends of the operation still being stored finish first, so a read
+        // that sees the operation ended has seen everything it wrote.
+        let gate = self
+            .pending_results
+            .get(&operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .map(|entry| entry.gate.clone());
+        if let Some(gate) = gate {
+            gate.end().await;
+        }
         let entry = match self.pending_results.remove_if(&operation_id, |_, entry| {
             crate::grpc::tenant::may_act_on(entry.organization_id, caller)
         }) {
@@ -485,6 +716,145 @@ impl ActorRouter {
         Ok(())
     }
 
+    /// Record that the worker running the operation `execution_id` names,
+    /// on the instance `actor_name`/`key` of `caller`'s organization, has
+    /// begun on it: it reads or writes the instance's state. It can then no
+    /// longer be handed back. An empty `execution_id` names no one operation,
+    /// so every operation running on the instance counts as begun.
+    pub fn begun(&self, caller: Option<Uuid>, actor_name: &str, key: &str, execution_id: &str) {
+        let of_instance = |entry: &PendingEntry| {
+            entry.actor_name == actor_name
+                && entry.key == key
+                && crate::grpc::tenant::may_act_on(entry.organization_id, caller)
+        };
+        if execution_id.is_empty() {
+            for entry in self.pending_results.iter() {
+                if of_instance(entry.value()) {
+                    Self::begin(&entry.handout);
+                }
+            }
+            return;
+        }
+        let Some(operation_id) = self.by_execution.get(execution_id).map(|id| id.clone()) else {
+            return;
+        };
+        if let Some(entry) = self.pending_results.get(&operation_id) {
+            if of_instance(entry.value()) {
+                Self::begin(&entry.handout);
+            }
+        }
+    }
+
+    fn begin(handout: &AtomicU8) {
+        let _ = handout.compare_exchange(
+            Handout::HANDED,
+            Handout::BEGUN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Hand back the operation `operation_id`, admitted here for `caller`'s
+    /// organization, that its worker was handed and has not begun on, for
+    /// another worker to be handed at once. It keeps its place on its
+    /// instance, and its invoker goes on waiting for it.
+    pub async fn hand_back(
+        &self,
+        caller: Option<Uuid>,
+        operation_id: &str,
+    ) -> Result<(), HandBackRefusal> {
+        let (organization_id, namespace, operation, handout) = self
+            .pending_results
+            .get(operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .map(|entry| {
+                (
+                    entry.organization_id,
+                    entry.namespace.clone(),
+                    entry.operation.clone(),
+                    entry.handout.clone(),
+                )
+            })
+            .ok_or(HandBackRefusal::NotRunning)?;
+        handout
+            .compare_exchange(
+                Handout::HANDED,
+                Handout::HANDING_BACK,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| HandBackRefusal::Begun)?;
+        let offered = self
+            .ready
+            .offer(organization_id, &namespace, operation)
+            .await;
+        handout.store(Handout::HANDED, Ordering::Release);
+        match offered {
+            Ok(()) => {
+                info!(operation_id, "Actor operation handed back, offered again");
+                Ok(())
+            }
+            Err(e) => {
+                // Not offered again, it stays its worker's: one that cannot
+                // run it fails it, and otherwise its completion timeout does.
+                error!(operation_id, error = %e, "Could not offer a handed-back operation again");
+                Err(HandBackRefusal::NotRunning)
+            }
+        }
+    }
+
+    /// The instance `operation_id` runs on, when it may append to that
+    /// instance's streams: it was admitted here for `caller`'s organization,
+    /// has not ended, and holds its instance alone.
+    pub fn stream_writer(
+        &self,
+        caller: Option<Uuid>,
+        operation_id: &str,
+    ) -> Result<StreamWriterGrant, StreamWriterRefusal> {
+        let entry = self
+            .pending_results
+            .get(operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .ok_or(StreamWriterRefusal::NotRunning)?;
+        if !entry.exclusive {
+            return Err(StreamWriterRefusal::Shared);
+        }
+        Self::begin(&entry.handout);
+        Ok(StreamWriterGrant {
+            organization_id: entry.organization_id,
+            namespace: entry.namespace.clone(),
+            actor_name: entry.actor_name.clone(),
+            key: entry.key.clone(),
+            gate: entry.gate.clone(),
+        })
+    }
+
+    /// The gate of `operation_id`, while it runs, admitted here for
+    /// `caller`'s organization. None means it has ended, or was never known
+    /// here.
+    pub fn operation_gate(
+        &self,
+        caller: Option<Uuid>,
+        operation_id: &str,
+    ) -> Option<Arc<OperationGate>> {
+        self.pending_results
+            .get(operation_id)
+            .filter(|entry| crate::grpc::tenant::may_act_on(entry.organization_id, caller))
+            .map(|entry| entry.gate.clone())
+    }
+
+    /// Whether state writes are currently rejected for this actor instance.
+    ///
+    /// True while shared (read-only) operations are in flight for the key: a
+    /// write racing concurrent shared operations would break their isolation,
+    /// so `SetState`/`DeleteState` are refused during a shared window.
+    ///
+    /// A write that names its operation is decided by
+    /// [`state_write_refusal_for`](Self::state_write_refusal_for) instead.
+    pub fn state_writes_blocked(&self, actor_name: &str, key: &str) -> bool {
+        self.state_writes_blocked_for(None, DEFAULT_NAMESPACE, actor_name, key)
+    }
+
     /// Whether a state write to an actor instance is refused, and why.
     ///
     /// A write naming the operation making it (`operation_id`) is accepted
@@ -499,44 +869,40 @@ impl ActorRouter {
     pub fn state_write_refusal_for(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         key: &str,
         operation_id: &str,
     ) -> Option<StateWriteRefusal> {
         if operation_id.is_empty() {
             return self
-                .state_writes_blocked_for(organization_id, actor_name, key)
+                .state_writes_blocked_for(organization_id, namespace, actor_name, key)
                 .then_some(StateWriteRefusal::SharedWindow);
         }
-        let actor_key = Self::build_tenant_actor_key(organization_id, actor_name, key);
         match self.pending_results.get(operation_id) {
-            Some(entry) if entry.actor_key == actor_key => {
-                entry.shared.then_some(StateWriteRefusal::SharedOperation)
+            Some(entry)
+                if entry.organization_id == organization_id
+                    && entry.namespace == namespace
+                    && entry.actor_name == actor_name
+                    && entry.key == key =>
+            {
+                (!entry.exclusive).then_some(StateWriteRefusal::SharedOperation)
             }
             _ => Some(StateWriteRefusal::NotAdmitted),
         }
     }
 
-    /// Whether state writes are currently rejected for this actor instance.
-    ///
-    /// True while shared (read-only) operations are in flight for the key: a
-    /// write racing concurrent shared operations would break their isolation,
-    /// so `SetState`/`DeleteState` are refused during a shared window. A write
-    /// that names its operation is decided by
-    /// [`state_write_refusal_for`](Self::state_write_refusal_for) instead.
-    pub fn state_writes_blocked(&self, actor_name: &str, key: &str) -> bool {
-        self.state_writes_blocked_for(None, actor_name, key)
-    }
-
     /// [`state_writes_blocked`](Self::state_writes_blocked) for an actor
-    /// instance of one organization, whose shared window is its own.
+    /// instance of one organization and namespace, whose shared window is
+    /// its own.
     pub fn state_writes_blocked_for(
         &self,
         organization_id: Option<Uuid>,
+        namespace: &str,
         actor_name: &str,
         key: &str,
     ) -> bool {
-        let actor_key = Self::build_tenant_actor_key(organization_id, actor_name, key);
+        let actor_key = Self::build_tenant_actor_key(organization_id, namespace, actor_name, key);
         self.shared_in_flight
             .get(&actor_key)
             .map(|count| *count > 0)
@@ -740,20 +1106,43 @@ impl ActorRouter {
             execution_id,
             metadata,
             organization_id,
+            namespace,
+            priority,
             response_tx,
         } = op;
 
         let (done_tx, done_rx) = oneshot::channel();
         let is_shared = mode == OperationMode::Shared;
+        let operation = ActorOperation {
+            operation_id: operation_id.clone(),
+            actor_name: actor_name.clone(),
+            key: key.clone(),
+            operation,
+            payload,
+            mode: mode as i32,
+            execution_id: execution_id.clone(),
+            metadata,
+            priority,
+            attempt: crate::actor::ready_operations::OPERATION_ATTEMPT,
+        };
 
+        if !execution_id.is_empty() {
+            self.by_execution
+                .insert(execution_id.clone(), operation_id.clone());
+        }
         self.pending_results.insert(
             operation_id.clone(),
             PendingEntry {
                 response_tx,
                 done_tx,
                 organization_id,
-                actor_key: actor_key.to_string(),
-                shared: is_shared,
+                namespace: namespace.clone(),
+                actor_name,
+                key,
+                exclusive: !is_shared,
+                gate: Arc::new(OperationGate::new()),
+                operation: operation.clone(),
+                handout: Arc::new(AtomicU8::new(Handout::HANDED)),
             },
         );
 
@@ -766,19 +1155,7 @@ impl ActorRouter {
 
         let offered = self
             .ready
-            .offer(
-                organization_id,
-                ActorOperation {
-                    operation_id: operation_id.clone(),
-                    actor_name,
-                    key,
-                    operation,
-                    payload,
-                    mode: mode as i32,
-                    execution_id,
-                    metadata,
-                },
-            )
+            .offer(organization_id, &namespace, operation)
             .await;
         if let Err(e) = offered {
             // No worker can be handed it. Failing the invoker drops the
@@ -788,6 +1165,7 @@ impl ActorRouter {
                 operation_id, actor_key, e
             );
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
+                entry.gate.end().await;
                 let _ = entry.response_tx.send(Err(e));
             }
         }
@@ -800,10 +1178,16 @@ impl ActorRouter {
         let pending_results = self.pending_results.clone();
         let ready = self.ready.clone();
         let shared_in_flight = self.shared_in_flight.clone();
+        let by_execution = self.by_execution.clone();
         let completion_timeout = self.completion_timeout;
         let actor_key = actor_key.to_string();
+        let forget = ForgetExecution {
+            by_execution,
+            execution_id,
+        };
 
         async move {
+            let _forget = forget;
             // done_tx is fired or dropped exactly when the pending entry
             // leaves the map, so any resolution here means "finished".
             if tokio::time::timeout(completion_timeout, done_rx)
@@ -814,6 +1198,12 @@ impl ActorRouter {
                 // after polling). Fail the client and unblock the key.
                 // A worker may not have taken it at all; none is to now.
                 ready.withdraw(&operation_id).await;
+                let gate = pending_results
+                    .get(&operation_id)
+                    .map(|entry| entry.gate.clone());
+                if let Some(gate) = gate {
+                    gate.end().await;
+                }
                 if let Some((_, entry)) = pending_results.remove(&operation_id) {
                     warn!(
                         "Operation timed out awaiting completion: operation_id={}, actor_key={}, timeout={:?}",
@@ -889,12 +1279,281 @@ impl OperationResult {
     }
 }
 
+/// Whether the registration a poll was made under is still its worker's
+/// current one.
+#[async_trait::async_trait]
+pub trait PollRegistration: Send + Sync {
+    /// False once the registration has ended, or been replaced.
+    async fn is_current(&self) -> bool;
+}
+
+/// Where the operations taken for one poll are passed to it.
+struct Handoff {
+    state: std::sync::Mutex<HandoffState>,
+    /// Woken when the operations are delivered.
+    delivered: tokio::sync::Notify,
+    /// Woken when the poll is given up.
+    given_up: tokio::sync::Notify,
+    registration: Option<Arc<dyn PollRegistration>>,
+}
+
+enum HandoffState {
+    Taking,
+    Delivered(OrcherResult<Vec<Taken>>),
+    Received,
+    GivenUp,
+}
+
+impl Handoff {
+    fn new(registration: Option<Arc<dyn PollRegistration>>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(HandoffState::Taking),
+            delivered: tokio::sync::Notify::new(),
+            given_up: tokio::sync::Notify::new(),
+            registration,
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HandoffState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Pass the poll what was taken for it. Returns it when the poll was
+    /// given up, to be put back.
+    fn deliver(&self, taken: OrcherResult<Vec<Taken>>) -> Option<Vec<Taken>> {
+        let mut state = self.state();
+        if matches!(*state, HandoffState::GivenUp) {
+            return taken.ok();
+        }
+        *state = HandoffState::Delivered(taken);
+        drop(state);
+        // A permit, so a receive that has not started waiting yet sees it.
+        self.delivered.notify_one();
+        None
+    }
+
+    /// What was taken for the poll, once it is.
+    async fn receive(&self) -> OrcherResult<Vec<Taken>> {
+        loop {
+            {
+                let mut state = self.state();
+                if matches!(*state, HandoffState::Delivered(_)) {
+                    if let HandoffState::Delivered(taken) =
+                        std::mem::replace(&mut *state, HandoffState::Received)
+                    {
+                        return taken;
+                    }
+                }
+            }
+            self.delivered.notified().await;
+        }
+    }
+
+    /// Give up the poll. Returns what was delivered to it and not yet
+    /// received, to be put back.
+    fn give_up(&self) -> Option<Vec<Taken>> {
+        let previous = std::mem::replace(&mut *self.state(), HandoffState::GivenUp);
+        self.given_up.notify_waiters();
+        match previous {
+            HandoffState::Delivered(Ok(taken)) => Some(taken),
+            _ => None,
+        }
+    }
+
+    fn is_given_up(&self) -> bool {
+        matches!(*self.state(), HandoffState::GivenUp)
+    }
+}
+
+#[async_trait::async_trait]
+impl Poll for Handoff {
+    async fn abandoned(&self) {
+        loop {
+            let given_up = self.given_up.notified();
+            tokio::pin!(given_up);
+            given_up.as_mut().enable();
+            if self.is_given_up() {
+                return;
+            }
+            given_up.await;
+        }
+    }
+
+    async fn wanted(&self) -> bool {
+        if self.is_given_up() {
+            return false;
+        }
+        match &self.registration {
+            Some(registration) => registration.is_current().await,
+            None => true,
+        }
+    }
+}
+
+/// Forgets which operation its execution id names once the operation has
+/// ended, however its completion future ends.
+struct ForgetExecution {
+    by_execution: Arc<DashMap<String, String>>,
+    execution_id: String,
+}
+
+impl Drop for ForgetExecution {
+    fn drop(&mut self) {
+        if !self.execution_id.is_empty() {
+            self.by_execution.remove(&self.execution_id);
+        }
+    }
+}
+
+/// Gives up its poll when dropped: once the poll has returned, which leaves
+/// nothing to give up, or when the poll itself is dropped because its client
+/// has gone. Whatever was taken for it and not received goes back.
+struct PutBackIfGivenUp {
+    handoff: Arc<Handoff>,
+    ready: Arc<dyn ReadyOperations>,
+}
+
+impl Drop for PutBackIfGivenUp {
+    fn drop(&mut self) {
+        if let Some(taken) = self.handoff.give_up() {
+            if !taken.is_empty() {
+                let ready = self.ready.clone();
+                tokio::spawn(async move { ready.put_back(taken).await });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const KEY: &str = "user-123";
     const ACTOR: &str = "TestActor";
+
+    /// What was taken for a poll goes back when the poll is given up, its
+    /// client gone, before it receives it, and when it is given up while
+    /// still taking.
+    #[tokio::test]
+    async fn operations_taken_for_a_poll_given_up_go_back() {
+        use crate::actor::ready_operations::UntilTimeout;
+        let ready: Arc<dyn ReadyOperations> = Arc::new(InMemoryReadyOperations::new());
+        let handlers = handlers(&[(ACTOR, "op")]);
+        let offer = |id: &str| {
+            let ready = ready.clone();
+            let operation = ActorOperation {
+                operation_id: id.to_string(),
+                actor_name: ACTOR.to_string(),
+                operation: "op".to_string(),
+                ..Default::default()
+            };
+            async move { ready.offer(None, "default", operation).await.unwrap() }
+        };
+        let take = || {
+            let ready = ready.clone();
+            let handlers = handlers.clone();
+            async move {
+                ready
+                    .take(
+                        None,
+                        "default",
+                        &handlers,
+                        10,
+                        Duration::from_millis(200),
+                        &UntilTimeout,
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|taken| taken.operation.operation_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // Delivered, then the poll is dropped before it receives it.
+        offer("delivered").await;
+        let taken = ready
+            .take(
+                None,
+                "default",
+                &handlers,
+                10,
+                Duration::from_millis(200),
+                &UntilTimeout,
+            )
+            .await
+            .unwrap();
+        let handoff = Arc::new(Handoff::new(None));
+        assert!(handoff.deliver(Ok(taken)).is_none());
+        drop(PutBackIfGivenUp {
+            handoff,
+            ready: ready.clone(),
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(take().await, ["delivered"]);
+
+        // Given up while still taking: what it takes is put back.
+        offer("late").await;
+        let handoff = Handoff::new(None);
+        assert!(handoff.give_up().is_none());
+        assert!(!handoff.wanted().await);
+        let taken = ready
+            .take(
+                None,
+                "default",
+                &handlers,
+                10,
+                Duration::from_millis(200),
+                &UntilTimeout,
+            )
+            .await
+            .unwrap();
+        let unwanted = handoff.deliver(Ok(taken)).expect("handed back");
+        ready.put_back(unwanted).await;
+        assert_eq!(take().await, ["late"]);
+    }
+
+    /// A poll dropped while it waits, as when its client goes, takes nothing
+    /// offered after.
+    #[tokio::test]
+    async fn a_poll_dropped_while_waiting_takes_nothing() {
+        let router = ActorRouter::new();
+        let handlers = handlers(&[(ACTOR, "op")]);
+        let waiting = {
+            let router = router.clone();
+            let handlers = handlers.clone();
+            tokio::spawn(async move {
+                router
+                    .poll_operations("gone", 10, Duration::from_secs(30), &handlers)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiting.abort();
+        let _ = waiting.await;
+
+        router
+            .ready
+            .offer(
+                None,
+                "default",
+                ActorOperation {
+                    operation_id: "op-1".to_string(),
+                    actor_name: ACTOR.to_string(),
+                    operation: "op".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let handed = router
+            .poll_operations("running", 10, Duration::from_secs(2), &handlers)
+            .await
+            .unwrap();
+        assert_eq!(handed.len(), 1, "the operation went to the live poll");
+    }
 
     /// A worker handling the given operations.
     fn handlers(pairs: &[(&str, &str)]) -> Handlers {
@@ -1048,6 +1707,88 @@ mod tests {
         assert_eq!(trailing[0].operation, "read3");
     }
 
+    /// An operation handed back before its worker began on it goes to the
+    /// next poll, keeps its instance (the next operation still waits behind
+    /// it), and its invoker is answered by the worker that runs it.
+    #[tokio::test]
+    async fn an_operation_handed_back_goes_to_the_next_worker() {
+        let router = ActorRouter::new();
+        let (_id, rx) = invoke(&router, "op", OperationMode::Exclusive).await;
+        let (_next, _next_rx) = invoke(&router, "op2", OperationMode::Exclusive).await;
+        let first = poll_n(&router, 1).await.remove(0);
+
+        router
+            .hand_back(None, &first.operation_id)
+            .await
+            .expect("hand the operation back");
+        let again = poll_n(&router, 1).await.remove(0);
+        assert_eq!(again.operation_id, first.operation_id);
+        assert_eq!(again.payload, b"payload");
+        assert_no_work(&router).await;
+
+        router
+            .complete_operation(
+                again.operation_id.clone(),
+                OperationResult::success(b"ran".to_vec(), 1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rx.await.unwrap().unwrap(), b"ran");
+        assert_eq!(poll_n(&router, 1).await[0].operation, "op2");
+    }
+
+    /// Once its worker has read or written its instance's state, an
+    /// operation is not handed back; nor is one that has ended or that
+    /// another organization's caller names.
+    #[tokio::test]
+    async fn an_operation_begun_on_is_not_handed_back() {
+        let router = ActorRouter::new();
+        invoke(&router, "op", OperationMode::Exclusive).await;
+        let op = poll_n(&router, 1).await.remove(0);
+
+        assert_eq!(
+            router
+                .hand_back(Some(Uuid::new_v4()), &op.operation_id)
+                .await,
+            Err(HandBackRefusal::NotRunning),
+            "another organization handed it back"
+        );
+        router.begun(None, ACTOR, KEY, "another-execution");
+        router.begun(None, "OtherActor", KEY, &op.execution_id);
+        router.begun(None, ACTOR, KEY, &op.execution_id);
+        assert_eq!(
+            router.hand_back(None, &op.operation_id).await,
+            Err(HandBackRefusal::Begun)
+        );
+        complete_ok(&router, &op.operation_id).await;
+        assert_eq!(
+            router.hand_back(None, &op.operation_id).await,
+            Err(HandBackRefusal::NotRunning),
+            "an ended operation was handed back"
+        );
+    }
+
+    /// Another operation's state calls do not count as this one's.
+    #[tokio::test]
+    async fn only_its_own_state_calls_begin_an_operation() {
+        let router = ActorRouter::new();
+        invoke(&router, "op", OperationMode::Exclusive).await;
+        let op = poll_n(&router, 1).await.remove(0);
+        router.begun(None, ACTOR, KEY, "another-execution");
+        router.begun(None, "OtherActor", KEY, &op.execution_id);
+        router
+            .hand_back(None, &op.operation_id)
+            .await
+            .expect("not begun on, so handed back");
+        let again = poll_n(&router, 1).await.remove(0);
+        router.begun(None, ACTOR, KEY, "");
+        assert_eq!(
+            router.hand_back(None, &again.operation_id).await,
+            Err(HandBackRefusal::Begun),
+            "a state call naming no execution did not count"
+        );
+    }
+
     #[tokio::test]
     async fn results_round_trip_to_the_client() {
         let router = ActorRouter::new();
@@ -1132,13 +1873,13 @@ mod tests {
     /// The refusal, if any, of a write to the test instance naming
     /// `operation_id`.
     fn refusal(router: &ActorRouter, operation_id: &str) -> Option<StateWriteRefusal> {
-        router.state_write_refusal_for(None, ACTOR, KEY, operation_id)
+        router.state_write_refusal_for(None, DEFAULT_NAMESPACE, ACTOR, KEY, operation_id)
     }
 
     #[tokio::test]
     async fn a_write_from_the_running_exclusive_operation_is_accepted() {
         let router = ActorRouter::new();
-        invoke(&router, "write", OperationMode::Exclusive).await;
+        let _answer = invoke(&router, "write", OperationMode::Exclusive).await;
         let ops = poll_n(&router, 1).await;
         assert_eq!(refusal(&router, &ops[0].operation_id), None);
     }
@@ -1146,7 +1887,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_from_a_shared_operation_is_refused() {
         let router = ActorRouter::new();
-        invoke(&router, "read", OperationMode::Shared).await;
+        let _answer = invoke(&router, "read", OperationMode::Shared).await;
         let ops = poll_n(&router, 1).await;
         assert_eq!(
             refusal(&router, &ops[0].operation_id),
@@ -1166,17 +1907,34 @@ mod tests {
         // A write naming no operation is not attributed to one.
         assert_eq!(refusal(&router, ""), None);
 
-        invoke(&router, "write", OperationMode::Exclusive).await;
+        let _answer = invoke(&router, "write", OperationMode::Exclusive).await;
         let ops = poll_n(&router, 1).await;
         let operation_id = &ops[0].operation_id;
         // Running, but on another instance than the one written.
         assert_eq!(
-            router.state_write_refusal_for(None, ACTOR, "another-key", operation_id),
+            router.state_write_refusal_for(
+                None,
+                DEFAULT_NAMESPACE,
+                ACTOR,
+                "another-key",
+                operation_id
+            ),
+            Some(StateWriteRefusal::NotAdmitted)
+        );
+        // In another namespace.
+        assert_eq!(
+            router.state_write_refusal_for(None, "payments", ACTOR, KEY, operation_id),
             Some(StateWriteRefusal::NotAdmitted)
         );
         // Of another organization.
         assert_eq!(
-            router.state_write_refusal_for(Some(Uuid::new_v4()), ACTOR, KEY, operation_id),
+            router.state_write_refusal_for(
+                Some(Uuid::new_v4()),
+                DEFAULT_NAMESPACE,
+                ACTOR,
+                KEY,
+                operation_id
+            ),
             Some(StateWriteRefusal::NotAdmitted)
         );
         // Finished.
@@ -1312,7 +2070,7 @@ mod tests {
 
     #[test]
     fn test_actor_key_building() {
-        let key = ActorRouter::build_tenant_actor_key(None, "ShoppingCart", "user-123");
+        let key = ActorRouter::build_tenant_actor_key(None, "default", "ShoppingCart", "user-123");
         assert_eq!(key, "ShoppingCart:user-123");
     }
 

@@ -158,6 +158,7 @@ impl Claimer {
         organization_id: Option<uuid::Uuid>,
         worker_instance_id: Option<&str>,
         step_ids: &[i16],
+        candidates: bool,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         debug!(
             task_queue = %task_queue,
@@ -177,6 +178,7 @@ impl Claimer {
             "Starting claim with explicit timeout wrapper"
         );
 
+        let started = std::time::Instant::now();
         let claim_result = self
             .bounded(identity, claim_timeout, {
                 let repo = self.execution_repo.clone();
@@ -197,6 +199,7 @@ impl Claimer {
                         organization_id,
                         worker_instance_id.as_deref(),
                         &step_ids,
+                        candidates,
                     )
                     .await
                 }
@@ -210,6 +213,11 @@ impl Claimer {
                     task_queue = %task_queue,
                     namespace = %namespace,
                     "Claim query completed successfully"
+                );
+                orcher_monitoring::metrics::polling::record_claim_latency(
+                    task_queue,
+                    started.elapsed(),
+                    result.is_some(),
                 );
                 result
             }
@@ -245,16 +253,8 @@ impl Claimer {
                     "Claimed an execution"
                 );
 
-                // Record schedule-to-start latency metric
-                // This is the time from when the workflow was submitted to when a service claimed it
-                let now = orcher_common::types::time::Timestamptz::now();
-                let duration = now.signed_duration_since(execution.submitted_at);
-                let latency = duration.unsigned_abs();
-                {
-                    orcher_monitoring::metrics::polling::record_schedule_to_start_latency(
-                        task_queue, namespace, latency,
-                    );
-                }
+                // Schedule-to-start is recorded as the activation is handed
+                // to its worker, on every claim path, not here.
             }
             None => {
                 debug!(
@@ -268,8 +268,72 @@ impl Claimer {
         Ok(result)
     }
 
-    /// Fast path for when the execution_id is already known (e.g. from Redis BRPOP) --
-    /// just an UPDATE by primary key, typically < 10ms.
+    /// Claims the next ready run among `execution_ids` on `task_queue` in
+    /// `namespace`, leaving every other run queued: for a poll that takes
+    /// only the runs its worker holds live (orcher-io/orcher#208). Failing
+    /// one, a run whose journal has at most `or_journal_up_to` entries, when
+    /// that is not 0.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_one_of(
+        &self,
+        execution_ids: &[String],
+        or_journal_up_to: u32,
+        task_queue: &str,
+        namespace: &str,
+        identity: &str,
+        version_id: Option<&str>,
+        organization_id: Option<uuid::Uuid>,
+        worker_instance_id: Option<&str>,
+        step_ids: &[i16],
+    ) -> OrcherResult<Option<WorkflowExecution>> {
+        let claim_timeout = self.claim_query_timeout();
+        let claimed = self
+            .bounded(identity, claim_timeout, {
+                let repo = self.execution_repo.clone();
+                let execution_ids = execution_ids.to_vec();
+                let task_queue = task_queue.to_string();
+                let namespace = namespace.to_string();
+                let identity = identity.to_string();
+                let claim_timeout_secs = self.claim_timeout_secs;
+                let version_id = version_id.map(str::to_string);
+                let worker_instance_id = worker_instance_id.map(str::to_string);
+                let step_ids = step_ids.to_vec();
+                async move {
+                    repo.claim_one_of_from(
+                        &execution_ids,
+                        or_journal_up_to,
+                        &task_queue,
+                        &namespace,
+                        &identity,
+                        claim_timeout_secs,
+                        version_id.as_deref(),
+                        organization_id,
+                        worker_instance_id.as_deref(),
+                        &step_ids,
+                    )
+                    .await
+                }
+            })
+            .await;
+        match claimed {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(
+                    task_queue = %task_queue,
+                    held_runs = execution_ids.len(),
+                    timeout_ms = self.claim_query_timeout_ms,
+                    "Claim of a held run timed out"
+                );
+                Err(OrcherError::timeout(
+                    "claim a held run",
+                    self.claim_query_timeout(),
+                ))
+            }
+        }
+    }
+
+    /// Fast path for when the execution_id is already known (e.g. from the
+    /// continuation queue): a single UPDATE by primary key.
     pub async fn claim_by_execution_id(
         &self,
         execution_id: &str,
@@ -377,6 +441,19 @@ impl Claimer {
             .await
     }
 
+    /// This claimer, giving what it claims `term_secs` as its claim term
+    /// where the run sets no task timeout; `None` keeps its own. For a poll
+    /// whose worker renews its claims, which can be given a short term.
+    pub fn for_term(&self, term_secs: Option<i64>) -> Claimer {
+        Claimer {
+            execution_repo: self.execution_repo.clone(),
+            claim_timeout_secs: term_secs
+                .filter(|secs| *secs > 0)
+                .unwrap_or(self.claim_timeout_secs),
+            claim_query_timeout_ms: self.claim_query_timeout_ms,
+        }
+    }
+
     /// The organization `execution_id` belongs to, if it is waiting to be
     /// claimed; see `WorkflowExecutionRepository::unclaimed_owner`.
     pub async fn unclaimed_owner(
@@ -384,6 +461,19 @@ impl Claimer {
         execution_id: &str,
     ) -> OrcherResult<Option<Option<uuid::Uuid>>> {
         self.execution_repo.unclaimed_owner(execution_id).await
+    }
+
+    /// Wake a parked execution and claim it for the poll `poll` in one
+    /// transaction; see
+    /// `WorkflowExecutionRepository::resume_for`.
+    pub async fn resume_for(
+        &self,
+        execution_id: &str,
+        poll: orcher_storage::repositories::domains::workflow_execution::ClaimFor<'_>,
+    ) -> OrcherResult<orcher_storage::repositories::domains::workflow_execution::HandOver> {
+        // Not cut off by the claim query timeout: one cut off after its
+        // commit would leave the run claimed for a poll never told of it.
+        self.execution_repo.resume_for(execution_id, poll).await
     }
 
     /// Wake a parked execution; see
@@ -426,7 +516,9 @@ impl Claimer {
         Duration::from_millis(self.claim_query_timeout_ms)
     }
 
-    /// Claims up to `limit` executions in a single DB round-trip.
+    /// Claims up to `limit` executions in a single DB round-trip, each
+    /// recorded against `worker_instance_id`, the process whose poll it is
+    /// claimed for, if any.
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_batch(
         &self,
@@ -437,6 +529,8 @@ impl Claimer {
         version_id: Option<&str>,
         organization_id: Option<uuid::Uuid>,
         step_ids: &[i16],
+        worker_instance_id: Option<&str>,
+        candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         let batch_size = limit.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -459,6 +553,7 @@ impl Claimer {
             "Starting batch claim with explicit timeout wrapper"
         );
 
+        let started = std::time::Instant::now();
         let claim_result = self
             .bounded(identity, claim_timeout, {
                 let repo = self.execution_repo.clone();
@@ -468,6 +563,7 @@ impl Claimer {
                 let claim_timeout_secs = self.claim_timeout_secs;
                 let version_id = version_id.map(str::to_string);
                 let step_ids = step_ids.to_vec();
+                let worker_instance_id = worker_instance_id.map(str::to_string);
                 async move {
                     repo.claim_batch_with_offset(
                         &task_queue,
@@ -479,6 +575,8 @@ impl Claimer {
                         version_id.as_deref(),
                         organization_id,
                         &step_ids,
+                        worker_instance_id.as_deref(),
+                        candidates,
                     )
                     .await
                 }
@@ -493,6 +591,16 @@ impl Claimer {
                     namespace = %namespace,
                     claimed_count = result.len(),
                     "Batch claim query completed successfully"
+                );
+                orcher_monitoring::metrics::polling::record_claim_latency(
+                    task_queue,
+                    started.elapsed(),
+                    !result.is_empty(),
+                );
+                orcher_monitoring::metrics::polling::record_batch_claim(
+                    task_queue,
+                    batch_size.max(0) as usize,
+                    result.len(),
                 );
                 result
             }
@@ -552,6 +660,8 @@ impl Claimer {
         version_id: Option<&str>,
         organization_id: Option<uuid::Uuid>,
         step_ids: &[i16],
+        worker_instance_id: Option<&str>,
+        candidates: bool,
     ) -> OrcherResult<Vec<WorkflowExecution>> {
         let batch_size = limit.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -585,6 +695,7 @@ impl Claimer {
                 let claim_timeout_secs = self.claim_timeout_secs;
                 let version_id = version_id.map(str::to_string);
                 let step_ids = step_ids.to_vec();
+                let worker_instance_id = worker_instance_id.map(str::to_string);
                 async move {
                     repo.claim_batch_with_offset(
                         &task_queue,
@@ -596,6 +707,8 @@ impl Claimer {
                         version_id.as_deref(),
                         organization_id,
                         &step_ids,
+                        worker_instance_id.as_deref(),
+                        candidates,
                     )
                     .await
                 }
@@ -682,6 +795,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_execution_success() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let claimer = Claimer::new(repo.clone(), 300);
@@ -695,14 +810,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Claim it
         let claimed = claimer
-            .claim_execution("test-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(&queue, "test", "service-1", None, None, None, &[], false)
             .await
             .unwrap();
 
@@ -722,7 +837,16 @@ mod tests {
 
         // Try to claim from empty queue
         let claimed = claimer
-            .claim_execution("empty-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(
+                "empty-queue",
+                "test",
+                "service-1",
+                None,
+                None,
+                None,
+                &[],
+                false,
+            )
             .await
             .unwrap();
 
@@ -732,6 +856,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_claim_execution_atomic() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         // Test that two services can't claim the same execution
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
@@ -747,15 +873,15 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Both services try to claim simultaneously
         let (result1, result2) = tokio::join!(
-            claimer1.claim_execution("test-queue", "test", "service-1", None, None, None, &[]),
-            claimer2.claim_execution("test-queue", "test", "service-2", None, None, None, &[])
+            claimer1.claim_execution(&queue, "test", "service-1", None, None, None, &[], false),
+            claimer2.claim_execution(&queue, "test", "service-2", None, None, None, &[], false)
         );
 
         let claimed1 = result1.unwrap();
@@ -780,6 +906,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let claimer = Claimer::new(repo.clone(), 300);
@@ -793,13 +921,13 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         let _created = repo.create(&execution).await.unwrap();
 
         let claimed = claimer
-            .claim_execution("test-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(&queue, "test", "service-1", None, None, None, &[], false)
             .await
             .unwrap()
             .unwrap();
@@ -822,6 +950,8 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires database
     async fn test_release_claim_allows_reclaim() {
+        // A queue of its own: rows other tests left are not on it.
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
         let pool = create_test_pool().await;
         let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
         let claimer = Claimer::new(repo.clone(), 300);
@@ -835,14 +965,14 @@ mod tests {
             .parameters(serde_json::json!({}))
             .build();
 
-        execution.task_queue = "test-queue".to_string();
+        execution.task_queue = queue.clone();
         execution.status = "pending".to_string();
 
         repo.create(&execution).await.unwrap();
 
         // Service 1 claims
         let claimed1 = claimer
-            .claim_execution("test-queue", "test", "service-1", None, None, None, &[])
+            .claim_execution(&queue, "test", "service-1", None, None, None, &[], false)
             .await
             .unwrap()
             .unwrap();
@@ -852,7 +982,7 @@ mod tests {
 
         // Service 2 should be able to claim
         let claimed2 = claimer
-            .claim_execution("test-queue", "test", "service-2", None, None, None, &[])
+            .claim_execution(&queue, "test", "service-2", None, None, None, &[], false)
             .await
             .unwrap();
 
