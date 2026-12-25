@@ -2161,12 +2161,12 @@ impl ExecutionService {
     }
 
     /// The task attempts worker process `worker_instance_id` of the caller's
-    /// organization was handed before `started_before` and that are still
+    /// organization (`None` on an engine without authentication) was handed before `started_before` and that are still
     /// started, as their task tokens: what a resuming worker session may
     /// say it no longer holds.
     pub async fn tasks_started_by_instance(
         &self,
-        organization_id: Uuid,
+        organization_id: Option<Uuid>,
         worker_instance_id: &str,
         started_before: orcher_common::types::time::Timestamptz,
     ) -> Result<Vec<String>, Status> {

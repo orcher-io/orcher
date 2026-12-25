@@ -122,7 +122,7 @@ async fn only_the_processs_earlier_started_attempts_are_read() {
     );
 
     let read = repository
-        .started_by_instance_before(organization, &instance, Timestamptz::now())
+        .started_by_instance_before(Some(organization), &instance, Timestamptz::now())
         .await
         .expect("read the process's tasks");
     let tokens: Vec<&str> = read.iter().map(|(token, _)| token.as_str()).collect();
@@ -172,10 +172,46 @@ async fn an_eagerly_started_task_is_the_completing_processs() {
     drop(conn);
 
     let read = repository
-        .started_by_instance_before(organization, &instance, Timestamptz::now())
+        .started_by_instance_before(Some(organization), &instance, Timestamptz::now())
         .await
         .expect("read the process's tasks");
     assert_eq!(read, vec![(token, run.to_string())]);
+
+    let _ = sqlx::query("DELETE FROM task_executions WHERE workflow_id = $1")
+        .bind(run)
+        .execute(&pool)
+        .await;
+}
+
+/// On an engine without authentication, attempts carry no organization, and
+/// a process's are read as no organization's.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn without_authentication_the_attempts_of_no_organization_are_read() {
+    let pool = pool().await;
+    let repository = TaskExecutionRepository::new(pool.clone());
+    let instance = format!("instance-{}", Uuid::new_v4());
+    let token = format!("no-organization-{}", Uuid::new_v4());
+    let run = attempt(&pool, Uuid::nil(), &instance, "started", 60, &token).await;
+    sqlx::query("UPDATE task_executions SET organization_id = NULL WHERE workflow_id = $1")
+        .bind(run)
+        .execute(&pool)
+        .await
+        .expect("clear the organization");
+
+    let read = repository
+        .started_by_instance_before(None, &instance, Timestamptz::now())
+        .await
+        .expect("read the process's tasks");
+    assert_eq!(read, vec![(token, run.to_string())]);
+    let other = repository
+        .started_by_instance_before(Some(Uuid::new_v4()), &instance, Timestamptz::now())
+        .await
+        .expect("read another organization's");
+    assert!(
+        other.is_empty(),
+        "read an attempt of no organization for one"
+    );
 
     let _ = sqlx::query("DELETE FROM task_executions WHERE workflow_id = $1")
         .bind(run)

@@ -668,9 +668,9 @@ impl Delivery for Engine {
         hello: &SessionHello,
         started_before: i64,
     ) -> Result<Vec<Vec<u8>>, Status> {
-        let Some(organization) = caller.organization_id() else {
-            return Ok(Vec::new());
-        };
+        // No organization on an engine without authentication: its tasks
+        // carry none either.
+        let organization = caller.organization_id();
         let Some(before) =
             orcher_common::types::time::Timestamptz::from_microsecond(started_before)
         else {

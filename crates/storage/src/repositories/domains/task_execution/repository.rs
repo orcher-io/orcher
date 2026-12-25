@@ -1436,12 +1436,14 @@ impl TaskExecutionRepository {
     }
 
     /// The task attempts started under worker process `worker_instance_id`
-    /// of `organization_id` before `started_before` and still started, each
+    /// of `organization_id` (`None`: the attempts of no organization, as an
+    /// engine without authentication writes them) before `started_before`
+    /// and still started, each
     /// as its task token and the routing id of its run. Read on every
     /// database, as a process's attempts may be on any.
     pub async fn started_by_instance_before(
         &self,
-        organization_id: Uuid,
+        organization_id: Option<Uuid>,
         worker_instance_id: &str,
         started_before: Timestamptz,
     ) -> OrcherResult<Vec<(String, String)>> {
@@ -1450,7 +1452,7 @@ impl TaskExecutionRepository {
             let found: Vec<(String, String)> = sqlx::query_as(
                 "SELECT task_token, workflow_id::text FROM task_executions \
                  WHERE worker_instance_id = $1 AND status = 'started' \
-                   AND organization_id = $2 AND started_at < $3 \
+                   AND organization_id IS NOT DISTINCT FROM $2 AND started_at < $3 \
                    AND task_token IS NOT NULL",
             )
             .bind(worker_instance_id)
