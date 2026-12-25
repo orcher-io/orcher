@@ -75,6 +75,13 @@ pub struct UpdateNamespaceRequest {
     /// more sets the namespace's own.
     #[serde(default)]
     pub retention_days: Option<i32>,
+
+    /// Settings merged into the namespace's data, as a JSON merge patch: a
+    /// string sets a key, `null` removes it, and every key left out keeps its
+    /// value. Settings the engine reads, such as
+    /// `rate_limit.<key>.max_in_flight`, must hold a value it takes.
+    #[serde(default)]
+    pub data: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// Namespace response returned to callers
@@ -89,6 +96,8 @@ pub struct NamespaceResponse {
     /// The namespace's own retention period; absent when the engine's applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<i32>,
+    /// The namespace's data: its own keys and the settings the engine reads.
+    pub data: std::collections::BTreeMap<String, String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
 }
@@ -119,6 +128,7 @@ fn proto_to_response(ns: orcher_proto::orcher::v1::NamespaceInfo) -> NamespaceRe
         owner_email: ns.owner_email,
         retention_period_days: ns.retention_period_days,
         retention_days: ns.retention_days,
+        data: ns.data.into_iter().collect(),
         created_at: ns.created_at.map(format_timestamp),
         updated_at: ns.updated_at.map(format_timestamp),
     }
@@ -257,7 +267,11 @@ pub async fn create_namespace(
 /// ```json
 /// {
 ///   "description": "Updated description",
-///   "retentionDays": 60
+///   "retentionDays": 60,
+///   "data": {
+///     "rate_limit.openai/gpt-4o.max_in_flight": "3",
+///     "rate_limit.openai/gpt-4o.tokens_per_minute": null
+///   }
 /// }
 /// ```
 ///
@@ -272,12 +286,24 @@ pub async fn update_namespace(
     info!(name = %name, "Updating namespace");
 
     let client = namespace_client!(state);
+    let mut set_data = std::collections::HashMap::new();
+    let mut remove_data = Vec::new();
+    for (key, value) in request.data {
+        match value {
+            Some(value) => {
+                set_data.insert(key, value);
+            }
+            None => remove_data.push(key),
+        }
+    }
     let ns = client
         .update_namespace(
             &name,
             &request.description,
             request.retention_period_days,
             request.retention_days,
+            set_data,
+            remove_data,
         )
         .await
         .map_err(ServerError::from_status)?;

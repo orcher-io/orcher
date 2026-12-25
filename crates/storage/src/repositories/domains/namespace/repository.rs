@@ -197,6 +197,42 @@ impl NamespaceRepositoryTrait for NamespaceRepository {
             .ok_or_else(|| OrcherError::not_found("Namespace", &ns.name))
     }
 
+    async fn update_merging_data(
+        &self,
+        ns: Namespace,
+        set: &serde_json::Map<String, serde_json::Value>,
+        remove: &[String],
+    ) -> OrcherResult<Namespace> {
+        debug!("Updating namespace, merging its data: name={}", ns.name);
+
+        sqlx::query(
+            r#"
+            UPDATE namespaces
+            SET description = $1, owner_email = $2, retention_period_days = $3,
+                data = (CASE WHEN jsonb_typeof(data) = 'object' THEN data ELSE '{}'::jsonb END
+                        - $8::text[]) || $4::jsonb,
+                retention_applies = $7
+            WHERE name = $5 AND (organization_id = $6 OR ($6 IS NULL AND organization_id IS NULL))
+              AND status != 'deleted'
+            "#,
+        )
+        .bind(&ns.description)
+        .bind(&ns.owner_email)
+        .bind(ns.retention_period_days)
+        .bind(serde_json::Value::Object(set.clone()))
+        .bind(&ns.name)
+        .bind(ns.organization_id)
+        .bind(ns.retention_applies)
+        .bind(remove)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to update namespace: {}", e)))?;
+
+        self.get_by_name(&ns.name, ns.organization_id.as_ref())
+            .await?
+            .ok_or_else(|| OrcherError::not_found("Namespace", &ns.name))
+    }
+
     async fn update_status(
         &self,
         name: &str,

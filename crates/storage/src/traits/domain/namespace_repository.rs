@@ -35,6 +35,17 @@ pub trait NamespaceRepositoryTrait: Send + Sync {
     /// Update namespace metadata
     async fn update(&self, namespace: Namespace) -> OrcherResult<Namespace>;
 
+    /// Update namespace metadata as [`update`](Self::update) does, except its
+    /// data: `set` is merged into the data stored and the keys in `remove`
+    /// are removed from it, in the same statement, so an update racing this
+    /// one loses none of its settings.
+    async fn update_merging_data(
+        &self,
+        namespace: Namespace,
+        set: &serde_json::Map<String, serde_json::Value>,
+        remove: &[String],
+    ) -> OrcherResult<Namespace>;
+
     /// Update namespace status
     async fn update_status(
         &self,
