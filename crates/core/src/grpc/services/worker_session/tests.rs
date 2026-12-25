@@ -5,7 +5,7 @@ use super::*;
 use orcher_proto::orcher::v1::{
     worker_session_client::WorkerSessionClient, CompleteTaskExecutionRequest,
     CompleteTaskExecutionResponse, CompleteWorkflowExecutionRequest, Credit, Drain, GrantCredits,
-    HeldTasks, HeldWork, Ping,
+    HeldActivations, HeldTasks, HeldWork, Ping,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -67,6 +67,8 @@ struct Fake {
     started_before_asked: Mutex<Vec<i64>>,
     /// Every task handed back.
     released: Mutex<Vec<Vec<u8>>>,
+    /// The `claimed_before` and held runs of every hand-back of activations.
+    activations_released: Mutex<Vec<(i64, Vec<String>)>>,
     released_any: Notify,
 }
 
@@ -98,6 +100,7 @@ impl Default for Fake {
             started_before_asked: Default::default(),
             released: Default::default(),
             released_any: Default::default(),
+            activations_released: Default::default(),
         }
     }
 }
@@ -311,6 +314,20 @@ impl Delivery for Fake {
             .unwrap()
             .push(started_before);
         Ok(self.started_before.lock().unwrap().clone())
+    }
+
+    async fn release_unheld_activations(
+        &self,
+        _caller: &Caller,
+        _hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        self.activations_released
+            .lock()
+            .unwrap()
+            .push((claimed_before, held.to_vec()));
+        Ok(1)
     }
 
     async fn release_task(&self, _caller: &Caller, task_token: Vec<u8>, _reason: &str) {
@@ -1088,6 +1105,7 @@ async fn a_worker_that_lists_no_tasks_keeps_them_all() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(fake.released.lock().unwrap().is_empty());
     assert!(fake.started_before_asked.lock().unwrap().is_empty());
+    assert!(fake.activations_released.lock().unwrap().is_empty());
 }
 
 /// A task pushed on this session is never handed back for not being
@@ -1145,4 +1163,40 @@ fn a_completion_carries_the_sessions_process() {
         ..Default::default()
     });
     assert!(fill_from_session(&hello(), &mut other).is_err());
+}
+
+/// A resuming worker that lists the runs whose activation it holds has every
+/// other activation its process was handed before the session opened handed
+/// out again, and only those.
+#[tokio::test]
+async fn activations_a_resuming_worker_does_not_hold_are_handed_out_again() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(
+        &fake,
+        SessionHello {
+            resume_session_id: "still-held".into(),
+            ..hello()
+        },
+    )
+    .await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                runs_held: vec!["cached".into(), "working".into()],
+                activations_held: Some(HeldActivations {
+                    execution_ids: vec!["working".into()],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    until("the activations handed out again", || {
+        !fake.activations_released.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        *fake.activations_released.lock().unwrap(),
+        vec![(OPENED_AT, vec!["working".to_string()])]
+    );
 }

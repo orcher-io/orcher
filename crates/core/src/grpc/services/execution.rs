@@ -2181,6 +2181,44 @@ impl ExecutionService {
         Ok(attempts.into_iter().map(|(token, _)| token).collect())
     }
 
+    /// Hand out again, uncounted, the activations worker process
+    /// `worker_instance_id` of `organization_id` (`None` on an engine without
+    /// authentication) in `namespace` was handed before `claimed_before`
+    /// and has not answered, but for those of the runs in `held`. How many
+    /// were released.
+    pub async fn release_unheld_activations(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+        claimed_before: orcher_common::types::time::Timestamptz,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        let released = self
+            .workflow_execution_repository
+            .release_unheld_claims_of_instance(
+                organization_id.unwrap_or_else(Uuid::nil),
+                namespace,
+                worker_instance_id,
+                claimed_before,
+                held,
+            )
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not release the activations: {e}")))?;
+        for claim in &released {
+            self.polling_manager.push_continuation(
+                &claim.task_queue,
+                &claim.namespace,
+                &claim.execution_id,
+                None,
+            );
+            self.polling_manager
+                .notify_work_available(&claim.task_queue, &claim.namespace)
+                .await;
+        }
+        Ok(released.len())
+    }
+
     /// This service, shared: to serve it and also hand it to another
     /// service that calls it, as worker sessions do.
     pub fn into_shared(self) -> Arc<Self> {

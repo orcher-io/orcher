@@ -270,6 +270,18 @@ pub(crate) trait Delivery: Send + Sync + 'static {
     /// Hand back a started task attempt, uncounted, for another worker.
     async fn release_task(&self, caller: &Caller, task_token: Vec<u8>, reason: &str);
 
+    /// Hand out again, uncounted, the activations the worker's process was
+    /// handed before `claimed_before` (microseconds since the epoch, by the
+    /// database's clock) and has not answered, but for those of the runs in
+    /// `held`. How many were.
+    async fn release_unheld_activations(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status>;
+
     /// Count the worker process as polling `task_queue` for `kind` until the
     /// returned presence is dropped.
     fn presence(
@@ -683,6 +695,29 @@ impl Delivery for Engine {
         Ok(tokens.into_iter().map(String::into_bytes).collect())
     }
 
+    async fn release_unheld_activations(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        let Some(before) =
+            orcher_common::types::time::Timestamptz::from_microsecond(claimed_before)
+        else {
+            return Ok(0);
+        };
+        self.execution
+            .release_unheld_activations(
+                caller.organization_id(),
+                &hello.namespace,
+                &hello.worker_instance_id,
+                before,
+                held,
+            )
+            .await
+    }
+
     async fn release_task(&self, caller: &Caller, task_token: Vec<u8>, reason: &str) {
         if let Err(e) = self
             .execution
@@ -1034,6 +1069,34 @@ impl Shared {
             self.delivery
                 .release_task(&self.caller, token, "not received by the worker")
                 .await;
+        }
+    }
+
+    /// Hand out again, uncounted, every activation the worker's process was
+    /// handed before this session opened and has not answered, but for those
+    /// of the runs it says it holds one of (`held`): one pushed on a stream
+    /// that dropped before the worker read it, which would otherwise wait for
+    /// its claim to time out. A run it only caches is not in `held`, and its
+    /// claim, with no activation out, is not touched.
+    async fn release_unheld_activations(self: Arc<Self>, held: Vec<String>) {
+        let Some(opened_at) = self.opened_at else {
+            return;
+        };
+        match self
+            .delivery
+            .release_unheld_activations(&self.caller, &self.hello, opened_at, &held)
+            .await
+        {
+            Ok(0) => {}
+            Ok(released) => info!(
+                worker_instance_id = %self.hello.worker_instance_id,
+                activations = released,
+                "worker session: handing out again activations the resuming worker never received"
+            ),
+            Err(e) => debug!(
+                error = %e,
+                "worker session: could not hand out again the activations the worker never received"
+            ),
         }
     }
 
@@ -1517,6 +1580,12 @@ where
                 if let Some(tasks) = held.tasks_held {
                     self.replies
                         .spawn(Arc::clone(&self.shared).release_unheld(tasks.task_tokens));
+                }
+                if let Some(activations) = held.activations_held {
+                    self.replies.spawn(
+                        Arc::clone(&self.shared)
+                            .release_unheld_activations(activations.execution_ids),
+                    );
                 }
                 Ok(())
             }
