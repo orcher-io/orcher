@@ -172,3 +172,71 @@ async fn retention_keeps_the_journal_of_a_run_that_has_not_ended_long_ago() {
             .expect("clean up the run");
     }
 }
+
+async fn exists(pool: &PgPool, execution_id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE execution_id = $1)")
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .expect("look for the run")
+}
+
+/// A run that ended before the period is deleted whichever way it ended.
+/// Only completed, failed and cancelled runs were, so terminated, timed-out,
+/// reset and restarted runs, and their journals, were kept for ever.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn retention_deletes_runs_that_ended_long_ago_in_every_ended_status() {
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+
+    let mut ended = Vec::new();
+    for status in [
+        "completed",
+        "failed",
+        "cancelled",
+        "terminated",
+        "timed_out",
+        "restarted_fresh",
+        "reset",
+    ] {
+        ended.push((status, run(&pool, status, Some(250), false).await));
+    }
+    // A restarted run whose successor is not known to exist yet is the
+    // stranded-retry sweep's to finish, however old.
+    let restarting = run(&pool, "restarted_fresh", Some(250), true).await;
+
+    data_retention::run(&pool, &RetentionDays::default())
+        .await
+        .expect("run retention");
+
+    for (status, execution_id) in &ended {
+        assert!(
+            !exists(&pool, execution_id).await,
+            "retention kept a run {status} before the period"
+        );
+        assert_eq!(
+            entries(&pool, execution_id).await,
+            0,
+            "retention kept the journal of a run {status} before the period"
+        );
+    }
+    assert!(
+        exists(&pool, &restarting).await,
+        "retention deleted a restarted run whose successor may not exist yet"
+    );
+
+    for execution_id in ended.iter().map(|(_, id)| id).chain([&restarting]) {
+        for table in ["workflow_execution_journal", "workflow_executions"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
+                .bind(execution_id)
+                .execute(&pool)
+                .await
+                .expect("clean up");
+        }
+    }
+}

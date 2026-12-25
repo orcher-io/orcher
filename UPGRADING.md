@@ -33,6 +33,12 @@ is missing). The release pull request names that section with its version.
   (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
   `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
   is.
+- Retention now deletes runs that ended in any way once they are older than
+  `[retention] workflow_executions` (90 days by default): terminated,
+  timed-out, reset and restarted runs, and their journals, were kept for
+  ever. So were timed-out and cancelled task executions. The first clean-up
+  after upgrading deletes all such rows older than the period at once; back
+  them up first if you need them.
 - While the database does not answer, gRPC calls are answered UNAVAILABLE at
   once, which clients retry, instead of INTERNAL after the pool's 30-second
   wait for a connection. The engine asks the database once a second, on a

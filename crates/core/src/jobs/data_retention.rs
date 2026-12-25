@@ -3,6 +3,12 @@
 use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_storage::repositories::domains::workflow_execution::STILL_LIVE;
+
+/// SQL list: every status a run ends in, as V003's check names them. Named,
+/// rather than everything `STILL_LIVE` leaves out, so the delete reads only
+/// ended runs through the status index.
+const ENDED_RUN_STATUSES: &str = "('completed', 'failed', 'cancelled', 'terminated', 'timed_out', \
+     'restarted_fresh', 'reset')";
 use sqlx::PgPool;
 use std::time::Instant;
 use tracing::{info, warn};
@@ -144,12 +150,17 @@ pub async fn run(pool: &PgPool, config: &RetentionDays) -> Result<(), Box<dyn st
 ///
 /// Deletes workflow executions that:
 /// - Have completed_at timestamp older than retention period
-/// - Are in terminal state (completed, failed, cancelled)
-/// - Have ended: a failure with a retry scheduled has not (see [`STILL_LIVE`])
+/// - Have ended, in any of the statuses a run ends in (see [`STILL_LIVE`]): a
+///   failure with a retry scheduled has not
+/// - Are not a run restarted for a retry whose successor is not known to exist
+///   yet (`restarted_fresh` with `next_retry_at` still set), which the
+///   stranded-retry sweep finishes
 ///
 /// Running workflows are never deleted. A failure waiting for its retry was,
 /// once its failure was older than the period: the run the retry would start
-/// again was gone, and its journal with it.
+/// again was gone, and its journal with it. Only completed, failed and
+/// cancelled runs used to be deleted, so terminated, timed-out, reset and
+/// restarted runs were kept for ever, and their journals with them.
 async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
     let cutoff = Timestamptz::now() - SignedDuration::from_hours(days as i64 * 24);
 
@@ -157,8 +168,9 @@ async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sq
         r#"
         DELETE FROM workflow_executions
         WHERE completed_at < $1
-          AND status IN ('completed', 'failed', 'cancelled')
+          AND status IN {ENDED_RUN_STATUSES}
           AND NOT {STILL_LIVE}
+          AND NOT (status = 'restarted_fresh' AND next_retry_at IS NOT NULL)
         "#
     ))
     .bind(cutoff)
@@ -261,7 +273,8 @@ async fn cleanup_journal_entries(pool: &PgPool, days: i32) -> Result<u64, sqlx::
 ///
 /// Deletes task executions that:
 /// - Have completed_at timestamp older than retention period
-/// - Are in terminal state (completed, failed)
+/// - Have ended: completed, failed, timed out or cancelled (V017's final
+///   statuses; timed-out and cancelled tasks used to be kept for ever)
 async fn cleanup_task_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
     let cutoff = Timestamptz::now() - SignedDuration::from_hours(days as i64 * 24);
 
@@ -269,7 +282,7 @@ async fn cleanup_task_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::
         r#"
         DELETE FROM task_executions
         WHERE completed_at < $1
-          AND status IN ('completed', 'failed')
+          AND status IN ('completed', 'failed', 'timed_out', 'cancelled')
         "#,
     )
     .bind(cutoff)
