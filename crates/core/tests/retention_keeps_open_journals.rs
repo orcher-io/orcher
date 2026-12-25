@@ -354,3 +354,100 @@ async fn retention_keeps_ended_runs_for_their_namespaces_own_period_where_set() 
         .await
         .expect("clean up the namespaces");
 }
+
+/// Only `retention_days` sets a namespace's own period. Released CLIs and the
+/// UI send `retention_period_days` with a default (7) nobody chose, so a
+/// namespace created with only that follows the engine's period; an update
+/// with `retention_days: 0` returns a namespace to it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_namespace_sets_its_own_retention_only_through_retention_days() {
+    use orcher_core::grpc::services::NamespaceServiceImpl;
+    use orcher_proto::orcher::v1::namespace_service_server::NamespaceService;
+    use orcher_proto::orcher::v1::{
+        CreateNamespaceRequest, GetNamespaceRequest, UpdateNamespaceRequest,
+    };
+    use std::sync::Arc;
+    use tonic::Request;
+
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect to test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+    let service = NamespaceServiceImpl::new(Arc::new(
+        orcher_storage::repositories::domains::NamespaceRepository::new(pool.clone()),
+    ));
+    let suffix = &Uuid::new_v4().simple().to_string()[..12];
+    let name = |what: &str| format!("ret-{what}-{suffix}");
+    let create = |name: String, old: i32, days: Option<i32>| CreateNamespaceRequest {
+        name,
+        retention_period_days: old,
+        retention_days: days,
+        ..Default::default()
+    };
+    let info = |name: String| {
+        let service = &service;
+        async move {
+            service
+                .get_namespace(Request::new(GetNamespaceRequest { name }))
+                .await
+                .unwrap()
+                .into_inner()
+                .namespace
+                .unwrap()
+        }
+    };
+
+    // The older field alone, as released clients send it: stored, not applied.
+    service
+        .create_namespace(Request::new(create(name("old"), 7, None)))
+        .await
+        .unwrap();
+    let ns = info(name("old")).await;
+    assert_eq!(ns.retention_days, None);
+    assert_eq!(ns.retention_period_days, 7);
+
+    // retention_days applies.
+    service
+        .create_namespace(Request::new(create(name("own"), 7, Some(30))))
+        .await
+        .unwrap();
+    assert_eq!(info(name("own")).await.retention_days, Some(30));
+
+    // 0 or less on create is refused: leave it unset instead.
+    let refused = service
+        .create_namespace(Request::new(create(name("zero"), 7, Some(0))))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+    // An update sets a period, then 0 returns to the engine's, keeping the
+    // stored number.
+    let update = |days: Option<i32>, old: i32| UpdateNamespaceRequest {
+        name: name("old"),
+        retention_period_days: old,
+        retention_days: days,
+        ..Default::default()
+    };
+    service
+        .update_namespace(Request::new(update(Some(14), 0)))
+        .await
+        .unwrap();
+    assert_eq!(info(name("old")).await.retention_days, Some(14));
+    service
+        .update_namespace(Request::new(update(Some(0), 0)))
+        .await
+        .unwrap();
+    let ns = info(name("old")).await;
+    assert_eq!(ns.retention_days, None);
+    assert_eq!(ns.retention_period_days, 14);
+
+    // An update naming the older field on purpose still applies it.
+    service
+        .update_namespace(Request::new(update(None, 21)))
+        .await
+        .unwrap();
+    assert_eq!(info(name("old")).await.retention_days, Some(21));
+}

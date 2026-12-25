@@ -76,6 +76,12 @@ impl Namespace {
         self.retention_applies = true;
     }
 
+    /// Follow the engine's own retention period from now on. The stored
+    /// period is kept, only no longer applied.
+    pub fn follow_engine_retention(&mut self) {
+        self.retention_applies = false;
+    }
+
     pub fn is_active(&self) -> bool {
         self.status == "active" && self.deleted_at.is_none()
     }

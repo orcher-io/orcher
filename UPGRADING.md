@@ -12,13 +12,16 @@ for every release between the one you run and the one you are moving to.
   ever. So were timed-out and cancelled task executions. The first clean-up
   after upgrading deletes all such rows older than the period at once; back
   them up first if you need them.
-- A namespace's retention period (`retentionPeriodDays`) is now applied to
-  its runs, but only once it is set: every namespace carried one (7 days by
-  default) that was never applied, so V120 marks them all unset, and the
-  engine's `[retention] workflow_executions` period keeps applying to them.
-  Set it again through the API, or with `orcher namespace update`, for it to
-  apply. A namespace created with 0 days, or read back with none set, uses
-  the engine's period; reads answer 0 for it.
+- A namespace can now keep its runs for its own period, set with the new
+  optional `retention_days` field (gRPC) or `retentionDays` (REST), or
+  `orcher namespace create|update --retention-days`. Unset, the engine's
+  `[retention] workflow_executions` period applies; on update, 0 returns a
+  namespace to it. Every namespace carried a `retention_period_days` (7 days
+  by default) that was never applied, so V120 marks them all unset: set the
+  period again for it to apply. `retention_period_days` is still stored and
+  read back, but on create it no longer sets anything, because clients filled
+  it with a default nobody chose; an update that names it still applies it.
+  CLIs before this release always send 7 on create, which is now ignored.
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such

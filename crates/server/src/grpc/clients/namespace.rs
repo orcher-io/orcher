@@ -20,7 +20,7 @@
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let client = NamespaceServiceClient::connect("http://localhost:50051").await?;
 //!
-//! let ns = client.create_namespace("my-namespace", "A test namespace", 30, "owner@example.com").await?;
+//! let ns = client.create_namespace("my-namespace", "A test namespace", 0, Some(30), "owner@example.com").await?;
 //! println!("Created namespace: {}", ns.name);
 //! # Ok(())
 //! # }
@@ -125,7 +125,8 @@ impl NamespaceServiceClient {
     ///
     /// * `name` - Unique namespace name (1-100 chars, alphanumeric/hyphens/underscores)
     /// * `description` - Human-readable description
-    /// * `retention_period_days` - How long completed workflow data is retained (must be > 0)
+    /// * `retention_period_days` - Older field: stored, but not applied
+    /// * `retention_days` - Days ended runs are kept; `None` for the engine's period
     /// * `owner_email` - Email of the namespace owner
     ///
     /// # Returns
@@ -140,6 +141,7 @@ impl NamespaceServiceClient {
         name: impl Into<String>,
         description: impl Into<String>,
         retention_period_days: i32,
+        retention_days: Option<i32>,
         owner_email: impl Into<String>,
     ) -> Result<NamespaceInfo, Status> {
         let name = name.into();
@@ -151,6 +153,7 @@ impl NamespaceServiceClient {
             retention_period_days,
             owner_email: owner_email.into(),
             data: std::collections::HashMap::new(),
+            retention_days,
         };
 
         let mut client = self.client.clone();
@@ -254,6 +257,8 @@ impl NamespaceServiceClient {
     /// * `name` - The namespace name to update
     /// * `description` - Updated description (empty string means no change)
     /// * `retention_period_days` - Updated retention period (0 means no change)
+    /// * `retention_days` - `None` for no change, 0 for the engine's period,
+    ///   more for the namespace's own
     ///
     /// # Returns
     ///
@@ -267,6 +272,7 @@ impl NamespaceServiceClient {
         name: &str,
         description: impl Into<String>,
         retention_period_days: i32,
+        retention_days: Option<i32>,
     ) -> Result<NamespaceInfo, Status> {
         debug!("Updating namespace: {}", name);
 
@@ -276,6 +282,7 @@ impl NamespaceServiceClient {
             owner_email: String::new(),
             retention_period_days,
             data: std::collections::HashMap::new(),
+            retention_days,
         };
 
         let mut client = self.client.clone();
