@@ -1134,9 +1134,14 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
     // held by one connection for the whole run, and is let go if the process
     // dies, as its connection closes with it. A runner that waited finds the
     // migrations applied, and applies nothing.
-    let mut holder = pool.acquire().await.map_err(|e| {
-        OrcherError::internal(format!("Failed to connect to take the migration lock: {e}"))
-    })?;
+    // A connection of its own, not one of the pool's: the migrations take
+    // the pool's, and a pool of one would otherwise wait on itself.
+    let mut holder =
+        <sqlx::PgConnection as sqlx::Connection>::connect_with(&pool.connect_options())
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to connect to take the migration lock: {e}"))
+            })?;
     // Asked for again and again rather than waited on: a runner waiting in
     // `pg_advisory_lock` sits in an open statement, and the holder's
     // `CREATE INDEX CONCURRENTLY` waits for every open statement to end, so
@@ -1145,7 +1150,7 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
     loop {
         let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(MIGRATION_LOCK)
-            .fetch_one(&mut *holder)
+            .fetch_one(&mut holder)
             .await
             .map_err(|e| {
                 OrcherError::internal(format!("Failed to take the migration lock: {e}"))
@@ -1162,13 +1167,13 @@ pub async fn run_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
     let result = apply_migrations(pool).await;
     if let Err(e) = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(MIGRATION_LOCK)
-        .execute(&mut *holder)
+        .execute(&mut holder)
         .await
     {
         // Closing the connection lets the lock go instead.
         warn!(error = %e, "Could not let go of the migration lock; closing its connection");
-        let _ = sqlx::Connection::close(holder.detach()).await;
     }
+    let _ = sqlx::Connection::close(holder).await;
     result
 }
 
