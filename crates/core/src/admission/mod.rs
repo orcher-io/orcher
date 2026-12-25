@@ -280,7 +280,7 @@ mod tests {
 
     /// However low a namespace's rate, a start is given a slot no further
     /// off than [`MAX_WAIT`], and starts are spaced no further apart than
-    /// [`MAX_INTERVAL`]: the engine never panics computing either.
+    /// [`MAX_INTERVAL`].
     #[test]
     fn a_tiny_rate_spaces_starts_within_bounds() {
         for rate in [1e-5, 1e-15, 1e-20, f64::MIN_POSITIVE] {

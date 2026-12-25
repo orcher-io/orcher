@@ -327,8 +327,7 @@ impl ScheduleProcessor {
         };
 
         // Fire the schedule (call executor to start workflow). A start that
-        // panics fails this fire only: the loop fires every organization's
-        // schedules, so one schedule's panic must not end it for them all.
+        // panics fails this fire only.
         let fire_result = match std::panic::AssertUnwindSafe(executor(schedule.clone(), replacing))
             .catch_unwind()
             .await
