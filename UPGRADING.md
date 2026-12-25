@@ -9,6 +9,11 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- The engine runs its queries with JIT compilation off (`jit = off` on its
+  own connections, set once each connects), whatever the server's setting. Under a backlog of a few
+  thousand open runs, PostgreSQL's default JIT made each claim compile for
+  seconds, and handouts stopped. Nothing to change; other clients of the
+  database are not affected.
 - On SIGTERM the engine drains instead of dropping its connections: it takes
   no new connection, answers every waiting poll with no work and hands out
   nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
@@ -22,6 +27,12 @@ is missing). The release pull request names that section with its version.
   ever. So were timed-out and cancelled task executions. The first clean-up
   after upgrading deletes all such rows older than the period at once; back
   them up first if you need them.
+- The Kubernetes bundle (`infra/k8s/deploy`) now requires API keys and no
+  longer sets `ORCHER_INSECURE`. Applied over a deployment that ran without
+  keys, its engines refuse every worker and client that sends none: issue
+  keys and give them to workers and clients first (and, over the cluster's
+  plain `http://`, set `ORCHER_ALLOW_PLAINTEXT_CREDENTIALS=true` on them), as
+  its README describes.
 - Migration runners take turns: each takes a Postgres advisory lock for its
   run, so replicas that start together, each migrating, no longer collide.
   One that finds another at work waits for it and then applies nothing.
