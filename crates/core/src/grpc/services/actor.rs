@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::actor::handler_directory::HandlerDirectory;
 use crate::actor::ready_operations::owner_of_operation;
-use crate::actor::router::{ActorRouter, PollRegistration};
+use crate::actor::router::{ActorRouter, PollRegistration, StateWriteRefusal};
 use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
 use crate::actor::state_storage::ActorStateStorage;
 use crate::grpc::forward::{OwnerForwarder, Relayed, Route};
@@ -124,6 +124,44 @@ impl ActorServiceImpl {
     pub fn with_owner_forwarder(mut self, forwarder: Arc<OwnerForwarder>) -> Self {
         self.owner_forwarder = Some(forwarder);
         self
+    }
+
+    /// Refuses a state write the actor instance may not take now: one from an
+    /// operation this engine is not running on the instance (a retryable
+    /// `ABORTED`, so the operation fails and its invoke is retried), or one
+    /// made while the instance only reads. Decided on the instance's owner,
+    /// where its operations are admitted.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    fn refuse_state_write(
+        &self,
+        rpc: &str,
+        caller: Option<Uuid>,
+        namespace: &str,
+        actor_name: &str,
+        key: &str,
+        state_key: &str,
+        operation_id: &str,
+    ) -> Result<(), Status> {
+        let Some(refusal) =
+            self.router
+                .state_write_refusal_for(caller, namespace, actor_name, key, operation_id)
+        else {
+            return Ok(());
+        };
+        warn!(
+            "{} refused ({:?}): actor={}, key={}, state_key={}, operation_id={}",
+            rpc, refusal, actor_name, key, state_key, operation_id
+        );
+        Err(match refusal {
+            StateWriteRefusal::SharedWindow | StateWriteRefusal::SharedOperation => {
+                Status::failed_precondition(
+                    "state writes are not permitted while shared (read-only) operations are in flight for this actor; perform writes from an exclusive operation",
+                )
+            }
+            StateWriteRefusal::NotAdmitted => Status::aborted(format!(
+                "operation {operation_id} is not running on this actor instance here: it was admitted by an engine that no longer owns the instance, or it has finished; the write is refused so it cannot race the instance's current operation"
+            )),
+        })
     }
 
     /// The node owning the actor instance, when that is another node a
@@ -495,21 +533,15 @@ impl ActorService for ActorServiceImpl {
             req.execution_id
         );
 
-        // Reject writes while the actor key is in a shared (read-only)
-        // window: a write racing concurrent shared operations would break
-        // their isolation. Writes belong in exclusive operations.
-        if self
-            .router
-            .state_writes_blocked_for(caller, &namespace, &req.actor_name, &req.key)
-        {
-            warn!(
-                "SetState rejected during shared window: actor={}, key={}, state_key={}",
-                req.actor_name, req.key, req.state_key
-            );
-            return Err(Status::failed_precondition(
-                "state writes are not permitted while shared (read-only) operations are in flight for this actor; perform writes from an exclusive operation",
-            ));
-        }
+        self.refuse_state_write(
+            "SetState",
+            caller,
+            &namespace,
+            &req.actor_name,
+            &req.key,
+            &req.state_key,
+            &req.operation_id,
+        )?;
 
         // If expected_version is provided and non-zero, use optimistic locking.
         // Version "0" or empty string means "blind write" (no version check).
@@ -621,19 +653,15 @@ impl ActorService for ActorServiceImpl {
             req.actor_name, req.key, req.state_key, req.execution_id
         );
 
-        // Deletions are writes: reject during a shared (read-only) window.
-        if self
-            .router
-            .state_writes_blocked_for(caller, &namespace, &req.actor_name, &req.key)
-        {
-            warn!(
-                "DeleteState rejected during shared window: actor={}, key={}, state_key={}",
-                req.actor_name, req.key, req.state_key
-            );
-            return Err(Status::failed_precondition(
-                "state writes are not permitted while shared (read-only) operations are in flight for this actor; perform writes from an exclusive operation",
-            ));
-        }
+        self.refuse_state_write(
+            "DeleteState",
+            caller,
+            &namespace,
+            &req.actor_name,
+            &req.key,
+            &req.state_key,
+            &req.operation_id,
+        )?;
 
         // Scoped to the caller's organisation, as `get_state` is.
         match crate::grpc::tenant::with_organization(

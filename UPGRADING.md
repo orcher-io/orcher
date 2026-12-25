@@ -9,6 +9,14 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- `SetState` and `DeleteState` decide a write that names its operation
+  (`operation_id`, sent by sdk-core) by that operation: it is accepted only
+  from an exclusive operation the instance's owner admitted and is still
+  running. A write from one admitted by an engine that owned the instance
+  before it moved is refused with `ABORTED`, so it no longer races the
+  operation the new owner admitted next (#121); one from a shared operation
+  with `FAILED_PRECONDITION`. A write naming none, as from an SDK that
+  predates the field, is decided as before.
 - `orcher_schedule_to_start_seconds` measures how long each workflow
   activation waited for a worker: from when its run became ready for it
   (submitted, came due, or released for its next activation) to when it was
