@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.7.18](https://github.com/orcher-io/orcher/compare/v0.7.17...v0.7.18) (2026-12-25)
+
+
+### Features
+
+* **namespace:** keep a namespace's runs for its own retention period ([#326](https://github.com/orcher-io/orcher/issues/326)) ([87e1ff7](https://github.com/orcher-io/orcher/commit/87e1ff73a1c6ef9e91050e2b8e63c4e6778dd0f7))
+
+
+### Bug Fixes
+
+* **cluster:** give up shards an earlier process under the same name held ([#309](https://github.com/orcher-io/orcher/issues/309)) ([9031f31](https://github.com/orcher-io/orcher/commit/9031f315344949d49c8b0ccfec56e7297667dcd1))
+* **dispatch:** keep owed relays per organization and within a total ([#320](https://github.com/orcher-io/orcher/issues/320)) ([cf31668](https://github.com/orcher-io/orcher/commit/cf31668e21541a93a1e21341213f822523746590))
+* **dispatch:** relay polls to engines with ready runs that no waiting poll took ([#316](https://github.com/orcher-io/orcher/issues/316)) ([5a4a5c7](https://github.com/orcher-io/orcher/commit/5a4a5c7ee3fb42610d06016882212056883950f6))
+* **dispatch:** return worker permits to the engine that handed the work out ([#308](https://github.com/orcher-io/orcher/issues/308)) ([c1561cc](https://github.com/orcher-io/orcher/commit/c1561cc59160e122b348b37f19f1163a7b185bdd))
+* **fairness:** hold fairness.max_in_flight_per_key to its value ([#325](https://github.com/orcher-io/orcher/issues/325)) ([c0479fc](https://github.com/orcher-io/orcher/commit/c0479fc18a4502f54930c4f7f8db989c347806cf))
+* **fairness:** hold rate_limit max_in_flight to its value ([#324](https://github.com/orcher-io/orcher/issues/324)) ([840deac](https://github.com/orcher-io/orcher/commit/840deacb9c7a1296ccf4272fd491303075bd65a0))
+* **health:** report readiness and liveness gauges as the endpoints do ([#313](https://github.com/orcher-io/orcher/issues/313)) ([a52ee61](https://github.com/orcher-io/orcher/commit/a52ee61ac8fffd57f3ca6c65020efb51dd230e36))
+* **k8s:** authenticate with API keys and keep connections within Postgres's limit ([#315](https://github.com/orcher-io/orcher/issues/315)) ([afb6c52](https://github.com/orcher-io/orcher/commit/afb6c52c5dd24836b7af06db5578c34575a0bbf4))
+* **metrics:** stop warning when a batch claims fewer runs than it asked for ([#314](https://github.com/orcher-io/orcher/issues/314)) ([446becf](https://github.com/orcher-io/orcher/commit/446becfb4f8b7a29bcb9794da6118363c1adc484))
+* **retention:** delete runs and tasks that ended in any final status ([#318](https://github.com/orcher-io/orcher/issues/318)) ([df81320](https://github.com/orcher-io/orcher/commit/df8132047493032b0d03f831fdd29c7219e4b101))
+* **schedules:** name a cron start's schedule after its workflow id, and never replace one ([#322](https://github.com/orcher-io/orcher/issues/322)) ([68fd978](https://github.com/orcher-io/orcher/commit/68fd97897a4abf0446779d25b672c1c495b2acad))
+* **server:** answer UNAVAILABLE at once while the database is down ([#312](https://github.com/orcher-io/orcher/issues/312)) ([0b8ae16](https://github.com/orcher-io/orcher/commit/0b8ae167357544fb8fa2127a83cc34130fdcf174))
+* **server:** drain calls in flight on shutdown ([#307](https://github.com/orcher-io/orcher/issues/307)) ([33c2458](https://github.com/orcher-io/orcher/commit/33c24580cc14344618f67b306bd7b12e3f1e68bd))
+* **storage:** let migration runners take turns ([#310](https://github.com/orcher-io/orcher/issues/310)) ([0da9fbf](https://github.com/orcher-io/orcher/commit/0da9fbf9c028883120047c16692441fa5151763c))
+* **storage:** run the engine's queries without JIT compilation ([#323](https://github.com/orcher-io/orcher/issues/323)) ([15c6394](https://github.com/orcher-io/orcher/commit/15c6394d24bd564358de8939be467883356e783a))
+* **worker-session:** hand back work a worker never received when its stream dropped ([#319](https://github.com/orcher-io/orcher/issues/319)) ([ee301af](https://github.com/orcher-io/orcher/commit/ee301af9f3098a2be4c3753bf241bf0e987531db))
+* **worker-session:** serve a queue's credit with several requests at once ([#305](https://github.com/orcher-io/orcher/issues/305)) ([7df6f86](https://github.com/orcher-io/orcher/commit/7df6f861d3be8adba1bab411c12032efb234d3fc))
+
+
+### Documentation
+
+* **k8s:** say how to move a deployment without keys onto API keys ([#321](https://github.com/orcher-io/orcher/issues/321)) ([46dadce](https://github.com/orcher-io/orcher/commit/46dadcedfbb762cc1e9c24b2dacfafef4a8e2cbb))
+* **upgrading:** name 0.7.16 and 0.7.17, and have releases name their notes ([#311](https://github.com/orcher-io/orcher/issues/311)) ([43a6f77](https://github.com/orcher-io/orcher/commit/43a6f7715d2be3afffdd41a122a75152baf092fc))
+
 ## [0.7.17](https://github.com/orcher-io/orcher/compare/v0.7.16...v0.7.17) (2026-12-24)
 
 
