@@ -22,6 +22,9 @@ is missing). The release pull request names that section with its version.
   ever. So were timed-out and cancelled task executions. The first clean-up
   after upgrading deletes all such rows older than the period at once; back
   them up first if you need them.
+- Migration runners take turns: each takes a Postgres advisory lock for its
+  run, so replicas that start together, each migrating, no longer collide.
+  One that finds another at work waits for it and then applies nothing.
 
 ## 0.7.17
 

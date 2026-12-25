@@ -59,7 +59,7 @@ use orcher_proto::orcher::v1::{
     EngineMessage, HeartbeatRequest, HeldRuns, PollActorOperationRequest, PollTaskExecutionRequest,
     PollTaskExecutionResponse, PollTaskExecutionsRequest, PollWorkflowExecutionRequest,
     PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest, Pong, RegisterHandlersRequest,
-    RegisterWorkerRequest, SessionAccepted, SessionError, SessionHello, SessionReply,
+    RegisterWorkerRequest, ReleaseTask, SessionAccepted, SessionError, SessionHello, SessionReply,
     ShutdownWorkerRequest, WorkKind, WorkerHeartbeatRequest, WorkerLoadMetrics, WorkerMessage,
     WorkerRegistrationStatus, WorkerStatus,
 };
@@ -256,6 +256,31 @@ pub(crate) trait Delivery: Send + Sync + 'static {
 
     /// The session ended: end the worker's registration.
     async fn deregister(&self, caller: &Caller, hello: &SessionHello, registration_id: &str);
+
+    /// The task attempts the worker's process was handed before
+    /// `started_before` (microseconds since the epoch, by the database's
+    /// clock) and that are still started, as their task tokens.
+    async fn tasks_started_before(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        started_before: i64,
+    ) -> Result<Vec<Vec<u8>>, Status>;
+
+    /// Hand back a started task attempt, uncounted, for another worker.
+    async fn release_task(&self, caller: &Caller, task_token: Vec<u8>, reason: &str);
+
+    /// Hand out again, uncounted, the activations the worker's process was
+    /// handed before `claimed_before` (microseconds since the epoch, by the
+    /// database's clock) and has not answered, but for those of the runs in
+    /// `held`. How many were.
+    async fn release_unheld_activations(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status>;
 
     /// Count the worker process as polling `task_queue` for `kind` until the
     /// returned presence is dropped.
@@ -649,6 +674,64 @@ impl Delivery for Engine {
         }
     }
 
+    async fn tasks_started_before(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        started_before: i64,
+    ) -> Result<Vec<Vec<u8>>, Status> {
+        // No organization on an engine without authentication: its tasks
+        // carry none either.
+        let organization = caller.organization_id();
+        let Some(before) =
+            orcher_common::types::time::Timestamptz::from_microsecond(started_before)
+        else {
+            return Ok(Vec::new());
+        };
+        let tokens = self
+            .execution
+            .tasks_started_by_instance(organization, &hello.worker_instance_id, before)
+            .await?;
+        Ok(tokens.into_iter().map(String::into_bytes).collect())
+    }
+
+    async fn release_unheld_activations(
+        &self,
+        caller: &Caller,
+        hello: &SessionHello,
+        claimed_before: i64,
+        held: &[String],
+    ) -> Result<usize, Status> {
+        let Some(before) =
+            orcher_common::types::time::Timestamptz::from_microsecond(claimed_before)
+        else {
+            return Ok(0);
+        };
+        self.execution
+            .release_unheld_activations(
+                caller.organization_id(),
+                &hello.namespace,
+                &hello.worker_instance_id,
+                before,
+                held,
+            )
+            .await
+    }
+
+    async fn release_task(&self, caller: &Caller, task_token: Vec<u8>, reason: &str) {
+        if let Err(e) = self
+            .execution
+            .release_task_attempt(caller.request(ReleaseTask {
+                task_token,
+                reason: reason.to_string(),
+            }))
+            .await
+        {
+            // Left as it is: it times out as for any worker that went away.
+            debug!(error = %e, "worker session: could not hand back a task the worker no longer holds");
+        }
+    }
+
     async fn deregister(&self, caller: &Caller, hello: &SessionHello, registration_id: &str) {
         let Some(workers) = &self.workers else {
             return;
@@ -814,7 +897,8 @@ fn fill_from_session(
     match message {
         M::CompleteWorkflow(m) => {
             same(&mut m.namespace, ns, "namespace")?;
-            same(&mut m.identity, id, "identity")
+            same(&mut m.identity, id, "identity")?;
+            same(&mut m.worker_instance_id, instance, "worker_instance_id")
         }
         M::FailWorkflow(m) => {
             same(&mut m.namespace, ns, "namespace")?;
@@ -938,11 +1022,84 @@ struct Shared {
     actor_registration: Mutex<Option<String>>,
     /// The tasks pushed and not yet reported, watched for cancellation.
     running_tasks: Mutex<HashMap<Vec<u8>, cancels::Watching>>,
+    /// When the session opened, by the database's clock, in microseconds
+    /// since the epoch; `None` when the engine keeps no record of sessions.
+    opened_at: Option<i64>,
     /// Where the watch sends the token of a task a cancellation stopped.
     stopped_tasks: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 impl Shared {
+    /// Hand back, uncounted, every task the worker's process was handed
+    /// before this session opened that it no longer holds (`held` lists all
+    /// it does): a task pushed on a stream that dropped before the worker
+    /// read it, which would otherwise wait for its timeout. Tasks pushed on
+    /// this session are not touched, whatever the clocks say.
+    async fn release_unheld(self: Arc<Self>, held: Vec<Vec<u8>>) {
+        let Some(opened_at) = self.opened_at else {
+            return;
+        };
+        let started = match self
+            .delivery
+            .tasks_started_before(&self.caller, &self.hello, opened_at)
+            .await
+        {
+            Ok(started) => started,
+            Err(e) => {
+                debug!(error = %e, "worker session: could not read the tasks the worker was handed");
+                return;
+            }
+        };
+        let held: HashSet<Vec<u8>> = held.into_iter().collect();
+        let unheld: Vec<Vec<u8>> = {
+            let pushed = self.running_tasks.lock().expect("running tasks lock");
+            started
+                .into_iter()
+                .filter(|token| !held.contains(token) && !pushed.contains_key(token))
+                .collect()
+        };
+        if !unheld.is_empty() {
+            info!(
+                worker_instance_id = %self.hello.worker_instance_id,
+                tasks = unheld.len(),
+                "worker session: handing back tasks the resuming worker never received"
+            );
+        }
+        for token in unheld {
+            self.delivery
+                .release_task(&self.caller, token, "not received by the worker")
+                .await;
+        }
+    }
+
+    /// Hand out again, uncounted, every activation the worker's process was
+    /// handed before this session opened and has not answered, but for those
+    /// of the runs it says it holds one of (`held`): one pushed on a stream
+    /// that dropped before the worker read it, which would otherwise wait for
+    /// its claim to time out. A run it only caches is not in `held`, and its
+    /// claim, with no activation out, is not touched.
+    async fn release_unheld_activations(self: Arc<Self>, held: Vec<String>) {
+        let Some(opened_at) = self.opened_at else {
+            return;
+        };
+        match self
+            .delivery
+            .release_unheld_activations(&self.caller, &self.hello, opened_at, &held)
+            .await
+        {
+            Ok(0) => {}
+            Ok(released) => info!(
+                worker_instance_id = %self.hello.worker_instance_id,
+                activations = released,
+                "worker session: handing out again activations the resuming worker never received"
+            ),
+            Err(e) => debug!(
+                error = %e,
+                "worker session: could not hand out again the activations the worker never received"
+            ),
+        }
+    }
+
     /// Send to the worker. False once the stream has ended.
     async fn send(&self, message: engine_message::Message) -> bool {
         self.out
@@ -1285,6 +1442,7 @@ where
             held_runs: Mutex::new(HashSet::new()),
             actor_registration: Mutex::new(actor_registration),
             running_tasks: Mutex::new(HashMap::new()),
+            opened_at: session_id::opened_at(&accepted.session_id),
             stopped_tasks,
         });
         if !shared
@@ -1409,14 +1567,26 @@ where
                 Ok(())
             }
             M::Held(held) => {
-                let mut runs = self.shared.held_runs.lock().expect("held runs lock");
-                if held.replace {
-                    runs.clear();
+                {
+                    let mut runs = self.shared.held_runs.lock().expect("held runs lock");
+                    if held.replace {
+                        runs.clear();
+                    }
+                    for run in held.runs_dropped {
+                        runs.remove(&run);
+                    }
+                    runs.extend(held.runs_held);
                 }
-                for run in held.runs_dropped {
-                    runs.remove(&run);
+                if let Some(tasks) = held.tasks_held {
+                    self.replies
+                        .spawn(Arc::clone(&self.shared).release_unheld(tasks.task_tokens));
                 }
-                runs.extend(held.runs_held);
+                if let Some(activations) = held.activations_held {
+                    self.replies.spawn(
+                        Arc::clone(&self.shared)
+                            .release_unheld_activations(activations.execution_ids),
+                    );
+                }
                 Ok(())
             }
             M::Ping(ping) => {
