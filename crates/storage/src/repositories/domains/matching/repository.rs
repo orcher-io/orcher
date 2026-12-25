@@ -586,6 +586,29 @@ fn enqueue_query(
     .bind(task.organization_id)
 }
 
+/// How many times one claim takes a task and puts it back because its
+/// rate-limit key filled meanwhile, before it answers with none.
+const CLAIMS_PAST_FILLED_KEYS: usize = 4;
+
+/// Returns a task this claim took, and may not hand out, to its queue as it
+/// was, for the next claim.
+async fn put_back(pool: &PgPool, task_id: Uuid, owner: &str) -> OrcherResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE matching_partitions
+        SET status = 'ready', lease_owner = NULL, lease_expires_at = NULL,
+            claimed_on_node = NULL, claimed_at = NULL
+        WHERE task_id = $1 AND status = 'claimed' AND lease_owner = $2
+        "#,
+    )
+    .bind(task_id)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .map_err(|e| OrcherError::internal(format!("matching put back failed: {e}")))?;
+    Ok(())
+}
+
 /// Put `task` in its partition inside `tx`, the transaction on its workflow's
 /// database that schedules it: the task is ready for a poller the moment
 /// the transaction that schedules it commits, with no transfer through the
@@ -661,12 +684,6 @@ impl PgMatchingStore {
             ),
             None => (format!("{MATCH_KEY} <> ALL($7::text[])"), blocked),
         };
-        // The rate-limit keys whose limit is spent or paused: their tasks
-        // wait, whatever their fairness key. Empty when no key is limited,
-        // which every row passes.
-        let limited = self
-            .handout_gate
-            .blocked_rate_limits(organization_id, namespace);
         let sql = format!(
             r#"
             UPDATE matching_partitions m
@@ -690,11 +707,22 @@ impl PgMatchingStore {
                       m.organization_id
             "#
         );
-        #[allow(clippy::type_complexity)]
-        let row =
-            sqlx::query_as::<_, (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>)>(
-                &sql,
-            )
+        // A task whose rate-limit key another claim filled meanwhile is put
+        // back and the claim made again, with that key now left out; a few
+        // times at most, for keys filling one after another.
+        let mut task = None;
+        for _ in 0..CLAIMS_PAST_FILLED_KEYS {
+            // The rate-limit keys whose limit is spent or paused: their tasks
+            // wait, whatever their fairness key. Empty when no key is limited,
+            // which every row passes.
+            let limited = self
+                .handout_gate
+                .blocked_rate_limits(organization_id, namespace);
+            #[allow(clippy::type_complexity)]
+            let row = sqlx::query_as::<
+                _,
+                (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>),
+            >(&sql)
             // Planned on every call, never from a cached plan. This table is a
             // queue: a few live rows among the dead ones every claim and ack
             // leave until vacuum. A plan cached while it looked empty (just
@@ -714,17 +742,44 @@ impl PgMatchingStore {
             .fetch_optional(pool)
             .await
             .map_err(|e| OrcherError::internal(format!("matching claim failed: {e}")))?;
-
-        let task = row.map(
-            |(task_id, namespace, task_queue, workflow_id, payload, organization_id)| MatchTask {
+            let Some((task_id, namespace, task_queue, workflow_id, payload, organization_id)) = row
+            else {
+                break;
+            };
+            let claimed = MatchTask {
                 task_id,
                 namespace,
                 task_queue,
                 workflow_id,
                 payload,
                 organization_id,
-            },
-        );
+            };
+            // The key's place is taken here, in the step that finds it free:
+            // the list above was read before the claim, and a claim racing
+            // this one may have taken the last place since.
+            if let Some(limit) = claimed
+                .payload
+                .get("rate_limit_key")
+                .and_then(|k| k.as_str())
+            {
+                let cost = claimed
+                    .payload
+                    .get("rate_limit_cost")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0);
+                if !self.handout_gate.rate_limit_admit(
+                    claimed.organization_id,
+                    &claimed.namespace,
+                    limit,
+                    cost,
+                ) {
+                    put_back(pool, claimed.task_id, owner).await?;
+                    continue;
+                }
+            }
+            task = Some(claimed);
+            break;
+        }
         if let Some(task) = &task {
             let key = task.payload.get("fairness_key").and_then(|k| k.as_str());
             let weight = task
@@ -737,19 +792,6 @@ impl PgMatchingStore {
                 .handed_out(task.organization_id, &task.namespace, &key, weight);
             self.fair_turns
                 .served(organization_id, namespace, task_queue, &key, weight);
-            if let Some(limit) = task.payload.get("rate_limit_key").and_then(|k| k.as_str()) {
-                let cost = task
-                    .payload
-                    .get("rate_limit_cost")
-                    .and_then(|c| c.as_u64())
-                    .unwrap_or(0);
-                self.handout_gate.rate_limit_handed_out(
-                    task.organization_id,
-                    &task.namespace,
-                    limit,
-                    cost,
-                );
-            }
         }
         Ok(task)
     }

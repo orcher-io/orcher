@@ -726,11 +726,37 @@ impl TaskExecutionRepository {
     /// How many task attempts are running now, by organization, namespace
     /// and rate-limit key, on every pool. Read by the rate-limit gate's
     /// refresh through V112's partial index.
+    ///
+    /// A task a poll has claimed but not yet started counts too: it is on
+    /// its way to a worker, and a count without it lets another engine hand
+    /// out its place meanwhile. The claims are read first, on every pool,
+    /// and the started attempts after: a task that starts between the two
+    /// reads is counted twice, for a moment, rather than not at all.
     pub async fn in_flight_by_rate_limit(
         &self,
     ) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
         let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
             std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace, payload->>'rate_limit_key', COUNT(*)
+                FROM matching_partitions
+                WHERE status = 'claimed' AND payload->>'rate_limit_key' IS NOT NULL
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to count the tasks claimed by rate limit: {e}"
+                ))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
         for pool in self.scan_pools() {
             let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
                 r#"

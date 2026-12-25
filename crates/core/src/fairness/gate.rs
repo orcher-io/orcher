@@ -287,15 +287,14 @@ impl HandoutGate for FairnessGate {
         self.limits.blocked(organization_id, namespace)
     }
 
-    fn rate_limit_handed_out(
+    fn rate_limit_admit(
         &self,
         organization_id: Option<Uuid>,
         namespace: &str,
         key: &str,
         cost: u64,
-    ) {
-        self.limits
-            .handed_out(organization_id, namespace, key, cost);
+    ) -> bool {
+        self.limits.try_admit(organization_id, namespace, key, cost)
     }
 }
 
