@@ -124,6 +124,7 @@ GUARDS=(
   "Starts — a workflow id is started once while open, per organization, as its reuse policy allows|--test workflow_id_reuse -- --include-ignored --test-threads=1"
   "Dispatch — a new run wakes a waiting workflow poll, also one that reads only the databases marked with new runs|--test start_wakes_polls -- --include-ignored --test-threads=1"
   "Results — a client waiting on another engine than the one that ends its run is answered when it ends, not at its next look|--test results_heard_across_engines -- --include-ignored --test-threads=1"
+  "Permits — a worker's permit goes back to the engine that handed its activation out, wherever it is completed|--test permits_returned_across_engines -- --include-ignored --test-threads=1"
   "Dispatch — a workflow poll waiting on an engine that cannot claim a ready run is relayed to the engine that owns it|--test polls_relayed_to_run_owner -- --include-ignored --test-threads=1"
   "Dispatch — a workflow poll that may not wait still claims what is ready|--test poll_without_waiting -- --include-ignored --test-threads=1"
   "Heartbeats — the heartbeats of several running tasks are found and recorded together|--test batched_heartbeats -- --include-ignored --test-threads=1"
@@ -281,10 +282,55 @@ run_contract() {
   VERIFY_DATABASE_URL="$DB_URL" bash scripts/contract-suite.sh
 }
 
+# A rolling upgrade from the previous release to this build, and a rollback
+# to it, under load — see scripts/upgrade-test.sh. The previous release's
+# binaries come from its published image, unless UPGRADE_OLD_BIN names them.
+run_upgrade() {
+  ensure_database
+  local sdk_rust="${CONTRACT_SDK_RUST_DIR:-$PWD/../sdk-rust}"
+  step "build the engine and the stress harness"
+  cargo build --locked -q --bin orchestrator --bin orcher-migrate
+  cargo build -q --manifest-path "$sdk_rust/Cargo.toml" -p orcher-contract --bin stress
+  if [ -z "${UPGRADE_OLD_BIN:-}" ]; then
+    # The newest release whose image is published: a release's image follows
+    # its tag by a few minutes.
+    local version image="" container
+    # Releases before it fail with more than one engine whatever this build
+    # does (worker permits and relayed polls across engines), so there is
+    # nothing to upgrade from until it is out.
+    local min_release="${UPGRADE_MIN_RELEASE:-0.7.18}" newest
+    newest=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' | sort -V | tail -n 1)
+    if [ "$(printf '%s\n%s\n' "$min_release" "$newest" | sort -V | head -n 1)" != "$min_release" ]; then
+      echo "upgrade: skipped until $min_release is released (newest: $newest)"
+      return 0
+    fi
+    for version in $(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' \
+      | sort -V -r | head -n 3); do
+      if docker pull -q "ghcr.io/orcher-io/orcher:$version" >/dev/null 2>&1; then
+        image="ghcr.io/orcher-io/orcher:$version"
+        break
+      fi
+    done
+    [ -n "$image" ] || { echo "no published engine image among the last three releases" >&2; return 1; }
+    UPGRADE_OLD_BIN="$(mktemp -d)"
+    container=$(docker create "$image")
+    docker cp "$container:/usr/local/bin/orchestrator" "$UPGRADE_OLD_BIN/"
+    docker cp "$container:/usr/local/bin/orcher-migrate" "$UPGRADE_OLD_BIN/"
+    docker rm "$container" >/dev/null
+  fi
+  step "rolling upgrade and rollback under load"
+  UPGRADE_OLD_BIN="$UPGRADE_OLD_BIN" \
+  UPGRADE_STRESS_BIN="$(cd "$sdk_rust" && cargo metadata --format-version 1 --no-deps \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/stress" \
+  UPGRADE_DATABASE_URL="${DB_URL%/*}/orcher_upgrade" \
+    bash scripts/upgrade-test.sh
+}
+
 case "${1:-all}" in
   check) run_check ;;
   guards) run_guards ;;
   contract) run_contract ;;
+  upgrade) run_upgrade ;;
   # One stage after another, not `run_check && run_guards && ...`: bash
   # ignores `set -e` inside a function called from an && list, so a failing
   # step there, rustfmt or clippy among them, would not stop the run.
@@ -292,9 +338,10 @@ case "${1:-all}" in
     run_check
     run_guards
     run_contract
+    run_upgrade
     ;;
   *)
-    echo "usage: scripts/ci.sh [all|check|guards|contract]" >&2
+    echo "usage: scripts/ci.sh [all|check|guards|contract|upgrade]" >&2
     exit 2
     ;;
 esac

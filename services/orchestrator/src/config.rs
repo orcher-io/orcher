@@ -278,6 +278,12 @@ pub struct ServerConfig {
     pub metrics_addr: String,
     #[serde(default = "default_max_concurrent_streams")]
     pub max_concurrent_streams: u32,
+    /// How long, once told to stop, the gRPC server lets calls already in
+    /// flight finish before it closes them. Below Kubernetes' default grace
+    /// period of 30 seconds, so the engine exits before it is killed.
+    /// `ORCHER_SHUTDOWN_DRAIN_SECS` overrides it.
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
 }
 
 // This machine only: a deployment that serves others says so,
@@ -302,6 +308,10 @@ fn default_max_concurrent_streams() -> u32 {
     1000
 }
 
+fn default_drain_timeout_secs() -> u64 {
+    25
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -309,6 +319,7 @@ impl Default for ServerConfig {
             http_addr: default_http_addr(),
             metrics_addr: default_metrics_addr(),
             max_concurrent_streams: default_max_concurrent_streams(),
+            drain_timeout_secs: default_drain_timeout_secs(),
         }
     }
 }
