@@ -431,15 +431,16 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // A connection opened before this process saw a statement refused as
     // prepared against an older schema is closed rather than handed out:
     // see orcher_storage::stale_plan.
-    let pool =
-        orcher_storage::stale_plan::recycle_stale_connections(sqlx::postgres::PgPoolOptions::new())
-            .max_connections(pg_max_connections)
-            .min_connections(pg_min_connections)
-            .acquire_timeout(Duration::from_secs(30))
-            .idle_timeout(Duration::from_secs(600))
-            .connect_with(connect_options)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
+    let pool = orcher_storage::backends::postgres::engine_pool_options(
+        sqlx::postgres::PgPoolOptions::new(),
+    )
+    .max_connections(pg_max_connections)
+    .min_connections(pg_min_connections)
+    .acquire_timeout(Duration::from_secs(30))
+    .idle_timeout(Duration::from_secs(600))
+    .connect_with(connect_options)
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
     info!(
         max_connections = pool.size(),
         "PostgreSQL connection pool created"
@@ -483,7 +484,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .parse::<sqlx::postgres::PgConnectOptions>()
             .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?
             .statement_cache_capacity(256);
-        let shard_pool = orcher_storage::stale_plan::recycle_stale_connections(
+        let shard_pool = orcher_storage::backends::postgres::engine_pool_options(
             sqlx::postgres::PgPoolOptions::new(),
         )
         .max_connections(pg_max_connections)
