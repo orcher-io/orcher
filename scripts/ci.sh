@@ -294,6 +294,7 @@ run_upgrade() {
   local sdk_rust="${CONTRACT_SDK_RUST_DIR:-$PWD/../sdk-rust}"
   step "build the engine and the stress harness"
   cargo build --locked -q --bin orchestrator --bin orcher-migrate
+  cargo build --locked -q -p orcher-server --example cron_start
   cargo build -q --manifest-path "$sdk_rust/Cargo.toml" -p orcher-contract --bin stress
   if [ -z "${UPGRADE_OLD_BIN:-}" ]; then
     # The newest release whose image is published: a release's image follows
