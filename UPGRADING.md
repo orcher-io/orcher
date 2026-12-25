@@ -14,9 +14,6 @@ is missing). The release pull request names that section with its version.
   thousand open runs, PostgreSQL's default JIT made each claim compile for
   seconds, and handouts stopped. Nothing to change; other clients of the
   database are not affected.
-
-## 0.7.17
-
 - On SIGTERM the engine drains instead of dropping its connections: it takes
   no new connection, answers every waiting poll with no work and hands out
   nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
