@@ -46,6 +46,11 @@ run_check() {
   # in a rolling upgrade, every claim the old build makes.
   step "SQL names its columns"
   bash scripts/check-sql-columns.sh
+  # An upgrade runs the new migrations under engines of the previous release,
+  # and a rollback puts those engines back on the new schema without a
+  # restore: so a migration added since that release may only expand it.
+  step "migrations keep the previous release's schema"
+  python3 scripts/check-migrations-expand.py
   step "compile (offline, all targets, deny warnings)"
   # RUSTFLAGS turns rustc's warnings into errors but not Cargo's own (an unused
   # dependency, a redundant manifest field), so those are refused here: every
@@ -171,6 +176,7 @@ GUARDS=(
   "Coordinator — a run's state is rebuilt from its row and journal and served from the cache, an update on one engine invalidates the others' cache, timers are scheduled and cancelled once, dispatches reach the outbox|--test coordination_integration -- --include-ignored --test-threads=1"
   "Fairness — a namespace's starts are spread at its start rate, held over its open-run cap and released oldest first, or refused with a time to retry|--test admission_quotas -- --include-ignored --test-threads=1"
   "Fairness — the gate reads a namespace's caps and blocks a key at its cap until its work finishes|--test fairness_gate -- --include-ignored --test-threads=1"
+  "Namespaces — an update merges settings key by key, also when updates race; a setting the engine reads must hold a value it takes; data still replaces the lot|--test namespace_settings_merge -- --include-ignored --test-threads=1"
   "Fairness — every claim asks the gate, a blocked key's work waits, every handout is counted under its key|--test fairness_claims -- --include-ignored --test-threads=1"
   "Fairness — claims take turns between the keys of a queue with a backlog, in proportion to their weights|--test fair_turn_claims -- --include-ignored --test-threads=1"
   "Dispatch — priority holds on every handout path, and the starvation guard serves the oldest tier|--test dispatch_priority -- --include-ignored --test-threads=1"

@@ -14,6 +14,14 @@ is missing). The release pull request names that section with its version.
   is experimental. It is recorded when the worker registers, in the row's
   `metadata`, so no column is added; a worker registered by an older engine
   shows none until it registers again.
+- `SetState` and `DeleteState` decide a write that names its operation
+  (`operation_id`, sent by sdk-core) by that operation: it is accepted only
+  from an exclusive operation the instance's owner admitted and is still
+  running. A write from one admitted by an engine that owned the instance
+  before it moved is refused with `ABORTED`, so it no longer races the
+  operation the new owner admitted next (#121); one from a shared operation
+  with `FAILED_PRECONDITION`. A write naming none, as from an SDK that
+  predates the field, is decided as before.
 - `orcher_schedule_to_start_seconds` measures how long each workflow
   activation waited for a worker: from when its run became ready for it
   (submitted, came due, or released for its next activation) to when it was
@@ -34,6 +42,17 @@ is missing). The release pull request names that section with its version.
   `retention_period_days` an update still applies) can be at most 36,500
   days; creating or updating a namespace with more is refused
   (INVALID_ARGUMENT). A period stored before that is read as 36,500 days.
+- A namespace update can merge settings into the namespace's data instead of
+  replacing it: gRPC `set_data` and `remove_data` (orcher-proto 0.41), and
+  `data` in REST `PUT /api/v1/namespaces/{name}` as a JSON merge patch (a
+  string sets a key, `null` removes it). The REST namespace now shows its
+  `data`. gRPC `data` still replaces the whole map and is deprecated.
+- A setting the engine reads (`rate_limit.<key>.requests_per_minute`,
+  `.tokens_per_minute`, `.max_in_flight`, the `fairness.` and `quota.`
+  settings) is checked when a namespace is created or updated: a value the
+  engine can't read, or a name under those prefixes it doesn't know, is
+  refused with INVALID_ARGUMENT. Before, it was stored and ignored, leaving
+  the limit off. Values already stored are still read as before.
 
 ## 0.7.18
 

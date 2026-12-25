@@ -9,6 +9,7 @@ use orcher_proto::orcher::v1::{
 };
 use orcher_proto::tonic::{Request, Response, Status};
 use orcher_storage::repositories::domains::namespace::NamespaceRepository;
+use orcher_storage::repositories::namespace_settings;
 use orcher_storage::schema::types::Namespace;
 use orcher_storage::traits::domain::NamespaceRepositoryTrait;
 use std::sync::Arc;
@@ -44,6 +45,18 @@ impl NamespaceServiceImpl {
     pub fn into_server(self) -> NamespaceServiceServer<Self> {
         NamespaceServiceServer::new(self)
     }
+}
+
+/// Refuse a setting the engine reads given a value it can't read
+/// ([`namespace_settings::check`]).
+#[allow(clippy::result_large_err)]
+fn check_settings<'a>(
+    settings: impl Iterator<Item = (&'a String, &'a String)>,
+) -> Result<(), Status> {
+    for (name, value) in settings {
+        namespace_settings::check(name, value).map_err(Status::invalid_argument)?;
+    }
+    Ok(())
 }
 
 /// Refuse a retention period longer than [`Namespace::MAX_RETENTION_DAYS`],
@@ -156,6 +169,7 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
         } else {
             Some(req.owner_email)
         };
+        check_settings(req.data.iter())?;
         if !req.data.is_empty() {
             ns.data = serde_json::to_value(&req.data)
                 .map_err(|e| Status::internal(format!("Failed to serialize data: {}", e)))?;
@@ -265,16 +279,47 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
             }
             None => {}
         }
+        if !req.data.is_empty() && !(req.set_data.is_empty() && req.remove_data.is_empty()) {
+            return Err(Status::invalid_argument(
+                "data replaces all of a namespace's data: send set_data and remove_data instead",
+            ));
+        }
+        if let Some(both) = req
+            .remove_data
+            .iter()
+            .find(|key| req.set_data.contains_key(*key))
+        {
+            return Err(Status::invalid_argument(format!(
+                "{both} is in both set_data and remove_data"
+            )));
+        }
+        check_settings(req.data.iter().chain(&req.set_data))?;
         if !req.data.is_empty() {
             ns.data = serde_json::to_value(&req.data)
                 .map_err(|e| Status::internal(format!("Failed to serialize data: {}", e)))?;
         }
+        // Without data, which replaces the lot, the data is merged key by key
+        // into what is stored, in the update's own statement: any other
+        // setting, a rate limit of another key among them, keeps its value,
+        // whatever another update does meanwhile.
+        let merge = req.data.is_empty().then(|| {
+            let set: serde_json::Map<String, serde_json::Value> = req
+                .set_data
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::Value::String(value)))
+                .collect();
+            (set, req.remove_data)
+        });
 
-        let updated = self
-            .namespace_repository
-            .update(ns)
-            .await
-            .map_err(|e| Status::internal(format!("Failed to update namespace: {}", e)))?;
+        let updated = match &merge {
+            Some((set, remove)) => {
+                self.namespace_repository
+                    .update_merging_data(ns, set, remove)
+                    .await
+            }
+            None => self.namespace_repository.update(ns).await,
+        }
+        .map_err(|e| Status::internal(format!("Failed to update namespace: {}", e)))?;
 
         info!("Namespace updated: name={}", req.name);
 

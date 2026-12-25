@@ -72,6 +72,9 @@ async fn pool() -> PgPool {
 struct View {
     cluster: StaticCluster,
     addresses: Vec<(NodeId, String)>,
+    /// Set when every instance has moved to this node, as when the shards
+    /// are handed over while operations run.
+    moved_to: std::sync::Mutex<Option<NodeId>>,
 }
 
 impl Membership for View {
@@ -87,10 +90,11 @@ impl ShardMap for View {
         self.cluster.shard_of(key)
     }
     fn owner_of(&self, shard: ShardId) -> Option<NodeId> {
-        self.cluster.owner_of(shard)
+        let moved_to = self.moved_to.lock().unwrap().clone();
+        moved_to.or_else(|| self.cluster.owner_of(shard))
     }
     fn owns(&self, shard: ShardId) -> bool {
-        self.cluster.owns(shard)
+        self.owner_of(shard).as_ref() == Some(self.cluster.this_node())
     }
 }
 impl PeerDirectory for View {
@@ -151,6 +155,7 @@ impl Pair {
                     orcher_cluster::DEFAULT_VSHARDS,
                 ),
                 addresses: addresses.clone(),
+                moved_to: std::sync::Mutex::new(None),
             });
             let ready = DbReadyOperations::start(pool.clone(), view.clone())
                 .await
@@ -304,6 +309,13 @@ impl Pair {
             .expect("some key hashes into the engine's range")
     }
 
+    /// Both engines now see every instance owned by `engine`.
+    fn move_instances_to(&self, engine: &Engine) {
+        for view in [&self.a.view, &self.b.view] {
+            *view.moved_to.lock().unwrap() = Some(engine.node.clone());
+        }
+    }
+
     /// Invoke the operation on `engine` in the background.
     fn invoke(
         &self,
@@ -395,6 +407,16 @@ impl Pair {
 
     /// Write a value into the instance's state through `engine`.
     async fn set_state(&self, engine: &Engine, key: &str) -> Result<(), tonic::Code> {
+        self.set_state_from(engine, key, "").await
+    }
+
+    /// Write a value through `engine`, as operation `operation_id` does.
+    async fn set_state_from(
+        &self,
+        engine: &Engine,
+        key: &str,
+        operation_id: &str,
+    ) -> Result<(), tonic::Code> {
         engine
             .service
             .set_state(self.request(SetStateRequest {
@@ -402,6 +424,7 @@ impl Pair {
                 key: key.to_string(),
                 state_key: "balance".to_string(),
                 value: b"10".to_vec(),
+                operation_id: operation_id.to_string(),
                 ..Default::default()
             }))
             .await
@@ -411,12 +434,23 @@ impl Pair {
 
     /// Delete the value through `engine`.
     async fn delete_state(&self, engine: &Engine, key: &str) -> Result<(), tonic::Code> {
+        self.delete_state_from(engine, key, "").await
+    }
+
+    /// Delete the value through `engine`, as operation `operation_id` does.
+    async fn delete_state_from(
+        &self,
+        engine: &Engine,
+        key: &str,
+        operation_id: &str,
+    ) -> Result<(), tonic::Code> {
         engine
             .service
             .delete_state(self.request(DeleteStateRequest {
                 actor_name: self.actor.clone(),
                 key: key.to_string(),
                 state_key: "balance".to_string(),
+                operation_id: operation_id.to_string(),
                 ..Default::default()
             }))
             .await
@@ -703,6 +737,7 @@ async fn an_engine_forgets_its_own_operations_when_it_starts() {
             orcher_cluster::DEFAULT_VSHARDS,
         ),
         addresses: Vec::new(),
+        moved_to: std::sync::Mutex::new(None),
     });
     DbReadyOperations::start(pair.pool.clone(), restarted)
         .await
@@ -849,6 +884,7 @@ async fn an_invoke_is_made_where_it_arrived_when_the_instance_owner_is_gone() {
             orcher_cluster::DEFAULT_VSHARDS,
         ),
         addresses: vec![(pair.b.node.clone(), gone)],
+        moved_to: std::sync::Mutex::new(None),
     });
     let ready = DbReadyOperations::start(pair.pool.clone(), view.clone())
         .await
@@ -1378,5 +1414,71 @@ async fn actor_state_is_kept_apart_by_namespace() {
         .bind(format!("org:{}:%", pair.organization))
         .execute(&pair.pool)
         .await;
+    pair.cleanup().await;
+}
+
+/// The instance moves to the other engine while an operation the first
+/// engine admitted is still running (orcher-io/orcher#121). The new owner
+/// admits the next operation at once, so for a while both run; the first
+/// one's writes are now decided on the new owner, which did not admit it, and
+/// are refused there with a retryable ABORTED rather than racing the
+/// second's. The second's writes are taken, and both answers reach their
+/// invokers.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_write_from_an_operation_admitted_before_the_instance_moved_is_refused() {
+    let pair = Pair::new().await;
+    let key = pair.key_owned_by(&pair.a);
+    pair.register(&pair.a, "worker").await;
+
+    let first = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.a, "worker").await;
+    assert_eq!(handed.len(), 1);
+    let before = handed[0].operation_id.clone();
+    pair.set_state_from(&pair.b, &key, &before)
+        .await
+        .expect("the owner takes a write from the operation it is running");
+
+    pair.move_instances_to(&pair.b);
+    let second = pair.invoke(&pair.a, &key);
+    let handed = poll_until_handed(&pair, &pair.a, "worker").await;
+    assert_eq!(
+        handed.len(),
+        1,
+        "the new owner admits the next operation while the first still runs"
+    );
+    let after = handed[0].operation_id.clone();
+    assert!(
+        after.starts_with(&format!("{}.", pair.b.node.as_str())),
+        "the new owner admitted it: {after}"
+    );
+
+    for engine in [&pair.a, &pair.b] {
+        let through = engine.node.as_str();
+        assert_eq!(
+            pair.set_state_from(engine, &key, &before).await,
+            Err(tonic::Code::Aborted),
+            "a write through {through} from the operation admitted before the move must be refused"
+        );
+        assert_eq!(
+            pair.delete_state_from(engine, &key, &before).await,
+            Err(tonic::Code::Aborted),
+            "a deletion through {through} from the operation admitted before the move must be refused"
+        );
+        pair.set_state_from(engine, &key, &after)
+            .await
+            .unwrap_or_else(|code| {
+                panic!(
+                    "a write through {through} from the new owner's operation is taken: {code:?}"
+                )
+            });
+    }
+
+    for (operation_id, result) in [(&before, b"first"), (&after, b"secnd")] {
+        assert!(pair.complete(&pair.b, operation_id, result).await.success);
+    }
+    assert_eq!(first.await.expect("invoke task").result, b"first");
+    assert_eq!(second.await.expect("invoke task").result, b"secnd");
+
     pair.cleanup().await;
 }

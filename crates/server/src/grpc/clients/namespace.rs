@@ -259,6 +259,8 @@ impl NamespaceServiceClient {
     /// * `retention_period_days` - Updated retention period (0 means no change)
     /// * `retention_days` - `None` for no change, 0 for the engine's period,
     ///   more for the namespace's own
+    /// * `set_data` - Settings to add or change; every other key keeps its value
+    /// * `remove_data` - Settings to remove
     ///
     /// # Returns
     ///
@@ -273,6 +275,8 @@ impl NamespaceServiceClient {
         description: impl Into<String>,
         retention_period_days: i32,
         retention_days: Option<i32>,
+        set_data: std::collections::HashMap<String, String>,
+        remove_data: Vec<String>,
     ) -> Result<NamespaceInfo, Status> {
         debug!("Updating namespace: {}", name);
 
@@ -283,6 +287,8 @@ impl NamespaceServiceClient {
             retention_period_days,
             data: std::collections::HashMap::new(),
             retention_days,
+            set_data,
+            remove_data,
         };
 
         let mut client = self.client.clone();
