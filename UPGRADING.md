@@ -9,6 +9,15 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- `orcher_schedule_to_start_seconds` measures how long each workflow
+  activation waited for a worker: from when its run became ready for it
+  (submitted, came due, or released for its next activation) to when it was
+  handed out, on every claim path. Before, it measured from the run's
+  submission, and only on one path, so a run that slept counted its whole age
+  at its next activation; expect lower values, and alerts set on it to need a
+  second look. A new `orcher_task_schedule_to_start_seconds` does the same
+  for task attempts, from when each became due. V122 adds a nullable
+  `ready_at` column to `workflow_executions`, which rewrites nothing.
 - A namespace's own retention period (`retention_days`) now holds for a
   run's journal and ended tasks too, which carry its inputs and results:
   they are deleted with the run. Before, they stayed until the engine's

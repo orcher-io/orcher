@@ -215,6 +215,12 @@ pub struct PollExecutionResponse {
     /// response reported. `workflow_id` is the engine's own id for the run.
     #[serde(default)]
     pub client_workflow_id: String,
+    /// When the run became ready for this activation (V122): when its claim
+    /// was last released, or its wake-up deferred, otherwise when it came
+    /// due or was submitted. What `orcher_schedule_to_start_seconds`
+    /// measures from.
+    #[serde(default)]
+    pub ready_since: Option<Timestamptz>,
 }
 
 /// Single event in the execution journal.

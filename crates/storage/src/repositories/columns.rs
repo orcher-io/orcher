@@ -33,7 +33,8 @@ macro_rules! workflow_executions {
             "holds_workflow_id, claimed_by_instance, run_timeout_secs, task_timeout_secs, ",
             "execution_deadline, annotations, start_request_id, start_after, awaiting_start, ",
             "step_id_scheme, history_lineage, activated_without_scheme, step_results_journaled, ",
-            "claimed_through_entry, observed_through_entry, fairness_key, fairness_weight",
+            "claimed_through_entry, observed_through_entry, fairness_key, fairness_weight, ",
+            "ready_at",
         )
     };
     ($p:literal) => {
@@ -193,7 +194,9 @@ macro_rules! workflow_executions {
             $p,
             ".fairness_key, ",
             $p,
-            ".fairness_weight",
+            ".fairness_weight, ",
+            $p,
+            ".ready_at",
         )
     };
 }

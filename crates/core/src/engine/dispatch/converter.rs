@@ -251,6 +251,7 @@ impl Converter {
                 .moving_to
                 .as_ref()
                 .and(execution.bound_version_id.clone()),
+            ready_since: Some(execution.ready_since()),
         };
 
         debug!(
