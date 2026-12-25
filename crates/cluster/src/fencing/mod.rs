@@ -194,7 +194,27 @@ impl ShardOwnership {
                 }
             }
         }
+
+        // Recorded as this node's but held by none of it: left by a release
+        // that failed, or by an earlier process under this name. Released once
+        // unrenewed for as long as peers wait for a heartbeat, so a shard
+        // acquired since the snapshot above, which is fresh, stays.
+        let held: Vec<ShardId> = self.held.read().unwrap().keys().copied().collect();
+        self.store
+            .release_unheld_shards(&self.this, &held, self.stale_after_secs)
+            .await?;
         Ok(())
+    }
+
+    /// Relinquish every shard recorded as this node's, before it acquires any:
+    /// what an earlier process under the same name held. Call once at start,
+    /// before anything is written. A node restarted within the time peers
+    /// allow between heartbeats is still live to them, so they could not take
+    /// those shards, and this process, holding none of them, refused every
+    /// write to their runs.
+    pub async fn release_earlier_life(&self) -> StoreResult<u64> {
+        debug_assert_eq!(self.held_count(), 0, "called after acquiring a shard");
+        self.store.release_unheld_shards(&self.this, &[], 0).await
     }
 
     /// Relinquish every held shard (graceful drain / shutdown).

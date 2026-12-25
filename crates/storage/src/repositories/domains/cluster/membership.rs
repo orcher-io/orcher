@@ -364,6 +364,39 @@ impl ClusterMembershipRepository {
         Ok(result.rows_affected())
     }
 
+    /// Relinquish the shards recorded for `node_id` that it does not hold
+    /// (`held`) and has not renewed for `stale_after_secs`: what an earlier
+    /// life of a node by the same name held, or a release that failed. A node
+    /// renews every shard it holds, and one it just acquired was updated now,
+    /// so neither is touched. Returns how many it let go of.
+    ///
+    /// Without this, a node that restarted under its name before peers saw it
+    /// die kept those shards recorded as its own while holding none of them:
+    /// the range owner could not take them, as their owner was live, and every
+    /// write to their runs was refused as ownership lost.
+    pub async fn release_unheld_shards(
+        &self,
+        node_id: &str,
+        held: &[i32],
+        stale_after_secs: i64,
+    ) -> OrcherResult<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE cluster_shards SET owner_node = NULL, updated_at = now()
+            WHERE owner_node = $1
+              AND NOT (shard_id = ANY($2::int[]))
+              AND updated_at <= now() - make_interval(secs => $3::double precision)
+            "#,
+        )
+        .bind(node_id)
+        .bind(held)
+        .bind(stale_after_secs)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to release unheld shards: {e}")))?;
+        Ok(result.rows_affected())
+    }
+
     /// Relinquish a shard on graceful drain — but only if this node still holds it
     /// at `held_generation` (never yank it from whoever fenced us out). Leaves the
     /// generation intact so the next acquirer's bump stays monotonic.
