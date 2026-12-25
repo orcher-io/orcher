@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 
 mod admin;
 mod config;
+mod database_down;
 mod health;
 mod server;
 mod shutdown;
@@ -2738,6 +2739,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         worker_service,
         namespace_service,
     )
+    .with_database(pool.clone())
     .with_release_service(
         orcher_core::grpc::services::release::ReleaseServiceImpl::new(
             workflow_execution_repo.clone(),

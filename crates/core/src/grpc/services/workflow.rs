@@ -149,7 +149,7 @@ pub struct WorkflowService {
     /// Repository for querying workflow state
     workflow_execution_repository: Arc<WorkflowExecutionRepository>,
 
-    /// Schedule queue for upsert when schedule_config is provided
+    /// Schedule queue, for a start with a cron expression
     schedule_queue: Option<Arc<ScheduleQueue>>,
 
     /// Shared completion channel map for get_workflow_result waiters.
@@ -905,6 +905,9 @@ impl WorkflowServiceTrait for WorkflowService {
             workflow_id = %req.workflow_id,
             "Received StartWorkflow request"
         );
+        // Whether the caller named the workflow: one it left unnamed is given
+        // a fresh id, which can't name a schedule a repeated start finds.
+        let workflow_id_given = !req.workflow_id.is_empty();
 
         let StartRequest {
             start,
@@ -918,7 +921,7 @@ impl WorkflowServiceTrait for WorkflowService {
         self.validate_namespace(&namespace, organization_id.as_ref())
             .await?;
 
-        // If a cron expression is provided, upsert a schedule instead of starting immediately
+        // With a cron expression, register a schedule instead of starting now
         if let Some(cron_expr) = cron_expression {
             let schedule_queue = self.schedule_queue.as_ref().ok_or_else(|| {
                 Status::failed_precondition(
@@ -948,7 +951,12 @@ impl WorkflowServiceTrait for WorkflowService {
                 _ => OverlapPolicy::Skip,
             };
 
-            let max_instances = sc.as_ref().map(|c| c.max_instances).unwrap_or(1);
+            // Unset (0) is one at a time, as with no schedule config at all.
+            let max_instances = sc
+                .as_ref()
+                .map(|c| c.max_instances)
+                .filter(|n| *n > 0)
+                .unwrap_or(1);
             let max_runs = sc.as_ref().and_then(|c| {
                 if c.max_runs > 0 {
                     Some(c.max_runs)
@@ -961,8 +969,14 @@ impl WorkflowServiceTrait for WorkflowService {
             // back (see ScheduleExecutionService).
             let task_template = crate::services::schedule_execution::schedule_template(&start.run);
 
-            // Schedule name defaults to "{workflow_type}:{cron_expr}"
-            let schedule_name = format!("{}:{}", workflow_type, cron_expr);
+            // A schedule is the run's workflow id in its namespace, as a run
+            // is. Unnamed, as with a request id, the name the start path has
+            // always given it: "{workflow_type}:{cron_expr}".
+            let legacy_name = format!("{}:{}", workflow_type, cron_expr);
+            let schedule_name = match &start.run.workflow_id {
+                Some(id) if workflow_id_given || start.run.request_id.is_some() => id.clone(),
+                _ => legacy_name.clone(),
+            };
 
             let mut schedule = orcher_storage::schema::types::Schedule::new(
                 schedule_name,
@@ -970,10 +984,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 timezone.clone(),
                 task_template,
             );
-            // Stamp the owner. The name is derived from the workflow type and
-            // cron expression, so two tenants scheduling the same workflow
-            // collide by construction; without an owner they collide into one
-            // row and the later one silently rewrites the earlier.
+            // Stamp the owner: names are unique per organisation and namespace.
             schedule.organization_id = organization_id;
             schedule.overlap_policy = overlap_policy;
             schedule.max_instances = max_instances;
@@ -997,17 +1008,36 @@ impl WorkflowServiceTrait for WorkflowService {
                     })?;
             schedule.next_run_at = next_run;
 
-            // Upsert schedule
-            let schedule = schedule_queue.upsert(schedule).await.map_err(|e| {
-                error!(error = %e, "Failed to upsert schedule");
-                Status::internal(format!("Failed to create schedule: {}", e))
-            })?;
+            use orcher_storage::repositories::domains::schedule::Registration;
+            let registered = schedule_queue
+                .register(schedule, Some(&legacy_name))
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to register schedule");
+                    Status::internal(format!("Failed to create schedule: {}", e))
+                })?;
+            // Never replaced from here: a start that differs from the
+            // schedule already of its name is refused, as a start of a
+            // workflow id that is taken is.
+            let schedule = match registered {
+                Registration::Created(s) | Registration::Existing(s) | Registration::Adopted(s) => {
+                    s
+                }
+                Registration::Taken(s) => {
+                    return Err(Status::already_exists(format!(
+                        "A schedule named '{}' is already in namespace '{}' with another \
+                         cron expression, input or settings; change it as a schedule, or \
+                         start with another workflow id",
+                        s.name, namespace
+                    )));
+                }
+            };
 
             info!(
                 schedule_id = %schedule.id,
                 schedule_name = %schedule.name,
                 cron = %cron_expr,
-                "Schedule upserted successfully"
+                "Schedule registered"
             );
 
             let now = Timestamptz::now();

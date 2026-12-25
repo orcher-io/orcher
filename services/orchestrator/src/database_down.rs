@@ -1,0 +1,264 @@
+//! While the database does not answer, calls are answered UNAVAILABLE at
+//! once, not INTERNAL after the pool's 30-second wait for a connection.
+//!
+//! Most handlers turn a storage error into INTERNAL, which clients treat as a
+//! bug and do not retry, though a database that does not answer is the
+//! textbook case for retrying elsewhere or later; and the answer came only
+//! once the pool gave up waiting, after the client had given up itself.
+//! Telling the cases apart where each error is made would take every one of
+//! them; this asks the database instead, once a second, on a connection of
+//! its own so a busy pool never makes it look down.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use sqlx::Connection;
+use tonic::codegen::http::{self, HeaderValue};
+use tonic::codegen::BoxFuture;
+use tower::{Layer, Service};
+
+/// How often the database is asked whether it answers.
+const ASK_EVERY: Duration = Duration::from_secs(1);
+/// How long the database may take to answer before it counts as a miss.
+const ASK_FOR_AT_MOST: Duration = Duration::from_secs(2);
+/// How many misses in a row count the database as down: one slow answer
+/// under load is not an outage.
+const MISSES_FOR_DOWN: u32 = 2;
+
+const INTERNAL: &[u8] = b"13";
+const MESSAGE: &str = "the database does not answer; retry";
+
+/// Whether the database answers, as last asked.
+#[derive(Debug, Default)]
+pub struct DatabaseProbe {
+    down: AtomicBool,
+}
+
+impl DatabaseProbe {
+    /// Ask the database at `options` every [`ASK_EVERY`], from now until the
+    /// returned probe is dropped.
+    pub fn watch(options: sqlx::postgres::PgConnectOptions) -> Arc<Self> {
+        let probe = Arc::new(Self::default());
+        let watched = Arc::downgrade(&probe);
+        tokio::spawn(async move {
+            let mut connection: Option<sqlx::PgConnection> = None;
+            let mut misses = 0u32;
+            let mut tick = tokio::time::interval(ASK_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(probe) = watched.upgrade() else {
+                    return;
+                };
+                let answered = tokio::time::timeout(ASK_FOR_AT_MOST, async {
+                    if connection.is_none() {
+                        connection = Some(sqlx::PgConnection::connect_with(&options).await?);
+                    }
+                    let held = connection.as_mut().expect("connected above");
+                    held.ping().await
+                })
+                .await;
+                let answers = match &answered {
+                    Ok(Ok(())) => true,
+                    Ok(Err(sqlx::Error::Database(e))) => refusal_is_an_answer(e.code().as_deref()),
+                    _ => false,
+                };
+                if !matches!(answered, Ok(Ok(()))) {
+                    connection = None;
+                }
+                misses = if answers { 0 } else { misses + 1 };
+                let down = misses >= MISSES_FOR_DOWN;
+                if probe.down.swap(down, Ordering::AcqRel) != down {
+                    if down {
+                        tracing::warn!("The database does not answer; calls are answered UNAVAILABLE until it does");
+                    } else {
+                        tracing::info!("The database answers again");
+                    }
+                }
+            }
+        });
+        probe
+    }
+
+    fn is_down(&self) -> bool {
+        self.down.load(Ordering::Acquire)
+    }
+}
+
+/// Whether a database that refused the probe with SQLSTATE `code` still
+/// serves: one with every connection slot taken (53300) or refusing this role
+/// does, and the pool's connections may serve as ever. One starting, stopping
+/// or recovering (class 57: 57P01 to 57P03) does not.
+fn refusal_is_an_answer(code: Option<&str>) -> bool {
+    !code.is_some_and(|code| code.starts_with("57"))
+}
+
+/// See the [module](self) documentation. Without a probe, passes every
+/// answer through.
+#[derive(Debug, Clone, Default)]
+pub struct DatabaseDownLayer {
+    probe: Option<Arc<DatabaseProbe>>,
+}
+
+impl DatabaseDownLayer {
+    pub fn new(probe: Option<Arc<DatabaseProbe>>) -> Self {
+        Self { probe }
+    }
+}
+
+impl<S> Layer<S> for DatabaseDownLayer {
+    type Service = DatabaseDown<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        DatabaseDown {
+            inner,
+            probe: self.probe.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseDown<S> {
+    inner: S,
+    probe: Option<Arc<DatabaseProbe>>,
+}
+
+impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for DatabaseDown<S>
+where
+    S: Service<http::Request<ReqBody>, Response = http::Response<ResBody>>,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+    ResBody: Default + Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
+        if self.probe.as_ref().is_some_and(|probe| probe.is_down()) {
+            return Box::pin(std::future::ready(Ok(unavailable())));
+        }
+        let answer = self.inner.call(request);
+        let probe = self.probe.clone();
+        Box::pin(async move {
+            let mut response = answer.await?;
+            // A failed call's status is in its headers (a trailers-only
+            // answer); a stream that fails later carries it in trailers,
+            // which this leaves as they are.
+            let failed_inside = response
+                .headers()
+                .get("grpc-status")
+                .map(HeaderValue::as_bytes)
+                == Some(INTERNAL);
+            if failed_inside && probe.is_some_and(|probe| probe.is_down()) {
+                let status = tonic::Status::unavailable(MESSAGE);
+                let headers = response.headers_mut();
+                let _ = status.add_header(headers);
+            }
+            Ok(response)
+        })
+    }
+}
+
+/// The trailers-only answer a call gets while the database is down.
+fn unavailable<ResBody: Default>() -> http::Response<ResBody> {
+    let mut response = http::Response::new(ResBody::default());
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/grpc"),
+    );
+    let _ = tonic::Status::unavailable(MESSAGE).add_header(headers);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answering(
+        status: &'static str,
+    ) -> impl Service<
+        http::Request<()>,
+        Response = http::Response<()>,
+        Error = std::convert::Infallible,
+        Future = std::future::Ready<Result<http::Response<()>, std::convert::Infallible>>,
+    > + Clone {
+        tower::service_fn(move |_: http::Request<()>| {
+            let mut response = http::Response::new(());
+            response
+                .headers_mut()
+                .insert("grpc-status", HeaderValue::from_static(status));
+            std::future::ready(Ok(response))
+        })
+    }
+
+    async fn status_through(layer: &DatabaseDownLayer, status: &'static str) -> String {
+        let mut service = layer.layer(answering(status));
+        let response = service.call(http::Request::new(())).await.unwrap();
+        response.headers()["grpc-status"]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn while_the_database_does_not_answer_calls_are_unavailable() {
+        let options: sqlx::postgres::PgConnectOptions =
+            "postgresql://nobody@127.0.0.1:1/none".parse().unwrap();
+        let probe = DatabaseProbe::watch(options);
+        let layer = DatabaseDownLayer::new(Some(probe.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !probe.is_down() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the probe sees the database down");
+        assert_eq!(status_through(&layer, "0").await, "14", "answered at once");
+        assert_eq!(status_through(&layer, "13").await, "14");
+    }
+
+    /// A database that refuses the probe's connection, as one with every
+    /// connection slot taken does, still answers: calls are not refused for
+    /// it. Here it refuses a user that does not exist.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn a_database_that_refuses_the_probe_is_not_down() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let probe = DatabaseProbe::watch(options.username("no_such_role").password("x"));
+        tokio::time::sleep(ASK_EVERY * (MISSES_FOR_DOWN + 2)).await;
+        assert!(!probe.is_down(), "a refusal is an answer");
+    }
+
+    /// A database refusing because it is starting, stopping or recovering
+    /// is down; one refusing for any other reason answers.
+    #[test]
+    fn a_database_shutting_down_is_down_and_one_out_of_slots_is_not() {
+        for down in ["57P01", "57P02", "57P03", "57014"] {
+            assert!(!refusal_is_an_answer(Some(down)), "{down}");
+        }
+        for answers in ["53300", "28P01", "3D000", "42501"] {
+            assert!(refusal_is_an_answer(Some(answers)), "{answers}");
+        }
+        assert!(refusal_is_an_answer(None));
+    }
+
+    #[tokio::test]
+    async fn while_it_answers_every_answer_passes_through() {
+        let layer = DatabaseDownLayer::new(Some(Arc::new(DatabaseProbe::default())));
+        assert_eq!(status_through(&layer, "13").await, "13");
+        assert_eq!(status_through(&layer, "0").await, "0");
+        let layer = DatabaseDownLayer::default();
+        assert_eq!(status_through(&layer, "13").await, "13");
+    }
+}

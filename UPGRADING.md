@@ -9,6 +9,18 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A start with a cron expression names its schedule after the run's
+  workflow id, in its namespace, and the start answers with that id. Before,
+  it named it "{workflow type}:{cron}" within the organization and saved over
+  any schedule of that name: a second start of the same workflow and cron,
+  with another id, input or namespace, replaced the first. Now a repeat of a
+  start is answered with its schedule, and a start whose workflow id has a
+  schedule with another cron, input or settings is refused (ALREADY_EXISTS);
+  change a schedule through the schedule API. A start that names neither a
+  workflow id nor a request id keeps the old name, and the same rules. A
+  schedule made under the old name is renamed by the
+  first start in its namespace with the same definition, so it is not
+  doubled. V121 makes schedule names unique per namespace.
 - The engine runs its queries with JIT compilation off (`jit = off` on its
   own connections, set once each connects), whatever the server's setting. Under a backlog of a few
   thousand open runs, PostgreSQL's default JIT made each claim compile for
@@ -27,6 +39,10 @@ is missing). The release pull request names that section with its version.
   ever. So were timed-out and cancelled task executions. The first clean-up
   after upgrading deletes all such rows older than the period at once; back
   them up first if you need them.
+- While the database does not answer, gRPC calls are answered UNAVAILABLE at
+  once, which clients retry, instead of INTERNAL after the pool's 30-second
+  wait for a connection. The engine asks the database once a second, on a
+  connection of its own, so a busy pool never makes it look down.
 - The Kubernetes bundle (`infra/k8s/deploy`) now requires API keys and no
   longer sets `ORCHER_INSECURE`. Applied over a deployment that ran without
   keys, its engines refuse every worker and client that sends none: issue
