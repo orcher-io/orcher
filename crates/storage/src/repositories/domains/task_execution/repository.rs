@@ -786,9 +786,31 @@ impl TaskExecutionRepository {
     /// How many task attempts are running now, by organization, namespace
     /// and fairness key, on every pool. Read by the fairness gate's refresh
     /// (#12) through V106's partial index.
+    ///
+    /// A task claimed by a poll and not yet started counts too, read first,
+    /// as [`Self::in_flight_by_rate_limit`] counts it.
     pub async fn in_flight_by_key(&self) -> OrcherResult<Vec<(Option<Uuid>, String, String, i64)>> {
         let mut counts: std::collections::HashMap<(Option<Uuid>, String, String), i64> =
             std::collections::HashMap::new();
+        for pool in self.scan_pools() {
+            let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
+                r#"
+                SELECT organization_id, namespace,
+                       COALESCE(payload->>'fairness_key', organization_id::text, ''), COUNT(*)
+                FROM matching_partitions
+                WHERE status = 'claimed'
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to count the tasks claimed: {e}"))
+            })?;
+            for (organization, namespace, key, count) in rows {
+                *counts.entry((organization, namespace, key)).or_default() += count;
+            }
+        }
         for pool in self.scan_pools() {
             let rows: Vec<(Option<Uuid>, String, String, i64)> = sqlx::query_as(
                 r#"

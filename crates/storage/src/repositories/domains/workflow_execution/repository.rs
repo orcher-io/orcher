@@ -869,6 +869,11 @@ fn key_filter(one_key: bool) -> String {
     }
 }
 
+/// How many times one claim, in a namespace that caps its keys' work in
+/// flight, is undone because its run's key filled meanwhile and made again,
+/// before it answers with none.
+const CLAIMS_PAST_FILLED_KEYS: usize = 4;
+
 /// The clause narrowing a claim to the priority tier holding its queue's
 /// oldest claimable run, for the claims the starvation guard picks; empty for
 /// any other.
@@ -5593,58 +5598,120 @@ impl WorkflowExecutionRepository {
                     holder = holder_predicate("workflow_executions", "$11"),
                     tier = starvation_tier(oldest_tier_only),
                 );
-                // A key's turn binds the key alone; the plain order, the keys
-                // it must pass over.
-                let keys = match &key {
-                    Some(key) => vec![key.clone()],
-                    None => blocked.clone(),
-                };
+                // In a namespace that caps its keys' work in flight, the claim
+                // is made in a transaction and kept only once the gate admits
+                // the run's key: a claim racing this one may have taken the
+                // key's last place since the blocked keys were read. Refused,
+                // the claim is undone whole and, in the plain order, made
+                // again with that key left out.
+                let places = self
+                    .handout_gate
+                    .holds_places(organization_id, Some(namespace));
                 for &pool in &pools {
                     let mut conn = pool.acquire().await.map_err(|e| {
                         OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
                     })?;
-                    let row = retry_on_stale_plan!("workflow claim", conn => {
-                        let row = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
-                            .bind(identity)
-                            .bind(claim_timeout)
-                            .bind(task_queue)
-                            .bind(namespace)
-                            .bind(los.clone())
-                            .bind(his.clone())
-                            .bind(min)
-                            .bind(max)
-                            .bind(version_id)
-                            .bind(self.claim_node())
-                            .bind(worker_instance_id)
-                            .bind(step_ids)
-                            .bind(&keys);
-                        match organization_id {
-                            Some(organization_id) => row.bind(organization_id),
-                            None => row,
+                    let mut attempts = 0;
+                    // A run left for a key that filled: the database has runs.
+                    let mut refused = false;
+                    let row = loop {
+                        attempts += 1;
+                        // A key's turn binds the key alone; the plain order,
+                        // the keys it must pass over, read afresh for a claim
+                        // made again.
+                        let keys = match &key {
+                            Some(key) => vec![key.clone()],
+                            None if attempts == 1 => blocked.clone(),
+                            None => self.handout_gate.blocked(organization_id, namespace),
+                        };
+                        macro_rules! claim_query {
+                            () => {{
+                                let row = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+                                    .bind(identity)
+                                    .bind(claim_timeout)
+                                    .bind(task_queue)
+                                    .bind(namespace)
+                                    .bind(los.clone())
+                                    .bind(his.clone())
+                                    .bind(min)
+                                    .bind(max)
+                                    .bind(version_id)
+                                    .bind(self.claim_node())
+                                    .bind(worker_instance_id)
+                                    .bind(step_ids)
+                                    .bind(&keys);
+                                match organization_id {
+                                    Some(organization_id) => row.bind(organization_id),
+                                    None => row,
+                                }
+                            }};
                         }
-                        .fetch_optional(&mut *conn)
-                        .await
-                    })
-                    .map_err(|e| {
-                        warn!(
-                            error = %e,
-                            task_queue = %task_queue,
-                            namespace = %namespace,
-                            "Failed to claim workflow execution"
+                        let failed = |e: sqlx::Error| {
+                            warn!(
+                                error = %e,
+                                task_queue = %task_queue,
+                                namespace = %namespace,
+                                "Failed to claim workflow execution"
+                            );
+                            OrcherError::internal(format!(
+                                "Failed to claim workflow execution: {}",
+                                e
+                            ))
+                        };
+                        if !places {
+                            break retry_on_stale_plan!("workflow claim", conn => {
+                                claim_query!().fetch_optional(&mut *conn).await
+                            })
+                            .map_err(failed)?;
+                        }
+                        let mut tx = sqlx::Connection::begin(&mut *conn).await.map_err(failed)?;
+                        let Some(row) = claim_query!()
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(failed)?
+                        else {
+                            tx.commit().await.map_err(failed)?;
+                            break None;
+                        };
+                        let claimed_key = crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
                         );
-                        OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
-                    })?;
+                        if self.handout_gate.admit(
+                            row.organization_id,
+                            &row.namespace,
+                            &claimed_key,
+                            row.fairness_weight,
+                        ) {
+                            if let Err(e) = tx.commit().await {
+                                self.handout_gate.take_back(
+                                    row.organization_id,
+                                    &row.namespace,
+                                    &claimed_key,
+                                );
+                                return Err(failed(e));
+                            }
+                            break Some(row);
+                        }
+                        tx.rollback().await.map_err(failed)?;
+                        refused = true;
+                        if key.is_some() || attempts >= CLAIMS_PAST_FILLED_KEYS {
+                            break None;
+                        }
+                    };
                     if let Some(execution_row) = row {
                         let claimed_key = crate::repositories::handout_gate::effective_key(
                             execution_row.fairness_key.as_deref(),
                             execution_row.organization_id,
                         );
-                        self.handout_gate.handed_out(
-                            execution_row.organization_id,
-                            &execution_row.namespace,
-                            &claimed_key,
-                            execution_row.fairness_weight,
-                        );
+                        if !places {
+                            self.handout_gate.handed_out(
+                                execution_row.organization_id,
+                                &execution_row.namespace,
+                                &claimed_key,
+                                execution_row.fairness_weight,
+                            );
+                        }
                         self.fair_turns.served(
                             organization_id,
                             namespace,
@@ -5662,7 +5729,7 @@ impl WorkflowExecutionRepository {
                     }
                     // The plain order, untiered, takes any run this poll may:
                     // finding none, the database has none for it.
-                    if key.is_none() && !oldest_tier_only {
+                    if key.is_none() && !oldest_tier_only && !refused {
                         read.found_nothing(pool);
                     }
                 }
@@ -6078,36 +6145,76 @@ impl WorkflowExecutionRepository {
                 }
                 Resume::Released => {}
             }
-            let row: Option<WorkflowExecutionRow> = sqlx::query_as(&sql)
-                .bind(poll.identity)
-                .bind(claim_timeout_at)
-                .bind(execution_id)
-                .bind(poll.version_id)
-                .bind(self.claim_node())
-                .bind(poll.organization_id)
-                .bind(poll.worker_instance_id)
-                .bind(poll.step_ids)
-                .bind(&blocked_namespaces)
-                .bind(&blocked_keys)
-                .fetch_optional(&mut *tx)
+            // Where a namespace caps its keys' work in flight, the claim is
+            // kept only once the gate admits the run's key, as a claim from
+            // the queue is: refused, it is undone and the run left released.
+            let places = self.handout_gate.holds_places(poll.organization_id, None);
+            macro_rules! claim_query {
+                () => {
+                    sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+                        .bind(poll.identity)
+                        .bind(claim_timeout_at)
+                        .bind(execution_id)
+                        .bind(poll.version_id)
+                        .bind(self.claim_node())
+                        .bind(poll.organization_id)
+                        .bind(poll.worker_instance_id)
+                        .bind(poll.step_ids)
+                        .bind(&blocked_namespaces)
+                        .bind(&blocked_keys)
+                };
+            }
+            if !places {
+                let row = claim_query!()
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+                tx.commit().await.map_err(failed)?;
+                let Some(row) = row else {
+                    return Ok(HandOver::Released);
+                };
+                self.handout_gate.handed_out(
+                    row.organization_id,
+                    &row.namespace,
+                    &crate::repositories::handout_gate::effective_key(
+                        row.fairness_key.as_deref(),
+                        row.organization_id,
+                    ),
+                    row.fairness_weight,
+                );
+                return Ok(HandOver::Claimed(Box::new(row.into())));
+            }
+            let mut claim = sqlx::Connection::begin(&mut *tx).await.map_err(failed)?;
+            let row = claim_query!()
+                .fetch_optional(&mut *claim)
                 .await
                 .map_err(failed)?;
-            tx.commit().await.map_err(failed)?;
-            return Ok(match row {
-                Some(row) => {
-                    self.handout_gate.handed_out(
-                        row.organization_id,
-                        &row.namespace,
-                        &crate::repositories::handout_gate::effective_key(
-                            row.fairness_key.as_deref(),
-                            row.organization_id,
-                        ),
-                        row.fairness_weight,
-                    );
-                    HandOver::Claimed(Box::new(row.into()))
-                }
-                None => HandOver::Released,
-            });
+            let Some(row) = row else {
+                claim.commit().await.map_err(failed)?;
+                tx.commit().await.map_err(failed)?;
+                return Ok(HandOver::Released);
+            };
+            let key = crate::repositories::handout_gate::effective_key(
+                row.fairness_key.as_deref(),
+                row.organization_id,
+            );
+            if !self.handout_gate.admit(
+                row.organization_id,
+                &row.namespace,
+                &key,
+                row.fairness_weight,
+            ) {
+                claim.rollback().await.map_err(failed)?;
+                tx.commit().await.map_err(failed)?;
+                return Ok(HandOver::Released);
+            }
+            claim.commit().await.map_err(failed)?;
+            if let Err(e) = tx.commit().await {
+                self.handout_gate
+                    .take_back(row.organization_id, &row.namespace, &key);
+                return Err(failed(e));
+            }
+            return Ok(HandOver::Claimed(Box::new(row.into())));
         }
         Ok(HandOver::NotFound)
     }
@@ -6620,6 +6727,87 @@ impl WorkflowExecutionRepository {
         .await
     }
 
+    /// A batch claim in a namespace that caps its keys' work in flight, on
+    /// `conn`: made in a transaction, kept only once the gate admits each of
+    /// its runs, and undone whole otherwise. A claim racing this one may have
+    /// taken a key's last place since `blocked` was read, or the batch holds
+    /// more of one key's runs than it has places. Undone, it is made again
+    /// for the runs before the first one refused, with the blocked keys read
+    /// afresh; a few times at most. Says, beside the runs, whether any was
+    /// refused: the database then has runs left for the queue.
+    async fn claim_batch_admitted<'q, F>(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        want: i32,
+        blocked: &[String],
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        query: F,
+    ) -> Result<(Vec<WorkflowExecutionRow>, bool), sqlx::Error>
+    where
+        F: Fn(
+            i32,
+            Vec<String>,
+        ) -> sqlx::query::QueryAs<
+            'q,
+            sqlx::Postgres,
+            WorkflowExecutionRow,
+            sqlx::postgres::PgArguments,
+        >,
+    {
+        let mut want = want;
+        let mut blocked = blocked.to_vec();
+        let mut refused = false;
+        for attempt in 1..=CLAIMS_PAST_FILLED_KEYS {
+            if attempt > 1 {
+                blocked = self.handout_gate.blocked(organization_id, namespace);
+            }
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            let batch = query(want, blocked.clone()).fetch_all(&mut *tx).await?;
+            let mut admitted = 0;
+            for row in &batch {
+                if !self.handout_gate.admit(
+                    row.organization_id,
+                    &row.namespace,
+                    &crate::repositories::handout_gate::effective_key(
+                        row.fairness_key.as_deref(),
+                        row.organization_id,
+                    ),
+                    row.fairness_weight,
+                ) {
+                    break;
+                }
+                admitted += 1;
+            }
+            let take_back = |rows: &[WorkflowExecutionRow]| {
+                for row in rows {
+                    self.handout_gate.take_back(
+                        row.organization_id,
+                        &row.namespace,
+                        &crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        ),
+                    );
+                }
+            };
+            if admitted == batch.len() {
+                if let Err(e) = tx.commit().await {
+                    take_back(&batch);
+                    return Err(e);
+                }
+                return Ok((batch, refused));
+            }
+            take_back(&batch[..admitted]);
+            tx.rollback().await?;
+            refused = true;
+            if admitted > 0 {
+                want = admitted as i32;
+            }
+        }
+        Ok((Vec::new(), refused))
+    }
+
     /// Claim multiple executions with optional offset for spreading workers
     ///
     /// This method extends `claim_batch` by allowing an offset into the queue.
@@ -6708,6 +6896,12 @@ impl WorkflowExecutionRepository {
         };
         // As for a single claim: a blocked key's runs wait their turn.
         let blocked = self.handout_gate.blocked(organization_id, namespace);
+        // And as for a single claim, where the namespace caps its keys' work
+        // in flight, a batch is kept only once the gate admits every run in
+        // it ([`Self::claim_batch_admitted`]).
+        let places = self
+            .handout_gate
+            .holds_places(organization_id, Some(namespace));
         // Only this engine's shards, in its own databases, as a single claim
         // takes them: a run another engine owns would have its writes refused.
         let ScopedPools {
@@ -6829,31 +7023,31 @@ impl WorkflowExecutionRepository {
                         e
                     ))
                 })?;
-                let batch = retry_on_stale_plan!("workflow batch claim", conn => {
-                    let batch = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
-                        .bind(identity)
-                        .bind(claim_timeout)
-                        .bind(task_queue)
-                        .bind(namespace)
-                        .bind(remaining)
-                        .bind(offset)
-                        .bind(version_id)
-                        .bind(self.claim_node())
-                        .bind(step_ids)
-                        .bind(worker_instance_id)
-                        .bind(&blocked)
-                        .bind(los.clone())
-                        .bind(his.clone())
-                        .bind(min)
-                        .bind(max);
-                    match organization_id {
-                        Some(organization_id) => batch.bind(organization_id),
-                        None => batch,
-                    }
-                    .fetch_all(&mut *conn)
-                    .await
-                })
-                .map_err(|e| {
+                macro_rules! batch_query {
+                    ($want:expr, $blocked:expr) => {{
+                        let batch = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
+                            .bind(identity)
+                            .bind(claim_timeout)
+                            .bind(task_queue)
+                            .bind(namespace)
+                            .bind($want)
+                            .bind(offset)
+                            .bind(version_id)
+                            .bind(self.claim_node())
+                            .bind(step_ids)
+                            .bind(worker_instance_id)
+                            .bind($blocked)
+                            .bind(los.clone())
+                            .bind(his.clone())
+                            .bind(min)
+                            .bind(max);
+                        match organization_id {
+                            Some(organization_id) => batch.bind(organization_id),
+                            None => batch,
+                        }
+                    }};
+                }
+                let failed = |e: sqlx::Error| {
                     error!(
                         error = %e,
                         task_queue = %task_queue,
@@ -6866,17 +7060,35 @@ impl WorkflowExecutionRepository {
                         "Failed to batch claim workflow executions: {}",
                         e
                     ))
-                })?;
+                };
+                let (batch, refused) = if places {
+                    self.claim_batch_admitted(
+                        &mut conn,
+                        remaining,
+                        &blocked,
+                        organization_id,
+                        namespace,
+                        |want, blocked| batch_query!(want, blocked),
+                    )
+                    .await
+                    .map_err(failed)?
+                } else {
+                    let batch = retry_on_stale_plan!("workflow batch claim", conn => {
+                        batch_query!(remaining, &blocked).fetch_all(&mut *conn).await
+                    })
+                    .map_err(failed)?;
+                    (batch, false)
+                };
                 // Untiered and from the queue's head, an empty batch shows
                 // the database has nothing this poll may take.
-                if batch.is_empty() && !oldest_tier_only && offset == 0 {
+                if batch.is_empty() && !refused && !oldest_tier_only && offset == 0 {
                     read.found_nothing(pool);
                 }
                 rows.extend(batch);
             }
         }
 
-        for row in &rows {
+        for row in rows.iter().filter(|_| !places) {
             self.handout_gate.handed_out(
                 row.organization_id,
                 &row.namespace,
@@ -7252,6 +7464,7 @@ impl WorkflowExecutionRepository {
         );
 
         let sql = Self::claim_by_ids_sql(&claimed);
+        let places = self.handout_gate.holds_places(organization_id, None);
         let mut execution: Option<WorkflowExecution> = None;
         // A poll for held runs reads, of their databases and its own, those
         // that may have new runs for its queue (#251); a claim of one run
@@ -7305,25 +7518,66 @@ impl WorkflowExecutionRepository {
                     .bind(*namespace)
                     .bind(i64::from(*or_journal_up_to)),
             };
-            let row: Option<WorkflowExecutionRow> =
-                query.fetch_optional(pool).await.map_err(|e| {
-                    error!(
-                        error = %e,
-                        execution_id = %execution_id,
-                        "Failed to claim execution by ID"
-                    );
-                    OrcherError::internal(format!("Failed to claim execution by ID: {}", e))
-                })?;
-            if let Some(row) = row {
-                self.handout_gate.handed_out(
-                    row.organization_id,
-                    &row.namespace,
-                    &crate::repositories::handout_gate::effective_key(
-                        row.fairness_key.as_deref(),
-                        row.organization_id,
-                    ),
-                    row.fairness_weight,
+            let failed = |e: sqlx::Error| {
+                error!(
+                    error = %e,
+                    execution_id = %execution_id,
+                    "Failed to claim execution by ID"
                 );
+                OrcherError::internal(format!("Failed to claim execution by ID: {}", e))
+            };
+            // Where a namespace caps its keys' work in flight, the claim is
+            // made in a transaction and kept only once the gate admits the
+            // run's key, as a claim from the queue is: refused, it is undone
+            // and the run waits, as a run of a blocked key does.
+            let row: Option<WorkflowExecutionRow> = if places {
+                let mut tx = pool.begin().await.map_err(failed)?;
+                match query.fetch_optional(&mut *tx).await.map_err(failed)? {
+                    Some(row) => {
+                        let key = crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        );
+                        if self.handout_gate.admit(
+                            row.organization_id,
+                            &row.namespace,
+                            &key,
+                            row.fairness_weight,
+                        ) {
+                            if let Err(e) = tx.commit().await {
+                                self.handout_gate.take_back(
+                                    row.organization_id,
+                                    &row.namespace,
+                                    &key,
+                                );
+                                return Err(failed(e));
+                            }
+                            Some(row)
+                        } else {
+                            tx.rollback().await.map_err(failed)?;
+                            return Ok(None);
+                        }
+                    }
+                    None => {
+                        tx.commit().await.map_err(failed)?;
+                        None
+                    }
+                }
+            } else {
+                query.fetch_optional(pool).await.map_err(failed)?
+            };
+            if let Some(row) = row {
+                if !places {
+                    self.handout_gate.handed_out(
+                        row.organization_id,
+                        &row.namespace,
+                        &crate::repositories::handout_gate::effective_key(
+                            row.fairness_key.as_deref(),
+                            row.organization_id,
+                        ),
+                        row.fairness_weight,
+                    );
+                }
                 execution = Some(row.into());
                 break;
             }
