@@ -96,4 +96,17 @@ pub trait ClusterStore: Send + Sync {
         }
         Ok(())
     }
+
+    /// Relinquish the shards recorded for `node` that are not in `held` and
+    /// have not been renewed for `stale_after_secs`: what an earlier process
+    /// by the same name held, or a release that failed. Returns how many.
+    /// Stores that cannot outlive their process have none: the default.
+    async fn release_unheld_shards(
+        &self,
+        _node: &NodeId,
+        _held: &[ShardId],
+        _stale_after_secs: i64,
+    ) -> StoreResult<u64> {
+        Ok(0)
+    }
 }
