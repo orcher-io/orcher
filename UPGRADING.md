@@ -7,6 +7,13 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- A namespace's retention period (`retention_days`, and the older
+  `retention_period_days` an update still applies) can be at most 36,500
+  days; creating or updating a namespace with more is refused
+  (INVALID_ARGUMENT). A period stored before that is read as 36,500 days.
+
 ## 0.7.18
 
 - A start with a cron expression names its schedule after the run's
