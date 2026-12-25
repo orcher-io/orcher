@@ -9,6 +9,11 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- The engine runs its queries with JIT compilation off (`jit = off` on its
+  own connections, set once each connects), whatever the server's setting. Under a backlog of a few
+  thousand open runs, PostgreSQL's default JIT made each claim compile for
+  seconds, and handouts stopped. Nothing to change; other clients of the
+  database are not affected.
 - On SIGTERM the engine drains instead of dropping its connections: it takes
   no new connection, answers every waiting poll with no work and hands out
   nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
