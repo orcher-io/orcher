@@ -18,6 +18,10 @@ is missing). The release pull request names that section with its version.
   second look. A new `orcher_task_schedule_to_start_seconds` does the same
   for task attempts, from when each became due. V122 adds a nullable
   `ready_at` column to `workflow_executions`, which rewrites nothing.
+- A namespace's retention period (`retention_days`, and the older
+  `retention_period_days` an update still applies) can be at most 36,500
+  days; creating or updating a namespace with more is refused
+  (INVALID_ARGUMENT). A period stored before that is read as 36,500 days.
 
 ## 0.7.18
 
