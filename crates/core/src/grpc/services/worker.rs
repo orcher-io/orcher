@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
-use crate::worker::registry::{WorkerCapabilities, WorkerInfo, WorkerRegistry};
+use crate::worker::registry::{WorkerCapabilities, WorkerInfo, WorkerRegistry, WorkerTransport};
 use orcher_common::types::time::Timestamptz;
 
 /// How often to persist heartbeats to DB (every Nth heartbeat).
@@ -250,12 +250,14 @@ impl WorkerServiceImpl {
     }
 }
 
-#[async_trait]
-impl WorkerService for WorkerServiceImpl {
-    /// Register a worker and its capabilities
-    async fn register_worker(
+impl WorkerServiceImpl {
+    /// Register a worker that reaches the engine over `transport`: a
+    /// RegisterWorker call is a polling worker's, and a worker session
+    /// registers its worker as one on the stream.
+    pub async fn register_worker_over(
         &self,
         request: Request<RegisterWorkerRequest>,
+        transport: WorkerTransport,
     ) -> Result<Response<RegisterWorkerResponse>, Status> {
         // The auth layer has already verified the caller and stamped the
         // organisation it belongs to; record the worker under it.
@@ -312,6 +314,7 @@ impl WorkerService for WorkerServiceImpl {
             metadata: req.metadata,
             metrics: None,
             organization_id,
+            transport: Some(transport),
         };
 
         match self.registry.register(worker_info.clone()).await {
@@ -348,6 +351,18 @@ impl WorkerService for WorkerServiceImpl {
                 }))
             }
         }
+    }
+}
+
+#[async_trait]
+impl WorkerService for WorkerServiceImpl {
+    /// Register a worker and its capabilities
+    async fn register_worker(
+        &self,
+        request: Request<RegisterWorkerRequest>,
+    ) -> Result<Response<RegisterWorkerResponse>, Status> {
+        self.register_worker_over(request, WorkerTransport::Poll)
+            .await
     }
 
     /// Process worker heartbeat
@@ -572,6 +587,7 @@ fn worker_info_from_entity(worker: &Worker) -> WorkerInfo {
         metadata,
         metrics: None,
         organization_id: Some(worker.organization_id.as_uuid()).filter(|id| !id.is_nil()),
+        transport: WorkerTransport::from_name(&text("transport")),
     }
 }
 
@@ -589,6 +605,7 @@ fn worker_info_to_entity(info: &WorkerInfo) -> Worker {
         "namespace": info.namespace,
         "identity": info.identity,
         "sdk_metadata": info.metadata,
+        "transport": info.transport.map(WorkerTransport::as_str),
     });
 
     let host_address = info
@@ -641,6 +658,7 @@ mod tests {
             metadata: HashMap::new(),
             metrics: None,
             organization_id,
+            transport: None,
         }
     }
 
@@ -927,5 +945,60 @@ mod tests {
     fn without_tenancy_the_row_falls_back_to_the_nil_organisation() {
         let worker = worker_info_to_entity(&info(None));
         assert_eq!(worker.organization_id.as_uuid(), uuid::Uuid::nil());
+    }
+    /// The transport a worker registered over is kept on its row and read
+    /// back from it; a row without one, as an older engine wrote, has none.
+    #[test]
+    fn the_worker_row_keeps_how_the_worker_reaches_the_engine() {
+        for transport in [WorkerTransport::Poll, WorkerTransport::Stream] {
+            let mut registered = info(None);
+            registered.transport = Some(transport);
+            let row = worker_info_to_entity(&registered);
+            assert_eq!(row.metadata["transport"], transport.as_str());
+            assert_eq!(worker_info_from_entity(&row).transport, Some(transport));
+        }
+        let row = worker_info_to_entity(&info(None));
+        assert!(row.metadata["transport"].is_null());
+        assert_eq!(worker_info_from_entity(&row).transport, None);
+    }
+
+    /// A RegisterWorker call is a polling worker's; a worker session
+    /// registers its worker as one on the stream.
+    #[tokio::test]
+    async fn a_worker_is_registered_with_the_transport_it_came_over() {
+        let service = WorkerServiceImpl::new(Arc::new(WorkerRegistry::new()));
+        let request = |service_id: &str| {
+            Request::new(RegisterWorkerRequest {
+                service_id: service_id.to_string(),
+                identity: service_id.to_string(),
+                task_queue: "default".to_string(),
+                ..Default::default()
+            })
+        };
+        assert!(
+            service
+                .register_worker(request("polls"))
+                .await
+                .unwrap()
+                .into_inner()
+                .success
+        );
+        assert!(
+            service
+                .register_worker_over(request("streams"), WorkerTransport::Stream)
+                .await
+                .unwrap()
+                .into_inner()
+                .success
+        );
+        let registry = service.registry();
+        assert_eq!(
+            registry.get_worker("polls").await.unwrap().transport,
+            Some(WorkerTransport::Poll)
+        );
+        assert_eq!(
+            registry.get_worker("streams").await.unwrap().transport,
+            Some(WorkerTransport::Stream)
+        );
     }
 }

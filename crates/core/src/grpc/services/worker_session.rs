@@ -80,6 +80,7 @@ use orcher_proto::orcher::v1::cancel_requested;
 mod cancels;
 use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
 use crate::worker::liveness::PollPresence;
+use crate::worker::registry::WorkerTransport;
 
 /// The session protocol version this engine speaks.
 pub const SESSION_VERSION: u32 = 1;
@@ -616,15 +617,18 @@ impl Delivery for Engine {
             return Ok(None);
         };
         let registered = workers
-            .register_worker(caller.request(RegisterWorkerRequest {
-                service_id: hello.worker_instance_id.clone(),
-                identity: hello.identity.clone(),
-                task_queue: task_queue.to_string(),
-                namespace: hello.namespace.clone(),
-                capabilities: hello.capabilities.clone(),
-                metadata: hello.metadata.clone(),
-                version_id: hello.version_id.clone(),
-            }))
+            .register_worker_over(
+                caller.request(RegisterWorkerRequest {
+                    service_id: hello.worker_instance_id.clone(),
+                    identity: hello.identity.clone(),
+                    task_queue: task_queue.to_string(),
+                    namespace: hello.namespace.clone(),
+                    capabilities: hello.capabilities.clone(),
+                    metadata: hello.metadata.clone(),
+                    version_id: hello.version_id.clone(),
+                }),
+                WorkerTransport::Stream,
+            )
             .await?
             .into_inner();
         Ok(Some(registered.registration_id).filter(|id| registered.success && !id.is_empty()))
