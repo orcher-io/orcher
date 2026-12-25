@@ -6,6 +6,13 @@ for every release between the one you run and the one you are moving to.
 
 ## Unreleased
 
+- On SIGTERM the engine drains instead of dropping its connections: it takes
+  no new connection, answers every waiting poll with no work and hands out
+  nothing more, tells clients waiting on a result to ask again (UNAVAILABLE,
+  which the SDKs retry), and lets calls in flight finish for up to 25 seconds
+  (`ORCHER_SHUTDOWN_DRAIN_SECS`) before it exits. Keep the pod's
+  `terminationGracePeriodSeconds` above that, as Kubernetes' default of 30
+  is.
 - The engine checks at start that each database delivers notifications
   (`LISTEN`/`NOTIFY`), which engines tell each other changes with, and refuses
   to start where it does not. A connection pooler in transaction mode, such

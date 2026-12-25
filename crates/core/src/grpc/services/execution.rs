@@ -1051,6 +1051,15 @@ impl ExecutionService {
         self.worker_shutdowns.clone().start_listener()
     }
 
+    /// Called when this engine is stopping: answers every waiting poll, and
+    /// every poll from then on, with no work, and claims nothing more for a
+    /// poll. Calls already holding work carry on, so their results are still
+    /// taken.
+    pub fn poll_stopper(&self) -> impl Fn() + Send + Sync + 'static {
+        let shutdowns = self.worker_shutdowns.clone();
+        move || shutdowns.stop_every_poll()
+    }
+
     /// Wait until the listener started by
     /// [`start_worker_shutdown_listener`](Self::start_worker_shutdown_listener)
     /// is subscribed and has read the shutdowns already recorded.
