@@ -578,6 +578,10 @@ pub mod sql {
         /// the session it resumes.
         pub const V119_WORKER_INSTANCE_RELEASES: &str =
             include_str!("sql/postgres/V119__worker_instance_releases.sql");
+        /// V121 — a schedule's name is unique within its namespace: a cron
+        /// start names its schedule after the run's workflow id.
+        pub const V121_SCHEDULE_NAME_PER_NAMESPACE: &str =
+            include_str!("sql/postgres/V121__schedule_name_per_namespace.sql");
     }
 }
 
