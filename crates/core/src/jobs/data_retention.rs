@@ -7,6 +7,28 @@ use orcher_storage::repositories::domains::workflow_execution::STILL_LIVE;
 /// SQL list: every status a run ends in, as V003's check names them. Named,
 /// rather than everything `STILL_LIVE` leaves out, so the delete reads only
 /// ended runs through the status index.
+/// SQL: the days the run `{alias}` is kept once it has ended: its
+/// namespace's own period where one is set (V120), otherwise `{default}`, a
+/// bind parameter holding the engine's.
+fn retention_days_of(alias: &str, default: &str) -> String {
+    format!(
+        "COALESCE((SELECT n.retention_period_days FROM namespaces n \
+                   WHERE n.retention_applies AND n.name = {alias}.namespace \
+                     AND n.organization_id IS NOT DISTINCT FROM {alias}.organization_id \
+                   ORDER BY n.deleted_at IS NULL DESC LIMIT 1), {default})"
+    )
+}
+
+/// SQL: the shortest of `{default}` and every period a namespace sets, in
+/// days: no run is deleted younger than it, so it bounds what the index on
+/// `completed_at` or `created_at` is read for.
+fn shortest_retention_days(default: &str) -> String {
+    format!(
+        "LEAST({default}, COALESCE((SELECT MIN(retention_period_days) FROM namespaces \
+                                    WHERE retention_applies), {default}))"
+    )
+}
+
 const ENDED_RUN_STATUSES: &str = "('completed', 'failed', 'cancelled', 'terminated', 'timed_out', \
      'restarted_fresh', 'reset')";
 use sqlx::PgPool;
@@ -149,7 +171,8 @@ pub async fn run(pool: &PgPool, config: &RetentionDays) -> Result<(), Box<dyn st
 /// Clean up old workflow executions
 ///
 /// Deletes workflow executions that:
-/// - Have completed_at timestamp older than retention period
+/// - Have completed_at timestamp older than retention period: their
+///   namespace's where it sets one (V120), otherwise `days`
 /// - Have ended, in any of the statuses a run ends in (see [`STILL_LIVE`]): a
 ///   failure with a retry scheduled has not
 /// - Are not a run restarted for a retry whose successor is not known to exist
@@ -162,18 +185,19 @@ pub async fn run(pool: &PgPool, config: &RetentionDays) -> Result<(), Box<dyn st
 /// cancelled runs used to be deleted, so terminated, timed-out, reset and
 /// restarted runs were kept for ever, and their journals with them.
 async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
-    let cutoff = Timestamptz::now() - SignedDuration::from_hours(days as i64 * 24);
-
     let result = sqlx::query(&format!(
         r#"
-        DELETE FROM workflow_executions
-        WHERE completed_at < $1
+        DELETE FROM workflow_executions we
+        WHERE completed_at < NOW() - make_interval(days => {shortest})
+          AND completed_at < NOW() - make_interval(days => {kept})
           AND status IN {ENDED_RUN_STATUSES}
           AND NOT {STILL_LIVE}
           AND NOT (status = 'restarted_fresh' AND next_retry_at IS NOT NULL)
-        "#
+        "#,
+        shortest = shortest_retention_days("$1"),
+        kept = retention_days_of("we", "$1"),
     ))
-    .bind(cutoff)
+    .bind(days)
     .execute(pool)
     .await?;
 
@@ -230,7 +254,9 @@ async fn cleanup_execution_logs(pool: &PgPool, days: i32) -> Result<u64, sqlx::E
 /// and ended before the retention period began, and then as a whole: every
 /// entry was written before the run ended. The journal of a run that no
 /// longer exists, its row deleted by [`cleanup_workflow_executions`], goes as
-/// its entries age, as every entry did before. A journal lives on the
+/// its entries age, as every entry did before. A namespace that sets its own
+/// period (V120) keeps its runs' journals for that long instead. A journal
+/// lives on the
 /// database its run does, so the run is looked for beside it.
 ///
 /// This used to delete every entry older than the retention period whatever
@@ -239,20 +265,25 @@ async fn cleanup_execution_logs(pool: &PgPool, days: i32) -> Result<u64, sqlx::E
 /// next activation failed as non-deterministic or did the work again
 /// (orcher-io/orcher#44).
 async fn cleanup_journal_entries(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
-    let cutoff = Timestamptz::now() - SignedDuration::from_hours(days as i64 * 24);
-
     let result = sqlx::query(&format!(
         r#"
         DELETE FROM workflow_execution_journal j
-        WHERE j.created_at < $1
+        WHERE j.created_at < NOW() - make_interval(days => {shortest})
           AND NOT EXISTS (
-              SELECT 1 FROM workflow_executions
-              WHERE workflow_executions.execution_id = j.execution_id
-                AND (completed_at IS NULL OR completed_at >= $1 OR {STILL_LIVE})
+              SELECT 1 FROM workflow_executions we
+              WHERE we.execution_id = j.execution_id
+                AND (completed_at IS NULL
+                     OR completed_at >= NOW() - make_interval(days => {kept})
+                     OR {STILL_LIVE})
           )
-        "#
+          AND (j.created_at < NOW() - make_interval(days => $1)
+               OR EXISTS (SELECT 1 FROM workflow_executions we
+                          WHERE we.execution_id = j.execution_id))
+        "#,
+        shortest = shortest_retention_days("$1"),
+        kept = retention_days_of("we", "$1"),
     ))
-    .bind(cutoff)
+    .bind(days)
     .execute(pool)
     .await?;
 

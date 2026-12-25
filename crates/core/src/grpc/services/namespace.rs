@@ -72,7 +72,8 @@ fn namespace_to_info(ns: &Namespace) -> NamespaceInfo {
         status: ns.status.clone(),
         description: ns.description.clone(),
         owner_email: ns.owner_email.clone().unwrap_or_default(),
-        retention_period_days: ns.retention_period_days,
+        // 0 when the namespace sets none and the engine's own period applies.
+        retention_period_days: ns.retention_days().unwrap_or(0),
         data: serde_json::from_value::<std::collections::HashMap<String, String>>(ns.data.clone())
             .unwrap_or_default(),
         created_at: Some(prost_types::Timestamp {
@@ -98,9 +99,10 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
 
         validate_namespace_name(&req.name)?;
 
-        if req.retention_period_days <= 0 {
+        // 0: the engine's own retention period applies.
+        if req.retention_period_days < 0 {
             return Err(Status::invalid_argument(
-                "Retention period must be a positive number of days",
+                "Retention period must be a positive number of days, or 0 for the engine's",
             ));
         }
 
@@ -220,7 +222,7 @@ impl NamespaceServiceTrait for NamespaceServiceImpl {
             ns.owner_email = Some(req.owner_email);
         }
         if req.retention_period_days > 0 {
-            ns.retention_period_days = req.retention_period_days;
+            ns.set_retention_days(req.retention_period_days);
         }
         if !req.data.is_empty() {
             ns.data = serde_json::to_value(&req.data)

@@ -578,6 +578,9 @@ pub mod sql {
         /// the session it resumes.
         pub const V119_WORKER_INSTANCE_RELEASES: &str =
             include_str!("sql/postgres/V119__worker_instance_releases.sql");
+        /// V120 — a namespace's retention period applies only once it is set.
+        pub const V120_NAMESPACE_RETENTION_APPLIES: &str =
+            include_str!("sql/postgres/V120__namespace_retention_applies.sql");
     }
 }
 
