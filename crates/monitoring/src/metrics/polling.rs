@@ -3,7 +3,7 @@
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use std::future::Future;
 use std::time::{Duration, Instant};
-use tracing::warn;
+use tracing::{debug, warn};
 
 pub mod names {
     pub const POLL_DURATION_SECONDS: &str = "orcher_poll_duration_seconds";
@@ -200,8 +200,12 @@ pub fn record_batch_claim(task_queue: &str, requested: usize, claimed: usize) {
     )
     .set(success_ratio);
 
+    // Fewer ready runs than a batch asks for is the normal case whenever the
+    // queue is not backed up, so this is no warning: it was logged thousands
+    // of times a minute by engines with nothing wrong. The gauge above is
+    // there to watch.
     if success_ratio < 0.5 && requested > 0 {
-        warn!(
+        debug!(
             task_queue = %task_queue,
             requested = requested,
             claimed = claimed,
