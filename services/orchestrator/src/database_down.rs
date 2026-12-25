@@ -62,10 +62,7 @@ impl DatabaseProbe {
                 .await;
                 let answers = match &answered {
                     Ok(Ok(())) => true,
-                    // Refused by the database itself, such as with every
-                    // connection slot taken: it answers, and the pool's
-                    // connections may serve as ever.
-                    Ok(Err(sqlx::Error::Database(_))) => true,
+                    Ok(Err(sqlx::Error::Database(e))) => refusal_is_an_answer(e.code().as_deref()),
                     _ => false,
                 };
                 if !matches!(answered, Ok(Ok(()))) {
@@ -88,6 +85,14 @@ impl DatabaseProbe {
     fn is_down(&self) -> bool {
         self.down.load(Ordering::Acquire)
     }
+}
+
+/// Whether a database that refused the probe with SQLSTATE `code` still
+/// serves: one with every connection slot taken (53300) or refusing this role
+/// does, and the pool's connections may serve as ever. One starting, stopping
+/// or recovering (class 57: 57P01 to 57P03) does not.
+fn refusal_is_an_answer(code: Option<&str>) -> bool {
+    !code.is_some_and(|code| code.starts_with("57"))
 }
 
 /// See the [module](self) documentation. Without a probe, passes every
@@ -233,6 +238,19 @@ mod tests {
         let probe = DatabaseProbe::watch(options.username("no_such_role").password("x"));
         tokio::time::sleep(ASK_EVERY * (MISSES_FOR_DOWN + 2)).await;
         assert!(!probe.is_down(), "a refusal is an answer");
+    }
+
+    /// A database refusing because it is starting, stopping or recovering
+    /// is down; one refusing for any other reason answers.
+    #[test]
+    fn a_database_shutting_down_is_down_and_one_out_of_slots_is_not() {
+        for down in ["57P01", "57P02", "57P03", "57014"] {
+            assert!(!refusal_is_an_answer(Some(down)), "{down}");
+        }
+        for answers in ["53300", "28P01", "3D000", "42501"] {
+            assert!(refusal_is_an_answer(Some(answers)), "{answers}");
+        }
+        assert!(refusal_is_an_answer(None));
     }
 
     #[tokio::test]
