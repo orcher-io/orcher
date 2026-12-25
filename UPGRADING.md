@@ -9,6 +9,13 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A namespace's own retention period (`retention_days`) now holds for a
+  run's journal and ended tasks too, which carry its inputs and results:
+  they are deleted with the run. Before, they stayed until the engine's
+  `[retention]` journal_entries and task_executions periods, so a period
+  shorter than those left the data in place, and a longer one still lost
+  the tasks after task_executions days. Runs in namespaces without their
+  own period are cleaned up as before.
 - A namespace's retention period (`retention_days`, and the older
   `retention_period_days` an update still applies) can be at most 36,500
   days; creating or updating a namespace with more is refused
