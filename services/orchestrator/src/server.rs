@@ -302,28 +302,57 @@ impl GrpcServerManager {
             },
         );
 
+        // Told to stop, both servers take no new connection and let the calls
+        // in flight finish, for at most the drain timeout; dropped at once,
+        // as they were, a call in flight died with the process.
+        let stopped = |mut stop: broadcast::Receiver<()>| async move {
+            let _ = stop.recv().await;
+        };
+        let external =
+            router.serve_with_incoming_shutdown(incoming, stopped(shutdown.resubscribe()));
+        let in_process_stop = shutdown.resubscribe();
         let in_process = async move {
             match loopback {
-                Some((router, incoming)) => router.serve_with_incoming(incoming).await,
-                None => std::future::pending().await,
+                Some((router, incoming)) => {
+                    router
+                        .serve_with_incoming_shutdown(incoming, stopped(in_process_stop))
+                        .await
+                }
+                None => {
+                    stopped(in_process_stop).await;
+                    Ok(())
+                }
             }
         };
+        let drain = std::time::Duration::from_secs(self.config.drain_timeout_secs);
 
         Ok(tokio::spawn(async move {
+            let serving = async move {
+                tokio::try_join!(
+                    async { external.await.context("gRPC server failed") },
+                    async { in_process.await.context("in-process gRPC server failed") },
+                )
+            };
+            tokio::pin!(serving);
             tokio::select! {
-                result = router.serve_with_incoming(incoming) => {
-                    result.context("gRPC server failed")?;
+                result = &mut serving => {
+                    result?;
                     anyhow::bail!("gRPC server stopped without a shutdown signal");
                 }
-                result = in_process => {
-                    result.context("in-process gRPC server failed")?;
-                    anyhow::bail!("in-process gRPC server stopped without a shutdown signal");
-                }
                 _ = shutdown.recv() => {
-                    info!("gRPC server received shutdown signal");
+                    info!(drain_secs = drain.as_secs(), "gRPC server received shutdown signal; letting the calls in flight finish");
                 }
             }
-            info!("gRPC server stopped");
+            match tokio::time::timeout(drain, &mut serving).await {
+                Ok(result) => {
+                    result?;
+                    info!("gRPC server stopped; every call in flight finished");
+                }
+                Err(_) => warn!(
+                    drain_secs = drain.as_secs(),
+                    "gRPC server stopped with calls still open after the drain timeout"
+                ),
+            }
             Ok(())
         }))
     }
