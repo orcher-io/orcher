@@ -7,6 +7,13 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- A namespace's `quota.max_starts_per_second` must now be at least one start
+  a day (1/86400); a lower value is refused (`INVALID_ARGUMENT`). A lower
+  value stored before is read as one start a day on each engine, and a start
+  over the rate is never given a slot more than a year off.
+
 ## 0.7.19
 
 - `SetState` and `DeleteState` decide a write that names its operation

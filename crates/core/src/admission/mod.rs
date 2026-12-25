@@ -38,6 +38,16 @@ pub const BURST: Duration = Duration::from_secs(1);
 /// when the next count may show room.
 pub const RETRY_OVER_CAP: Duration = Duration::from_secs(1);
 
+/// The longest a namespace's start rate spaces two starts on one engine,
+/// however low the rate: a day. A rate is checked when it is set, but one
+/// stored earlier, or split over many engines, can be lower.
+pub const MAX_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+/// The furthest ahead a start over its namespace's rate is given its slot: a
+/// year. Slots past it are given this, so the queue of slots is bounded
+/// however many starts arrive.
+pub const MAX_WAIT: Duration = Duration::from_secs(365 * 24 * 3600);
+
 /// What a start may do now.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Admission {
@@ -205,9 +215,14 @@ impl AdmissionControl {
             // This engine's share of the rate, as a cell rate: one start
             // every `interval`, with a burst of a second's worth.
             let rate = rate / engines as f64;
-            let interval = Duration::from_secs_f64(1.0 / rate);
+            let interval = Duration::try_from_secs_f64(1.0 / rate)
+                .map_or(MAX_INTERVAL, |interval| interval.min(MAX_INTERVAL));
             let tolerance = BURST.saturating_sub(interval);
-            let slot = state.next_slot.map_or(now, |slot| slot.max(now));
+            let latest = now.checked_add(MAX_WAIT).unwrap_or(now);
+            let slot = state
+                .next_slot
+                .map_or(now, |slot| slot.max(now))
+                .min(latest);
             let wait = slot.saturating_duration_since(now + tolerance);
             if !wait.is_zero() {
                 if refuse {
@@ -218,7 +233,7 @@ impl AdmissionControl {
                 }
                 admission = Admission::After(wait);
             }
-            state.next_slot = Some(slot + interval);
+            state.next_slot = Some(slot.checked_add(interval).unwrap_or(slot));
         }
         if state.quotas.max_open_runs.is_some() {
             state.admitted_since_count += 1;
@@ -261,6 +276,31 @@ mod tests {
         assert!(waits[..10].iter().all(|w| w.is_zero()), "{waits:?}");
         let last = waits[29].as_secs_f64();
         assert!((1.9..=2.1).contains(&last), "{last}");
+    }
+
+    /// However low a namespace's rate, a start is given a slot no further
+    /// off than [`MAX_WAIT`], and starts are spaced no further apart than
+    /// [`MAX_INTERVAL`]: the engine never panics computing either.
+    #[test]
+    fn a_tiny_rate_spaces_starts_within_bounds() {
+        for rate in [1e-5, 1e-15, 1e-20, f64::MIN_POSITIVE] {
+            let control = control(NamespaceQuotas {
+                max_starts_per_second: Some(rate),
+                ..Default::default()
+            });
+            let now = Instant::now();
+            let waits: Vec<Duration> = (0..400)
+                .map(|_| match control.admit_at(None, "ns", false, now) {
+                    Admission::Now => Duration::ZERO,
+                    Admission::After(wait) => wait,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert!(waits[0].is_zero(), "{rate}: {waits:?}");
+            assert_eq!(waits[1], MAX_INTERVAL, "{rate}");
+            assert!(waits.iter().all(|w| *w <= MAX_WAIT), "{rate}");
+            assert_eq!(*waits.last().unwrap(), MAX_WAIT, "{rate}");
+        }
     }
 
     #[test]
