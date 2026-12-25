@@ -15,8 +15,13 @@ pub mod names {
     pub const POLL_QUEUE_DEPTH: &str = "orcher_poll_queue_depth";
     pub const BATCH_CLAIM_SIZE: &str = "orcher_batch_claim_size";
     pub const BATCH_CLAIM_SUCCESS_RATIO: &str = "orcher_batch_claim_success_ratio";
-    /// Time from task scheduled to service pickup.
+    /// How long a workflow activation waited for a worker: from when its run
+    /// became ready for it (submitted, came due, or released for its next
+    /// activation) to when it was handed out.
     pub const SCHEDULE_TO_START_SECONDS: &str = "orcher_schedule_to_start_seconds";
+    /// How long a task attempt waited for a worker: from when it became due
+    /// (scheduled, or its retry's backoff ended) to when it was handed out.
+    pub const TASK_SCHEDULE_TO_START_SECONDS: &str = "orcher_task_schedule_to_start_seconds";
     pub const WORKER_TASK_PERMITS_AVAILABLE: &str = "orcher_worker_task_permits_available";
     pub const WORKER_TASK_PERMITS_USED: &str = "orcher_worker_task_permits_used";
     pub const WORKER_TASK_PERMITS_TOTAL: &str = "orcher_worker_task_permits_total";
@@ -76,7 +81,11 @@ pub fn describe_polling_metrics() {
     );
     describe_histogram!(
         names::SCHEDULE_TO_START_SECONDS,
-        "Time from task scheduled to service pickup"
+        "How long a workflow activation waited for a worker, from when its run became ready for it"
+    );
+    describe_histogram!(
+        names::TASK_SCHEDULE_TO_START_SECONDS,
+        "How long a task attempt waited for a worker, from when it became due"
     );
     describe_gauge!(
         names::WORKER_TASK_PERMITS_AVAILABLE,
@@ -215,7 +224,9 @@ pub fn record_batch_claim(task_queue: &str, requested: usize, claimed: usize) {
     }
 }
 
-/// Time from submitted_at to claimed_at. Target: <100ms P99.
+/// How long a workflow activation waited for a worker, from when its run
+/// became ready for it to when it was handed out
+/// ([`names::SCHEDULE_TO_START_SECONDS`]).
 pub fn record_schedule_to_start_latency(
     task_queue: &str,
     namespace: &str,
@@ -223,6 +234,21 @@ pub fn record_schedule_to_start_latency(
 ) {
     histogram!(
         names::SCHEDULE_TO_START_SECONDS,
+        "task_queue" => task_queue.to_string(),
+        "namespace" => namespace.to_string()
+    )
+    .record(latency.as_secs_f64());
+}
+
+/// How long a task attempt waited for a worker, from when it became due to
+/// when it was handed out ([`names::TASK_SCHEDULE_TO_START_SECONDS`]).
+pub fn record_task_schedule_to_start_latency(
+    task_queue: &str,
+    namespace: &str,
+    latency: std::time::Duration,
+) {
+    histogram!(
+        names::TASK_SCHEDULE_TO_START_SECONDS,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string()
     )

@@ -124,6 +124,7 @@ async fn create_test_workflow(
         step_results_journaled: true,
         claimed_through_entry: None,
         observed_through_entry: None,
+        ready_at: None,
     };
 
     repo.create(&workflow)
