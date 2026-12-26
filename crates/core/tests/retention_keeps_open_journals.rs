@@ -667,3 +667,109 @@ async fn a_namespaces_own_period_holds_for_a_runs_journal_and_tasks() {
         .await
         .expect("clean up the namespaces");
 }
+
+/// Two step rows (`execution_log`) of the run `id`, with an input and
+/// result, written `days_old` days ago.
+async fn step_rows(pool: &PgPool, id: Uuid, days_old: i32) {
+    sqlx::query(
+        r#"INSERT INTO execution_log (workflow_id, step_name, status, input, result,
+                                      created_at, started_at, completed_at)
+           SELECT $1, 'step-' || n, 'completed', '{"card":"secret"}', '"done"',
+                  NOW() - make_interval(days => $2), NOW() - make_interval(days => $2),
+                  NOW() - make_interval(days => $2)
+           FROM generate_series(1, 2) AS n"#,
+    )
+    .bind(id)
+    .bind(days_old)
+    .execute(pool)
+    .await
+    .expect("seed step rows");
+}
+
+async fn step_rows_of(pool: &PgPool, id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM execution_log WHERE workflow_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("count step rows")
+}
+
+async fn run_id(pool: &PgPool, execution_id: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM workflow_executions WHERE execution_id = $1")
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .expect("find the run")
+}
+
+/// A run's step rows hold every task's input and result: they go with the
+/// run when retention deletes it, and rows a run left before that are swept.
+/// The rows of a run that is kept stay.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn retention_deletes_a_runs_step_rows_with_it() {
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+
+    let kept = run_id(&pool, &run(&pool, "running", None, false).await).await;
+    let completed = run(&pool, "completed", Some(250), false).await;
+    let deleted = run_id(&pool, &completed).await;
+    let left_over = Uuid::new_v4();
+    // A run this engine can't see, as on a database not in its
+    // configuration yet: too recent to be taken for gone.
+    let unseen = Uuid::new_v4();
+    // Older than any period a namespace can set, whatever other tests left
+    // in the database.
+    let old = Namespace::MAX_RETENTION_DAYS + 1;
+    for id in [kept, deleted, left_over] {
+        step_rows(&pool, id, old).await;
+    }
+    step_rows(&pool, unseen, 1).await;
+
+    data_retention::run(&pool, &RetentionDays::default())
+        .await
+        .expect("run retention");
+    assert_eq!(
+        step_rows_of(&pool, deleted).await,
+        0,
+        "the deleted run's step rows stayed"
+    );
+    assert_eq!(step_rows_of(&pool, kept).await, 2);
+    assert_eq!(
+        step_rows_of(&pool, left_over).await,
+        2,
+        "retention alone sweeps nothing"
+    );
+
+    data_retention::sweep_all_step_rows(
+        &pool,
+        &[&pool],
+        RetentionDays::default().workflow_executions,
+    )
+    .await
+    .expect("sweep step rows");
+    assert_eq!(
+        step_rows_of(&pool, left_over).await,
+        0,
+        "left-over step rows stayed"
+    );
+    assert_eq!(
+        step_rows_of(&pool, kept).await,
+        2,
+        "a kept run lost its step rows"
+    );
+    assert_eq!(
+        step_rows_of(&pool, unseen).await,
+        2,
+        "a recent run's step rows were swept"
+    );
+    sqlx::query("DELETE FROM execution_log WHERE workflow_id = $1")
+        .bind(unseen)
+        .execute(&pool)
+        .await
+        .expect("clean up");
+}

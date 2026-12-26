@@ -23,6 +23,19 @@ fn retention_days_of(alias: &str, default: &str) -> String {
     )
 }
 
+/// SQL: the longest of `{default}` and every period a namespace of the
+/// organization `{org}` sets, in days, read as at most
+/// [`Namespace::MAX_RETENTION_DAYS`].
+fn longest_retention_days(default: &str, org: &str) -> String {
+    let max = Namespace::MAX_RETENTION_DAYS;
+    format!(
+        "GREATEST({default}, COALESCE((SELECT LEAST(MAX(n.retention_period_days), {max}) \
+                                       FROM namespaces n WHERE n.retention_applies \
+                                         AND n.organization_id IS NOT DISTINCT FROM {org}), \
+                                      {default}))"
+    )
+}
+
 /// SQL: the shortest of `{default}` and every period a namespace sets, in
 /// days: no run is deleted younger than it, so it bounds what the index on
 /// `completed_at` or `created_at` is read for.
@@ -38,6 +51,7 @@ const ENDED_RUN_STATUSES: &str = "('completed', 'failed', 'cancelled', 'terminat
 use sqlx::PgPool;
 use std::time::Instant;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::jobs::RetentionDays;
 
@@ -71,6 +85,18 @@ pub(super) const METRIC_ERRORS: &str = "jobs_data_retention_errors_total";
 /// data_retention::run(&pool, &config).await?;
 /// ```
 pub async fn run(pool: &PgPool, config: &RetentionDays) -> Result<(), Box<dyn std::error::Error>> {
+    run_on(pool, pool, config).await
+}
+
+/// [`run`] on `pool`, one of the engine's databases, deleting the step rows
+/// (`execution_log`) of the runs it deletes there from `step_rows` as well:
+/// the database step rows are kept on, the primary, which with more than one
+/// database is not where most runs are.
+pub async fn run_on(
+    pool: &PgPool,
+    step_rows: &PgPool,
+    config: &RetentionDays,
+) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
 
     info!("Starting data retention cleanup");
@@ -80,8 +106,16 @@ pub async fn run(pool: &PgPool, config: &RetentionDays) -> Result<(), Box<dyn st
 
     // Clean up old workflow executions
     match cleanup_workflow_executions(pool, config.workflow_executions).await {
-        Ok(deleted) => {
+        Ok((deleted, runs)) => {
             total_deleted += deleted;
+            match delete_step_rows_of(pool, step_rows, &runs).await {
+                Ok(rows) => total_deleted += rows,
+                Err(e) => {
+                    // The sweep finds them later.
+                    warn!("Failed to delete the step rows of deleted runs: {}", e);
+                    errors.push(("execution_log", e.to_string()));
+                }
+            }
         }
         Err(e) => {
             warn!("Failed to cleanup workflow executions: {}", e);
@@ -208,10 +242,13 @@ const ENDED_TASK_STATUSES: &str = "('completed', 'failed', 'timed_out', 'cancell
 /// again was gone, and its journal with it. Only completed, failed and
 /// cancelled runs used to be deleted, so terminated, timed-out, reset and
 /// restarted runs were kept for ever, and their journals with them.
-async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
+async fn cleanup_workflow_executions(
+    pool: &PgPool,
+    days: i32,
+) -> Result<(u64, Vec<Uuid>), sqlx::Error> {
     // A task names its run by the run's execution id as a UUID; one that
     // isn't one names no task.
-    let (runs, journal, tasks): (i64, i64, i64) = sqlx::query_as(&format!(
+    let (runs, journal, tasks, ids): (i64, i64, i64, Vec<Uuid>) = sqlx::query_as(&format!(
         r#"
         WITH gone AS (
             DELETE FROM workflow_executions we
@@ -220,7 +257,7 @@ async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sq
               AND status IN {ENDED_RUN_STATUSES}
               AND NOT {STILL_LIVE}
               AND NOT (status = 'restarted_fresh' AND next_retry_at IS NOT NULL)
-            RETURNING we.execution_id, {own} AS own
+            RETURNING we.id, we.execution_id, {own} AS own
         ),
         journal AS (
             DELETE FROM workflow_execution_journal j
@@ -238,7 +275,7 @@ async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sq
             RETURNING 1
         )
         SELECT (SELECT COUNT(*) FROM gone), (SELECT COUNT(*) FROM journal),
-               (SELECT COUNT(*) FROM tasks)
+               (SELECT COUNT(*) FROM tasks), ARRAY(SELECT id FROM gone)
         "#,
         shortest = shortest_retention_days("$1"),
         kept = retention_days_of("we", "$1"),
@@ -260,7 +297,146 @@ async fn cleanup_workflow_executions(pool: &PgPool, days: i32) -> Result<u64, sq
         );
     }
 
-    Ok((runs + journal + tasks) as u64)
+    Ok(((runs + journal + tasks) as u64, ids))
+}
+
+/// Delete the step rows (`execution_log`) of `runs`, which were just deleted
+/// from `pool`, wherever they are kept: on `step_rows`, and on `pool` too
+/// when that is another database. A run's step rows hold every task's input
+/// and result, so they go with the run rather than outlive its period.
+async fn delete_step_rows_of(
+    pool: &PgPool,
+    step_rows: &PgPool,
+    runs: &[Uuid],
+) -> Result<u64, sqlx::Error> {
+    if runs.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0;
+    let mut databases = vec![step_rows];
+    if !std::ptr::eq(pool, step_rows) {
+        databases.push(pool);
+    }
+    for db in databases {
+        deleted += sqlx::query("DELETE FROM execution_log WHERE workflow_id = ANY($1)")
+            .bind(runs)
+            .execute(db)
+            .await?
+            .rows_affected();
+    }
+    Ok(deleted)
+}
+
+/// [`sweep_step_rows`] through every step row on `db`, a page at a time,
+/// each page a statement of its own. Returns the rows deleted.
+///
+/// `days` is the engine's retention period for runs: a run's rows are swept
+/// only once every row of it is older than that and every namespace's own
+/// period.
+pub async fn sweep_all_step_rows(
+    db: &PgPool,
+    databases: &[&PgPool],
+    days: i32,
+) -> Result<u64, sqlx::Error> {
+    let mut deleted = 0;
+    let mut after = Uuid::nil();
+    loop {
+        let (rows, next) = sweep_step_rows(db, databases, after, days).await?;
+        deleted += rows;
+        if next.is_nil() {
+            return Ok(deleted);
+        }
+        after = next;
+    }
+}
+
+/// How many step rows one [`sweep_step_rows`] reads, for the runs they
+/// belong to.
+const SWEEP_ROWS: i64 = 10_000;
+
+/// Delete step rows (`execution_log`) whose run is on none of `databases`,
+/// for the runs of the next [`SWEEP_ROWS`] step rows on `db` after run
+/// `after`. Returns the rows deleted and where the next sweep starts: from the
+/// first run again once the end is reached.
+///
+/// Step rows used to outlive their run: retention deleted the run and left
+/// them, inputs and results included. This deletes what was left, and
+/// anything a failed delete leaves. A run's id is unique across databases, so
+/// a run found on any of them keeps its rows; a run's step rows are only
+/// written once the run exists, so a run found on none is gone.
+pub async fn sweep_step_rows(
+    db: &PgPool,
+    databases: &[&PgPool],
+    after: Uuid,
+    days: i32,
+) -> Result<(u64, Uuid), sqlx::Error> {
+    let candidates: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT workflow_id FROM (
+             SELECT workflow_id FROM execution_log
+             WHERE workflow_id > $1 ORDER BY workflow_id LIMIT $2
+         ) page ORDER BY workflow_id",
+    )
+    .bind(after)
+    .bind(SWEEP_ROWS)
+    .fetch_all(db)
+    .await?;
+    let Some(&last) = candidates.last() else {
+        return Ok((0, Uuid::nil()));
+    };
+    // Only runs whose step rows all changed before the longest retention
+    // period their organization has: a run newer than that is looked for no
+    // further. A database
+    // this engine isn't configured with yet holds runs it can't see, and a
+    // run's rows are what a run from before journaled step results replays
+    // from; neither has rows that old unless the run is gone by any period.
+    let mut gone: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT workflow_id FROM execution_log WHERE workflow_id = ANY($1)
+         GROUP BY workflow_id, organization_id
+         HAVING max(GREATEST(created_at, COALESCE(started_at, created_at),
+                             COALESCE(completed_at, created_at)))
+                < NOW() - make_interval(days => {longest})",
+        longest = longest_retention_days("$2", "execution_log.organization_id")
+    ))
+    .bind(&candidates)
+    .bind(days)
+    .fetch_all(db)
+    .await?;
+    for database in databases {
+        if gone.is_empty() {
+            break;
+        }
+        let found: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM workflow_executions WHERE id = ANY($1)")
+                .bind(&gone)
+                .fetch_all(*database)
+                .await?;
+        gone.retain(|id| !found.contains(id));
+    }
+    let deleted = if gone.is_empty() {
+        0
+    } else {
+        // Checked again where the rows are, in the statement that deletes
+        // them.
+        sqlx::query(&format!(
+            "DELETE FROM execution_log e WHERE e.workflow_id = ANY($1)
+               AND NOT EXISTS (SELECT 1 FROM workflow_executions w WHERE w.id = e.workflow_id)
+               AND NOT EXISTS (SELECT 1 FROM execution_log n
+                               WHERE n.workflow_id = e.workflow_id
+                                 AND GREATEST(n.created_at, COALESCE(n.started_at, n.created_at),
+                                              COALESCE(n.completed_at, n.created_at))
+                                     >= NOW() - make_interval(days => {longest}))",
+            longest = longest_retention_days("$2", "n.organization_id")
+        ))
+        .bind(&gone)
+        .bind(days)
+        .execute(db)
+        .await?
+        .rows_affected()
+    };
+    if deleted > 0 {
+        info!("Deleted {} step rows of runs that no longer exist", deleted);
+    }
+    Ok((deleted, last))
 }
 
 /// Clean up old execution logs

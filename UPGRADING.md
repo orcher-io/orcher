@@ -9,6 +9,12 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- Data retention now deletes a run's step rows (`execution_log`, which hold
+  each task's input and result) with the run, and a sweep deletes the step
+  rows that earlier releases left behind for runs already deleted, once a
+  run's rows are older than the longest retention period of its
+  organization (the engine's, or a namespace's own). Each retention run
+  reads the whole table for it, 10,000 rows per statement.
 - An activation larger than the worker can receive no longer fails its
   workflow when the worker says it reads journals in parts
   (`reads_journal_parts`, orcher-proto 0.42): it is sent with the first
