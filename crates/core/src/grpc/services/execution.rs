@@ -327,7 +327,9 @@ impl PollCaller {
 /// made a 6.3 MB activation, over the 4 MiB a worker could receive. A task's
 /// input is the workflow's own, issued again by its code on replay. No SDK
 /// reads either field from an activation: the replayer matches tasks by id and
-/// type, and takes results only from StepCompleted. The entries themselves
+/// type, and takes results only from StepCompleted. The run's input reaches
+/// it as the activation's `input`, so the started entry carries none. The
+/// entries themselves
 /// stay, so the journal a worker replays has the same shape and numbering.
 pub(crate) fn strip_replayed_payloads(journal: &mut [orcher_proto::orcher::v1::JournalEntry]) {
     use orcher_proto::orcher::v1::journal_entry::Attributes;
@@ -335,6 +337,9 @@ pub(crate) fn strip_replayed_payloads(journal: &mut [orcher_proto::orcher::v1::J
         match entry.attributes.as_mut() {
             Some(Attributes::TaskCompleted(attrs)) => attrs.result = Vec::new(),
             Some(Attributes::TaskScheduled(attrs)) => attrs.input = Vec::new(),
+            // The run's input is the activation's own `input`; the started
+            // entry carrying it again would double every activation's size.
+            Some(Attributes::WorkflowExecutionStarted(attrs)) => attrs.input = Vec::new(),
             _ => {}
         }
     }
@@ -7742,6 +7747,39 @@ mod tests {
 
     /// A poll whose claim timed out tells the worker to poll again, with the
     /// time it waited; any other failure is internal.
+    /// An activation carries the run's input once, as its `input`: the
+    /// started entry and the task entries carry none, so a large input does
+    /// not count twice against what the worker can receive.
+    #[test]
+    fn an_activation_carries_the_runs_input_once() {
+        use orcher_proto::orcher::v1::{
+            journal_entry::Attributes, JournalEntry, WorkflowExecutionStartedEventAttributes,
+        };
+        let input = vec![b'x'; 3 * 1024 * 1024];
+        let mut journal = vec![JournalEntry {
+            entry_id: 1,
+            attributes: Some(Attributes::WorkflowExecutionStarted(
+                WorkflowExecutionStartedEventAttributes {
+                    input: input.clone(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }];
+        crate::grpc::services::execution::strip_replayed_payloads(&mut journal);
+        let Some(Attributes::WorkflowExecutionStarted(started)) = &journal[0].attributes else {
+            panic!("{:?}", journal[0].attributes);
+        };
+        assert!(started.input.is_empty());
+        let activation = orcher_proto::orcher::v1::PollWorkflowExecutionResponse {
+            input,
+            journal,
+            ..Default::default()
+        };
+        let size = orcher_proto::prost::Message::encoded_len(&activation);
+        assert!(size < 3 * 1024 * 1024 + 1024, "{size}");
+    }
+
     #[test]
     fn a_poll_that_timed_out_is_unavailable() {
         use super::poll_failure;
