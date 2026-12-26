@@ -315,16 +315,20 @@ impl JournalMapper {
     }
 
     fn map_workflow_canceled(&self, attrs: &Value) -> OrcherResult<Option<Attributes>> {
-        let reason = attrs["reason"]
+        // The details the workflow sent with its cancellation, as it sent
+        // them. An entry from before they were kept has only its reason,
+        // which is text for people, not a payload: it sends none.
+        let details = attrs["details"]
             .as_str()
-            .unwrap_or("Canceled")
-            .to_string()
-            .into_bytes();
+            .and_then(|s| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
+            })
+            .unwrap_or_default();
 
         Ok(Some(Attributes::WorkflowExecutionCanceled(
             WorkflowExecutionCanceledEventAttributes {
                 execution_step_completed_event_id: 0,
-                details: reason,
+                details,
             },
         )))
     }
@@ -817,6 +821,31 @@ mod tests {
             started.input,
             serde_json::to_vec(&storage_entry.payload).unwrap()
         );
+    }
+
+    /// A cancellation carries the details the workflow sent, as it sent
+    /// them; an entry from before they were kept carries none.
+    #[test]
+    fn a_cancellation_carries_the_details_it_was_sent_with() {
+        let mapper = JournalMapper::new();
+        let sealed = br#"{"data":"c2VhbGVk"}"#;
+        let stored = json!({
+            "reason": "ignored",
+            "details": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sealed),
+        });
+        let Some(Attributes::WorkflowExecutionCanceled(canceled)) =
+            mapper.map_workflow_canceled(&stored).unwrap()
+        else {
+            panic!("not a cancellation");
+        };
+        assert_eq!(canceled.details, sealed.to_vec());
+        let Some(Attributes::WorkflowExecutionCanceled(canceled)) = mapper
+            .map_workflow_canceled(&json!({"reason": "Workflow cancelled by SDK"}))
+            .unwrap()
+        else {
+            panic!("not a cancellation");
+        };
+        assert!(canceled.details.is_empty());
     }
 
     /// A completion whose entry holds no result is sent with no bytes, not

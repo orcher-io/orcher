@@ -213,6 +213,7 @@ impl JournalService {
         workflow_id: &str,
         execution_id: &str,
         reason: String,
+        details: &[u8],
     ) -> OrcherResult<i64> {
         info!(
             workflow_id = %workflow_id,
@@ -220,8 +221,11 @@ impl JournalService {
             "Appending WorkflowExecutionCanceled event"
         );
 
+        // `details` are the bytes the workflow ended with, as it sent them
+        // (sealed, if it encrypts); `reason` is the text people read.
         let payload = serde_json::json!({
             "reason": reason,
+            "details": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, details),
         });
 
         self.append_entry(
