@@ -10,6 +10,7 @@ use orcher_common::error::OrcherResult;
 use orcher_common::types::time::Timestamptz;
 use orcher_storage::schema::types::{OverlapPolicy, Schedule, ScheduleStatus};
 
+use futures::FutureExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -325,8 +326,29 @@ impl ScheduleProcessor {
             }
         };
 
-        // Fire the schedule (call executor to start workflow)
-        let fire_result = executor(schedule.clone(), replacing).await;
+        // Fire the schedule (call executor to start workflow). A start that
+        // panics fails this fire only.
+        let fire_result = match std::panic::AssertUnwindSafe(executor(schedule.clone(), replacing))
+            .catch_unwind()
+            .await
+        {
+            Ok(result) => result,
+            Err(panic) => {
+                let reason = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic".to_string());
+                error!(
+                    schedule_id = %schedule.id,
+                    reason = %reason,
+                    "Starting a schedule's run panicked; this fire failed"
+                );
+                Err(orcher_common::error::OrcherError::internal(format!(
+                    "starting the schedule's run panicked: {reason}"
+                )))
+            }
+        };
 
         // Record the fire, and the run it started if it started one.
         let scheduled_at = schedule.next_run_at.unwrap_or_else(Timestamptz::now);

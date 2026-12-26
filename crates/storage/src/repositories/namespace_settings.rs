@@ -16,12 +16,19 @@ use super::rate_limits::SETTING_PREFIX as RATE_LIMIT_PREFIX;
 /// The prefixes of the settings the engine reads.
 const ENGINE_PREFIXES: &[&str] = &[RATE_LIMIT_PREFIX, "fairness.", "quota."];
 
+/// The lowest start rate a namespace may set: one start a day. A lower one
+/// would space starts further apart than the engine keeps track of.
+pub const MIN_STARTS_PER_SECOND: f64 = 1.0 / 86_400.0;
+
 /// What a setting's value must be.
 enum Takes {
     /// A whole number more than 0.
     Count,
     /// A finite number more than 0.
     Rate,
+    /// A start rate: a finite number of starts per second, at least
+    /// [`MIN_STARTS_PER_SECOND`].
+    StartRate,
     /// `delay` or `refuse`.
     OverLimit,
 }
@@ -36,6 +43,9 @@ pub fn check(name: &str, value: &str) -> Result<(), String> {
     let taken = match takes {
         Takes::Count => value.parse::<u32>().is_ok_and(|v| v > 0),
         Takes::Rate => value.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0),
+        Takes::StartRate => value
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && v >= MIN_STARTS_PER_SECOND),
         Takes::OverLimit => {
             value.eq_ignore_ascii_case("delay") || value.eq_ignore_ascii_case("refuse")
         }
@@ -46,6 +56,10 @@ pub fn check(name: &str, value: &str) -> Result<(), String> {
     Err(match takes {
         Takes::Count => format!("{name} must be a whole number more than 0, not {value:?}"),
         Takes::Rate => format!("{name} must be a number more than 0, not {value:?}"),
+        Takes::StartRate => format!(
+            "{name} must be a number of starts per second of at least 1/86400 (one a day), \
+             not {value:?}"
+        ),
         Takes::OverLimit => format!("{name} must be delay or refuse, not {value:?}"),
     })
 }
@@ -73,7 +87,8 @@ fn takes(name: &str) -> Result<Option<Takes>, String> {
     }
     match name {
         MAX_IN_FLIGHT_SETTING | MAX_OPEN_RUNS_SETTING => Ok(Some(Takes::Count)),
-        MAX_PER_SECOND_SETTING | MAX_STARTS_PER_SECOND_SETTING => Ok(Some(Takes::Rate)),
+        MAX_PER_SECOND_SETTING => Ok(Some(Takes::Rate)),
+        MAX_STARTS_PER_SECOND_SETTING => Ok(Some(Takes::StartRate)),
         OVER_LIMIT_SETTING => Ok(Some(Takes::OverLimit)),
         _ => Err(format!(
             "{name} is no setting the engine reads: the fairness and quota settings are \
@@ -86,6 +101,21 @@ fn takes(name: &str) -> Result<Option<Takes>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start rate below one a day is refused; one a day and up is taken.
+    #[test]
+    fn a_start_rate_is_at_least_one_a_day() {
+        for low in ["1e-15", "1e-20", "0.00001", "0"] {
+            assert!(check(MAX_STARTS_PER_SECOND_SETTING, low).is_err(), "{low}");
+        }
+        for taken in ["0.0000116", "0.5", "20", "1e6"] {
+            assert_eq!(
+                check(MAX_STARTS_PER_SECOND_SETTING, taken),
+                Ok(()),
+                "{taken}"
+            );
+        }
+    }
 
     #[test]
     fn the_engines_settings_take_only_values_it_reads() {
