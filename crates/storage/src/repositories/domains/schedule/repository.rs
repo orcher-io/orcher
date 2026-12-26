@@ -91,7 +91,7 @@ impl ScheduleRepository {
     /// A listener on [`SCHEDULES_CHANGED_CHANNEL`], connected to the database
     /// schedules are kept in.
     pub async fn listen_for_changes(&self) -> sqlx::Result<sqlx::postgres::PgListener> {
-        let mut listener = sqlx::postgres::PgListener::connect_with(&self.pool).await?;
+        let mut listener = crate::notifications::listen_on(&self.pool).await?;
         listener.listen(SCHEDULES_CHANGED_CHANNEL).await?;
         Ok(listener)
     }
