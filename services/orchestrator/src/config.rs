@@ -149,13 +149,11 @@ pub struct LimitsConfig {
     /// Default 8 MiB.
     #[serde(default = "default_payload_max_bytes")]
     pub payload_max_bytes: usize,
-    /// Default 32 MiB.
-    #[serde(default = "default_journal_max_bytes")]
-    pub journal_max_bytes: usize,
-}
-
-fn default_journal_max_bytes() -> usize {
-    orcher_core::grpc::payload_limits::DEFAULT_JOURNAL_MAX_BYTES
+    /// Unset, `grpc_max_message_bytes` as it is in the end, after the
+    /// environment's overrides: an engine whose message limit was raised
+    /// keeps sending what it sent before.
+    #[serde(default)]
+    pub journal_max_bytes: Option<usize>,
 }
 
 fn default_grpc_max_message_bytes() -> usize {
@@ -171,7 +169,7 @@ impl Default for LimitsConfig {
         Self {
             grpc_max_message_bytes: default_grpc_max_message_bytes(),
             payload_max_bytes: default_payload_max_bytes(),
-            journal_max_bytes: default_journal_max_bytes(),
+            journal_max_bytes: None,
         }
     }
 }
@@ -182,7 +180,9 @@ impl LimitsConfig {
         orcher_core::grpc::payload_limits::PayloadLimits {
             max_message_bytes: self.grpc_max_message_bytes,
             payload_max_bytes: self.payload_max_bytes,
-            journal_max_bytes: self.journal_max_bytes,
+            journal_max_bytes: self
+                .journal_max_bytes
+                .unwrap_or(self.grpc_max_message_bytes),
         }
     }
 }
@@ -1289,12 +1289,14 @@ impl OrchestratorConfig {
             self.limits.payload_max_bytes,
             self.limits.grpc_max_message_bytes
         );
-        anyhow::ensure!(
-            self.limits.journal_max_bytes >= self.limits.grpc_max_message_bytes,
-            "limits.journal_max_bytes ({}) must be at least limits.grpc_max_message_bytes ({})",
-            self.limits.journal_max_bytes,
-            self.limits.grpc_max_message_bytes
-        );
+        if let Some(journal_max_bytes) = self.limits.journal_max_bytes {
+            anyhow::ensure!(
+                journal_max_bytes >= self.limits.grpc_max_message_bytes,
+                "limits.journal_max_bytes ({}) must be at least limits.grpc_max_message_bytes ({})",
+                journal_max_bytes,
+                self.limits.grpc_max_message_bytes
+            );
+        }
 
         // Validate security configuration
         anyhow::ensure!(
@@ -1385,6 +1387,36 @@ mod tests {
         assert!(config.validate().is_err(), "below the gRPC default");
     }
 
+    /// The journal limit follows the message limit unless it is set: an
+    /// engine whose message limit was raised, in its file or its
+    /// environment, starts as before. One set below the message limit is
+    /// refused.
+    #[test]
+    fn the_journal_limit_is_the_message_limit_unless_set() {
+        let mut config = OrchestratorConfig::default();
+        assert_eq!(config.limits.journal_max_bytes, None);
+        assert_eq!(
+            config.limits.payload_limits().journal_max_bytes,
+            32 * 1024 * 1024
+        );
+
+        // Raised, as a file or ORCHER_GRPC_MAX_MESSAGE_BYTES sets it after the
+        // defaults: the journal limit is resolved from the final value.
+        config.limits.grpc_max_message_bytes = 64 * 1024 * 1024;
+        assert!(config.validate().is_ok());
+        let limits = config.limits.payload_limits();
+        assert_eq!(limits.journal_max_bytes, limits.max_message_bytes);
+
+        config.limits.journal_max_bytes = Some(32 * 1024 * 1024);
+        assert!(config.validate().is_err(), "below the message limit");
+        config.limits.journal_max_bytes = Some(128 * 1024 * 1024);
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            config.limits.payload_limits().journal_max_bytes,
+            128 * 1024 * 1024
+        );
+    }
+
     #[test]
     fn the_limits_are_read_from_a_config_file() {
         let config: OrchestratorConfig = toml::from_str(
@@ -1413,6 +1445,12 @@ mod tests {
         .expect("parse");
         assert_eq!(config.limits.grpc_max_message_bytes, 64 * 1024 * 1024);
         assert_eq!(config.limits.payload_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(
+            config.limits.payload_limits().journal_max_bytes,
+            64 * 1024 * 1024,
+            "a file raising the message limit raises the journal limit"
+        );
+        assert!(config.validate().is_ok());
     }
 
     #[test]

@@ -48,11 +48,6 @@ pub const DEFAULT_PAYLOAD_MAX_BYTES: usize = 8 * MIB;
 /// runs with.
 pub const LEGACY_RECEIVE_LIMIT_BYTES: usize = 4 * MIB;
 
-/// The default for [`PayloadLimits::journal_max_bytes`]: the message limit,
-/// the largest activation that could be sent before journals were read in
-/// parts.
-pub const DEFAULT_JOURNAL_MAX_BYTES: usize = DEFAULT_MAX_MESSAGE_BYTES;
-
 /// The header a worker states the largest message it can receive in, in bytes.
 /// A worker that sends none is taken to accept [`LEGACY_RECEIVE_LIMIT_BYTES`].
 pub const MAX_RECEIVE_MESSAGE_BYTES_HEADER: &str = "x-orcher-max-receive-message-bytes";
@@ -94,7 +89,9 @@ impl Default for PayloadLimits {
         Self {
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             payload_max_bytes: DEFAULT_PAYLOAD_MAX_BYTES,
-            journal_max_bytes: DEFAULT_JOURNAL_MAX_BYTES,
+            // The message limit: the largest activation that could be sent
+            // before journals were read in parts.
+            journal_max_bytes: DEFAULT_MAX_MESSAGE_BYTES,
         }
     }
 }
