@@ -9,9 +9,11 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
-- The `WorkflowExecutionStarted` entry of a run's journal now carries the
-  run's input, as the activation's own `input` does; it carried `null`, so a
-  worker refusing unencrypted payloads ran no workflow. A completion entry
+- The `WorkflowExecutionStarted` entry of an activation's journal now
+  carries no input bytes; the run's input is the activation's own `input`.
+  It carried `null`, so a worker refusing unencrypted payloads ran no
+  workflow. The journal read API (`GetExecutionJournal`) still shows the
+  stored input there. A completion entry
   with no result now carries no bytes instead of `null`. A
   `WorkflowExecutionCanceled` entry carries the details the workflow sent
   with `CancelWorkflow`, kept as sent; it carried their text or
