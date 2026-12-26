@@ -778,8 +778,41 @@ impl JournalRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    /// The stored size of the journal of `execution_id` through
+    /// `through_event_id` (all of it when `None`), in bytes, summed where it
+    /// is stored, so knowing it brings none of the journal into the engine.
+    pub async fn stored_bytes(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        through_event_id: Option<i64>,
+    ) -> OrcherResult<u64> {
+        let mut conn = self.acquire_for(workflow_id).await?;
+        let bytes: i64 = retry_on_stale_plan!("journal size read", conn => {
+            sqlx::query_scalar(
+                "SELECT COALESCE(SUM(octet_length(payload::text)), 0)::bigint
+                 FROM workflow_execution_journal
+                 WHERE workflow_id = $1 AND execution_id = $2
+                   AND ($3::bigint IS NULL OR event_id <= $3)",
+            )
+            .bind(workflow_id)
+            .bind(execution_id)
+            .bind(through_event_id)
+            .fetch_one(&mut *conn)
+            .await
+        })
+        .map_err(|e| {
+            warn!(error = %e, "Failed to read a journal's size");
+            OrcherError::internal(format!("Failed to read a journal's size: {}", e))
+        })?;
+        Ok(u64::try_from(bytes).unwrap_or(0))
+    }
+
     /// Up to `limit` entries after `after_event_id`, through
-    /// `through_event_id`, in order: one page of an activation's journal.
+    /// `through_event_id`, in order, and no more of them than fit in
+    /// `max_bytes` of stored payload, though always the first: one page of an
+    /// activation's journal. The entries are sized where they are stored, so
+    /// a page never brings more into the engine than it asked for.
     pub async fn get_page(
         &self,
         workflow_id: &str,
@@ -787,18 +820,44 @@ impl JournalRepository {
         after_event_id: i64,
         through_event_id: i64,
         limit: i64,
+        max_bytes: i64,
     ) -> OrcherResult<Vec<JournalEntry>> {
         let mut conn = self.acquire_for(workflow_id).await?;
         let rows = retry_on_stale_plan!("journal page read", conn => {
             sqlx::query_as::<_, JournalEntryRow>(concat!(
                 r#"
+                -- Entry by entry, each sized as it is reached, stopping at
+                -- the first that goes past the budget: no more is read than
+                -- the page needs, one entry over at most.
+                WITH RECURSIVE page (event_id, upto, n) AS (
+                    (SELECT event_id, octet_length(payload::text)::bigint, 1::bigint
+                     FROM workflow_execution_journal
+                     WHERE workflow_id = $1 AND execution_id = $2
+                       AND event_id > $3 AND event_id <= $4
+                     ORDER BY event_id ASC
+                     LIMIT 1)
+                    UNION ALL
+                    (SELECT next.event_id, page.upto + octet_length(next.payload::text),
+                            page.n + 1
+                     FROM page
+                     CROSS JOIN LATERAL (
+                         SELECT j.event_id, j.payload
+                         FROM workflow_execution_journal j
+                         WHERE j.workflow_id = $1 AND j.execution_id = $2
+                           AND j.event_id > page.event_id AND j.event_id <= $4
+                         ORDER BY j.event_id ASC
+                         LIMIT 1
+                     ) next
+                     WHERE page.upto <= $6 AND page.n < $5)
+                )
                 SELECT "#,
                 crate::repositories::columns::workflow_execution_journal!(),
                 r#" FROM workflow_execution_journal
                 WHERE workflow_id = $1 AND execution_id = $2
-                  AND event_id > $3 AND event_id <= $4
+                  -- The running sum only grows, so this is the first
+                  -- entries: those that fit, and the first if none does.
+                  AND event_id IN (SELECT event_id FROM page WHERE n = 1 OR upto <= $6)
                 ORDER BY event_id ASC
-                LIMIT $5
                 "#
             ))
             .bind(workflow_id)
@@ -806,6 +865,7 @@ impl JournalRepository {
             .bind(after_event_id)
             .bind(through_event_id)
             .bind(limit)
+            .bind(max_bytes)
             .fetch_all(&mut *conn)
             .await
         })

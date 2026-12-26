@@ -1803,6 +1803,13 @@ impl PollingManager {
         self
     }
 
+    /// Load no run's journal larger than `bytes`, stored size: its
+    /// activation reports the size instead (`journal_too_large`), and fails.
+    pub fn with_journal_max_bytes(mut self, bytes: usize) -> Self {
+        self.converter.set_journal_max_bytes(bytes);
+        self
+    }
+
     /// Poll for multiple workflow executions in a single batch (batch claiming optimization)
     ///
     /// Claims up to `batch_size` workflow executions in a single database query,

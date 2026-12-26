@@ -137,6 +137,10 @@ impl Default for UiConfig {
 /// activation carries every payload its workflow has received;
 /// `ORCHER_PAYLOAD_MAX_BYTES` overrides it. A payload over the limit is refused
 /// with an error that names it, or fails the task or workflow that produced it.
+/// `journal_max_bytes` bounds a run's whole journal, every payload it has
+/// received together, which a worker reading journals in parts can be sent
+/// past the message limit; `ORCHER_JOURNAL_MAX_BYTES` overrides it. A run whose
+/// journal grows past it fails with `PayloadTooLarge`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LimitsConfig {
     /// Default 32 MiB.
@@ -145,6 +149,13 @@ pub struct LimitsConfig {
     /// Default 8 MiB.
     #[serde(default = "default_payload_max_bytes")]
     pub payload_max_bytes: usize,
+    /// Default 128 MiB.
+    #[serde(default = "default_journal_max_bytes")]
+    pub journal_max_bytes: usize,
+}
+
+fn default_journal_max_bytes() -> usize {
+    orcher_core::grpc::payload_limits::DEFAULT_JOURNAL_MAX_BYTES
 }
 
 fn default_grpc_max_message_bytes() -> usize {
@@ -160,6 +171,7 @@ impl Default for LimitsConfig {
         Self {
             grpc_max_message_bytes: default_grpc_max_message_bytes(),
             payload_max_bytes: default_payload_max_bytes(),
+            journal_max_bytes: default_journal_max_bytes(),
         }
     }
 }
@@ -170,6 +182,7 @@ impl LimitsConfig {
         orcher_core::grpc::payload_limits::PayloadLimits {
             max_message_bytes: self.grpc_max_message_bytes,
             payload_max_bytes: self.payload_max_bytes,
+            journal_max_bytes: self.journal_max_bytes,
         }
     }
 }
@@ -1274,6 +1287,12 @@ impl OrchestratorConfig {
             "limits.payload_max_bytes ({}) must be greater than 0 and less than \
              limits.grpc_max_message_bytes ({})",
             self.limits.payload_max_bytes,
+            self.limits.grpc_max_message_bytes
+        );
+        anyhow::ensure!(
+            self.limits.journal_max_bytes >= self.limits.grpc_max_message_bytes,
+            "limits.journal_max_bytes ({}) must be at least limits.grpc_max_message_bytes ({})",
+            self.limits.journal_max_bytes,
             self.limits.grpc_max_message_bytes
         );
 

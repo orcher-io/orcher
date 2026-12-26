@@ -75,7 +75,11 @@ async fn pool() -> PgPool {
 /// gRPC with them as `main` does, and a worker's client to it that can
 /// receive as much as the engine sends.
 async fn engine(pool: &PgPool) -> ExecutionServiceClient<Channel> {
-    let limits = PayloadLimits::default();
+    engine_with(pool, PayloadLimits::default()).await
+}
+
+/// [`engine`] with `limits`.
+async fn engine_with(pool: &PgPool, limits: PayloadLimits) -> ExecutionServiceClient<Channel> {
     let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
     let journal_service = Arc::new(JournalService::new(journal_repo.clone()));
     let exec_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
@@ -96,11 +100,10 @@ async fn engine(pool: &PgPool) -> ExecutionServiceClient<Channel> {
             pool.clone(),
         )),
     ));
-    let polling_manager = Arc::new(PollingManager::new(
-        exec_repo.clone(),
-        journal_repo.clone(),
-        CLAIM_TIMEOUT_SECS,
-    ));
+    let polling_manager = Arc::new(
+        PollingManager::new(exec_repo.clone(), journal_repo.clone(), CLAIM_TIMEOUT_SECS)
+            .with_journal_max_bytes(limits.journal_max_bytes),
+    );
     let coordinator = Arc::new(
         WorkflowCoordinator::new(
             Arc::new(pool.clone()),
@@ -632,6 +635,30 @@ async fn an_activation_larger_than_the_worker_can_receive_is_read_in_parts() {
     let end = activation.journal_end_entry_id;
     assert!(end > 0, "the activation was not sent in parts");
 
+    // A read takes no more than it asks for: one entry, at least.
+    let small = client
+        .read_activation_journal(reading_parts(
+            orcher_proto::orcher::v1::ReadActivationJournalRequest {
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                workflow_id: activation.workflow_id.clone(),
+                execution_id: activation.execution_id.clone(),
+                stream_entry_id: activation.stream_entry_id.clone(),
+                after_entry_id: activation.journal.last().map_or(0, |e| e.entry_id),
+                max_bytes: 1,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("read one entry")
+        .into_inner();
+    assert_eq!(
+        small.entries.len(),
+        1,
+        "a 1 byte read returned {} entries",
+        small.entries.len()
+    );
+
     let mut journal = activation.journal.clone();
     let mut reads = 0;
     loop {
@@ -708,4 +735,55 @@ async fn an_activation_larger_than_the_worker_can_receive_is_read_in_parts() {
     .await;
     let (status, error) = workflow_row(&pool, id).await;
     assert_eq!(status, "completed", "{error:?}");
+}
+
+/// A journal over `journal_max_bytes` is not sent, in parts or whole: the run
+/// fails, saying why, as one too large for its worker did before journals
+/// could be read in parts.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_journal_over_its_limit_fails_the_run_even_for_a_worker_reading_parts() {
+    let pool = pool().await;
+    let mut client = engine_with(
+        &pool,
+        PayloadLimits {
+            journal_max_bytes: 6 * MIB,
+            ..PayloadLimits::default()
+        },
+    )
+    .await;
+    let (id, queue) = journaled_workflow(&pool).await;
+
+    let results = vec![
+        json_of(5 * MIB / 2),
+        json_of(5 * MIB / 2),
+        json_of(5 * MIB / 2),
+    ];
+    let answers = tasks_report(&mut client, &queue, results).await;
+    assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+
+    let activation = client
+        .poll_workflow_execution(reading_parts(PollWorkflowExecutionRequest {
+            task_queue: queue.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity: WORKER.to_string(),
+            reads_journal_parts: true,
+            poll_timeout: Some(orcher_proto::prost_types::Duration {
+                seconds: 10,
+                nanos: 0,
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("poll for the workflow")
+        .into_inner();
+    assert!(
+        activation.execution_id.is_empty(),
+        "a journal over the limit was sent ({} entries)",
+        activation.journal.len()
+    );
+    let (status, error) = workflow_row(&pool, id).await;
+    assert_eq!(status, "failed");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("journal_max_bytes"), "{error}");
 }

@@ -276,6 +276,9 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(bytes) = env_number("ORCHER_PAYLOAD_MAX_BYTES").filter(|n| *n > 0) {
         config.limits.payload_max_bytes = bytes as usize;
     }
+    if let Some(bytes) = env_number("ORCHER_JOURNAL_MAX_BYTES").filter(|n| *n > 0) {
+        config.limits.journal_max_bytes = bytes as usize;
+    }
     if let Some(secs) = env_number("ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS").filter(|n| *n > 0) {
         config.actor_streams.keep_for_secs = secs as u64;
     }
@@ -1176,6 +1179,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             )
             .with_task_repo(task_execution_repo.clone())
             .with_journal_holder_hold(journal_holder_hold)
+            .with_journal_max_bytes(config.limits.journal_max_bytes)
             .with_claim_query_timeout(claim_query_timeout);
 
             // Enable prefetch if configured
@@ -1200,6 +1204,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         )
         .with_task_repo(task_execution_repo.clone())
         .with_journal_holder_hold(journal_holder_hold)
+        .with_journal_max_bytes(config.limits.journal_max_bytes)
         .with_claim_query_timeout(claim_query_timeout);
 
         // Enable prefetch if configured

@@ -837,6 +837,7 @@ mod tests {
         let limits = PayloadLimits {
             max_message_bytes: 16 * MIB,
             payload_max_bytes: 6 * MIB,
+            ..PayloadLimits::default()
         };
         let (_stop, stopped) = broadcast::channel(1);
         let address =

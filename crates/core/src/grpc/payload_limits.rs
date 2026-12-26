@@ -48,6 +48,9 @@ pub const DEFAULT_PAYLOAD_MAX_BYTES: usize = 8 * MIB;
 /// runs with.
 pub const LEGACY_RECEIVE_LIMIT_BYTES: usize = 4 * MIB;
 
+/// The default for [`PayloadLimits::journal_max_bytes`].
+pub const DEFAULT_JOURNAL_MAX_BYTES: usize = 128 * MIB;
+
 /// The header a worker states the largest message it can receive in, in bytes.
 /// A worker that sends none is taken to accept [`LEGACY_RECEIVE_LIMIT_BYTES`].
 pub const MAX_RECEIVE_MESSAGE_BYTES_HEADER: &str = "x-orcher-max-receive-message-bytes";
@@ -78,6 +81,10 @@ pub struct PayloadLimits {
     pub max_message_bytes: usize,
     /// The largest single payload accepted.
     pub payload_max_bytes: usize,
+    /// The largest journal a run may have, its payloads together. A worker
+    /// that reads journals in parts can be sent one larger than a message,
+    /// so this, not the message limit, is what bounds a run's history.
+    pub journal_max_bytes: usize,
 }
 
 impl Default for PayloadLimits {
@@ -85,6 +92,7 @@ impl Default for PayloadLimits {
         Self {
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             payload_max_bytes: DEFAULT_PAYLOAD_MAX_BYTES,
+            journal_max_bytes: DEFAULT_JOURNAL_MAX_BYTES,
         }
     }
 }
@@ -190,6 +198,7 @@ mod tests {
         let limits = PayloadLimits {
             max_message_bytes: 32 * MIB,
             payload_max_bytes: 4 * MIB,
+            ..PayloadLimits::default()
         };
         assert!(limits.check("task result", 4 * MIB).is_ok());
         let reason = limits
