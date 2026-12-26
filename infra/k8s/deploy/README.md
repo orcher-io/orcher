@@ -62,7 +62,9 @@ at the peak fails to connect and crash-loops. The shipped values
 (6 × (6 + 9) = 90) fit PostgreSQL's default of `100`. To run more pods or
 bigger pools, raise `max_connections` first, then the two values here
 together. An engine refuses to start with `ORCHER_PG_MAX_CONNECTIONS` below
-`4`.
+`4`. The deployment rolls out with `maxSurge: 0`, replacing one pod at a time,
+because Kubernetes' default would add pods beyond `maxReplicas` during a
+rollout (8 × 15 = 120 at six replicas).
 
 The migration Job creates the `pg_stat_statements` extension, which only a
 superuser (or a role allowed to create extensions) can do. With an ordinary

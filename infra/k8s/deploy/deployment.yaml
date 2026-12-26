@@ -8,6 +8,14 @@ metadata:
     component: coordination
 spec:
   replicas: 3
+  # Replace one pod at a time and add none: a rollout never runs more pods
+  # than the HPA's maximum, so it stays within the connections counted in
+  # README "Sizing Postgres connections". At least 3 pods keep two serving.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: orchestrator
