@@ -7,7 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## Unreleased
+## 0.7.20
 
 - A schedule's `maxRuns` must be from 1 to 2,147,483,647; a value outside
   that is refused (400). Schedules with a `maxRuns` now fire, list and
