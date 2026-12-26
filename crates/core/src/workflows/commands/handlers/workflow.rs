@@ -331,13 +331,12 @@ pub async fn handle_cancel_workflow(
             orcher_proto::orcher::v1::command::Attributes::CancelWorkflow(attrs) => Some(attrs),
             _ => None,
         })
-        .map(|attrs| String::from_utf8(attrs.details.clone()).unwrap_or_default())
+        .map(|attrs| attrs.details.clone())
         .unwrap_or_default();
 
-    let reason = if details.is_empty() {
-        "Workflow cancelled by SDK".to_string()
-    } else {
-        details
+    let reason = match String::from_utf8(details.clone()) {
+        Ok(text) if !text.is_empty() => text,
+        _ => "Workflow cancelled by SDK".to_string(),
     };
 
     let recorded = workflow_execution_repository
@@ -357,7 +356,7 @@ pub async fn handle_cancel_workflow(
 
     // Append WorkflowExecutionCanceled journal entry
     journal_service
-        .append_workflow_canceled(workflow_id, execution_id, reason.clone())
+        .append_workflow_canceled(workflow_id, execution_id, reason.clone(), &details)
         .await?;
 
     info!(
