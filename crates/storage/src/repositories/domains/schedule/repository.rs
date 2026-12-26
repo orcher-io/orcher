@@ -48,7 +48,6 @@ fn same_definition(a: &Schedule, b: &Schedule) -> bool {
         && a.end_date.map(|t| t.timestamp()) == b.end_date.map(|t| t.timestamp())
 }
 
-///
 /// `max_runs` is an `INTEGER` column read into [`Schedule::max_runs`], an
 /// `i64` as the run counts are, so it is widened here: read as it is
 /// stored, no schedule with a run limit could be read at all.
@@ -180,27 +179,17 @@ impl ScheduleRepository {
             ))
         })?;
 
-        // Each claimed row is read by itself, so one that cannot be read
-        // holds back none of the others: it is marked failed, with the
-        // reason logged, rather than left claimed with the batch.
+        // Each claimed row is read by itself. One that cannot be read (for
+        // example a row a newer engine wrote) is left claimed and logged: the
+        // stuck-schedule reset hands it back for another try, and the rows
+        // claimed with it go on.
         let mut schedules = Vec::with_capacity(rows.len());
         for row in &rows {
             match <Schedule as sqlx::FromRow<'_, sqlx::postgres::PgRow>>::from_row(row) {
                 Ok(schedule) => schedules.push(schedule),
                 Err(e) => {
                     let id: Option<uuid::Uuid> = sqlx::Row::try_get(row, "id").ok();
-                    error!(schedule_id = ?id, error = %e, "A claimed schedule could not be read; marking it failed");
-                    if let Some(id) = id {
-                        if let Err(e) = sqlx::query(
-                            "UPDATE schedules SET status = 'failed', updated_at = NOW() WHERE id = $1",
-                        )
-                        .bind(id)
-                        .execute(&self.pool)
-                        .await
-                        {
-                            warn!(schedule_id = %id, error = %e, "Could not mark an unreadable schedule failed");
-                        }
-                    }
+                    error!(schedule_id = ?id, error = %e, "A claimed schedule could not be read; it is retried after the stuck-schedule reset");
                 }
             }
         }

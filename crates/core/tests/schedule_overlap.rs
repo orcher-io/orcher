@@ -574,10 +574,7 @@ async fn a_schedule_change_is_announced() {
         .expect("heard");
 }
 
-/// A schedule with a run limit is claimed, listed and deleted like any
-/// other, and is claimed with the schedules due beside it. Its limit is an
-/// `INTEGER` column read as an `i64`: read as stored, the claim failed for
-/// the whole batch, which stayed claimed, and every list and delete failed.
+/// A schedule with a run limit is claimed, listed and deleted like any other.
 #[tokio::test]
 #[ignore = "requires a live database"]
 async fn a_schedule_with_a_run_limit_is_claimed_listed_and_deleted() {

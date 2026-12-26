@@ -364,8 +364,6 @@ fn overlap_to_dto(policy: OverlapPolicy) -> OverlapPolicyDto {
     }
 }
 
-/// A failed schedule write: a name already taken is the caller's to change
-/// (409), anything else an internal error.
 /// `max_runs` if a schedule may have it: a whole number from 1 to the
 /// largest its column holds. Refused otherwise (400), as a write would be.
 fn checked_max_runs(max_runs: Option<i64>) -> Result<Option<i64>> {
@@ -377,6 +375,8 @@ fn checked_max_runs(max_runs: Option<i64>) -> Result<Option<i64>> {
     }
 }
 
+/// A failed schedule write: a name already taken is the caller's to change
+/// (409), anything else an internal error.
 fn write_error(verb: &str, error: orcher_common::error::OrcherError) -> ServerError {
     match error {
         orcher_common::error::OrcherError::Conflict { message } => ServerError::conflict(message),
