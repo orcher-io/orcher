@@ -898,24 +898,20 @@ fn starvation_tier(oldest_tier_only: bool) -> String {
     )
 }
 
-/// Connections the engine holds for good on a pool: the change listeners
-/// (`PgListener::connect_with` takes a pool connection and keeps it) of the
-/// state cache invalidator, the workflow retry scheduler, the worker
-/// shutdowns and the work signals (#251). Not available to anything else, so
-/// not counted as room for activation fences.
-pub const LISTENER_CONNECTIONS: u32 = 4;
-
 /// How many activation fences a pool of `max_connections` may hold at once.
 ///
 /// Each fence keeps a connection for as long as its completion takes to apply,
 /// and the completion takes connections of its own — one at a time — to do
 /// it. Were fences allowed every connection, enough concurrent completions
-/// would each hold one and wait for another that never frees. Half of what the
-/// listeners leave goes to fences and half to the work they wait on, which
-/// keeps the other paths through the same pool — polls, task completions,
-/// sweeps — from queueing behind a burst of workflow completions.
+/// would each hold one and wait for another that never frees. Half goes to
+/// fences and half to the work they wait on, which keeps the other paths
+/// through the same pool — polls, task completions, sweeps — from queueing
+/// behind a burst of workflow completions. Listeners hold connections of
+/// their own (`orcher_storage::notifications::listen_on`), outside the pool:
+/// counted from the pool, as they were, they were fewer than there are, so
+/// fences and listeners together could take every connection.
 fn activation_slots_for(max_connections: u32) -> usize {
-    (max_connections.saturating_sub(LISTENER_CONNECTIONS) as usize / 2).max(1)
+    (max_connections as usize / 2).max(1)
 }
 
 /// How long after its claim an activation counts as in flight, by default.

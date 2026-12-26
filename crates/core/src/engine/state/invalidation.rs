@@ -3,7 +3,7 @@
 use crate::engine::state::WorkflowStateCache;
 use orcher_common::error::{OrcherError, OrcherResult};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::{PgListener, PgPool};
+use sqlx::postgres::PgPool;
 use std::sync::Arc;
 
 use orcher_common::types::time::Timestamptz;
@@ -249,13 +249,12 @@ impl CacheInvalidator {
         );
 
         // Create PostgreSQL listener
-        let mut listener =
-            PgListener::connect_with(&self.pool)
-                .await
-                .map_err(|e| OrcherError::Internal {
-                    message: format!("Failed to create PostgreSQL listener: {}", e),
-                    source: None,
-                })?;
+        let mut listener = orcher_storage::notifications::listen_on(&self.pool)
+            .await
+            .map_err(|e| OrcherError::Internal {
+                message: format!("Failed to create PostgreSQL listener: {}", e),
+                source: None,
+            })?;
 
         // Subscribe to the invalidation channel
         listener
