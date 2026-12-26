@@ -579,3 +579,133 @@ async fn a_workflow_result_between_the_old_and_new_limits_completes_the_workflow
     let (status, error) = workflow_row(&pool, id).await;
     assert_eq!(status, "completed", "{error:?}");
 }
+
+/// A running workflow whose step results are entries of its journal, as
+/// every run the engine starts now is.
+async fn journaled_workflow(pool: &PgPool) -> (Uuid, String) {
+    let (id, queue) = workflow(pool).await;
+    sqlx::query("UPDATE workflow_executions SET step_results_journaled = TRUE WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("journal the run's step results");
+    (id, queue)
+}
+
+/// A worker that can receive 4 MiB and reads journals in parts.
+fn reading_parts<T>(body: T) -> Request<T> {
+    sent_by(Worker::Legacy, body)
+}
+
+/// An activation larger than the worker can receive reaches a worker that
+/// reads journals in parts: it is sent with the first entries that fit and
+/// where the journal ends, and the rest is read, renewing the claim, until
+/// the worker has the whole journal and completes the activation.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_activation_larger_than_the_worker_can_receive_is_read_in_parts() {
+    let pool = pool().await;
+    let mut client = engine(&pool).await;
+    let (id, queue) = journaled_workflow(&pool).await;
+
+    let results = vec![json_of(5 * MIB / 2), json_of(5 * MIB / 2), json_of(MIB)];
+    let answers = tasks_report(&mut client, &queue, results.clone()).await;
+    assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+
+    let activation = client
+        .poll_workflow_execution(reading_parts(PollWorkflowExecutionRequest {
+            task_queue: queue.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity: WORKER.to_string(),
+            reads_journal_parts: true,
+            poll_timeout: Some(orcher_proto::prost_types::Duration {
+                seconds: 10,
+                nanos: 0,
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("poll for the workflow")
+        .into_inner();
+    assert!(!activation.execution_id.is_empty(), "no activation");
+    assert!(activation.encoded_len() <= 4 * MIB);
+    let end = activation.journal_end_entry_id;
+    assert!(end > 0, "the activation was not sent in parts");
+
+    let mut journal = activation.journal.clone();
+    let mut reads = 0;
+    loop {
+        let after = journal.last().map_or(0, |e| e.entry_id);
+        let part = client
+            .read_activation_journal(reading_parts(
+                orcher_proto::orcher::v1::ReadActivationJournalRequest {
+                    namespace: NAMESPACE.to_string(),
+                    identity: WORKER.to_string(),
+                    workflow_id: activation.workflow_id.clone(),
+                    execution_id: activation.execution_id.clone(),
+                    stream_entry_id: activation.stream_entry_id.clone(),
+                    after_entry_id: after,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("read the rest of the journal")
+            .into_inner();
+        assert!(part.encoded_len() <= 4 * MIB);
+        assert!(
+            part.claim_term.is_some(),
+            "the read did not renew the claim"
+        );
+        assert!(
+            !part.entries.is_empty() || part.complete,
+            "a read made no progress"
+        );
+        journal.extend(part.entries);
+        reads += 1;
+        if part.complete {
+            break;
+        }
+        assert!(reads < 10, "the journal never ended");
+    }
+    assert_eq!(journal.last().map(|e| e.entry_id), Some(end));
+    let ids: Vec<i64> = journal.iter().map(|e| e.entry_id).collect();
+    let mut sorted = ids.clone();
+    sorted.dedup();
+    assert_eq!(ids, sorted, "an entry was read twice or out of order");
+    let delivered: Vec<Vec<u8>> = journal
+        .iter()
+        .filter_map(|e| match &e.attributes {
+            Some(Attributes::StepCompleted(step)) => Some(step.result.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered, results,
+        "the task results read are not those reported"
+    );
+
+    // A read with a token the run no longer has is refused.
+    let stale = client
+        .read_activation_journal(reading_parts(
+            orcher_proto::orcher::v1::ReadActivationJournalRequest {
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                workflow_id: activation.workflow_id.clone(),
+                execution_id: activation.execution_id.clone(),
+                stream_entry_id: "not-the-token".to_string(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("a stale token read the journal");
+    assert_ne!(stale.code(), Code::Ok);
+
+    complete_activation(
+        &mut client,
+        &activation,
+        vec![complete_workflow(json_of(16))],
+    )
+    .await;
+    let (status, error) = workflow_row(&pool, id).await;
+    assert_eq!(status, "completed", "{error:?}");
+}

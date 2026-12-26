@@ -778,6 +778,45 @@ impl JournalRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    /// Up to `limit` entries after `after_event_id`, through
+    /// `through_event_id`, in order: one page of an activation's journal.
+    pub async fn get_page(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        after_event_id: i64,
+        through_event_id: i64,
+        limit: i64,
+    ) -> OrcherResult<Vec<JournalEntry>> {
+        let mut conn = self.acquire_for(workflow_id).await?;
+        let rows = retry_on_stale_plan!("journal page read", conn => {
+            sqlx::query_as::<_, JournalEntryRow>(concat!(
+                r#"
+                SELECT "#,
+                crate::repositories::columns::workflow_execution_journal!(),
+                r#" FROM workflow_execution_journal
+                WHERE workflow_id = $1 AND execution_id = $2
+                  AND event_id > $3 AND event_id <= $4
+                ORDER BY event_id ASC
+                LIMIT $5
+                "#
+            ))
+            .bind(workflow_id)
+            .bind(execution_id)
+            .bind(after_event_id)
+            .bind(through_event_id)
+            .bind(limit)
+            .fetch_all(&mut *conn)
+            .await
+        })
+        .map_err(|e| {
+            warn!(error = %e, "Failed to read a journal page");
+            OrcherError::internal(format!("Failed to read a journal page: {}", e))
+        })?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
     /// Query journal entries with filters
     ///
     /// Provides flexible querying with various filter options.
