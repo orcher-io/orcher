@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.7.20](https://github.com/orcher-io/orcher/compare/v0.7.19...v0.7.20) (2026-12-26)
+
+
+### Features
+
+* **workers:** show whether each worker polls or is on the worker stream ([#334](https://github.com/orcher-io/orcher/issues/334)) ([f6eb4fd](https://github.com/orcher-io/orcher/commit/f6eb4fdfed97f9f6ff3ea00db5b635c81b6048fc))
+
+
+### Bug Fixes
+
+* **activations:** carry a run's input once, as the activation's input ([#341](https://github.com/orcher-io/orcher/issues/341)) ([aaa181c](https://github.com/orcher-io/orcher/commit/aaa181c4bc8c7434fa7def05f1592340a808aa64))
+* **admission:** keep start-rate slots within a day apart and a year ahead ([#337](https://github.com/orcher-io/orcher/issues/337)) ([34a1879](https://github.com/orcher-io/orcher/commit/34a187977eeadbfdb25c35b3e38a610306e39614))
+* **journal:** send runs' stored payloads, not null or text, in the journal ([#339](https://github.com/orcher-io/orcher/issues/339)) ([ca9e96b](https://github.com/orcher-io/orcher/commit/ca9e96b4af05c330fdb4fe782a78d20e8e884583))
+* **schedules:** read a schedule's run limit as the run counts are ([#340](https://github.com/orcher-io/orcher/issues/340)) ([d22622a](https://github.com/orcher-io/orcher/commit/d22622ab3ac504b0ff42ae318cc7a0648adb850c))
+
+
+### Documentation
+
+* link the Discord server ([#338](https://github.com/orcher-io/orcher/issues/338)) ([ee8688f](https://github.com/orcher-io/orcher/commit/ee8688f3aea64b3e58d706b34a6939558f7500b7))
+
 ## [0.7.19](https://github.com/orcher-io/orcher/compare/v0.7.18...v0.7.19) (2026-12-25)
 
 
