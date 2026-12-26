@@ -22,6 +22,13 @@ is missing). The release pull request names that section with its version.
   run's rows are older than the longest retention period of its
   organization (the engine's, or a namespace's own). Each retention run
   reads the whole table for it, 10,000 rows per statement.
+- An activation sent in parts is limited to `limits.journal_max_bytes`
+  (`ORCHER_JOURNAL_MAX_BYTES`), all its parts together, counting what it
+  carries rather than payloads already stripped from it. Unset, it is
+  `limits.grpc_max_message_bytes` (after `ORCHER_GRPC_MAX_MESSAGE_BYTES`), the
+  largest activation sent whole, so nothing changes for an engine that raised
+  its message limit. Set, it must be at least that. A larger activation fails
+  its run with `PayloadTooLarge`.
 - An activation larger than the worker can receive no longer fails its
   workflow when the worker says it reads journals in parts
   (`reads_journal_parts`, orcher-proto 0.42): it is sent with the first
