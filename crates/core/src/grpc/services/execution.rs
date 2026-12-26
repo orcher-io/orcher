@@ -6518,6 +6518,13 @@ impl ExecutionServiceTrait for ExecutionService {
             .ok_or_else(|| {
                 Status::not_found(format!("workflow execution {} not found", req.execution_id))
             })?;
+        // The journal read is the renewed run's, not another the request
+        // might name beside its execution.
+        if Uuid::parse_str(&req.workflow_id).ok() != Some(execution.id.as_uuid()) {
+            return Err(Status::invalid_argument(
+                "workflow_id is not the activation's run",
+            ));
+        }
         if !execution.step_results_journaled {
             return Err(Status::failed_precondition(
                 "this run's activations carry their whole journal",
