@@ -9,11 +9,12 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
-- A run's journal is limited to `limits.journal_max_bytes`
-  (`ORCHER_JOURNAL_MAX_BYTES`, default 128 MiB, at least
-  `limits.grpc_max_message_bytes`), measured where it is stored before it is
-  loaded. A run whose journal grows past it fails with `PayloadTooLarge`,
-  for workers that read journals in parts as for others.
+- An activation sent in parts is limited to `limits.journal_max_bytes`
+  (`ORCHER_JOURNAL_MAX_BYTES`), all its parts together, counting what it
+  carries rather than payloads already stripped from it. The default, 32 MiB,
+  is the message limit, the largest activation sent whole; it must be at
+  least `limits.grpc_max_message_bytes`. A larger one fails its run with
+  `PayloadTooLarge`.
 - An activation larger than the worker can receive no longer fails its
   workflow when the worker says it reads journals in parts
   (`reads_journal_parts`, orcher-proto 0.42): it is sent with the first

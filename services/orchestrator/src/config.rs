@@ -137,10 +137,10 @@ impl Default for UiConfig {
 /// activation carries every payload its workflow has received;
 /// `ORCHER_PAYLOAD_MAX_BYTES` overrides it. A payload over the limit is refused
 /// with an error that names it, or fails the task or workflow that produced it.
-/// `journal_max_bytes` bounds a run's whole journal, every payload it has
-/// received together, which a worker reading journals in parts can be sent
-/// past the message limit; `ORCHER_JOURNAL_MAX_BYTES` overrides it. A run whose
-/// journal grows past it fails with `PayloadTooLarge`.
+/// `journal_max_bytes` bounds an activation sent in parts, all of them
+/// together, as a message bounds one sent whole; `ORCHER_JOURNAL_MAX_BYTES`
+/// overrides it. A run whose activation is larger fails with
+/// `PayloadTooLarge`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LimitsConfig {
     /// Default 32 MiB.
@@ -149,7 +149,7 @@ pub struct LimitsConfig {
     /// Default 8 MiB.
     #[serde(default = "default_payload_max_bytes")]
     pub payload_max_bytes: usize,
-    /// Default 128 MiB.
+    /// Default 32 MiB.
     #[serde(default = "default_journal_max_bytes")]
     pub journal_max_bytes: usize,
 }

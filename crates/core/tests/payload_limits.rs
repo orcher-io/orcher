@@ -100,10 +100,11 @@ async fn engine_with(pool: &PgPool, limits: PayloadLimits) -> ExecutionServiceCl
             pool.clone(),
         )),
     ));
-    let polling_manager = Arc::new(
-        PollingManager::new(exec_repo.clone(), journal_repo.clone(), CLAIM_TIMEOUT_SECS)
-            .with_journal_max_bytes(limits.journal_max_bytes),
-    );
+    let polling_manager = Arc::new(PollingManager::new(
+        exec_repo.clone(),
+        journal_repo.clone(),
+        CLAIM_TIMEOUT_SECS,
+    ));
     let coordinator = Arc::new(
         WorkflowCoordinator::new(
             Arc::new(pool.clone()),

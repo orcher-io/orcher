@@ -778,36 +778,6 @@ impl JournalRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    /// The stored size of the journal of `execution_id` through
-    /// `through_event_id` (all of it when `None`), in bytes, summed where it
-    /// is stored, so knowing it brings none of the journal into the engine.
-    pub async fn stored_bytes(
-        &self,
-        workflow_id: &str,
-        execution_id: &str,
-        through_event_id: Option<i64>,
-    ) -> OrcherResult<u64> {
-        let mut conn = self.acquire_for(workflow_id).await?;
-        let bytes: i64 = retry_on_stale_plan!("journal size read", conn => {
-            sqlx::query_scalar(
-                "SELECT COALESCE(SUM(octet_length(payload::text)), 0)::bigint
-                 FROM workflow_execution_journal
-                 WHERE workflow_id = $1 AND execution_id = $2
-                   AND ($3::bigint IS NULL OR event_id <= $3)",
-            )
-            .bind(workflow_id)
-            .bind(execution_id)
-            .bind(through_event_id)
-            .fetch_one(&mut *conn)
-            .await
-        })
-        .map_err(|e| {
-            warn!(error = %e, "Failed to read a journal's size");
-            OrcherError::internal(format!("Failed to read a journal's size: {}", e))
-        })?;
-        Ok(u64::try_from(bytes).unwrap_or(0))
-    }
-
     /// Up to `limit` entries after `after_event_id`, through
     /// `through_event_id`, in order, and no more of them than fit in
     /// `max_bytes` of stored payload, though always the first: one page of an

@@ -1179,7 +1179,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             )
             .with_task_repo(task_execution_repo.clone())
             .with_journal_holder_hold(journal_holder_hold)
-            .with_journal_max_bytes(config.limits.journal_max_bytes)
             .with_claim_query_timeout(claim_query_timeout);
 
             // Enable prefetch if configured
@@ -1204,7 +1203,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         )
         .with_task_repo(task_execution_repo.clone())
         .with_journal_holder_hold(journal_holder_hold)
-        .with_journal_max_bytes(config.limits.journal_max_bytes)
         .with_claim_query_timeout(claim_query_timeout);
 
         // Enable prefetch if configured

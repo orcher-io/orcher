@@ -20,8 +20,6 @@ pub struct Converter {
     journal_repo: Arc<JournalRepository>,
     /// Optional high-performance cache for incremental journal loading
     cache: Option<Arc<HighPerfCache>>,
-    /// The largest journal loaded, stored size; `None`, any.
-    journal_max_bytes: Option<usize>,
 }
 
 impl Converter {
@@ -41,7 +39,6 @@ impl Converter {
         Self {
             journal_repo,
             cache: None,
-            journal_max_bytes: None,
         }
     }
 
@@ -60,14 +57,7 @@ impl Converter {
         Self {
             journal_repo,
             cache: Some(cache),
-            journal_max_bytes: None,
         }
-    }
-
-    /// Load no journal larger than `bytes`, stored size: such an activation
-    /// reports its size in `journal_too_large` instead.
-    pub fn set_journal_max_bytes(&mut self, bytes: usize) {
-        self.journal_max_bytes = Some(bytes);
     }
 
     /// Convert WorkflowExecution to PollExecutionResponse
@@ -128,28 +118,7 @@ impl Converter {
         let workflow_id_str = execution.id.as_uuid().to_string();
         let execution_id_str = &execution.execution_id;
 
-        // A journal over the limit is not loaded: its size is read where it
-        // is stored, and the activation reports it rather than carry it. The
-        // whole journal is measured even for a worker sent only what is new,
-        // since the limit is on the run's history.
-        let mut journal_too_large = None;
-        if let Some(max) = self.journal_max_bytes {
-            let bytes = self
-                .journal_repo
-                .stored_bytes(
-                    &workflow_id_str,
-                    execution_id_str,
-                    execution.claimed_through_entry,
-                )
-                .await?;
-            if bytes > max as u64 {
-                journal_too_large = Some(bytes);
-            }
-        }
-
-        let db_journal = if journal_too_large.is_some() {
-            Vec::new()
-        } else if after > 0 {
+        let db_journal = if after > 0 {
             self.journal_repo
                 .get_entries_after(&workflow_id_str, execution_id_str, after)
                 .await?
@@ -278,7 +247,6 @@ impl Converter {
             history_lineage: execution.lineage(),
             step_results_journaled: execution.step_results_journaled,
             history_after_entry_id: after,
-            journal_too_large,
             candidate_from: execution
                 .moving_to
                 .as_ref()

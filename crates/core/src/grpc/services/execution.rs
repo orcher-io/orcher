@@ -1369,22 +1369,17 @@ impl ExecutionService {
         response: PollWorkflowExecutionResponse,
         caller: &PollCaller,
         parts_allowed: bool,
-        journal_too_large: Option<u64>,
     ) -> PollWorkflowExecutionResponse {
-        // A journal found over the limit before it was loaded: the size is
-        // its stored size, and `response` carries none of it.
-        let size = match journal_too_large {
-            Some(stored) => usize::try_from(stored).unwrap_or(usize::MAX),
-            None => response.encoded_len(),
-        };
-        if journal_too_large.is_none() && size <= caller.receive_limit {
+        // What is sent: payloads a worker already has are stripped by now,
+        // so only what the activation carries counts against either limit.
+        let size = response.encoded_len();
+        if size <= caller.receive_limit {
             return response;
         }
         let workflow_id = response.workflow_id.clone();
         let execution_id = response.execution_id.clone();
         let stream_entry_id = response.stream_entry_id.clone();
-        let over_journal_limit =
-            journal_too_large.is_some() || size > self.payload_limits.journal_max_bytes;
+        let over_journal_limit = size > self.payload_limits.journal_max_bytes;
         // Each read of the rest names the activation by its token, so only
         // an activation that has one is sent in parts. A journal over the
         // limit for any run is not sent at all.
@@ -4044,7 +4039,6 @@ impl ExecutionServiceTrait for ExecutionService {
                 final_response,
                 &caller,
                 poll_response.step_results_journaled,
-                poll_response.journal_too_large,
             )
             .await;
         undelivered.armed = false;

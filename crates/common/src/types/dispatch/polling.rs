@@ -205,11 +205,6 @@ pub struct PollExecutionResponse {
     /// sent before.
     #[serde(default)]
     pub history_after_entry_id: i64,
-    /// The size of the run's journal, stored, when it is over the engine's
-    /// journal limit: the journal was then not loaded, `journal` is empty,
-    /// and the activation is not to be sent.
-    #[serde(default)]
-    pub journal_too_large: Option<u64>,
     /// Set for a candidate activation (V117): the release the run is bound
     /// to, which it leaves for the polling worker's if the worker completes
     /// the activation.

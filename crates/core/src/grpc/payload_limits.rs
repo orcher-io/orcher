@@ -48,8 +48,10 @@ pub const DEFAULT_PAYLOAD_MAX_BYTES: usize = 8 * MIB;
 /// runs with.
 pub const LEGACY_RECEIVE_LIMIT_BYTES: usize = 4 * MIB;
 
-/// The default for [`PayloadLimits::journal_max_bytes`].
-pub const DEFAULT_JOURNAL_MAX_BYTES: usize = 128 * MIB;
+/// The default for [`PayloadLimits::journal_max_bytes`]: the message limit,
+/// the largest activation that could be sent before journals were read in
+/// parts.
+pub const DEFAULT_JOURNAL_MAX_BYTES: usize = DEFAULT_MAX_MESSAGE_BYTES;
 
 /// The header a worker states the largest message it can receive in, in bytes.
 /// A worker that sends none is taken to accept [`LEGACY_RECEIVE_LIMIT_BYTES`].
@@ -81,9 +83,9 @@ pub struct PayloadLimits {
     pub max_message_bytes: usize,
     /// The largest single payload accepted.
     pub payload_max_bytes: usize,
-    /// The largest journal a run may have, its payloads together. A worker
-    /// that reads journals in parts can be sent one larger than a message,
-    /// so this, not the message limit, is what bounds a run's history.
+    /// The largest activation a worker reading journals in parts is sent,
+    /// as encoded, all its parts together: what it carries, not payloads a
+    /// worker is no longer sent. One larger fails its run.
     pub journal_max_bytes: usize,
 }
 
