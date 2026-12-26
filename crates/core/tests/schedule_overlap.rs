@@ -573,3 +573,54 @@ async fn a_schedule_change_is_announced() {
         .expect("announced within 5 s")
         .expect("heard");
 }
+
+/// A schedule with a run limit is claimed, listed and deleted like any
+/// other, and is claimed with the schedules due beside it. Its limit is an
+/// `INTEGER` column read as an `i64`: read as stored, the claim failed for
+/// the whole batch, which stayed claimed, and every list and delete failed.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_schedule_with_a_run_limit_is_claimed_listed_and_deleted() {
+    let pool = pool().await;
+    let repo = ScheduleRepository::new(pool.clone());
+    let mut ids = Vec::new();
+    for max_runs in [None, Some(3)] {
+        let mut schedule = Schedule::new(
+            format!("run-limit-test-{}", Uuid::new_v4()),
+            "0 0 0 * * *".to_string(),
+            "UTC".to_string(),
+            serde_json::json!({ "workflow_type": "run-limit-test" }),
+        );
+        schedule.max_runs = max_runs;
+        // Due before anything else in the shared database, so both are in
+        // the first batch claimed.
+        schedule.next_run_at =
+            Some(Timestamptz::now() - jiff::SignedDuration::from_hours(24 * 365 * 50));
+        ids.push(
+            CrudOperations::create(&repo, schedule)
+                .await
+                .expect("create")
+                .id,
+        );
+    }
+
+    let claimed = repo.claim_ready_schedules(2).await.expect("claim");
+    let claimed_ids: Vec<_> = claimed.iter().map(|s| s.id).collect();
+    assert_eq!(claimed_ids.len(), 2, "{claimed_ids:?}");
+    for id in &ids {
+        assert!(
+            claimed_ids.contains(id),
+            "{id} not claimed: {claimed_ids:?}"
+        );
+    }
+    let limited = claimed.iter().find(|s| s.id == ids[1]).unwrap();
+    assert_eq!(limited.max_runs, Some(3));
+
+    let read = CrudOperations::find_by_id(&repo, ids[1])
+        .await
+        .expect("read");
+    assert_eq!(read.and_then(|s| s.max_runs), Some(3));
+    for id in ids {
+        assert!(CrudOperations::delete(&repo, id).await.expect("delete"));
+    }
+}

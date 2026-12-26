@@ -212,6 +212,9 @@ impl Validatable for Schedule {
         if let Some(max) = self.max_runs {
             if max <= 0 {
                 result.add_error("max_runs", "Max runs must be greater than 0");
+            } else if max > i64::from(i32::MAX) {
+                // The column is an INTEGER.
+                result.add_error("max_runs", format!("Max runs must be at most {}", i32::MAX));
             }
         }
 

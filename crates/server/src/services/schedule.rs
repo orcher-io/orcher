@@ -60,7 +60,7 @@ impl ScheduleService {
         schedule.timeout_seconds = req.timeout_seconds;
         schedule.start_date = req.start_date;
         schedule.end_date = req.end_date;
-        schedule.max_runs = req.max_runs;
+        schedule.max_runs = checked_max_runs(req.max_runs)?;
         schedule.tags = req.tags;
         schedule.metadata = req.metadata;
 
@@ -169,7 +169,7 @@ impl ScheduleService {
         if let Some(end) = req.end_date {
             schedule.end_date = Some(end);
         }
-        if let Some(max_runs) = req.max_runs {
+        if let Some(max_runs) = checked_max_runs(req.max_runs)? {
             schedule.max_runs = Some(max_runs);
         }
         if let Some(tags) = req.tags {
@@ -366,6 +366,17 @@ fn overlap_to_dto(policy: OverlapPolicy) -> OverlapPolicyDto {
 
 /// A failed schedule write: a name already taken is the caller's to change
 /// (409), anything else an internal error.
+/// `max_runs` if a schedule may have it: a whole number from 1 to the
+/// largest its column holds. Refused otherwise (400), as a write would be.
+fn checked_max_runs(max_runs: Option<i64>) -> Result<Option<i64>> {
+    match max_runs {
+        Some(max) if !(1..=i64::from(i32::MAX)).contains(&max) => Err(ServerError::validation(
+            format!("maxRuns must be from 1 to {}, not {max}", i32::MAX),
+        )),
+        other => Ok(other),
+    }
+}
+
 fn write_error(verb: &str, error: orcher_common::error::OrcherError) -> ServerError {
     match error {
         orcher_common::error::OrcherError::Conflict { message } => ServerError::conflict(message),
@@ -414,6 +425,19 @@ fn compute_next_run(
 #[cfg(test)]
 mod write_error_tests {
     use super::*;
+
+    #[test]
+    fn a_run_limit_must_fit_its_column() {
+        assert_eq!(checked_max_runs(None).unwrap(), None);
+        assert_eq!(checked_max_runs(Some(3)).unwrap(), Some(3));
+        assert_eq!(
+            checked_max_runs(Some(i64::from(i32::MAX))).unwrap(),
+            Some(i64::from(i32::MAX))
+        );
+        for refused in [0, -1, i64::from(i32::MAX) + 1] {
+            assert!(checked_max_runs(Some(refused)).is_err(), "{refused}");
+        }
+    }
 
     /// A name already taken is the caller's to change: 409 with the reason,
     /// not a 500.
