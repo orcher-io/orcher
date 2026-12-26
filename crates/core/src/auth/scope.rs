@@ -205,7 +205,7 @@ pub fn also_granted_by(path: &str) -> Option<Scope> {
     }
 }
 
-const EXECUTION_METHODS: [&str; 18] = [
+const EXECUTION_METHODS: [&str; 19] = [
     "PollWorkflowExecution",
     "PollTaskExecution",
     "PollWorkflowExecutions",
@@ -224,6 +224,7 @@ const EXECUTION_METHODS: [&str; 18] = [
     "ShutdownWorker",
     "RecordReplayVerdict",
     "AppendRunStream",
+    "ReadActivationJournal",
 ];
 
 const QUERY_METHODS: [&str; 9] = [
