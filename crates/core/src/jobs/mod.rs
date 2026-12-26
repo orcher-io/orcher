@@ -105,10 +105,23 @@ pub async fn start_background_jobs(
                         _ = ticker.tick() => {
                             // Read each run: ownership moves as engines
                             // come and go.
-                            for (index, db) in retention.databases(&pool).into_iter().enumerate() {
-                                if let Err(e) = data_retention::run(db, &retention_config).await {
+                            let databases = retention.databases(&pool);
+                            for (index, db) in databases.iter().enumerate() {
+                                if let Err(e) = data_retention::run_on(db, &pool, &retention_config).await {
                                     error!(database = index, "Data retention failed: {}", e);
                                     // Continue running despite errors
+                                }
+                            }
+                            // Step rows whose run is gone, on the primary
+                            // and each database cleared here, looked up on
+                            // every database.
+                            let every = retention.every_database(&pool);
+                            let primary: &PgPool = &pool;
+                            let mut cleared = vec![primary];
+                            cleared.extend(databases.iter().copied().filter(|db| !std::ptr::eq(*db, primary)));
+                            for (index, db) in cleared.into_iter().enumerate() {
+                                if let Err(e) = data_retention::sweep_all_step_rows(db, &every).await {
+                                    error!(database = index, "Step row sweep failed: {}", e);
                                 }
                             }
                         }
@@ -156,6 +169,14 @@ impl RetentionScope {
             self.claim_scope.as_ref(),
         )
         .pools
+    }
+
+    /// Every database, whoever owns its shards.
+    fn every_database<'a>(&'a self, primary: &'a PgPool) -> Vec<&'a PgPool> {
+        match self.databases.as_deref() {
+            Some(resolver) => resolver.all_pools(),
+            None => vec![primary],
+        }
     }
 }
 

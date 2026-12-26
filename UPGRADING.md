@@ -7,6 +7,13 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- Data retention now deletes a run's step rows (`execution_log`, which hold
+  each task's input and result) with the run, and a sweep deletes the step
+  rows that earlier releases left behind for runs already deleted. Each
+  retention run reads the whole table for it, 10,000 rows per statement.
+
 ## 0.7.20
 
 - A schedule's `maxRuns` must be from 1 to 2,147,483,647; a value outside
