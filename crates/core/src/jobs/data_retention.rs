@@ -23,6 +23,19 @@ fn retention_days_of(alias: &str, default: &str) -> String {
     )
 }
 
+/// SQL: the longest of `{default}` and every period a namespace of the
+/// organization `{org}` sets, in days, read as at most
+/// [`Namespace::MAX_RETENTION_DAYS`].
+fn longest_retention_days(default: &str, org: &str) -> String {
+    let max = Namespace::MAX_RETENTION_DAYS;
+    format!(
+        "GREATEST({default}, COALESCE((SELECT LEAST(MAX(n.retention_period_days), {max}) \
+                                       FROM namespaces n WHERE n.retention_applies \
+                                         AND n.organization_id IS NOT DISTINCT FROM {org}), \
+                                      {default}))"
+    )
+}
+
 /// SQL: the shortest of `{default}` and every period a namespace sets, in
 /// days: no run is deleted younger than it, so it bounds what the index on
 /// `completed_at` or `created_at` is read for.
@@ -316,11 +329,19 @@ async fn delete_step_rows_of(
 
 /// [`sweep_step_rows`] through every step row on `db`, a page at a time,
 /// each page a statement of its own. Returns the rows deleted.
-pub async fn sweep_all_step_rows(db: &PgPool, databases: &[&PgPool]) -> Result<u64, sqlx::Error> {
+///
+/// `days` is the engine's retention period for runs: a run's rows are swept
+/// only once every row of it is older than that and every namespace's own
+/// period.
+pub async fn sweep_all_step_rows(
+    db: &PgPool,
+    databases: &[&PgPool],
+    days: i32,
+) -> Result<u64, sqlx::Error> {
     let mut deleted = 0;
     let mut after = Uuid::nil();
     loop {
-        let (rows, next) = sweep_step_rows(db, databases, after).await?;
+        let (rows, next) = sweep_step_rows(db, databases, after, days).await?;
         deleted += rows;
         if next.is_nil() {
             return Ok(deleted);
@@ -347,6 +368,7 @@ pub async fn sweep_step_rows(
     db: &PgPool,
     databases: &[&PgPool],
     after: Uuid,
+    days: i32,
 ) -> Result<(u64, Uuid), sqlx::Error> {
     let candidates: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT workflow_id FROM (
@@ -361,7 +383,24 @@ pub async fn sweep_step_rows(
     let Some(&last) = candidates.last() else {
         return Ok((0, Uuid::nil()));
     };
-    let mut gone = candidates;
+    // Only runs whose step rows all changed before the longest retention
+    // period their organization has: a run newer than that is looked for no
+    // further. A database
+    // this engine isn't configured with yet holds runs it can't see, and a
+    // run's rows are what a run from before journaled step results replays
+    // from; neither has rows that old unless the run is gone by any period.
+    let mut gone: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT workflow_id FROM execution_log WHERE workflow_id = ANY($1)
+         GROUP BY workflow_id, organization_id
+         HAVING max(GREATEST(created_at, COALESCE(started_at, created_at),
+                             COALESCE(completed_at, created_at)))
+                < NOW() - make_interval(days => {longest})",
+        longest = longest_retention_days("$2", "execution_log.organization_id")
+    ))
+    .bind(&candidates)
+    .bind(days)
+    .fetch_all(db)
+    .await?;
     for database in databases {
         if gone.is_empty() {
             break;
@@ -378,11 +417,18 @@ pub async fn sweep_step_rows(
     } else {
         // Checked again where the rows are, in the statement that deletes
         // them.
-        sqlx::query(
+        sqlx::query(&format!(
             "DELETE FROM execution_log e WHERE e.workflow_id = ANY($1)
-               AND NOT EXISTS (SELECT 1 FROM workflow_executions w WHERE w.id = e.workflow_id)",
-        )
+               AND NOT EXISTS (SELECT 1 FROM workflow_executions w WHERE w.id = e.workflow_id)
+               AND NOT EXISTS (SELECT 1 FROM execution_log n
+                               WHERE n.workflow_id = e.workflow_id
+                                 AND GREATEST(n.created_at, COALESCE(n.started_at, n.created_at),
+                                              COALESCE(n.completed_at, n.created_at))
+                                     >= NOW() - make_interval(days => {longest}))",
+            longest = longest_retention_days("$2", "n.organization_id")
+        ))
         .bind(&gone)
+        .bind(days)
         .execute(db)
         .await?
         .rows_affected()

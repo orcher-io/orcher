@@ -668,14 +668,19 @@ async fn a_namespaces_own_period_holds_for_a_runs_journal_and_tasks() {
         .expect("clean up the namespaces");
 }
 
-/// Two step rows (`execution_log`) of the run `id`, with an input and result.
-async fn step_rows(pool: &PgPool, id: Uuid) {
+/// Two step rows (`execution_log`) of the run `id`, with an input and
+/// result, written `days_old` days ago.
+async fn step_rows(pool: &PgPool, id: Uuid, days_old: i32) {
     sqlx::query(
-        r#"INSERT INTO execution_log (workflow_id, step_name, status, input, result, started_at, completed_at)
-           SELECT $1, 'step-' || n, 'completed', '{"card":"secret"}', '"done"', NOW(), NOW()
+        r#"INSERT INTO execution_log (workflow_id, step_name, status, input, result,
+                                      created_at, started_at, completed_at)
+           SELECT $1, 'step-' || n, 'completed', '{"card":"secret"}', '"done"',
+                  NOW() - make_interval(days => $2), NOW() - make_interval(days => $2),
+                  NOW() - make_interval(days => $2)
            FROM generate_series(1, 2) AS n"#,
     )
     .bind(id)
+    .bind(days_old)
     .execute(pool)
     .await
     .expect("seed step rows");
@@ -714,9 +719,16 @@ async fn retention_deletes_a_runs_step_rows_with_it() {
     let completed = run(&pool, "completed", Some(250), false).await;
     let deleted = run_id(&pool, &completed).await;
     let left_over = Uuid::new_v4();
+    // A run this engine can't see, as on a database not in its
+    // configuration yet: too recent to be taken for gone.
+    let unseen = Uuid::new_v4();
+    // Older than any period a namespace can set, whatever other tests left
+    // in the database.
+    let old = Namespace::MAX_RETENTION_DAYS + 1;
     for id in [kept, deleted, left_over] {
-        step_rows(&pool, id).await;
+        step_rows(&pool, id, old).await;
     }
+    step_rows(&pool, unseen, 1).await;
 
     data_retention::run(&pool, &RetentionDays::default())
         .await
@@ -733,9 +745,13 @@ async fn retention_deletes_a_runs_step_rows_with_it() {
         "retention alone sweeps nothing"
     );
 
-    data_retention::sweep_all_step_rows(&pool, &[&pool])
-        .await
-        .expect("sweep step rows");
+    data_retention::sweep_all_step_rows(
+        &pool,
+        &[&pool],
+        RetentionDays::default().workflow_executions,
+    )
+    .await
+    .expect("sweep step rows");
     assert_eq!(
         step_rows_of(&pool, left_over).await,
         0,
@@ -746,4 +762,14 @@ async fn retention_deletes_a_runs_step_rows_with_it() {
         2,
         "a kept run lost its step rows"
     );
+    assert_eq!(
+        step_rows_of(&pool, unseen).await,
+        2,
+        "a recent run's step rows were swept"
+    );
+    sqlx::query("DELETE FROM execution_log WHERE workflow_id = $1")
+        .bind(unseen)
+        .execute(&pool)
+        .await
+        .expect("clean up");
 }

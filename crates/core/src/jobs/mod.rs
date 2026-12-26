@@ -120,7 +120,7 @@ pub async fn start_background_jobs(
                             let mut cleared = vec![primary];
                             cleared.extend(databases.iter().copied().filter(|db| !std::ptr::eq(*db, primary)));
                             for (index, db) in cleared.into_iter().enumerate() {
-                                if let Err(e) = data_retention::sweep_all_step_rows(db, &every).await {
+                                if let Err(e) = data_retention::sweep_all_step_rows(db, &every, retention_config.workflow_executions).await {
                                     error!(database = index, "Step row sweep failed: {}", e);
                                 }
                             }
