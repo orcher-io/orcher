@@ -7745,8 +7745,6 @@ impl ExecutionService {
 #[cfg(test)]
 mod tests {
 
-    /// A poll whose claim timed out tells the worker to poll again, with the
-    /// time it waited; any other failure is internal.
     /// An activation carries the run's input once, as its `input`: the
     /// started entry and the task entries carry none, so a large input does
     /// not count twice against what the worker can receive.
@@ -7780,6 +7778,8 @@ mod tests {
         assert!(size < 3 * 1024 * 1024 + 1024, "{size}");
     }
 
+    /// A poll whose claim timed out tells the worker to poll again, with the
+    /// time it waited; any other failure is internal.
     #[test]
     fn a_poll_that_timed_out_is_unavailable() {
         use super::poll_failure;
