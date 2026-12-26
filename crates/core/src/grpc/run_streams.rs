@@ -225,9 +225,8 @@ impl Drop for Waiting {
 /// reconnecting wakes every waiting read, since a notification may have been
 /// missed.
 async fn follow_channel(pool: PgPool, waiters: RunStreamWaiters) {
-    use sqlx::postgres::PgListener;
     loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
+        let mut listener = match orcher_storage::notifications::listen_on(&pool).await {
             Ok(listener) => listener,
             Err(e) => {
                 warn!(error = %e, "Cannot follow run streams; retrying");

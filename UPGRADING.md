@@ -9,6 +9,13 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- Change listeners (new work, cache invalidations, schedule changes, worker
+  shutdowns, retries, actors, run streams, key revocations) now hold
+  connections of their own instead of taking them from the engine's pool:
+  `ORCHER_PG_MAX_CONNECTIONS` is all work, and each engine opens up to nine
+  more connections to Postgres than it, so count them against Postgres'
+  `max_connections`. An engine with `ORCHER_PG_MAX_CONNECTIONS` below 4
+  refuses to start.
 - Data retention now deletes a run's step rows (`execution_log`, which hold
   each task's input and result) with the run, and a sweep deletes the step
   rows that earlier releases left behind for runs already deleted, once a
