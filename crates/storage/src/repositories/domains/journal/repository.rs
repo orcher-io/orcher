@@ -114,7 +114,7 @@ impl JournalRepository {
     /// The pool owning `workflow_id`'s shard. `workflow_id` is the routing UUID as a
     /// string; if a resolver is set and the id parses, route to its shard, else use the
     /// single pool (unpartitioned, or a non-UUID id that can't be routed).
-    fn pool_for(&self, workflow_id: &str) -> &PgPool {
+    pub(super) fn pool_for(&self, workflow_id: &str) -> &PgPool {
         match (
             self.shard_resolver.get(),
             uuid::Uuid::parse_str(workflow_id),
@@ -126,7 +126,7 @@ impl JournalRepository {
 
     /// Every pool, for a read not keyed by a workflow: all shard pools when a
     /// resolver is set, else the single pool.
-    fn scan_pools(&self) -> Vec<&PgPool> {
+    pub(super) fn scan_pools(&self) -> Vec<&PgPool> {
         match self.shard_resolver.get() {
             Some(resolver) => resolver.all_pools(),
             None => vec![&self.pool],

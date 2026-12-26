@@ -26,6 +26,11 @@ impl JournalService {
         Self { repository }
     }
 
+    /// The journal repository this service writes through.
+    pub fn repository(&self) -> &Arc<JournalRepository> {
+        &self.repository
+    }
+
     /// Append a journal entry with automatic event ID generation
     ///
     /// This is the low-level method used by all high-level append methods.

@@ -1081,6 +1081,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         let _ = jobs_shutdown_tx.send(true);
     });
 
+    let sends_shutdown_rx = jobs_shutdown_rx.clone();
     let job_handles = start_background_jobs(
         Arc::new(pool.clone()),
         // Retention on every database, primary and shards. In a cluster
@@ -1209,6 +1210,18 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             Arc::new(manager)
         }
     };
+
+    // Events one workflow sent another whose delivery failed, or was cut
+    // short by an engine stopping, are delivered again from here. Every
+    // engine sweeps every database: a send is taken by one sweep at a time,
+    // and its target saves it once whoever delivers it.
+    let sends_handle = orcher_core::workflows::event_delivery::EventDelivery::new(
+        journal_repo.clone(),
+        workflow_execution_repo.clone(),
+    )
+    .with_wake(polling_manager.clone())
+    .spawn_sweep(std::time::Duration::from_secs(5), sends_shutdown_rx);
+    engine_loops.watch("event sends", sends_handle.abort_handle());
 
     // Start reclaimer background task if notifications enabled
     let _reclaimer_handle = if config.polling.enable_notifications {
