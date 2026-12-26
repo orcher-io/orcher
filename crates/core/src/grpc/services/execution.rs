@@ -323,6 +323,17 @@ impl PollCaller {
     }
 }
 
+/// The reason a run whose journal, `size` bytes, is over `limit`
+/// (`journal_max_bytes`) fails.
+fn journal_over_limit(workflow_id: &str, size: usize, limit: usize) -> String {
+    format!(
+        "the journal of workflow {workflow_id} is {}; the limit is {} (journal_max_bytes). \
+         Store large data elsewhere and pass a reference.",
+        crate::grpc::payload_limits::format_bytes(size),
+        crate::grpc::payload_limits::format_bytes(limit)
+    )
+}
+
 /// Room kept in each part of an activation's journal for what its message
 /// carries besides the entries, and for a read's answer around its entries.
 const JOURNAL_PART_MARGIN: usize = 64 * 1024;
@@ -1359,14 +1370,25 @@ impl ExecutionService {
         caller: &PollCaller,
         parts_allowed: bool,
     ) -> PollWorkflowExecutionResponse {
+        // What is sent: payloads a worker already has are stripped by now,
+        // so only what the activation carries counts against either limit.
         let size = response.encoded_len();
         if size <= caller.receive_limit {
             return response;
         }
+        let workflow_id = response.workflow_id.clone();
+        let execution_id = response.execution_id.clone();
+        let stream_entry_id = response.stream_entry_id.clone();
+        let over_journal_limit = size > self.payload_limits.journal_max_bytes;
         // Each read of the rest names the activation by its token, so only
-        // an activation that has one is sent in parts.
-        if caller.reads_journal_parts && parts_allowed && !response.stream_entry_id.is_empty() {
-            if let Some(part) = first_journal_part(response.clone(), caller.receive_limit) {
+        // an activation that has one is sent in parts. A journal over the
+        // limit for any run is not sent at all.
+        if !over_journal_limit
+            && caller.reads_journal_parts
+            && parts_allowed
+            && !stream_entry_id.is_empty()
+        {
+            if let Some(part) = first_journal_part(response, caller.receive_limit) {
                 info!(
                     workflow_id = %part.workflow_id,
                     execution_id = %part.execution_id,
@@ -1379,22 +1401,26 @@ impl ExecutionService {
                 return part;
             }
         }
-        let reason = activation_too_large(
-            &format!("the activation of workflow {}", response.workflow_id),
-            size,
-            caller.receive_limit,
-            caller.legacy,
-        );
+        let reason = if over_journal_limit {
+            journal_over_limit(&workflow_id, size, self.payload_limits.journal_max_bytes)
+        } else {
+            activation_too_large(
+                &format!("the activation of workflow {workflow_id}"),
+                size,
+                caller.receive_limit,
+                caller.legacy,
+            )
+        };
         warn!(
-            workflow_id = %response.workflow_id,
-            execution_id = %response.execution_id,
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
             identity = %caller.identity,
             reason = %reason,
             "Activation larger than the polling worker can receive; failing the workflow"
         );
         let completion = CompleteWorkflowExecutionRequest {
-            workflow_id: response.workflow_id.clone(),
-            execution_id: response.execution_id.clone(),
+            workflow_id: workflow_id.clone(),
+            execution_id: execution_id.clone(),
             namespace: caller.namespace.clone(),
             identity: caller.identity.clone(),
             commands: vec![orcher_proto::orcher::v1::Command {
@@ -1411,7 +1437,7 @@ impl ExecutionService {
                     },
                 )),
             }],
-            stream_entry_id: response.stream_entry_id.clone(),
+            stream_entry_id,
             ..Default::default()
         };
         if let Err(e) = ExecutionServiceTrait::complete_workflow_execution(
@@ -1425,8 +1451,8 @@ impl ExecutionService {
         .await
         {
             warn!(
-                workflow_id = %response.workflow_id,
-                execution_id = %response.execution_id,
+                workflow_id = %workflow_id,
+                execution_id = %execution_id,
                 error = %e,
                 "Could not fail the workflow too large for its worker; its claim times out"
             );
@@ -6557,6 +6583,9 @@ impl ExecutionServiceTrait for ExecutionService {
                     after,
                     through,
                     PAGE_ROWS,
+                    // What is left of the budget: the database sizes the
+                    // page, so no more is read than can be sent.
+                    i64::try_from(budget.saturating_sub(size)).unwrap_or(i64::MAX),
                 )
                 .await
                 .map_err(|e| Status::unavailable(format!("Failed to read the journal: {e}")))?;
@@ -6575,6 +6604,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 last = entry.entry_id;
                 entries.push(entry);
             }
+            // A short page is the end of the journal or of the budget.
             if (rows as i64) < PAGE_ROWS || last >= through {
                 break;
             }

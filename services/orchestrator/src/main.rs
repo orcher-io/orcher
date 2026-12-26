@@ -276,6 +276,9 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(bytes) = env_number("ORCHER_PAYLOAD_MAX_BYTES").filter(|n| *n > 0) {
         config.limits.payload_max_bytes = bytes as usize;
     }
+    if let Some(bytes) = env_number("ORCHER_JOURNAL_MAX_BYTES").filter(|n| *n > 0) {
+        config.limits.journal_max_bytes = Some(bytes as usize);
+    }
     if let Some(secs) = env_number("ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS").filter(|n| *n > 0) {
         config.actor_streams.keep_for_secs = secs as u64;
     }
