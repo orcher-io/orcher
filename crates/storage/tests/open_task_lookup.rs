@@ -182,34 +182,46 @@ async fn a_tasks_attempts_are_found_by_workflow_and_task() {
         "an index on task_executions leads with task_id: {leading_task_id:?}"
     );
 
-    let mut conn = pool.acquire().await.expect("a connection");
-    sqlx::query("SET plan_cache_mode = force_generic_plan")
-        .execute(&mut *conn)
-        .await
-        .expect("plan generically");
-    sqlx::query("SET enable_seqscan = off")
-        .execute(&mut *conn)
-        .await
-        .expect("plan through an index");
-    sqlx::query(
-        "PREPARE attempts(uuid, text) AS \
-         SELECT status FROM task_executions \
-          WHERE workflow_id = $1 AND task_id = $2 ORDER BY attempt_number",
-    )
-    .execute(&mut *conn)
-    .await
-    .expect("prepare the lookup");
-    let plan: Vec<String> =
-        sqlx::query_scalar("EXPLAIN EXECUTE attempts('00000000-0000-0000-0000-000000000000', 't')")
-            .fetch_all(&mut *conn)
+    // Planned in a copy of the table with all its indexes and statistics of
+    // its own, so what other tests leave in the shared table, and when it was
+    // last analyzed, cannot change the plan. All of it is rolled back.
+    let mut tx = pool.begin().await.expect("a transaction");
+    for statement in [
+        "CREATE SCHEMA attempts_lookup",
+        "CREATE TABLE attempts_lookup.task_executions \
+         (LIKE public.task_executions INCLUDING ALL)",
+        "SET LOCAL search_path = attempts_lookup, public",
+        // Many workflows, each with tasks retried a few times.
+        "INSERT INTO task_executions (id, task_id, task_type, workflow_id, execution_id, \
+             task_queue, status, scheduled_at, started_at, completed_at, attempt_number) \
+         SELECT gen_random_uuid(), 'task-' || (n % 100), 'work', w, w, 'queue', \
+                'completed', NOW(), NOW(), NOW(), 1 + n % 3 \
+         FROM generate_series(1, 20000) AS n, \
+              LATERAL (SELECT md5((n / 100)::text)::uuid AS w) AS workflow",
+        "ANALYZE task_executions",
+        "SET LOCAL plan_cache_mode = force_generic_plan",
+        "SET LOCAL enable_seqscan = off",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *tx)
             .await
-            .expect("explain the lookup");
-    let _ = sqlx::query("DEALLOCATE attempts").execute(&mut *conn).await;
-    let plan = plan.join("\n");
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    let plan = generic_plan(
+        &mut tx,
+        "attempts",
+        "SELECT status FROM task_executions \
+          WHERE workflow_id = $1 AND task_id = $2 ORDER BY attempt_number",
+        &format!("{ID}, 't'"),
+    )
+    .await;
+    tx.rollback().await.expect("roll back");
 
+    // The copy's index has a name of its own: what matters is that both
+    // columns are its condition.
     assert!(
-        plan.contains("idx_task_executions_workflow_task"),
-        "the lookup does not use the workflow-and-task index:\n{plan}"
+        seeks(&plan, &["workflow_id = $1", "task_id"]),
+        "the lookup does not seek by workflow and task:\n{plan}"
     );
     assert!(
         plan.lines()
