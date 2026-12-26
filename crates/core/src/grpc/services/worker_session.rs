@@ -407,6 +407,11 @@ impl Delivery for Engine {
                     .await?
                     .into_inner(),
             ),
+            M::ReadJournal(m) => A::ReadJournal(
+                exec.read_activation_journal(caller.request(m))
+                    .await?
+                    .into_inner(),
+            ),
             M::CheckpointWorkflows(m) => A::CheckpointWorkflows(
                 exec.checkpoint_workflow_execution(caller.request(m))
                     .await?
@@ -1265,6 +1270,7 @@ impl Shared {
                             .then(|| self.held_runs(state.or_journal_up_to)),
                         renews_claims: hello.renews_claims,
                         candidate_activations: hello.candidate_activations,
+                        reads_journal_parts: hello.reads_journal_parts,
                     };
                     match self.delivery.activations(&self.caller, poll, max).await {
                         Ok(items) => {

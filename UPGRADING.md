@@ -7,6 +7,17 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- An activation larger than the worker can receive no longer fails its
+  workflow when the worker says it reads journals in parts
+  (`reads_journal_parts`, orcher-proto 0.42): it is sent with the first
+  entries that fit and `journal_end_entry_id`, and the worker reads the rest
+  with `ReadActivationJournal` (also on the worker stream), each read
+  renewing the activation's claim. Workers that don't say so are failed with
+  `PayloadTooLarge` as before, and so are runs started before 0.7.6's
+  journaled step results.
+
 ## 0.7.20
 
 - A schedule's `maxRuns` must be from 1 to 2,147,483,647; a value outside

@@ -298,6 +298,10 @@ struct PollCaller {
     receive_limit: usize,
     /// The worker said nothing about it, so it is held to the gRPC default.
     legacy: bool,
+    /// The worker reads an activation's journal in parts
+    /// (`reads_journal_parts`), so one too large to send whole is sent in
+    /// part, the rest read with `ReadActivationJournal`.
+    reads_journal_parts: bool,
 }
 
 impl PollCaller {
@@ -314,8 +318,55 @@ impl PollCaller {
             identity: identity.to_string(),
             receive_limit: limits.receive_limit(request.metadata()),
             legacy: receive_limit_stated(request.metadata()).is_none(),
+            reads_journal_parts: false,
         }
     }
+}
+
+/// Room kept in each part of an activation's journal for what its message
+/// carries besides the entries, and for a read's answer around its entries.
+const JOURNAL_PART_MARGIN: usize = 64 * 1024;
+
+/// The encoded size `entry` adds to the message holding it in a repeated
+/// field: the entry, its tag and its length.
+fn journal_entry_cost(entry: &orcher_proto::orcher::v1::JournalEntry) -> usize {
+    let len = entry.encoded_len();
+    1 + prost::encoding::encoded_len_varint(len as u64) + len
+}
+
+/// `response` with as much of its journal as fits in `limit` bytes and
+/// `journal_end_entry_id` set, for a worker that reads the rest with
+/// `ReadActivationJournal`; `None` when it cannot be sent so: the
+/// activation without its journal is over the limit, or one entry is too
+/// large for any read's answer.
+fn first_journal_part(
+    mut response: PollWorkflowExecutionResponse,
+    limit: usize,
+) -> Option<PollWorkflowExecutionResponse> {
+    let budget = limit.checked_sub(JOURNAL_PART_MARGIN)?;
+    let journal = std::mem::take(&mut response.journal);
+    let end = journal.last()?.entry_id;
+    if journal
+        .iter()
+        .any(|entry| journal_entry_cost(entry) > budget)
+    {
+        return None;
+    }
+    response.journal_end_entry_id = end;
+    let mut size = response.encoded_len();
+    if size > budget {
+        return None;
+    }
+    let mut part = Vec::new();
+    for entry in journal {
+        size += journal_entry_cost(&entry);
+        if size > budget {
+            break;
+        }
+        part.push(entry);
+    }
+    response.journal = part;
+    Some(response)
 }
 
 /// Clear what a worker replaying the journal never reads and the activation
@@ -1297,14 +1348,36 @@ impl ExecutionService {
     /// with the reason — through the same path a worker's completion takes,
     /// so the activation, its permit and its claim are settled as usual — and
     /// the poll is answered with no work.
+    ///
+    /// A worker that reads journals in parts (`reads_journal_parts`) is sent
+    /// as much of the journal as fits instead, with `journal_end_entry_id`,
+    /// when `parts_allowed`: the run's journal is sent as it is stored, not
+    /// rebuilt from its execution log.
     async fn deliverable_activation(
         &self,
         response: PollWorkflowExecutionResponse,
         caller: &PollCaller,
+        parts_allowed: bool,
     ) -> PollWorkflowExecutionResponse {
         let size = response.encoded_len();
         if size <= caller.receive_limit {
             return response;
+        }
+        // Each read of the rest names the activation by its token, so only
+        // an activation that has one is sent in parts.
+        if caller.reads_journal_parts && parts_allowed && !response.stream_entry_id.is_empty() {
+            if let Some(part) = first_journal_part(response.clone(), caller.receive_limit) {
+                info!(
+                    workflow_id = %part.workflow_id,
+                    execution_id = %part.execution_id,
+                    activation_bytes = size,
+                    receive_limit = caller.receive_limit,
+                    entries_sent = part.journal.len(),
+                    journal_end_entry_id = part.journal_end_entry_id,
+                    "Activation larger than the worker can receive; sending its journal in parts"
+                );
+                return part;
+            }
         }
         let reason = activation_too_large(
             &format!("the activation of workflow {}", response.workflow_id),
@@ -3391,12 +3464,13 @@ impl ExecutionServiceTrait for ExecutionService {
             &request.get_ref().namespace,
             &request.get_ref().task_queue,
         )?;
-        let caller = PollCaller::of(
+        let mut caller = PollCaller::of(
             &request,
             &self.payload_limits,
             &request.get_ref().namespace,
             &request.get_ref().identity,
         );
+        caller.reads_journal_parts = request.get_ref().reads_journal_parts;
 
         // The calling tenant, read before the request is consumed.
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
@@ -3897,6 +3971,7 @@ impl ExecutionServiceTrait for ExecutionService {
             // Step results ride on a checkpoint, which only an activation with
             // a token can send.
             checkpoint_commands_accepted: poll_response.activation_seq > 0,
+            journal_end_entry_id: 0,
         };
 
         info!(
@@ -3933,7 +4008,13 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // Settled through the completion path when it is too large for the
         // worker, which returns the permit kept above.
-        let final_response = self.deliverable_activation(final_response, &caller).await;
+        let final_response = self
+            .deliverable_activation(
+                final_response,
+                &caller,
+                poll_response.step_results_journaled,
+            )
+            .await;
         undelivered.armed = false;
         // How long the activation waited for a worker: from when the run
         // became ready for it to now, whichever path claimed it.
@@ -6353,6 +6434,153 @@ impl ExecutionServiceTrait for ExecutionService {
         Ok(Response::new(ReleaseWorkflowExecutionResponse {}))
     }
 
+    /// The rest of an activation sent with part of its journal
+    /// (`journal_end_entry_id` set): the entries after `after_entry_id`, up
+    /// to `max_bytes` of them, never past the activation's last entry.
+    ///
+    /// The activation is named by its token, as a checkpoint names it, and
+    /// each read renews its claim through the checkpoint path: so a read of a
+    /// superseded activation is refused as a renewal of it would be, and one
+    /// relayed to the workflow's owner when another node owns it. The entries
+    /// are those the activation was claimed with (`claimed_through_entry`),
+    /// read as the poll sends them.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        identity = %request.get_ref().identity,
+        execution_id = %request.get_ref().execution_id,
+        after_entry_id = request.get_ref().after_entry_id
+    ))]
+    async fn read_activation_journal(
+        &self,
+        request: Request<orcher_proto::orcher::v1::ReadActivationJournalRequest>,
+    ) -> Result<Response<orcher_proto::orcher::v1::ReadActivationJournalResponse>, Status> {
+        use orcher_proto::orcher::v1::{ActivationCheckpoint, ReadActivationJournalResponse};
+
+        authorize_op(
+            &request,
+            ServiceOperation::CompleteWorkflowStep,
+            &request.get_ref().namespace,
+        )?;
+        let limit = self.payload_limits.receive_limit(request.metadata());
+        let (metadata, extensions, req) = request.into_parts();
+        if req.namespace.is_empty() {
+            return Err(Status::invalid_argument("namespace is required"));
+        }
+        if req.workflow_id.is_empty() || req.execution_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "workflow_id and execution_id are required",
+            ));
+        }
+
+        // Renew first: a read is the activation still running, and the
+        // renewal is what checks that it is the current one, and the caller's.
+        let renewal = CheckpointWorkflowExecutionRequest {
+            namespace: req.namespace.clone(),
+            identity: req.identity.clone(),
+            worker_instance_id: req.worker_instance_id.clone(),
+            checkpoints: vec![ActivationCheckpoint {
+                workflow_id: req.workflow_id.clone(),
+                execution_id: req.execution_id.clone(),
+                stream_entry_id: req.stream_entry_id.clone(),
+                commands: Vec::new(),
+            }],
+        };
+        let answer = ExecutionServiceTrait::checkpoint_workflow_execution(
+            self,
+            Request::from_parts(metadata, extensions, renewal),
+        )
+        .await?
+        .into_inner()
+        .answers
+        .into_iter()
+        .next()
+        .ok_or_else(|| Status::internal("the renewal was not answered"))?;
+        if answer.refused_code != 0 {
+            return Err(Status::new(
+                tonic::Code::from_i32(answer.refused_code),
+                answer.refused_message,
+            ));
+        }
+        let claim_term = answer.claim_expires_at.and_then(|expires| {
+            let left = expires.seconds - Timestamptz::now().timestamp();
+            (left > 0).then_some(orcher_proto::prost_types::Duration {
+                seconds: left,
+                nanos: 0,
+            })
+        });
+
+        // Where the activation's journal ends, as it was claimed.
+        let execution = self
+            .workflow_execution_repository
+            .find_by_execution_id(&req.execution_id)
+            .await
+            .map_err(|e| Status::unavailable(format!("Failed to read the run: {e}")))?
+            .ok_or_else(|| {
+                Status::not_found(format!("workflow execution {} not found", req.execution_id))
+            })?;
+        if !execution.step_results_journaled {
+            return Err(Status::failed_precondition(
+                "this run's activations carry their whole journal",
+            ));
+        }
+        let Some(through) = execution.claimed_through_entry else {
+            return Err(Status::failed_precondition(
+                "the activation does not say where its journal ends",
+            ));
+        };
+
+        // As many entries as fit: at least one, at most what the worker asked
+        // for and can receive.
+        let asked = match usize::try_from(req.max_bytes).unwrap_or(usize::MAX) {
+            0 => limit,
+            asked => asked.min(limit),
+        };
+        let budget = asked.saturating_sub(JOURNAL_PART_MARGIN).max(1);
+        const PAGE_ROWS: i64 = 256;
+        let mut entries = Vec::new();
+        let mut size = 0usize;
+        let mut after = req.after_entry_id;
+        let mut last = req.after_entry_id;
+        'pages: loop {
+            let page = self
+                .journal_repository
+                .get_page(
+                    &req.workflow_id,
+                    &req.execution_id,
+                    after,
+                    through,
+                    PAGE_ROWS,
+                )
+                .await
+                .map_err(|e| Status::unavailable(format!("Failed to read the journal: {e}")))?;
+            let rows = page.len();
+            let mut mapped = self
+                .journal_mapper
+                .to_proto_vec(&page)
+                .map_err(|e| Status::internal(format!("Failed to map journal entries: {e}")))?;
+            strip_replayed_payloads(&mut mapped);
+            for entry in mapped {
+                let cost = journal_entry_cost(&entry);
+                if !entries.is_empty() && size + cost > budget {
+                    break 'pages;
+                }
+                size += cost;
+                last = entry.entry_id;
+                entries.push(entry);
+            }
+            if (rows as i64) < PAGE_ROWS || last >= through {
+                break;
+            }
+            after = last;
+        }
+
+        Ok(Response::new(ReadActivationJournalResponse {
+            complete: last >= through,
+            entries,
+            claim_term,
+        }))
+    }
+
     /// Renew the claims of the activations a worker is still running.
     ///
     /// Each checkpoint is checked as a completion is — it must carry the
@@ -7744,6 +7972,61 @@ impl ExecutionService {
 
 #[cfg(test)]
 mod tests {
+
+    /// An activation with entries of `entry_bytes` each, `count` of them.
+    fn activation_of(
+        count: i64,
+        entry_bytes: usize,
+    ) -> orcher_proto::orcher::v1::PollWorkflowExecutionResponse {
+        use orcher_proto::orcher::v1::{
+            journal_entry::Attributes, JournalEntry, TaskCompletedEventAttributes,
+        };
+        orcher_proto::orcher::v1::PollWorkflowExecutionResponse {
+            workflow_id: "wf".into(),
+            execution_id: "run".into(),
+            stream_entry_id: "token".into(),
+            journal: (1..=count)
+                .map(|entry_id| JournalEntry {
+                    entry_id,
+                    attributes: Some(Attributes::TaskCompleted(TaskCompletedEventAttributes {
+                        result: vec![b'r'; entry_bytes],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// An activation too large to send whole is sent with the first entries
+    /// that fit and where its journal ends, the rest left to be read.
+    #[test]
+    fn an_oversized_journal_is_sent_in_part() {
+        use super::{first_journal_part, JOURNAL_PART_MARGIN};
+        use orcher_proto::prost::Message as _;
+        let limit = 4 * 1024 * 1024;
+        let activation = activation_of(40, 256 * 1024);
+        assert!(activation.encoded_len() > limit);
+
+        let part = first_journal_part(activation, limit).expect("sent in part");
+        assert!(part.encoded_len() <= limit - JOURNAL_PART_MARGIN);
+        assert_eq!(part.journal_end_entry_id, 40);
+        assert!(!part.journal.is_empty() && part.journal.len() < 40);
+        let ids: Vec<i64> = part.journal.iter().map(|e| e.entry_id).collect();
+        assert_eq!(ids, (1..=ids.len() as i64).collect::<Vec<_>>());
+    }
+
+    /// An entry no read's answer could hold can't be sent in parts, nor can
+    /// an empty journal: the activation fails as before.
+    #[test]
+    fn a_journal_that_cannot_be_split_is_not_sent_in_part() {
+        use super::first_journal_part;
+        let limit = 4 * 1024 * 1024;
+        assert!(first_journal_part(activation_of(2, 5 * 1024 * 1024), limit).is_none());
+        assert!(first_journal_part(activation_of(0, 0), limit).is_none());
+        assert!(first_journal_part(activation_of(3, 10), 1024).is_none());
+    }
 
     /// An activation carries the run's input once, as its `input`: the
     /// started entry and the task entries carry none, so a large input does
