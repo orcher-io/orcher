@@ -287,10 +287,37 @@ async fn prometheus_metrics_handler(State(health): State<HealthManager>) -> impl
 
     let mut output = String::new();
 
-    // Add orchestration system metrics if available
-    if let Some(ref system) = health.orchestration_system {
-        let system_health = system.health().await;
+    // Everything read from a database is read at once, each read bounded on
+    // its own, so a database that does not answer holds the scrape for one
+    // timeout rather than the sum of them, and the scrape still answers,
+    // within a scraper's timeout, with the database reported down. Read one
+    // after the other they took ten seconds, Prometheus' default scrape
+    // timeout, so the scrape failed just when its alerts were needed. `live`
+    // is copied out first, not held: `not_ready` reads the state again, and
+    // a second read queued behind a waiting writer would never be granted.
+    let live = health.state.read().await.live && health.dead_loops().is_empty();
+    let (system_health, not_ready, executing, oldest) = tokio::join!(
+        async {
+            match health.orchestration_system {
+                Some(ref system) => Some(system.health().await),
+                None => None,
+            }
+        },
+        health.not_ready(),
+        async {
+            let mut out = String::new();
+            write_workflows_executing(&mut out, &health.metric_pools).await;
+            out
+        },
+        async {
+            let mut out = String::new();
+            write_oldest_ready(&mut out, &health.metric_pools).await;
+            out
+        },
+    );
 
+    // Add orchestration system metrics if available
+    if let Some(system_health) = system_health {
         // Coordinator health
         writeln!(
             output,
@@ -381,11 +408,8 @@ async fn prometheus_metrics_handler(State(health): State<HealthManager>) -> impl
 
     // Readiness and liveness, by the same checks as /health/ready and
     // /health/live. They used to report the flags set at start, so the gauge
-    // said ready while the endpoint answered 503. The state is copied out,
-    // not held: `not_ready` reads it again, and a second read queued behind a
-    // waiting writer would never be granted.
-    let live = health.state.read().await.live && health.dead_loops().is_empty();
-    let ready = health.not_ready().await.is_empty();
+    // said ready while the endpoint answered 503.
+    let ready = not_ready.is_empty();
     writeln!(
         output,
         "# HELP orcher_ready Whether the engine is ready to be sent work, as /health/ready says"
@@ -402,8 +426,8 @@ async fn prometheus_metrics_handler(State(health): State<HealthManager>) -> impl
     writeln!(output, "# TYPE orcher_live gauge").unwrap();
     writeln!(output, "orcher_live {}", u8::from(live)).unwrap();
 
-    write_workflows_executing(&mut output, &health.metric_pools).await;
-    write_oldest_ready(&mut output, &health.metric_pools).await;
+    output.push_str(&executing);
+    output.push_str(&oldest);
 
     // Append all crate-level metrics from the Prometheus registry
     if let Some(ref registry) = health.prometheus_registry {
@@ -631,6 +655,50 @@ mod tests {
         assert!(body.lines().any(|line| line == "orcher_ready 0"), "{body}");
         assert!(body.lines().any(|line| line == "orcher_live 1"), "{body}");
     }
+
+    /// A scrape answers within a scraper's timeout while the database is
+    /// down, with the database reported down: each database read is waited
+    /// for once, together, not one after the other.
+    #[tokio::test]
+    async fn a_scrape_answers_quickly_while_the_database_is_down() {
+        // As a pool waits for a database that is down: for its whole
+        // acquire timeout, retrying.
+        let down = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect_lazy("postgresql://orcher@127.0.0.1:1/orcher")
+            .unwrap();
+        let manager = HealthManager::new().with_metric_pools(vec![down]);
+        manager.set_ready(true).await;
+
+        let started = std::time::Instant::now();
+        let response = manager
+            .clone()
+            .metrics_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "the scrape took {took:?}"
+        );
+        assert!(body.lines().any(|line| line == "orcher_ready 0"), "{body}");
+        assert!(
+            body.lines()
+                .any(|line| line == "orcher_workflows_executing_count_ok 0"),
+            "{body}"
+        );
+    }
 }
 
 /// Statuses an execution is in while it is still in flight. The same set as the
@@ -671,9 +739,11 @@ async fn write_workflows_executing(output: &mut String, pools: &[sqlx::PgPool]) 
 
     let mut totals: BTreeMap<(String, String), i64> = BTreeMap::new();
     let mut ok = true;
+    // One timeout for the whole count, however many databases it reads.
+    let deadline = tokio::time::Instant::now() + COUNT_TIMEOUT;
     for pool in pools {
         let query = sqlx::query_as::<_, (String, String, i64)>(&sql).fetch_all(pool);
-        match tokio::time::timeout(COUNT_TIMEOUT, query).await {
+        match tokio::time::timeout_at(deadline, query).await {
             Ok(Ok(rows)) => {
                 for (namespace, workflow_type, n) in rows {
                     *totals.entry((namespace, workflow_type)).or_default() += n;
@@ -769,6 +839,8 @@ async fn write_oldest_ready(output: &mut String, pools: &[sqlx::PgPool]) {
          WHERE status = 'scheduled' AND scheduled_at <= NOW() \
          GROUP BY namespace";
 
+    // One timeout for both ages, however many databases they read.
+    let deadline = tokio::time::Instant::now() + COUNT_TIMEOUT;
     for (metric, help, sql) in [
         (
             "orcher_workflows_oldest_ready_seconds",
@@ -785,7 +857,7 @@ async fn write_oldest_ready(output: &mut String, pools: &[sqlx::PgPool]) {
         let mut ok = true;
         for pool in pools {
             let query = sqlx::query_as::<_, (String, f64)>(sql).fetch_all(pool);
-            match tokio::time::timeout(COUNT_TIMEOUT, query).await {
+            match tokio::time::timeout_at(deadline, query).await {
                 Ok(Ok(rows)) => {
                     for (namespace, age) in rows {
                         let entry = oldest.entry(namespace).or_insert(age);
