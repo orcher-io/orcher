@@ -10,7 +10,7 @@ use orcher_common::types::time::Timestamptz;
 use orcher_common::{types::identifiers::ScheduleId, OrcherResult};
 use sqlx::PgPool;
 use std::sync::{Arc, OnceLock};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::sharding::pool_routing::ShardPoolResolver;
 
@@ -48,10 +48,13 @@ fn same_definition(a: &Schedule, b: &Schedule) -> bool {
         && a.end_date.map(|t| t.timestamp()) == b.end_date.map(|t| t.timestamp())
 }
 
+/// `max_runs` is an `INTEGER` column read into [`Schedule::max_runs`], an
+/// `i64` as the run counts are, so it is widened here: read as it is
+/// stored, no schedule with a run limit could be read at all.
 const SCHEDULE_COLUMNS: &str = r#"
     id, organization_id, name, description, cron_expression, timezone, enabled,
     task_template, max_instances, overlap_policy, timeout_seconds, retry_policy,
-    start_date, end_date, max_runs, status, next_run_at, last_run_at,
+    start_date, end_date, max_runs::bigint AS max_runs, status, next_run_at, last_run_at,
     run_count, success_count, failure_count, tags, metadata, created_at, updated_at, created_by
 "#;
 
@@ -149,7 +152,7 @@ impl ScheduleRepository {
     /// passed to `processing` status. Multiple orchestrator instances can safely
     /// call this concurrently — each will claim a disjoint set of schedules.
     pub async fn claim_ready_schedules(&self, batch_size: usize) -> OrcherResult<Vec<Schedule>> {
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let rows = sqlx::query(&format!(
             r#"
             UPDATE schedules
             SET status = 'processing', updated_at = NOW()
@@ -175,6 +178,21 @@ impl ScheduleRepository {
                 e
             ))
         })?;
+
+        // Each claimed row is read by itself. One that cannot be read (for
+        // example a row a newer engine wrote) is left claimed and logged: the
+        // stuck-schedule reset hands it back for another try, and the rows
+        // claimed with it go on.
+        let mut schedules = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match <Schedule as sqlx::FromRow<'_, sqlx::postgres::PgRow>>::from_row(row) {
+                Ok(schedule) => schedules.push(schedule),
+                Err(e) => {
+                    let id: Option<uuid::Uuid> = sqlx::Row::try_get(row, "id").ok();
+                    error!(schedule_id = ?id, error = %e, "A claimed schedule could not be read; it is retried after the stuck-schedule reset");
+                }
+            }
+        }
 
         if !schedules.is_empty() {
             debug!(count = schedules.len(), "Claimed schedules for processing");

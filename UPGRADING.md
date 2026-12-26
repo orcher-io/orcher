@@ -9,6 +9,9 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A schedule's `maxRuns` must be from 1 to 2,147,483,647; a value outside
+  that is refused (400). Schedules with a `maxRuns` now fire, list and
+  delete as others do.
 - The `WorkflowExecutionStarted` entry of an activation's journal now
   carries no input bytes; the run's input is the activation's own `input`.
   It carried `null`, so a worker refusing unencrypted payloads ran no
