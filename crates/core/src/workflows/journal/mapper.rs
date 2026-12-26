@@ -214,7 +214,9 @@ impl JournalMapper {
             .as_str()
             .unwrap_or("default")
             .to_string();
-        let input = attrs["input"].to_string().into_bytes();
+        // The entry's payload is the run's input itself (the run's
+        // `parameters`), encoded as the activation's own input is.
+        let input = attrs.to_string().into_bytes();
 
         Ok(Some(Attributes::WorkflowExecutionStarted(
             WorkflowExecutionStartedEventAttributes {
@@ -234,7 +236,7 @@ impl JournalMapper {
     }
 
     fn map_workflow_completed(&self, attrs: &Value) -> OrcherResult<Option<Attributes>> {
-        let result = attrs["result"].to_string().into_bytes();
+        let result = present_json(attrs, "result");
 
         Ok(Some(Attributes::WorkflowExecutionCompleted(
             WorkflowExecutionCompletedEventAttributes {
@@ -313,16 +315,20 @@ impl JournalMapper {
     }
 
     fn map_workflow_canceled(&self, attrs: &Value) -> OrcherResult<Option<Attributes>> {
-        let reason = attrs["reason"]
+        // The details the workflow sent with its cancellation, as it sent
+        // them. An entry from before they were kept has only its reason,
+        // which is text for people, not a payload: it sends none.
+        let details = attrs["details"]
             .as_str()
-            .unwrap_or("Canceled")
-            .to_string()
-            .into_bytes();
+            .and_then(|s| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
+            })
+            .unwrap_or_default();
 
         Ok(Some(Attributes::WorkflowExecutionCanceled(
             WorkflowExecutionCanceledEventAttributes {
                 execution_step_completed_event_id: 0,
-                details: reason,
+                details,
             },
         )))
     }
@@ -570,7 +576,7 @@ impl JournalMapper {
             .as_str()
             .unwrap_or("unknown")
             .to_string();
-        let result = attrs["result"].to_string().into_bytes();
+        let result = present_json(attrs, "result");
 
         Ok(Some(Attributes::ChildWorkflowExecutionCompleted(
             ChildWorkflowExecutionCompletedEventAttributes {
@@ -722,6 +728,17 @@ impl JournalMapper {
     }
 }
 
+/// `attrs[key]` encoded as JSON, or no bytes when the entry has no such
+/// field. A missing field was encoded as `null`, which a worker that takes
+/// only sealed payloads refuses; no bytes is what an absent payload is
+/// everywhere else.
+fn present_json(attrs: &Value, key: &str) -> Vec<u8> {
+    attrs
+        .get(key)
+        .map(|value| value.to_string().into_bytes())
+        .unwrap_or_default()
+}
+
 impl Default for JournalMapper {
     fn default() -> Self {
         Self::new()
@@ -779,11 +796,9 @@ mod tests {
             event_id: 1,
             event_type: "WorkflowExecutionStarted".to_string(),
             timestamp: Timestamptz::now(),
-            payload: json!({
-                "workflow_type": "OrderWorkflow",
-                "task_queue": "orders",
-                "input": {"order_id": "12345"}
-            }),
+            // As a run is created: the entry holds the run's input itself,
+            // here a sealed payload.
+            payload: json!({"data": "c2VhbGVk", "metadata": {"encoding": "YmluYXJ5L2VuY3J5cHRlZA=="}}),
             version: 1,
             task_id: 0,
             created_at: Timestamptz::now(),
@@ -798,7 +813,59 @@ mod tests {
             proto_entry.entry_type,
             EntryType::WorkflowExecutionStarted as i32
         );
-        assert!(proto_entry.attributes.is_some());
+        // The input as the activation carries it, never `null`.
+        let Some(Attributes::WorkflowExecutionStarted(started)) = proto_entry.attributes else {
+            panic!("{:?}", proto_entry.attributes);
+        };
+        assert_eq!(
+            started.input,
+            serde_json::to_vec(&storage_entry.payload).unwrap()
+        );
+    }
+
+    /// A cancellation carries the details the workflow sent, as it sent
+    /// them; an entry from before they were kept carries none.
+    #[test]
+    fn a_cancellation_carries_the_details_it_was_sent_with() {
+        let mapper = JournalMapper::new();
+        let sealed = br#"{"data":"c2VhbGVk"}"#;
+        let stored = json!({
+            "reason": "ignored",
+            "details": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sealed),
+        });
+        let Some(Attributes::WorkflowExecutionCanceled(canceled)) =
+            mapper.map_workflow_canceled(&stored).unwrap()
+        else {
+            panic!("not a cancellation");
+        };
+        assert_eq!(canceled.details, sealed.to_vec());
+        let Some(Attributes::WorkflowExecutionCanceled(canceled)) = mapper
+            .map_workflow_canceled(&json!({"reason": "Workflow cancelled by SDK"}))
+            .unwrap()
+        else {
+            panic!("not a cancellation");
+        };
+        assert!(canceled.details.is_empty());
+    }
+
+    /// A completion whose entry holds no result is sent with no bytes, not
+    /// `null`, which a worker that takes only sealed payloads refuses.
+    #[test]
+    fn a_missing_result_is_sent_as_no_bytes() {
+        let mapper = JournalMapper::new();
+        let Some(Attributes::WorkflowExecutionCompleted(completed)) =
+            mapper.map_workflow_completed(&json!({})).unwrap()
+        else {
+            panic!("not a completion");
+        };
+        assert!(completed.result.is_empty());
+        let Some(Attributes::WorkflowExecutionCompleted(completed)) = mapper
+            .map_workflow_completed(&json!({"result": {"data": "eA=="}}))
+            .unwrap()
+        else {
+            panic!("not a completion");
+        };
+        assert_eq!(completed.result, br#"{"data":"eA=="}"#.to_vec());
     }
 
     #[test]

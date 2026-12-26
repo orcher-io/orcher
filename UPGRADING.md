@@ -9,6 +9,13 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- The `WorkflowExecutionStarted` entry of a run's journal now carries the
+  run's input, as the activation's own `input` does; it carried `null`, so a
+  worker refusing unencrypted payloads ran no workflow. A completion entry
+  with no result now carries no bytes instead of `null`. A
+  `WorkflowExecutionCanceled` entry carries the details the workflow sent
+  with `CancelWorkflow`, kept as sent; it carried their text or
+  `Canceled`. An entry written before carries none.
 - A namespace's `quota.max_starts_per_second` must now be at least one start
   a day (1/86400); a lower value is refused (`INVALID_ARGUMENT`). A lower
   value stored before is read as one start a day on each engine, and a start

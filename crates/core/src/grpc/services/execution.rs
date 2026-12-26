@@ -1452,6 +1452,7 @@ impl ExecutionService {
                         execution_id,
                         "Cancellation requested; the worker does not handle cancellation requests"
                             .to_string(),
+                        &[],
                     )
                     .await
                 {
