@@ -1701,14 +1701,16 @@ pub const STILL_LIVE: &str = "(status NOT IN ('completed', 'failed', 'cancelled'
 /// Whether a run is open to the workers that hold something for it, such as
 /// a session: [`STILL_LIVE`], and also a failure whose retry is not decided
 /// yet but may be (`retries_settled_at` unset, retries left), whatever
-/// `next_retry_at` says. STILL_LIVE leaves that moment out for cancels; a
+/// `next_retry_at` says, and a run timeout with a retry scheduled (the form of
+/// `HOLDS_OPEN`). STILL_LIVE leaves that moment out for cancels; a
 /// worker that read it as closed would close a live run's session for good,
 /// and a lost decision is picked up again only after 30 seconds.
 pub const OPEN_TO_WORKERS: &str =
     "(status NOT IN ('completed', 'failed', 'cancelled', 'terminated', \
      'timed_out', 'restarted_fresh', 'reset') \
-     OR (status IN ('failed', 'timed_out') AND retries_settled_at IS NULL \
-         AND retry_count < max_retries))";
+     OR (retries_settled_at IS NULL AND retry_count < max_retries \
+         AND (status = 'failed' \
+              OR (status = 'timed_out' AND next_retry_at IS NOT NULL))))";
 
 /// SQL list: the statuses of a run that has not ended, every status V003's
 /// check allows but the seven a run ends in (completed, failed, cancelled,
