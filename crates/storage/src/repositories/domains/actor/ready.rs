@@ -19,6 +19,10 @@ pub const DEFAULT_NAMESPACE: &str = "default";
 /// engine look again at once.
 pub const ACTOR_READY_CHANNEL: &str = "actor_ready";
 
+/// `OperationMode::Shared` as stored in `mode`: read-only operations, which
+/// never hold their instance.
+const SHARED_MODE: i32 = 2;
+
 /// An operation waiting for a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadyOperationRow {
@@ -175,10 +179,28 @@ impl ActorReadyOperationRepository {
                 LIMIT $5
                 FOR UPDATE SKIP LOCKED
             )
-            DELETE FROM actor_ready_operations
-            WHERE operation_id IN (SELECT operation_id FROM picked)
-            RETURNING seq, operation_id, owner_node, organization_id, namespace, actor_name, operation,
-                      key, payload, mode, execution_id, metadata, priority
+            , claimed AS (
+                DELETE FROM actor_ready_operations
+                WHERE operation_id IN (SELECT operation_id FROM picked)
+                RETURNING seq, operation_id, owner_node, organization_id, namespace, actor_name,
+                          operation, key, payload, mode, execution_id, metadata, priority
+            )
+            -- Each exclusive operation taken becomes the one its instance is
+            -- running, replacing any before it, whose state writes are then
+            -- refused (V126). The latest of several on one instance wins.
+            , held AS (
+                INSERT INTO actor_key_holders
+                    (organization_id, namespace, actor_name, key, operation_id, taken_at)
+                SELECT DISTINCT ON (1, 2, 3, 4)
+                       COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid),
+                       namespace, actor_name, key, operation_id, NOW()
+                FROM claimed
+                WHERE mode <> {SHARED_MODE}
+                ORDER BY 1, 2, 3, 4, seq DESC
+                ON CONFLICT (organization_id, namespace, actor_name, key) DO UPDATE
+                SET operation_id = EXCLUDED.operation_id, taken_at = EXCLUDED.taken_at
+            )
+            SELECT * FROM claimed
             "#
         );
         let mut rows: Vec<Row> = sqlx::query_as(&sql)

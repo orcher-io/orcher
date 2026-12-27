@@ -100,7 +100,7 @@ use crate::migrations::sql::postgres::{
     V115_OUTBOX_CLAIM_READS_PENDING_ROWS, V116_SWEEPS_READ_OPEN_RUNS, V117_RUN_MIGRATION,
     V118_ACTOR_NAMESPACES, V119_WORKER_INSTANCE_RELEASES, V120_NAMESPACE_RETENTION_APPLIES,
     V121_SCHEDULE_NAME_PER_NAMESPACE, V122_RUN_READY_AT, V123_EVENT_SENDS,
-    V124_JOURNAL_SEND_LOOKUP,
+    V124_JOURNAL_SEND_LOOKUP, V126_ACTOR_KEY_HOLDERS,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -995,6 +995,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 124,
             description: "journal_send_lookup",
             sql: V124_JOURNAL_SEND_LOOKUP,
+        },
+        MigrationDef {
+            version: 126,
+            description: "actor_key_holders",
+            sql: V126_ACTOR_KEY_HOLDERS,
         },
     ]
 }

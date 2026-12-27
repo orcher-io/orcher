@@ -208,6 +208,20 @@ impl ActorServiceImpl {
     }
 }
 
+/// The answer to a state write from an operation another has replaced on its
+/// instance: a retryable `ABORTED`, so the operation fails, its caller is
+/// told, and the invoke may be made again, instead of its write overwriting
+/// state the later operation read.
+fn superseded(
+    rpc: &str,
+    actor_name: &str,
+    key: &str,
+    error: &orcher_common::error::OrcherError,
+) -> Status {
+    warn!(actor = %actor_name, key = %key, error = %error, "{rpc} refused: the operation no longer holds the instance");
+    Status::aborted(error.to_string())
+}
+
 /// The namespace a request is in: the one it names, or "default". A
 /// credential limited to one namespace reaches only that namespace's actors,
 /// as it reaches only its workflows and tasks. A request with no
@@ -550,36 +564,24 @@ impl ActorService for ActorServiceImpl {
             .parse::<i32>()
             .ok()
             .filter(|expected| *expected > 0);
-        // Scoped to the caller's organisation, as `get_state` is.
-        let write = async {
-            match expected {
-                Some(expected) => {
-                    self.storage
-                        .set_state_with_version(
-                            &namespace,
-                            &req.actor_name,
-                            &req.key,
-                            &req.state_key,
-                            &req.value,
-                            expected,
-                        )
-                        .await
-                }
-                None => {
-                    self.storage
-                        .set_state(
-                            &namespace,
-                            &req.actor_name,
-                            &req.key,
-                            &req.state_key,
-                            &req.value,
-                        )
-                        .await
-                }
-            }
-        };
+        // Scoped to the caller's organisation, as `get_state` is; accepted
+        // only while the operation holds the instance.
+        let write = self.storage.set_state_for(
+            &namespace,
+            &req.actor_name,
+            &req.key,
+            &req.state_key,
+            &req.value,
+            expected,
+            &req.operation_id,
+        );
         let result = crate::grpc::tenant::with_organization(caller, write).await;
 
+        if let Err(e) = &result {
+            if orcher_storage::repositories::domains::actor::is_superseded(e) {
+                return Err(superseded("SetState", &req.actor_name, &req.key, e));
+            }
+        }
         match result {
             Ok(state) => {
                 info!(
@@ -666,11 +668,19 @@ impl ActorService for ActorServiceImpl {
         // Scoped to the caller's organisation, as `get_state` is.
         match crate::grpc::tenant::with_organization(
             caller,
-            self.storage
-                .delete_state(&namespace, &req.actor_name, &req.key, &req.state_key),
+            self.storage.delete_state_for(
+                &namespace,
+                &req.actor_name,
+                &req.key,
+                &req.state_key,
+                &req.operation_id,
+            ),
         )
         .await
         {
+            Err(e) if orcher_storage::repositories::domains::actor::is_superseded(&e) => {
+                Err(superseded("DeleteState", &req.actor_name, &req.key, &e))
+            }
             Ok(existed) => {
                 info!(
                     "State deleted: actor={}, key={}, state_key={}, existed={}",
