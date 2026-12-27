@@ -40,6 +40,10 @@ pub struct GrpcServerManager {
     worker_sessions: Option<orcher_core::grpc::services::worker_session::SessionSettings>,
     /// Asked, when a call fails with INTERNAL, whether the database answers.
     database_probe: Option<Arc<crate::database_down::DatabaseProbe>>,
+    /// When the calls in flight at the stop must have finished, if the engine
+    /// set one before stopping the server; otherwise the drain timeout from
+    /// the stop on.
+    drain_deadline: Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
 
 impl GrpcServerManager {
@@ -73,6 +77,7 @@ impl GrpcServerManager {
             loopback: None,
             worker_sessions: None,
             database_probe: None,
+            drain_deadline: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -108,6 +113,17 @@ impl GrpcServerManager {
         payload_service: orcher_core::payloads::PayloadServiceImpl,
     ) -> Self {
         self.payload_service = Some(payload_service);
+        self
+    }
+
+    /// Finish the drain by `deadline`, once it is set, rather than the
+    /// drain timeout after the stop: the engine spends part of the same
+    /// drain before it stops the server.
+    pub fn with_drain_deadline(
+        mut self,
+        deadline: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    ) -> Self {
+        self.drain_deadline = deadline;
         self
     }
 
@@ -289,8 +305,10 @@ impl GrpcServerManager {
         // Linux: one such wait for every task handed out and every activation
         // carrying few journal entries. Set on each connection, since tonic's
         // own setting applies only to listeners it opens itself.
+        let listener = ClosingListener::new(listener);
+        let close_listener = listener.closer();
         let incoming = tokio_stream::StreamExt::map(
-            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            listener,
             move |accepted| {
                 accepted
                     .inspect(|stream| {
@@ -325,6 +343,7 @@ impl GrpcServerManager {
             }
         };
         let drain = std::time::Duration::from_secs(self.config.drain_timeout_secs);
+        let drain_deadline = self.drain_deadline.clone();
 
         Ok(tokio::spawn(async move {
             let serving = async move {
@@ -343,6 +362,17 @@ impl GrpcServerManager {
                     info!(drain_secs = drain.as_secs(), "gRPC server received shutdown signal; letting the calls in flight finish");
                 }
             }
+            // Refused from now on, a connection goes to another engine at
+            // once. Left listening, as tonic leaves it until every connection
+            // has closed, it was accepted by the system and then waited,
+            // unserved, until this engine exited.
+            close_listener.close();
+            let drain = match drain_deadline.get() {
+                Some(deadline) => deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(std::time::Duration::from_secs(1)),
+                None => drain,
+            };
             match tokio::time::timeout(drain, &mut serving).await {
                 Ok(result) => {
                     result?;
@@ -562,6 +592,63 @@ impl HttpServerManager {
 /// `orcher_core::worker::liveness`. Handlers see the same connect info as on
 /// a plain TCP connection, so `Request::remote_addr` names the peer, which is
 /// what the liveness keys the connection by.
+/// The gRPC listener, which can be closed while tonic still holds it.
+struct ClosingListener {
+    listener: Arc<std::sync::Mutex<Option<tokio::net::TcpListener>>>,
+}
+
+/// Closes a [`ClosingListener`] from outside it.
+struct ListenerCloser {
+    listener: Arc<std::sync::Mutex<Option<tokio::net::TcpListener>>>,
+}
+
+impl ClosingListener {
+    fn new(listener: tokio::net::TcpListener) -> Self {
+        Self {
+            listener: Arc::new(std::sync::Mutex::new(Some(listener))),
+        }
+    }
+
+    fn closer(&self) -> ListenerCloser {
+        ListenerCloser {
+            listener: self.listener.clone(),
+        }
+    }
+}
+
+impl ListenerCloser {
+    /// Close the socket: a connection is refused from now on, and the
+    /// listener's stream ends.
+    fn close(&self) {
+        let closed = self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(closed);
+    }
+}
+
+impl tokio_stream::Stream for ClosingListener {
+    type Item = std::io::Result<tokio::net::TcpStream>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match listener.as_ref() {
+            Some(listener) => listener
+                .poll_accept(cx)
+                .map(|accepted| Some(accepted.map(|(stream, _)| stream))),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+}
+
 struct TrackedStream {
     inner: tokio::net::TcpStream,
     peer: Option<SocketAddr>,
@@ -780,6 +867,7 @@ mod tests {
             loopback: None,
             worker_sessions: None,
             database_probe: None,
+            drain_deadline: Arc::new(std::sync::OnceLock::new()),
         };
         manager
             .start(shutdown)

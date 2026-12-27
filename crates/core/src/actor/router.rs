@@ -23,7 +23,7 @@ use orcher_common::OrcherResult;
 use orcher_proto::orcher::v1::{ActorOperation, ExecutionStatus, OperationMode};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -277,6 +277,30 @@ struct KeyQueue {
     queue_id: u64,
 }
 
+/// The resource an operation failed for as its engine stopped
+/// ([`ActorRouter::drain`]).
+const STOPPING_ENGINE: &str = "stopping engine";
+
+/// The error of an operation its engine stopped before it finished.
+fn engine_stopped(operation_id: &str) -> orcher_common::error::OrcherError {
+    orcher_common::error::OrcherError::ResourceExhausted {
+        resource: STOPPING_ENGINE.to_string(),
+        message: format!(
+            "this engine stopped before actor operation {operation_id} finished; call again"
+        ),
+    }
+}
+
+/// Whether `error` is an operation failing because its engine stopped before
+/// it finished: it may not have run, and may be called again elsewhere.
+pub fn is_engine_stopping(error: &orcher_common::error::OrcherError) -> bool {
+    matches!(
+        error,
+        orcher_common::error::OrcherError::ResourceExhausted { resource, .. }
+            if resource == STOPPING_ENGINE
+    )
+}
+
 /// Actor router: fair readers–writer scheduling per actor key, with a
 /// polling dispatch model.
 #[derive(Clone)]
@@ -304,6 +328,10 @@ pub struct ActorRouter {
     /// The operation each running operation's execution id names, as the
     /// state calls name it.
     by_execution: Arc<DashMap<String, String>>,
+
+    /// Set once this engine has begun to stop: it admits no operation, and
+    /// waits only for those it already did.
+    stopping: Arc<AtomicBool>,
 }
 
 impl ActorRouter {
@@ -317,6 +345,7 @@ impl ActorRouter {
             queue_seq: Arc::new(AtomicU64::new(0)),
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
             by_execution: Arc::new(DashMap::new()),
+            stopping: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -586,7 +615,7 @@ impl ActorRouter {
             "Worker polling for operations: service_id={}, max_operations={}, timeout={:?}",
             service_id, max_operations, timeout
         );
-        let handoff = Arc::new(Handoff::new(registration));
+        let handoff = Arc::new(Handoff::new(registration, self.stopping.clone()));
         let _given_up = PutBackIfGivenUp {
             handoff: handoff.clone(),
             ready: self.ready.clone(),
@@ -1111,6 +1140,13 @@ impl ActorRouter {
             response_tx,
         } = op;
 
+        // Queued behind the instance's earlier operations when the engine
+        // began to stop: it never ran, and its caller may call again.
+        if self.is_stopping() {
+            let _ = response_tx.send(Err(engine_stopped(&operation_id)));
+            return futures::future::Either::Left(std::future::ready(()));
+        }
+
         let (done_tx, done_rx) = oneshot::channel();
         let is_shared = mode == OperationMode::Shared;
         let operation = ActorOperation {
@@ -1186,7 +1222,7 @@ impl ActorRouter {
             execution_id,
         };
 
-        async move {
+        futures::future::Either::Right(async move {
             let _forget = forget;
             // done_tx is fired or dropped exactly when the pending entry
             // leaves the map, so any resolution here means "finished".
@@ -1225,7 +1261,70 @@ impl ActorRouter {
                 }
                 shared_in_flight.remove_if(&actor_key, |_, count| *count == 0);
             }
+        })
+    }
+
+    /// Operations admitted and not yet ended, on every instance's queue.
+    async fn queued(&self) -> usize {
+        let counts: Vec<Arc<Mutex<usize>>> = self
+            .key_queues
+            .iter()
+            .map(|queue| queue.value().in_flight.clone())
+            .collect();
+        let mut queued = 0;
+        for count in counts {
+            queued += *count.lock().await;
         }
+        queued
+    }
+
+    /// Whether this engine has begun to stop, and admits no operation.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Stop admitting operations, and wait, for at most `budget`, for those
+    /// already admitted to finish. Their workers answer them on any engine,
+    /// and this one is still served, so most finish within a moment. Each
+    /// left at the end fails its invoker as one this engine could not wait
+    /// for, and is no longer offered; returns how many there were.
+    ///
+    /// Called before the engine stops serving: until it exits, the others
+    /// still send it the calls for the instances it owns, and an operation
+    /// admitted here could otherwise neither be answered while the server
+    /// drained nor be admitted again elsewhere until it exited.
+    pub async fn drain(&self, budget: Duration) -> usize {
+        self.stopping.store(true, Ordering::Release);
+        // Waiting polls look again, and answer with nothing: the operations
+        // go to workers polling other engines.
+        self.ready.wake_polls().await;
+        let deadline = tokio::time::Instant::now() + budget;
+        while (!self.pending_results.is_empty() || self.queued().await > 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let left: Vec<String> = self
+            .pending_results
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut failed = 0;
+        for operation_id in left {
+            self.ready.withdraw(&operation_id).await;
+            let gate = self
+                .pending_results
+                .get(&operation_id)
+                .map(|entry| entry.gate.clone());
+            if let Some(gate) = gate {
+                gate.end().await;
+            }
+            if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
+                failed += 1;
+                let _ = entry.response_tx.send(Err(engine_stopped(&operation_id)));
+            }
+        }
+        failed
     }
 
     /// Get number of active key queues (for monitoring)
@@ -1295,6 +1394,8 @@ struct Handoff {
     /// Woken when the poll is given up.
     given_up: tokio::sync::Notify,
     registration: Option<Arc<dyn PollRegistration>>,
+    /// The router's: a stopping engine hands out nothing.
+    stopping: Arc<AtomicBool>,
 }
 
 enum HandoffState {
@@ -1305,12 +1406,13 @@ enum HandoffState {
 }
 
 impl Handoff {
-    fn new(registration: Option<Arc<dyn PollRegistration>>) -> Self {
+    fn new(registration: Option<Arc<dyn PollRegistration>>, stopping: Arc<AtomicBool>) -> Self {
         Self {
             state: std::sync::Mutex::new(HandoffState::Taking),
             delivered: tokio::sync::Notify::new(),
             given_up: tokio::sync::Notify::new(),
             registration,
+            stopping,
         }
     }
 
@@ -1382,7 +1484,7 @@ impl Poll for Handoff {
     }
 
     async fn wanted(&self) -> bool {
-        if self.is_given_up() {
+        if self.is_given_up() || self.stopping.load(Ordering::Acquire) {
             return false;
         }
         match &self.registration {
@@ -1485,7 +1587,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let handoff = Arc::new(Handoff::new(None));
+        let handoff = Arc::new(Handoff::new(None, Arc::new(AtomicBool::new(false))));
         assert!(handoff.deliver(Ok(taken)).is_none());
         drop(PutBackIfGivenUp {
             handoff,
@@ -1496,7 +1598,7 @@ mod tests {
 
         // Given up while still taking: what it takes is put back.
         offer("late").await;
-        let handoff = Handoff::new(None);
+        let handoff = Handoff::new(None, Arc::new(AtomicBool::new(false)));
         assert!(handoff.give_up().is_none());
         assert!(!handoff.wanted().await);
         let taken = ready
@@ -1823,6 +1925,69 @@ mod tests {
 
         let result = rx.await.expect("channel closed");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_drain_waits_for_what_was_admitted_and_fails_what_is_left() {
+        let router = ActorRouter::new();
+        let (_, finished) = invoke(&router, "op", OperationMode::Exclusive).await;
+        let ops = poll_n(&router, 1).await;
+        let draining = {
+            let router = router.clone();
+            tokio::spawn(async move { router.drain(Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(router.is_stopping());
+        complete_ok(&router, &ops[0].operation_id).await;
+        assert_eq!(draining.await.expect("drain"), 0, "nothing was left");
+        assert!(finished.await.expect("answered").is_ok());
+
+        // Admitted before the stop, and never taken: failed at the deadline,
+        // as one its caller may call again.
+        let router = ActorRouter::new();
+        let (_, waiting) = invoke(&router, "op", OperationMode::Exclusive).await;
+        while router.pending_results_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(router.drain(Duration::from_millis(50)).await, 1);
+        let error = waiting.await.expect("answered").expect_err("failed");
+        assert!(is_engine_stopping(&error), "{error}");
+        assert_eq!(router.pending_results_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_operation_queued_at_the_stop_is_failed_without_running() {
+        let router = ActorRouter::new();
+        let (_, first) = invoke(&router, "op", OperationMode::Exclusive).await;
+        let (_, second) = invoke(&router, "op", OperationMode::Exclusive).await;
+        let ops = poll_n(&router, 1).await;
+        let draining = {
+            let router = router.clone();
+            tokio::spawn(async move { router.drain(Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        complete_ok(&router, &ops[0].operation_id).await;
+        assert_eq!(draining.await.expect("drain"), 0);
+        assert!(first.await.expect("answered").is_ok());
+        let error = second.await.expect("answered").expect_err("not run");
+        assert!(is_engine_stopping(&error), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_stopping_engine_hands_out_nothing() {
+        let router = ActorRouter::new();
+        invoke(&router, "op", OperationMode::Exclusive).await;
+        router.stopping.store(true, Ordering::Release);
+        let ops = router
+            .poll_operations(
+                "test-worker",
+                16,
+                Duration::from_millis(100),
+                &test_handlers(),
+            )
+            .await
+            .expect("poll");
+        assert!(ops.is_empty(), "handed out {}", ops.len());
     }
 
     #[tokio::test]
