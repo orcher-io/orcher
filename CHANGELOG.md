@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.7.21](https://github.com/orcher-io/orcher/compare/v0.7.20...v0.7.21) (2026-12-27)
+
+
+### Features
+
+* send activations too large for the worker in journal parts ([#342](https://github.com/orcher-io/orcher/issues/342)) ([af9bd8a](https://github.com/orcher-io/orcher/commit/af9bd8a6675edff0c4b657d7dea4f10bd7f6e93d))
+
+
+### Bug Fixes
+
+* **journal:** limit activations sent in parts and size journal reads in the database ([#346](https://github.com/orcher-io/orcher/issues/346)) ([d5edfa9](https://github.com/orcher-io/orcher/commit/d5edfa96b0bfec0de02ab0848903a48992f3ef5b))
+* **k8s:** size the bundle's pools for the listener connections ([#350](https://github.com/orcher-io/orcher/issues/350)) ([0304b89](https://github.com/orcher-io/orcher/commit/0304b896c50ae76a223b922ebe910eb7d0a9d151))
+* **metrics:** answer a scrape within seconds while the database is down ([#344](https://github.com/orcher-io/orcher/issues/344)) ([fe885bb](https://github.com/orcher-io/orcher/commit/fe885bbc8c42c548fae47f9d30439b6d6df6db64))
+* **retention:** delete a run's step rows with the run ([#343](https://github.com/orcher-io/orcher/issues/343)) ([3ba6822](https://github.com/orcher-io/orcher/commit/3ba68223ead81e43b91ea2c269d270e0b4a26e49))
+* **storage:** give change listeners their own connections, not the pool's ([#347](https://github.com/orcher-io/orcher/issues/347)) ([63034b3](https://github.com/orcher-io/orcher/commit/63034b33e3e793208972006e7f7c322f1c0ac1e2))
+* **workflows:** deliver a sent event once, and never lose it ([#351](https://github.com/orcher-io/orcher/issues/351)) ([c42106b](https://github.com/orcher-io/orcher/commit/c42106b9f0f22f2eeaadf1994c1944ebda395aed))
+
+
+### Documentation
+
+* **upgrading:** say a retried event can arrive late, and check event_sends before a rollback ([#356](https://github.com/orcher-io/orcher/issues/356)) ([f3481f1](https://github.com/orcher-io/orcher/commit/f3481f1af86bc7196a7df303353d994d1e8e457f))
+
 ## [0.7.20](https://github.com/orcher-io/orcher/compare/v0.7.19...v0.7.20) (2026-12-26)
 
 
