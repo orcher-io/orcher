@@ -175,6 +175,7 @@ fn describe_orcher_metrics() {
         crate::metrics::storage::describe_db_pool_metrics();
         crate::metrics::sharding::describe_sharding_metrics();
         crate::metrics::async_writer::describe_async_writer_metrics();
+        crate::metrics::worker_session::describe_worker_session_metrics();
     }
 }
 

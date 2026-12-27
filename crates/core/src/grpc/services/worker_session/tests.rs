@@ -38,6 +38,8 @@ struct Fake {
     ready: Notify,
     /// The `max` of every request on the poll path, in order.
     asked: Mutex<Vec<u32>>,
+    /// The transport the metrics of every task request were labelled with.
+    transports: Mutex<Vec<orcher_monitoring::metrics::polling::Transport>>,
     /// The held runs of every activation poll that restricted itself to them.
     held_polls: Mutex<Vec<HeldRuns>>,
     handled: Mutex<Vec<worker_message::Message>>,
@@ -83,6 +85,7 @@ impl Default for Fake {
             activations: Default::default(),
             ready: Default::default(),
             asked: Default::default(),
+            transports: Default::default(),
             held_polls: Default::default(),
             handled: Default::default(),
             drained: Default::default(),
@@ -160,6 +163,10 @@ impl Delivery for Fake {
         poll: PollTaskExecutionRequest,
         max: u32,
     ) -> Result<Vec<PollTaskExecutionResponse>, Status> {
+        self.transports
+            .lock()
+            .unwrap()
+            .push(orcher_monitoring::metrics::polling::Transport::current());
         if poll.task_queue == "forbidden" {
             return Err(Status::permission_denied("not your queue"));
         }
@@ -560,6 +567,28 @@ async fn work_is_pushed_up_to_the_credit_granted() {
     );
 }
 
+/// Work claimed for a stream is counted as the stream's in the poll and
+/// schedule-to-start metrics, which the claim code records.
+#[tokio::test]
+async fn work_claimed_for_a_stream_is_labelled_stream() {
+    use orcher_monitoring::metrics::polling::Transport;
+    let fake = Arc::new(Fake::default());
+    fake.add_tasks(1);
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Task(_)
+    ));
+    let transports = fake.transports.lock().unwrap().clone();
+    assert!(!transports.is_empty());
+    assert!(
+        transports.iter().all(|t| *t == Transport::Stream),
+        "{transports:?}"
+    );
+    assert_eq!(Transport::current(), Transport::Poll, "outside a stream");
+}
+
 /// Credit beyond one request's share is asked for by more requests at once,
 /// as a polling worker keeps several polls open; credit granted while one
 /// waits starts another rather than waiting for it.
@@ -794,6 +823,79 @@ async fn a_closed_session_is_deregistered() {
         *fake.deregistrations.lock().unwrap(),
         vec!["registration-1".to_string()]
     );
+}
+
+/// Sessions are counted as they open and end: a drained one as shut down,
+/// one whose stream closed without a drain as disconnected, and one that
+/// never opened as refused.
+#[test]
+fn sessions_are_counted_as_they_open_and_end() {
+    use orcher_monitoring::metrics::testing::Recorded;
+    use orcher_monitoring::metrics::worker_session::names;
+
+    /// Open a session, register it, optionally drain it, and close it.
+    async fn session(fake: &Arc<Fake>, drain: bool) {
+        let (mut worker, _) = open(fake, hello()).await;
+        worker.grant(vec![tasks("orders", 1)]).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.registered_queues.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "not registered in time");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if drain {
+            worker
+                .send(
+                    1,
+                    worker_message::Message::Drain(Drain {
+                        reason: "deploy".into(),
+                    }),
+                )
+                .await;
+            let _ = worker.next().await;
+        }
+        let deregistered = fake.deregistered.notified();
+        drop(worker);
+        tokio::time::timeout(Duration::from_secs(5), deregistered)
+            .await
+            .expect("deregistered in time");
+    }
+
+    // Its own current-thread runtime, so the sessions' tasks record where
+    // the test reads.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let recorded = Recorded::capture(|| {
+        runtime.block_on(async {
+            session(&Arc::new(Fake::default()), true).await;
+            session(&Arc::new(Fake::default()), false).await;
+            let (_still_open, _) = open(&Arc::new(Fake::default()), hello()).await;
+            let mut client = serve(Arc::new(Fake::default())).await;
+            let (send, rx) = mpsc::channel(4);
+            send.send(WorkerMessage {
+                request_id: 0,
+                message: Some(worker_message::Message::Ping(Ping { nonce: 1 })),
+            })
+            .await
+            .unwrap();
+            assert!(client.open(receiver_stream(rx)).await.is_err());
+        })
+    });
+    assert_eq!(recorded.counter(names::SESSIONS_OPENED_TOTAL), 3);
+    assert_eq!(recorded.gauge(names::SESSIONS_OPEN), Some(1.0));
+    for (reason, count) in [
+        ("shutdown", 1),
+        ("disconnected", 1),
+        ("refused", 1),
+        ("error", 0),
+    ] {
+        assert_eq!(
+            recorded.counter_with(names::SESSIONS_ENDED_TOTAL, "reason", reason),
+            count,
+            "{reason}"
+        );
+    }
 }
 
 /// The worker is registered once, at its first credit, under the queue that
