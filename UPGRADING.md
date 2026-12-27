@@ -9,6 +9,12 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- New call `ExecutionService.CheckRuns` (orcher-proto 0.43): a worker names
+  up to 1,000 execution ids and learns which runs are no longer open, and
+  nothing else about them. It needs a polling right (`workers:run`). A run
+  that is missing, or in another organization or namespace, answers "not
+  open". Workers use it to close what they hold for a run once it closes;
+  an older engine answers UNIMPLEMENTED.
 - Change listeners (new work, cache invalidations, schedule changes, worker
   shutdowns, retries, actors, run streams, key revocations) now hold
   connections of their own instead of taking them from the engine's pool:

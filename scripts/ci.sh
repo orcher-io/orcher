@@ -218,6 +218,7 @@ GUARDS=(
   "Tasks — a retry policy is evaluated and a retry scheduled as it says|--test task_retry_policy_tests -- --include-ignored --test-threads=1"
   "Tasks — a task's result reaches its workflow with the numbers it returned|--test float_roundtrip -- --include-ignored --test-threads=1"
   "Answers — a worker's answer to a query or update reaches only the run it was asked of, from a caller acting for it|--test workflow_answers -- --include-ignored --test-threads=1"
+  "Run checks — a worker learns only which of its runs are no longer open, never of another organization's or namespace's|--test check_runs -- --include-ignored --test-threads=1"
   "Metrics — storage operations are counted|--test metrics_storage_test -- --include-ignored --test-threads=1"
 )
 

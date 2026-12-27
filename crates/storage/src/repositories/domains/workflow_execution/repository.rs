@@ -2292,6 +2292,38 @@ impl WorkflowExecutionRepository {
         }
     }
 
+    /// Of the runs `execution_ids` names, those that are open ([`STILL_LIVE`])
+    /// in `namespace` and, when given, `organization_id`, on every database.
+    /// A run that is missing, closed, or in another organization or namespace
+    /// is left out alike. A failed read is an error, never "not open".
+    pub async fn open_runs(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        execution_ids: &[String],
+    ) -> OrcherResult<std::collections::HashSet<String>> {
+        let mut open = std::collections::HashSet::new();
+        if execution_ids.is_empty() {
+            return Ok(open);
+        }
+        let statement = format!(
+            "SELECT execution_id FROM workflow_executions \
+             WHERE execution_id = ANY($1) AND namespace = $2 \
+               AND ($3::uuid IS NULL OR organization_id = $3) AND {STILL_LIVE}"
+        );
+        for pool in self.scan_pools() {
+            let rows: Vec<String> = sqlx::query_scalar(&statement)
+                .bind(execution_ids)
+                .bind(namespace)
+                .bind(organization_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("Failed to check runs: {e}")))?;
+            open.extend(rows);
+        }
+        Ok(open)
+    }
+
     /// Create a new workflow execution
     pub async fn create(&self, execution: &WorkflowExecution) -> OrcherResult<WorkflowExecution> {
         debug!(
