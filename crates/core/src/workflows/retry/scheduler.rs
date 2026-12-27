@@ -7,7 +7,7 @@ use orcher_storage::repositories::domains::workflow_execution::is_workflow_id_he
 use orcher_storage::repositories::domains::workflow_execution::repository::WorkflowExecutionRepository;
 use orcher_storage::schema::types::execution::WorkflowExecution;
 use serde::Deserialize;
-use sqlx::postgres::{PgListener, PgNotification};
+use sqlx::postgres::PgNotification;
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -951,7 +951,7 @@ impl WorkflowRetryScheduler {
             }
 
             // Create listener
-            let mut listener = match PgListener::connect_with(pool.as_ref()).await {
+            let mut listener = match orcher_storage::notifications::listen_on(pool.as_ref()).await {
                 Ok(l) => l,
                 Err(e) => {
                     error!(error = %e, "Failed to create PostgreSQL listener, retrying in 5s...");

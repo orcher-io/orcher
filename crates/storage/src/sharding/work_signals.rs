@@ -39,7 +39,6 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgListener;
 use sqlx::PgPool;
 use tokio::sync::Notify;
 use tracing::{debug, warn};
@@ -676,7 +675,7 @@ impl WorkSignals {
 
     async fn listen_loop(self: Arc<Self>, database: usize, pool: PgPool) {
         loop {
-            match PgListener::connect_with(&pool).await {
+            match crate::notifications::listen_on(&pool).await {
                 Ok(mut listener) => match listener.listen(WORK_CHANNEL).await {
                     Ok(()) => {
                         // Anything announced while not listening was missed.

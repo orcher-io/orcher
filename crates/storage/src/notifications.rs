@@ -25,6 +25,25 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONNECT_DIRECTLY: &str = "connect the engine to PostgreSQL directly, or through a \
      pooler in session mode: a pooler in transaction mode does not deliver notifications";
 
+/// A listener on the database `pool` connects to, on a connection of its own
+/// rather than one of `pool`'s.
+///
+/// A listener keeps its connection for as long as it listens, so one taken
+/// from the engine's pool is a connection the pool's work never gets back.
+/// Each listener took one, and the work was left the rest: with a small pool
+/// the listeners and the activations holding connections took them all, and
+/// no completion could get the connection it needed. A listener now holds a
+/// connection outside the pool, with the pool's settings, and reconnects on
+/// it as before.
+pub async fn listen_on(pool: &PgPool) -> sqlx::Result<PgListener> {
+    let own = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(0)
+        .acquire_timeout(pool.options().get_acquire_timeout())
+        .connect_lazy_with((*pool.connect_options()).clone());
+    PgListener::connect_with(&own).await
+}
+
 /// A channel no other listener uses, for one probe.
 pub fn probe_channel() -> String {
     format!("orcher_probe_{}", Uuid::new_v4().simple())
@@ -67,7 +86,7 @@ pub async fn probe(listener: &mut PgListener, pool: &PgPool) -> sqlx::Result<boo
 /// Refuse a database whose connections do not hear notifications. `label`
 /// names it in the error (never its URL, which carries credentials).
 pub async fn ensure_notifications_heard(label: &str, pool: &PgPool) -> Result<(), String> {
-    let mut listener = PgListener::connect_with(pool)
+    let mut listener = listen_on(pool)
         .await
         .map_err(|e| format!("{label}: cannot open a connection to listen on: {e}"))?;
     match probe(&mut listener, pool).await {

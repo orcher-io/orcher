@@ -526,9 +526,8 @@ impl ReadyOperations for DbReadyOperations {
 /// until the process ends, reconnecting if the connection drops; on
 /// reconnecting it wakes them anyway, since an offer may have been missed.
 async fn follow_offers(pool: PgPool, offered: Arc<Notify>) {
-    use sqlx::postgres::PgListener;
     loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
+        let mut listener = match orcher_storage::notifications::listen_on(&pool).await {
             Ok(listener) => listener,
             Err(e) => {
                 warn!(error = %e, "Cannot follow actor operation offers; retrying");

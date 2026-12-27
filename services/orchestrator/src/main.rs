@@ -276,6 +276,9 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(bytes) = env_number("ORCHER_PAYLOAD_MAX_BYTES").filter(|n| *n > 0) {
         config.limits.payload_max_bytes = bytes as usize;
     }
+    if let Some(bytes) = env_number("ORCHER_JOURNAL_MAX_BYTES").filter(|n| *n > 0) {
+        config.limits.journal_max_bytes = Some(bytes as usize);
+    }
     if let Some(secs) = env_number("ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS").filter(|n| *n > 0) {
         config.actor_streams.keep_for_secs = secs as u64;
     }
@@ -412,6 +415,16 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(80);
+    // Half the pool is room for activations holding a connection while their
+    // completion runs, and half for the work they wait on. Below this there is
+    // too little of either to complete a workflow under load, and the engine
+    // would accept work it could not finish.
+    const MIN_PG_CONNECTIONS: u32 = 4;
+    anyhow::ensure!(
+        pg_max_connections >= MIN_PG_CONNECTIONS,
+        "ORCHER_PG_MAX_CONNECTIONS is {pg_max_connections}; it must be at least \
+         {MIN_PG_CONNECTIONS}"
+    );
     let pg_min_connections = std::env::var("ORCHER_PG_MIN_CONNECTIONS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())

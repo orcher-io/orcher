@@ -77,7 +77,6 @@ use orcher_storage::repositories::domains::worker::{
     ttl_for, ShutdownLimits, WorkerShutdown, WorkerShutdownRepository, MAX_NOTICE_BYTES,
     WORKER_SHUTDOWN_CHANNEL,
 };
-use sqlx::postgres::PgListener;
 use sqlx::PgPool;
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
@@ -628,7 +627,7 @@ impl WorkerShutdowns {
         repository: &WorkerShutdownRepository,
         pause: &mut Duration,
     ) -> Result<(), sqlx::Error> {
-        let mut listener = PgListener::connect_with(pool).await?;
+        let mut listener = orcher_storage::notifications::listen_on(pool).await?;
         listener.listen(WORKER_SHUTDOWN_CHANNEL).await?;
         // Subscribed first, read second: a shutdown recorded in between is
         // both read and heard, which is harmless, rather than neither. Read

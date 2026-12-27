@@ -8,6 +8,14 @@ metadata:
     component: coordination
 spec:
   replicas: 3
+  # Replace one pod at a time and add none: a rollout never runs more pods
+  # than the HPA's maximum, so it stays within the connections counted in
+  # README "Sizing Postgres connections". At least 3 pods keep two serving.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: orchestrator
@@ -78,12 +86,14 @@ spec:
             - name: ORCHER_CLUSTER_HEARTBEAT_SECS
               value: "5"
             # --- connection pool --------------------------------------------
-            # Per-pod pool cap. The HPA's maxReplicas (6) x 14 = 84 stays
-            # below PostgreSQL's default max_connections of 100, with room for
-            # the migration Job and admin sessions. Raise the two together
-            # with max_connections. See README "Sizing Postgres connections".
+            # Per-pod pool cap for work. Each pod also opens up to 9
+            # connections for change listeners, so the HPA's maxReplicas (6) x
+            # (6 + 9) = 90 stays below PostgreSQL's default max_connections of
+            # 100, with room for the migration Job and admin sessions. Raise
+            # the two together with max_connections. See README "Sizing
+            # Postgres connections".
             - name: ORCHER_PG_MAX_CONNECTIONS
-              value: "14"
+              value: "6"
             - name: ORCHER_PG_MIN_CONNECTIONS
               value: "4"
             - name: LOG_LEVEL

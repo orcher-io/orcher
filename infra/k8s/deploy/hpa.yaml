@@ -12,8 +12,9 @@ spec:
     kind: Deployment
     name: orchestrator
   minReplicas: 3
-  # Times ORCHER_PG_MAX_CONNECTIONS in deployment.yaml, below PostgreSQL's
-  # max_connections: see README "Sizing Postgres connections".
+  # Times (ORCHER_PG_MAX_CONNECTIONS in deployment.yaml + 9 listener
+  # connections), below PostgreSQL's max_connections: see README "Sizing
+  # Postgres connections".
   maxReplicas: 6
   metrics:
     - type: Resource

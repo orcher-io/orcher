@@ -78,6 +78,10 @@ pub struct PayloadLimits {
     pub max_message_bytes: usize,
     /// The largest single payload accepted.
     pub payload_max_bytes: usize,
+    /// The largest activation a worker reading journals in parts is sent,
+    /// as encoded, all its parts together: what it carries, not payloads a
+    /// worker is no longer sent. One larger fails its run.
+    pub journal_max_bytes: usize,
 }
 
 impl Default for PayloadLimits {
@@ -85,6 +89,9 @@ impl Default for PayloadLimits {
         Self {
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             payload_max_bytes: DEFAULT_PAYLOAD_MAX_BYTES,
+            // The message limit: the largest activation that could be sent
+            // before journals were read in parts.
+            journal_max_bytes: DEFAULT_MAX_MESSAGE_BYTES,
         }
     }
 }
@@ -190,6 +197,7 @@ mod tests {
         let limits = PayloadLimits {
             max_message_bytes: 32 * MIB,
             payload_max_bytes: 4 * MIB,
+            ..PayloadLimits::default()
         };
         assert!(limits.check("task result", 4 * MIB).is_ok());
         let reason = limits

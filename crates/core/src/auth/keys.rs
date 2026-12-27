@@ -244,13 +244,12 @@ async fn feed_revocations(pool: sqlx::PgPool, cache: Arc<CachedAuthenticator>) {
     use orcher_storage::notifications::{
         probe_channel, send_probe, CONNECT_DIRECTLY, PROBE_TIMEOUT,
     };
-    use sqlx::postgres::PgListener;
     use tokio::time::{sleep_until, Instant};
 
     let probe = probe_channel();
     loop {
         let listener = async {
-            let mut listener = PgListener::connect_with(&pool).await?;
+            let mut listener = orcher_storage::notifications::listen_on(&pool).await?;
             // A lost connection is reported as `None` at once, and connected
             // again by the next read: reconnecting inside the read could be
             // cut short by the select below, and the `None` lost with it.
