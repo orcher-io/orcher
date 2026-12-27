@@ -1698,6 +1698,20 @@ pub const STILL_LIVE: &str = "(status NOT IN ('completed', 'failed', 'cancelled'
      OR (status IN ('failed', 'timed_out') AND retries_settled_at IS NULL \
          AND retry_count < max_retries AND next_retry_at IS NOT NULL))";
 
+/// Whether a run is open to the workers that hold something for it, such as
+/// a session: [`STILL_LIVE`], and also a failure whose retry is not decided
+/// yet but may be (`retries_settled_at` unset, retries left), whatever
+/// `next_retry_at` says, and a run timeout with a retry scheduled (the form of
+/// `HOLDS_OPEN`). STILL_LIVE leaves that moment out for cancels; a
+/// worker that read it as closed would close a live run's session for good,
+/// and a lost decision is picked up again only after 30 seconds.
+pub const OPEN_TO_WORKERS: &str =
+    "(status NOT IN ('completed', 'failed', 'cancelled', 'terminated', \
+     'timed_out', 'restarted_fresh', 'reset') \
+     OR (retries_settled_at IS NULL AND retry_count < max_retries \
+         AND (status = 'failed' \
+              OR (status = 'timed_out' AND next_retry_at IS NOT NULL))))";
+
 /// SQL list: the statuses of a run that has not ended, every status V003's
 /// check allows but the seven a run ends in (completed, failed, cancelled,
 /// terminated, timed_out, restarted_fresh, reset). Sweeps that run every few
@@ -2290,6 +2304,38 @@ impl WorkflowExecutionRepository {
             Some(resolver) => resolver.all_pools(),
             None => vec![&self.pool],
         }
+    }
+
+    /// Of the runs `execution_ids` names, those that are open ([`OPEN_TO_WORKERS`])
+    /// in `namespace` and, when given, `organization_id`, on every database.
+    /// A run that is missing, closed, or in another organization or namespace
+    /// is left out alike. A failed read is an error, never "not open".
+    pub async fn open_runs(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        execution_ids: &[String],
+    ) -> OrcherResult<std::collections::HashSet<String>> {
+        let mut open = std::collections::HashSet::new();
+        if execution_ids.is_empty() {
+            return Ok(open);
+        }
+        let statement = format!(
+            "SELECT execution_id FROM workflow_executions \
+             WHERE execution_id = ANY($1) AND namespace = $2 \
+               AND ($3::uuid IS NULL OR organization_id = $3) AND {OPEN_TO_WORKERS}"
+        );
+        for pool in self.scan_pools() {
+            let rows: Vec<String> = sqlx::query_scalar(&statement)
+                .bind(execution_ids)
+                .bind(namespace)
+                .bind(organization_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| OrcherError::internal(format!("Failed to check runs: {e}")))?;
+            open.extend(rows);
+        }
+        Ok(open)
     }
 
     /// Create a new workflow execution

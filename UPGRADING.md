@@ -9,6 +9,12 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- New call `ExecutionService.CheckRuns` (orcher-proto 0.43): a worker names
+  up to 1,000 execution ids and learns which runs are no longer open, and
+  nothing else about them. It needs a polling right (`workers:run`). A run
+  that is missing, or in another organization or namespace, answers "not
+  open". Workers use it to close what they hold for a run once it closes;
+  an older engine answers UNIMPLEMENTED.
 - Worker stream metrics. `orcher_worker_sessions_open` (gauge),
   `orcher_worker_sessions_opened_total{resumed}`,
   `orcher_worker_sessions_ended_total{reason}` (`shutdown`, `disconnected`,
@@ -20,6 +26,9 @@ is missing). The release pull request names that section with its version.
   `orcher_task_schedule_to_start_seconds` now carry `transport` (`poll` or
   `stream`). Queries that sum over those series are unchanged; a query that
   matches every label exactly needs the new one.
+
+## 0.7.21
+
 - An event one workflow sends another (the SendEvent command) is now
   delivered once and never lost. The send is recorded in the sender's
   journal and owed in a new table, `event_sends`, in one transaction; the

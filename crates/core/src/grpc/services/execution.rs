@@ -3458,6 +3458,11 @@ fn replay_judgement(
     })
 }
 
+/// The most runs one CheckRuns call may ask about.
+pub const MAX_CHECKED_RUNS: usize = 1000;
+/// The longest id CheckRuns takes as an execution id.
+const MAX_RUN_ID_LEN: usize = 256;
+
 #[tonic::async_trait]
 impl ExecutionServiceTrait for ExecutionService {
     /// Poll for workflow execution work
@@ -6458,6 +6463,69 @@ impl ExecutionServiceTrait for ExecutionService {
         )
         .await?;
         Ok(Response::new(ReleaseWorkflowExecutionResponse {}))
+    }
+
+    /// Which of the runs a worker names are no longer open: open or not,
+    /// nothing else. A missing run and one out of the caller's organization
+    /// or namespace both answer "not open"; a failed read is an error.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        runs = request.get_ref().execution_ids.len()
+    ))]
+    async fn check_runs(
+        &self,
+        request: Request<orcher_proto::orcher::v1::CheckRunsRequest>,
+    ) -> Result<Response<orcher_proto::orcher::v1::CheckRunsResponse>, Status> {
+        let namespace = match request.get_ref().namespace.as_str() {
+            "" => "default".to_string(),
+            namespace => namespace.to_string(),
+        };
+        // A worker's call: either polling right is enough, in the
+        // credential's own namespace.
+        if let Some(identity) = request.extensions().get::<ServiceIdentity>() {
+            crate::grpc::auth::check_operation(identity, ServiceOperation::PollWorkflowSteps)
+                .or_else(|_| {
+                    crate::grpc::auth::check_operation(
+                        identity,
+                        ServiceOperation::PollActivityTasks,
+                    )
+                })?;
+            crate::grpc::auth::check_namespace(identity, &namespace)?;
+        }
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let ids = &request.get_ref().execution_ids;
+        if ids.len() > MAX_CHECKED_RUNS {
+            return Err(Status::invalid_argument(format!(
+                "at most {MAX_CHECKED_RUNS} execution ids per call, not {}",
+                ids.len()
+            )));
+        }
+        if let Some(bad) = ids
+            .iter()
+            .find(|id| id.is_empty() || id.len() > MAX_RUN_ID_LEN || id.contains('\0'))
+        {
+            return Err(Status::invalid_argument(format!(
+                "not an execution id: {:?}",
+                bad.chars().take(64).collect::<String>()
+            )));
+        }
+        let open = self
+            .workflow_execution_repository
+            .open_runs(caller, &namespace, ids)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, runs = ids.len(), "CheckRuns could not read the runs");
+                Status::unavailable("could not check the runs; try again")
+            })?;
+        let mut closed: Vec<String> = ids
+            .iter()
+            .filter(|id| !open.contains(*id))
+            .cloned()
+            .collect();
+        closed.dedup();
+        Ok(Response::new(orcher_proto::orcher::v1::CheckRunsResponse {
+            closed_execution_ids: closed,
+        }))
     }
 
     /// The rest of an activation sent with part of its journal
