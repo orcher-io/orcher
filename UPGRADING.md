@@ -20,7 +20,13 @@ is missing). The release pull request names that section with its version.
   its step id (`SendEventCommandAttributes.step_id`, orcher-proto 0.43);
   workers that do not send it still get the event delivered once per command,
   without that check. Migration V124 builds two partial journal indexes
-  concurrently.
+  concurrently. A retried send can arrive after later sends from the same
+  workflow to the same target: events are delivered once, but not yet in
+  order when a delivery had to be retried. Before rolling back to an older
+  engine, check that `event_sends` is empty (`SELECT count(*) FROM
+  event_sends`) before the last engine of this release stops: older engines
+  have no sweep, so a send still owed waits until an engine of this release
+  or later runs again.
 - Change listeners (new work, cache invalidations, schedule changes, worker
   shutdowns, retries, actors, run streams, key revocations) now hold
   connections of their own instead of taking them from the engine's pool:
