@@ -1013,8 +1013,9 @@ impl JournalRepository {
         let result = sqlx::query(
             r#"
             SELECT MAX(event_id) as max_id
-            FROM workflow_execution_journal
-            WHERE workflow_id = $1 AND execution_id = $2
+            FROM (SELECT event_id FROM workflow_execution_journal
+                  WHERE workflow_id = $1 AND execution_id = $2
+                  ORDER BY event_id DESC LIMIT 1) last
             "#,
         )
         .bind(workflow_id)
