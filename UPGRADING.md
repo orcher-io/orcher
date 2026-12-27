@@ -9,6 +9,18 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- An event one workflow sends another (the SendEvent command) is now
+  delivered once and never lost. The send is recorded in the sender's
+  journal and owed in a new table, `event_sends`, in one transaction; the
+  target saves it once by its send id, and a delivery that fails, or that an
+  engine stopped before finishing, is retried by a sweep every 5 seconds on
+  every engine. Before, a failed delivery was only logged, and a completion
+  applied twice delivered the event twice. A send to a workflow that does not
+  exist is still dropped, with a warning. Workers recognise a repeated send by
+  its step id (`SendEventCommandAttributes.step_id`, orcher-proto 0.43);
+  workers that do not send it still get the event delivered once per command,
+  without that check. Migration V124 builds two partial journal indexes
+  concurrently.
 - Change listeners (new work, cache invalidations, schedule changes, worker
   shutdowns, retries, actors, run streams, key revocations) now hold
   connections of their own instead of taking them from the engine's pool:

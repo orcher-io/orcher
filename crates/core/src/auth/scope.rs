@@ -205,7 +205,8 @@ pub fn also_granted_by(path: &str) -> Option<Scope> {
     }
 }
 
-const EXECUTION_METHODS: [&str; 19] = [
+const EXECUTION_METHODS: [&str; 20] = [
+    "CheckRuns",
     "PollWorkflowExecution",
     "PollTaskExecution",
     "PollWorkflowExecutions",

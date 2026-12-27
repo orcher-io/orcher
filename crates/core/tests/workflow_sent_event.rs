@@ -27,6 +27,7 @@ use orcher_core::engine::queues::outbox::OutboxQueue;
 use orcher_core::engine::WorkflowCoordinator;
 use orcher_core::events::EventBus;
 use orcher_core::grpc::services::ExecutionService;
+use orcher_core::workflows::event_delivery::EventDelivery;
 use orcher_core::workflows::{
     ChildWorkflowManager, CommandProcessor, JournalService, WorkflowExecutionService,
 };
@@ -72,6 +73,8 @@ async fn pool() -> PgPool {
 /// One engine's completion path, routed across `shards` when given.
 struct Engine {
     service: ExecutionService,
+    commands: Arc<CommandProcessor>,
+    delivery: EventDelivery,
     executions: Arc<WorkflowExecutionRepository>,
     journal: Arc<JournalRepository>,
 }
@@ -128,8 +131,11 @@ async fn engine(pool: &PgPool, shards: Option<Arc<dyn ShardPoolResolver>>) -> En
     )
     .with_coordinator(coordinator)
     .with_polling_manager(polling_manager.clone());
+    let command_processor = Arc::new(command_processor);
+    let delivery = EventDelivery::new(journal_repo.clone(), exec_repo.clone())
+        .with_wake(polling_manager.clone());
     let service = ExecutionService::new(
-        Arc::new(command_processor),
+        command_processor.clone(),
         polling_manager,
         execution_log_repo as Arc<dyn ExecutionLogRepository>,
         journal_repo.clone(),
@@ -139,6 +145,8 @@ async fn engine(pool: &PgPool, shards: Option<Arc<dyn ShardPoolResolver>>) -> En
     );
     Engine {
         service,
+        commands: command_processor,
+        delivery,
         executions: exec_repo,
         journal: journal_repo,
     }
@@ -193,6 +201,15 @@ fn send_event(target_workflow_id: &str) -> Command {
             ..Default::default()
         })),
     }
+}
+
+/// [`send_event`] as the kernel issues it, with the send's step id.
+fn send_step(target_workflow_id: &str, step_id: &str) -> Command {
+    let mut command = send_event(target_workflow_id);
+    if let Some(command::Attributes::SendEvent(attrs)) = command.attributes.as_mut() {
+        attrs.step_id = step_id.to_string();
+    }
+    command
 }
 
 /// The sender's activation completes with `commands`, as its worker reports.
@@ -267,6 +284,10 @@ async fn cleanup(db: &PgPool, runs: &[(Uuid, &str)]) {
             ),
             (
                 "DELETE FROM workflow_execution_logs WHERE execution_id = $1",
+                execution_id.to_string(),
+            ),
+            (
+                "DELETE FROM event_sends WHERE sender_execution_id = $1",
                 execution_id.to_string(),
             ),
             (
@@ -487,4 +508,210 @@ async fn an_event_reaches_a_target_on_another_shard_database() {
     let a = std::iter::repeat_with(Uuid::new_v4).find(on(0)).unwrap();
     let b = std::iter::repeat_with(Uuid::new_v4).find(on(1)).unwrap();
     a_sent_event_reaches_its_target(&engine, a, &pool, b, &shard_db).await;
+}
+
+/// A sender and a target parked on the event, on the test database.
+async fn sender_and_target(engine: &Engine, pool: &PgPool) -> (Run, Run) {
+    let a = running(
+        engine,
+        pool,
+        Uuid::new_v4(),
+        &format!("sender-{}", Uuid::new_v4()),
+    )
+    .await;
+    let b_workflow_id = format!("receiver-{}", Uuid::new_v4());
+    let b = running(engine, pool, Uuid::new_v4(), &b_workflow_id).await;
+    complete(engine, b.0, &b.1, &b.2, vec![])
+        .await
+        .expect("the target's completion is accepted");
+    (
+        Run {
+            id: a.0,
+            execution: a.1,
+            token: a.2,
+            workflow_id: String::new(),
+        },
+        Run {
+            id: b.0,
+            execution: b.1,
+            token: b.2,
+            workflow_id: b_workflow_id,
+        },
+    )
+}
+
+struct Run {
+    id: Uuid,
+    execution: String,
+    token: String,
+    workflow_id: String,
+}
+
+/// The events the target holds, as its worker replays them once handed out.
+async fn received(engine: &Engine, target: &Run) -> Vec<(String, Vec<u8>)> {
+    let _ = engine
+        .executions
+        .claim_execution_by_id(&target.execution, WORKER, 300, None, None)
+        .await
+        .expect("claim the target");
+    events_the_target_replays(engine, &target.execution).await
+}
+
+async fn owed_sends(pool: &PgPool, sender: &Run) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM event_sends WHERE sender_execution_id = $1")
+        .bind(&sender.execution)
+        .fetch_one(pool)
+        .await
+        .expect("count owed sends")
+}
+
+/// The engine applied the completion's send and stopped before recording the
+/// activation applied, so the worker sends the same completion again. The
+/// target holds the event once.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_applied_again_does_not_deliver_its_event_twice() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    let commands = vec![send_step(&b.workflow_id, "send-0")];
+
+    // What the stopped engine got through: the commands, not the record that
+    // the activation was applied.
+    engine
+        .commands
+        .process_commands(&a.id.to_string(), &a.execution, NAMESPACE, commands.clone())
+        .await
+        .expect("the send is applied");
+    complete(&engine, a.id, &a.execution, &a.token, commands)
+        .await
+        .expect("the repeated completion is accepted");
+    let events = received(&engine, &b).await;
+    let owed = owed_sends(&pool, &a).await;
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert_eq!(
+        events,
+        vec![(EVENT.to_string(), PAYLOAD.to_vec())],
+        "the target holds the event once"
+    );
+    assert_eq!(owed, 0, "nothing is left owed");
+}
+
+/// The engine stopped after the send was committed and before it was
+/// delivered. The send is owed, and the next sweep delivers it, once, even
+/// if two sweeps get to it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_send_committed_before_an_engine_stopped_is_delivered_by_the_sweep() {
+    use orcher_storage::repositories::domains::journal::EventSend;
+    use orcher_storage::schema::types::journal::JournalEntry;
+
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    let send_id = format!("{}:send-0", a.execution);
+    let send = EventSend {
+        send_id: send_id.clone(),
+        organization_id: None,
+        namespace: NAMESPACE.to_string(),
+        sender_workflow_id: a.id.to_string(),
+        sender_execution_id: a.execution.clone(),
+        target_workflow_id: b.workflow_id.clone(),
+        target_run_id: String::new(),
+        event_name: EVENT.to_string(),
+        payload: PAYLOAD.to_vec(),
+    };
+    let entry = JournalEntry::new(
+        a.id.to_string(),
+        a.execution.clone(),
+        0,
+        "ExternalEventSent".to_string(),
+        serde_json::json!({ "send_id": send_id, "event_name": EVENT }),
+    );
+    // What the handler commits before it delivers.
+    let recorded = engine
+        .journal
+        .record_event_send(entry, &send, std::time::Duration::ZERO)
+        .await
+        .expect("record the send");
+    let owed_before = owed_sends(&pool, &a).await;
+
+    // Two engines' sweeps, and a delivery repeated after the first cleared
+    // nothing yet: the target saves it once.
+    let delivered = engine.delivery.deliver_due_sends().await;
+    engine
+        .delivery
+        .deliver_send(&send)
+        .await
+        .expect("a repeated delivery is accepted");
+    let events = received(&engine, &b).await;
+    let owed_after = owed_sends(&pool, &a).await;
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert!(recorded, "the send is new");
+    assert_eq!(owed_before, 1, "the send is owed until delivered");
+    assert!(delivered >= 1, "the sweep delivers it");
+    assert_eq!(
+        events,
+        vec![(EVENT.to_string(), PAYLOAD.to_vec())],
+        "the target holds the event once"
+    );
+    assert_eq!(owed_after, 0, "nothing is left owed");
+}
+
+/// A workflow that sends the same event twice on purpose (two steps) has
+/// both delivered.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn two_sends_of_the_same_event_are_both_delivered() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    complete(
+        &engine,
+        a.id,
+        &a.execution,
+        &a.token,
+        vec![
+            send_step(&b.workflow_id, "send-0"),
+            send_step(&b.workflow_id, "send-1"),
+        ],
+    )
+    .await
+    .expect("the sender's completion is accepted");
+    let events = received(&engine, &b).await;
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert_eq!(
+        events,
+        vec![
+            (EVENT.to_string(), PAYLOAD.to_vec()),
+            (EVENT.to_string(), PAYLOAD.to_vec())
+        ],
+        "each send is delivered"
+    );
+}
+
+/// A send to a workflow that does not exist is dropped, as before, and is
+/// not left owed for the sweep to try for ever.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_send_to_a_missing_workflow_is_not_left_owed() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    complete(
+        &engine,
+        a.id,
+        &a.execution,
+        &a.token,
+        vec![send_step(&format!("missing-{}", Uuid::new_v4()), "send-0")],
+    )
+    .await
+    .expect("the sender's completion is accepted");
+    let owed = owed_sends(&pool, &a).await;
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert_eq!(owed, 0, "a send with nowhere to go is not owed");
 }

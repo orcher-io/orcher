@@ -107,3 +107,115 @@ impl EventDelivery {
         Ok(appended)
     }
 }
+
+/// How long a send left owed by its own delivery waits before a sweep
+/// delivers it, so the two do not race: the completion that made it
+/// delivers it at once.
+pub const SEND_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+/// A send whose delivery failed is tried again after this, doubled for
+/// each failed attempt up to [`SEND_MAX_BACKOFF`].
+pub const SEND_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait between two attempts at one send.
+pub const SEND_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
+/// How many owed sends one sweep of a database takes.
+const SWEEP_BATCH: i64 = 100;
+
+impl EventDelivery {
+    /// Deliver a send one workflow made to another, owed in `event_sends`,
+    /// and clear it. A target that does not exist clears it too: there is
+    /// nowhere to deliver it, as a send to a missing workflow always was.
+    /// An error leaves it owed, for a sweep to try again; the target saves it
+    /// once whatever the number of attempts.
+    pub async fn deliver_send(
+        &self,
+        send: &orcher_storage::repositories::domains::journal::EventSend,
+    ) -> OrcherResult<()> {
+        use orcher_storage::repositories::domains::workflow_execution::RunRef;
+        let target = self
+            .executions
+            .find_run(RunRef {
+                organization_id: send.organization_id,
+                namespace: &send.namespace,
+                workflow_id: &send.target_workflow_id,
+                execution_id: &send.target_run_id,
+            })
+            .await?;
+        match target {
+            Some(run) => {
+                self.deliver(&run, &send.event_name, &send.payload, &send.send_id)
+                    .await?;
+                tracing::info!(
+                    sender_execution_id = %send.sender_execution_id,
+                    target_workflow_id = %send.target_workflow_id,
+                    target_execution_id = %run.execution_id,
+                    event_name = %send.event_name,
+                    "Sent event delivered to its target"
+                );
+            }
+            None => {
+                tracing::warn!(
+                    sender_execution_id = %send.sender_execution_id,
+                    target_workflow_id = %send.target_workflow_id,
+                    target_run_id = %send.target_run_id,
+                    event_name = %send.event_name,
+                    "Target workflow of a sent event not found; the event is dropped"
+                );
+            }
+        }
+        self.journal.clear_event_send(send).await
+    }
+
+    /// Deliver every owed send that is due, on every database; how many
+    /// were delivered. A send that fails again waits longer each time.
+    pub async fn deliver_due_sends(&self) -> usize {
+        let mut delivered = 0;
+        for db in self.journal.event_send_databases() {
+            let due = match JournalRepository::take_due_event_sends(
+                db,
+                SWEEP_BATCH,
+                SEND_BACKOFF,
+                SEND_MAX_BACKOFF,
+            )
+            .await
+            {
+                Ok(due) => due,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Could not read owed event sends");
+                    continue;
+                }
+            };
+            for send in due {
+                match self.deliver_send(&send).await {
+                    Ok(()) => delivered += 1,
+                    Err(e) => tracing::warn!(
+                        send_id = %send.send_id,
+                        target_workflow_id = %send.target_workflow_id,
+                        error = %e,
+                        "Delivering a sent event failed; it is tried again later"
+                    ),
+                }
+            }
+        }
+        delivered
+    }
+
+    /// Deliver owed sends every `interval` until `shutdown` changes.
+    pub fn spawn_sweep(
+        self,
+        interval: std::time::Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        self.deliver_due_sends().await;
+                    }
+                    _ = shutdown.changed() => break,
+                }
+            }
+        })
+    }
+}

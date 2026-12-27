@@ -248,6 +248,7 @@ async fn an_event_from_another_workflow_releases_the_parked_targets_claim() {
             event_name: "order_shipped".to_string(),
             payload: br#"{"status":"SHIPPED"}"#.to_vec(),
             headers: Default::default(),
+            step_id: "send-0".to_string(),
         })),
     };
     engine

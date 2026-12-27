@@ -588,6 +588,11 @@ pub mod sql {
         /// V122 — when a run last became ready to be handed out, for the
         /// schedule-to-start metric.
         pub const V122_RUN_READY_AT: &str = include_str!("sql/postgres/V122__run_ready_at.sql");
+        /// V123 — events a workflow has sent another, owed until delivered.
+        pub const V123_EVENT_SENDS: &str = include_str!("sql/postgres/V123__event_sends.sql");
+        /// V124 — find an event or a send in a run's journal by its id.
+        pub const V124_JOURNAL_SEND_LOOKUP: &str =
+            include_str!("sql/postgres/V124__journal_send_lookup.sql");
     }
 }
 
