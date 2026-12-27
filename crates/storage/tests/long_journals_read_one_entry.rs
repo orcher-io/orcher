@@ -19,7 +19,6 @@
 //! ```
 
 use sqlx::PgPool;
-use uuid::Uuid;
 
 async fn pool() -> PgPool {
     let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
@@ -34,97 +33,146 @@ async fn pool() -> PgPool {
     pool
 }
 
-/// A run with a long journal: the next event id is read from one entry.
+/// A run with a long journal, among many short ones: the next event id is
+/// read from one entry. get_next_event_id's MAX(event_id) was planned as a
+/// scan of every entry of the run when the planner estimated a run at under
+/// one entry (V125).
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn the_next_event_id_reads_one_entry_of_a_long_journal() {
     let pool = pool().await;
-    let (workflow_id, execution_id) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
-    const ENTRIES: i64 = 5_000;
-    sqlx::query(
-        "INSERT INTO workflow_execution_journal (workflow_id, execution_id, event_id, event_type) \
-         SELECT $1, $2, n, 'TaskCompleted' FROM generate_series(1, $3) AS n",
-    )
-    .bind(&workflow_id)
-    .bind(&execution_id)
-    .bind(ENTRIES)
-    .execute(&pool)
-    .await
-    .expect("write a long journal");
-
-    let next: i64 = sqlx::query_scalar("SELECT get_next_event_id($1, $2)")
-        .bind(&workflow_id)
-        .bind(&execution_id)
-        .fetch_one(&pool)
+    let mut tx = many_runs_and_a_long_one(&pool).await;
+    let next: i64 = sqlx::query_scalar("SELECT get_next_event_id('wf-long', 'ex-long')")
+        .fetch_one(&mut *tx)
         .await
         .expect("next event id");
-    assert_eq!(next, ENTRIES + 1);
-
-    // The statement inside get_next_event_id, as it is planned there.
-    let rows_read = rows_read_generically(
-        &pool,
-        "SELECT COALESCE(MAX(event_id), 0) FROM workflow_execution_journal \
-         WHERE workflow_id = $1 AND execution_id = $2",
-        &[&workflow_id, &execution_id],
-    )
-    .await;
-    sqlx::query("DELETE FROM workflow_execution_journal WHERE workflow_id = $1")
-        .bind(&workflow_id)
-        .execute(&pool)
+    assert_eq!(next, TASKS + 1);
+    let mut read = Vec::new();
+    // The statement inside get_next_event_id, as it is planned there, and the
+    // journal repository's own reading of the last entry.
+    for (name, statement) in [
+        (
+            "next",
+            "SELECT event_id FROM workflow_execution_journal \
+             WHERE workflow_id = $1 AND execution_id = $2 ORDER BY event_id DESC LIMIT 1",
+        ),
+        (
+            "max",
+            "SELECT MAX(event_id) FROM workflow_execution_journal \
+             WHERE workflow_id = $1 AND execution_id = $2",
+        ),
+    ] {
+        sqlx::query(&format!("PREPARE {name}(varchar, varchar) AS {statement}"))
+            .execute(&mut *tx)
+            .await
+            .expect("prepare");
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}('wf-long', 'ex-long')"
+        ))
+        .fetch_one(&mut *tx)
         .await
-        .expect("clean up");
-    assert!(
-        rows_read <= 1.0,
-        "finding the next event id read {rows_read} of {ENTRIES} entries"
-    );
+        .expect("explain");
+        read.push((name, journal_rows_read(&plan[0]["Plan"]), plan));
+    }
+    tx.rollback().await.expect("roll back");
+    for (name, rows_read, plan) in read {
+        assert!(
+            rows_read <= 1.0,
+            "{name}: finding the next event id read {rows_read} of {TASKS} entries:\n{plan:#}"
+        );
+    }
 }
 
-/// A completion's lookup of the task's earlier completion, among many
-/// completed tasks, reads that task's entry alone.
+/// Entries of a long run: as many as a long workflow's tasks.
+const TASKS: i64 = 5_000;
+
+/// A transaction planning in a copy of the journal with all its indexes and
+/// statistics of its own, so what other tests leave in the shared table, and
+/// when it was last analyzed, cannot change the plan; roll it back. The copy
+/// holds many short runs, each with tasks numbered as SDKs number them, and
+/// one long run (`wf-long`, `ex-long`) of [`TASKS`] tasks;
+/// statements are planned generically.
+async fn many_runs_and_a_long_one(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("a transaction");
+    for statement in [
+        "CREATE SCHEMA journal_plans".to_string(),
+        "CREATE TABLE journal_plans.workflow_execution_journal \
+         (LIKE public.workflow_execution_journal INCLUDING ALL)"
+            .to_string(),
+        "SET LOCAL search_path = journal_plans, public".to_string(),
+        "INSERT INTO workflow_execution_journal \
+             (workflow_id, execution_id, event_id, event_type, payload) \
+         SELECT 'wf-' || r, 'ex-' || r, n, 'TaskCompleted', \
+                jsonb_build_object('task_id', 'task-' || n) \
+         FROM generate_series(1, 2000) AS r, generate_series(1, 20) AS n"
+            .to_string(),
+        format!(
+            "INSERT INTO workflow_execution_journal \
+                 (workflow_id, execution_id, event_id, event_type, payload) \
+             SELECT 'wf-long', 'ex-long', n, 'TaskCompleted', \
+                    jsonb_build_object('task_id', 'task-' || n) \
+             FROM generate_series(1, {TASKS}) AS n"
+        ),
+        "ANALYZE workflow_execution_journal".to_string(),
+        "SET LOCAL plan_cache_mode = force_generic_plan".to_string(),
+    ] {
+        sqlx::query(&statement)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    tx
+}
+
+/// The lookup a task's completion makes (task_completions.rs): the task's
+/// earliest TaskCompleted entry, and its step's StepCompleted entry.
+const COMPLETION_LOOKUP: &str = "\
+    SELECT tc.result, sc.result \
+    FROM (SELECT 1) one \
+    LEFT JOIN LATERAL ( \
+        SELECT payload->>'result' AS result FROM workflow_execution_journal \
+        WHERE workflow_id = $1 AND execution_id = $2 \
+          AND event_type = 'TaskCompleted' AND payload->>'task_id' = $3 \
+        ORDER BY event_id LIMIT 1 \
+    ) tc ON true \
+    LEFT JOIN LATERAL ( \
+        SELECT payload->'result' AS result FROM workflow_execution_journal \
+        WHERE workflow_id = $1 AND execution_id = $2 \
+          AND event_type = 'StepCompleted' AND payload->>'step_name' = $3 \
+        LIMIT 1 \
+    ) sc ON true";
+
+/// A completion's lookup of the task's earlier completion reads that task's
+/// entry alone, in a long run among many short ones whose tasks have the
+/// same ids, as SDKs number them (`task-1`, `task-2`, ...).
+///
+/// Without statistics on (workflow_id, execution_id) (V125) the generic plan
+/// estimated a run at under one entry, so walking the run in event order cost
+/// the same as seeking the task, and PostgreSQL could pick the walk: a
+/// completion in a run of 5,000 tasks read all 5,000.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn a_completion_finds_its_tasks_entry_among_many() {
     let pool = pool().await;
-    let (workflow_id, execution_id) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
-    const TASKS: i64 = 5_000;
-    sqlx::query(
-        "INSERT INTO workflow_execution_journal \
-             (workflow_id, execution_id, event_id, event_type, payload) \
-         SELECT $1, $2, n, 'TaskCompleted', jsonb_build_object('task_id', 'task-' || n) \
-         FROM generate_series(1, $3) AS n",
-    )
-    .bind(&workflow_id)
-    .bind(&execution_id)
-    .bind(TASKS)
-    .execute(&pool)
+    let mut tx = many_runs_and_a_long_one(&pool).await;
+    sqlx::query(&format!(
+        "PREPARE lookup(varchar, varchar, varchar) AS {COMPLETION_LOOKUP}"
+    ))
+    .execute(&mut *tx)
     .await
-    .expect("write a long journal");
-    // Planned with what the table holds now, as autovacuum would have it.
-    sqlx::query("ANALYZE workflow_execution_journal")
-        .execute(&pool)
-        .await
-        .expect("analyze");
-    let last = format!("task-{TASKS}");
+    .expect("prepare");
+    let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE lookup('wf-long', 'ex-long', 'task-{TASKS}')"
+    ))
+    .fetch_one(&mut *tx)
+    .await
+    .expect("explain");
+    tx.rollback().await.expect("roll back");
 
-    // The lookup the completion makes (task_completions.rs), without the
-    // StepCompleted subquery, which has an index of its own.
-    let rows_read = rows_read_generically(
-        &pool,
-        "SELECT tc.payload->>'result' FROM workflow_execution_journal tc \
-         WHERE tc.workflow_id = $1 AND tc.execution_id = $2 \
-           AND tc.event_type = 'TaskCompleted' AND tc.payload->>'task_id' = $3 \
-         ORDER BY tc.event_id LIMIT 1",
-        &[&workflow_id, &execution_id, &last],
-    )
-    .await;
-    sqlx::query("DELETE FROM workflow_execution_journal WHERE workflow_id = $1")
-        .bind(&workflow_id)
-        .execute(&pool)
-        .await
-        .expect("clean up");
+    let rows_read = journal_rows_read(&plan[0]["Plan"]);
     assert!(
         rows_read <= 1.0,
-        "finding the task's completion read {rows_read} of {TASKS} entries"
+        "finding the task's completion read {rows_read} of {TASKS} entries:\n{plan:#}"
     );
 }
 
@@ -146,36 +194,11 @@ async fn the_journal_keeps_one_index_on_the_runs_entries() {
     assert!(indexes.is_empty(), "still there: {indexes:?}");
 }
 
-/// How many journal rows `sql`, prepared with varchar parameters and planned
-/// generically as the engine's prepared statements are, reads for `args`.
-async fn rows_read_generically(pool: &PgPool, sql: &str, args: &[&str]) -> f64 {
-    let mut conn = pool.acquire().await.expect("a connection");
-    sqlx::query("SET plan_cache_mode = force_generic_plan")
-        .execute(&mut *conn)
-        .await
-        .expect("plan generically");
-    let types = vec!["varchar"; args.len()].join(", ");
-    sqlx::query(&format!("PREPARE lookup({types}) AS {sql}"))
-        .execute(&mut *conn)
-        .await
-        .expect("prepare");
-    let values = args
-        .iter()
-        .map(|a| format!("'{a}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let plan: serde_json::Value = sqlx::query_scalar(&format!(
-        "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE lookup({values})"
-    ))
-    .fetch_one(&mut *conn)
-    .await
-    .expect("explain");
-    let _ = sqlx::query("DEALLOCATE lookup").execute(&mut *conn).await;
-    let _ = sqlx::query("RESET plan_cache_mode")
-        .execute(&mut *conn)
-        .await;
+/// The journal entries a plan's nodes read: those they returned and those
+/// they filtered out.
+fn journal_rows_read(plan: &serde_json::Value) -> f64 {
     let mut rows = 0.0;
-    walk(&plan[0]["Plan"], &mut |node| {
+    walk(plan, &mut |node| {
         if node["Relation Name"] == "workflow_execution_journal" {
             rows += node["Actual Rows"].as_f64().unwrap_or(0.0)
                 + node["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
