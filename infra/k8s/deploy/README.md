@@ -52,13 +52,24 @@ and asserts exactly-once through an orchestrator pod kill.
 
 ### Sizing Postgres connections
 
-Each pod opens up to `ORCHER_PG_MAX_CONNECTIONS` (in this bundle: `14`), and
-the HPA runs up to `maxReplicas` pods (`6`). Keep `maxReplicas ×
-ORCHER_PG_MAX_CONNECTIONS`, plus headroom for the migration Job and admin
-sessions, **below** the server's `max_connections`, or a pod scheduled at the
-peak fails to connect and crash-loops. The shipped values (6 × 14 = 84) fit
-PostgreSQL's default of `100`. To run more pods or bigger pools, raise
-`max_connections` first, then the two values here together.
+Each pod opens up to `ORCHER_PG_MAX_CONNECTIONS` (in this bundle: `6`) for
+its work, plus up to nine connections of its own for change listeners (one
+more for each extra database in `ORCHER_SHARD_DATABASE_URLS`), and the HPA
+runs up to `maxReplicas` pods (`6`). Keep `maxReplicas ×
+(ORCHER_PG_MAX_CONNECTIONS + 9)`, plus headroom for the migration Job and
+admin sessions, **below** the server's `max_connections`, or a pod scheduled
+at the peak fails to connect and crash-loops. The shipped values
+(6 × (6 + 9) = 90) fit PostgreSQL's default of `100`. To run more pods or
+bigger pools, raise `max_connections` first, then the two values here
+together. An engine refuses to start with `ORCHER_PG_MAX_CONNECTIONS` below
+`4`. The deployment rolls out with `maxSurge: 0`, replacing one pod at a time,
+because Kubernetes' default would add pods beyond `maxReplicas` during a
+rollout (8 × 15 = 120 at six replicas).
+
+The migration Job creates the `pg_stat_statements` extension, which only a
+superuser (or a role allowed to create extensions) can do. With an ordinary
+database owner, create the extension once as a superuser before the first
+migration, or the Job fails.
 
 ## Authentication
 
@@ -246,7 +257,8 @@ Manual scaling:
 kubectl scale deployment orchestrator -n orcher --replicas=5
 ```
 
-The HPA will automatically scale between 3-10 replicas based on load.
+The HPA will automatically scale between 3 and 6 replicas based on load (see
+"Sizing Postgres connections" before raising the maximum).
 
 ## Monitoring
 

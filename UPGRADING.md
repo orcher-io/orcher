@@ -13,9 +13,13 @@ is missing). The release pull request names that section with its version.
   shutdowns, retries, actors, run streams, key revocations) now hold
   connections of their own instead of taking them from the engine's pool:
   `ORCHER_PG_MAX_CONNECTIONS` is all work, and each engine opens up to nine
-  more connections to Postgres than it, so count them against Postgres'
+  more connections to Postgres than it (one more for each extra database in
+  `ORCHER_SHARD_DATABASE_URLS`), so count them against Postgres'
   `max_connections`. An engine with `ORCHER_PG_MAX_CONNECTIONS` below 4
-  refuses to start.
+  refuses to start. The Kubernetes bundle in `infra/k8s/deploy` now sets
+  `ORCHER_PG_MAX_CONNECTIONS` to 6, so its six pods still fit PostgreSQL's
+  default of 100 (6 × (6 + 9) = 90): if you copied its 14, lower it or raise
+  `max_connections`.
 - Data retention now deletes a run's step rows (`execution_log`, which hold
   each task's input and result) with the run, and a sweep deletes the step
   rows that earlier releases left behind for runs already deleted, once a
