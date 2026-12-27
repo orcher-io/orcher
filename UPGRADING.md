@@ -9,6 +9,12 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- New call `ExecutionService.CheckRuns` (orcher-proto 0.43): a worker names
+  up to 1,000 execution ids and learns which runs are no longer open, and
+  nothing else about them. It needs a polling right (`workers:run`). A run
+  that is missing, or in another organization or namespace, answers "not
+  open". Workers use it to close what they hold for a run once it closes;
+  an older engine answers UNIMPLEMENTED.
 - Long runs no longer get slower with each step. Migration V125 adds
   statistics on the journal's (workflow_id, execution_id) and analyzes the
   journal, which reads a sample of it. Before, PostgreSQL estimated every run
@@ -16,6 +22,9 @@ is missing). The release pull request names that section with its version.
   find the next event id, and when runs share task ids, as SDKs number them,
   a task's completion could read all of them too. `get_next_event_id` now
   reads the run's last entry directly.
+
+## 0.7.21
+
 - An event one workflow sends another (the SendEvent command) is now
   delivered once and never lost. The send is recorded in the sender's
   journal and owed in a new table, `event_sends`, in one transaction; the

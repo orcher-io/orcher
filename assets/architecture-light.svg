@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 470" width="1000" height="470" role="img" aria-labelledby="t d">
   <title id="t">ORCHER architecture</title>
-  <desc id="d">SDK clients and the CLI call the engine over gRPC on port 50051; scripts, HTTP clients and the dashboard use REST on port 8080. The engine stores everything in PostgreSQL. Workers written in Rust, Python and TypeScript poll the engine over gRPC for work.</desc>
+  <desc id="d">SDK clients and the CLI call the engine over gRPC on port 50051; scripts, HTTP clients and the dashboard use REST on port 8080. The engine stores everything in PostgreSQL. Workers written in Rust, Python, TypeScript, Go and Java poll the engine over gRPC for work.</desc>
   <defs><pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="rgba(10,10,10,0.07)"/></pattern></defs>
   <rect width="1000" height="470" fill="#FAFAFA"/>
   <rect width="1000" height="470" fill="url(#dots)"/>
@@ -38,7 +38,7 @@
   <circle cx="302" cy="392" r="4" fill="#3E8E4F"/>
   <rect x="510" y="370" width="200" height="64" fill="#FFFFFF" stroke="#D9DCE0" stroke-width="1"/>
   <text x="610" y="398" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0A0A0A">Worker N</text>
-  <text x="610" y="420" text-anchor="middle" font-family="'SF Mono', 'Fira Code', Menlo, Consolas, monospace" font-size="12" fill="#5F646B">TypeScript</text>
+  <text x="610" y="420" text-anchor="middle" font-family="'SF Mono', 'Fira Code', Menlo, Consolas, monospace" font-size="12" fill="#5F646B">TypeScript, Go, Java</text>
   <circle cx="532" cy="392" r="4" fill="#3E8E4F"/>
   <path d="M150,370 V330 H610 V370" fill="none" stroke="#5F646B" stroke-width="1" stroke-dasharray="5 5"/>
   <path d="M380,370 V298" fill="none" stroke="#5F646B" stroke-width="1" stroke-dasharray="5 5"/>
