@@ -27,6 +27,14 @@ is missing). The release pull request names that section with its version.
   `stream`). Queries that sum over those series are unchanged; a query that
   matches every label exactly needs the new one.
 
+- Long runs no longer get slower with each step. Migration V125 adds
+  statistics on the journal's (workflow_id, execution_id) and analyzes the
+  journal, which reads a sample of it. Before, PostgreSQL estimated every run
+  at under one journal entry, so each append read all of a run's entries to
+  find the next event id, and when runs share task ids, as SDKs number them,
+  a task's completion could read all of them too. `get_next_event_id` now
+  reads the run's last entry directly.
+
 ## 0.7.21
 
 - An event one workflow sends another (the SendEvent command) is now
