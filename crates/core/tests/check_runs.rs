@@ -239,8 +239,56 @@ async fn a_worker_learns_only_which_runs_are_no_longer_open() {
     assert_eq!(closed_ids, expected, "only the open run of mine is open");
 }
 
+/// A failed run with retries left is open until its retry is settled,
+/// whether or not the retry is scheduled yet: a worker must not close a run
+/// that will run again.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_failed_run_is_open_until_its_retry_is_settled() {
+    let pool = pool().await;
+    let service = engine(&pool).await;
+    let mine = organization(&pool).await;
+    let undecided = run(&pool, mine, NAMESPACE, "failed").await;
+    let scheduled = run(&pool, mine, NAMESPACE, "failed").await;
+    let settled = run(&pool, mine, NAMESPACE, "failed").await;
+    for (id, next_retry, settled_at) in [
+        (&undecided, false, false),
+        (&scheduled, true, false),
+        (&settled, false, true),
+    ] {
+        sqlx::query(
+            "UPDATE workflow_executions SET retry_count = 0, max_retries = 3, \
+               next_retry_at = CASE WHEN $2 THEN NOW() + INTERVAL '1 minute' END, \
+               retries_settled_at = CASE WHEN $3 THEN NOW() END \
+             WHERE execution_id = $1",
+        )
+        .bind(id.as_str())
+        .bind(next_retry)
+        .bind(settled_at)
+        .execute(&pool)
+        .await
+        .expect("set the retry state");
+    }
+
+    let answer = service
+        .check_runs(ask(
+            mine,
+            ServicePermissions::worker(),
+            &[&undecided, &scheduled, &settled],
+        ))
+        .await
+        .map(|r| r.into_inner().closed_execution_ids);
+    cleanup(&pool, &[&undecided, &scheduled, &settled]).await;
+
+    assert_eq!(
+        answer.expect("a worker key may check runs"),
+        vec![settled.clone()],
+        "only the run whose retries are settled is closed"
+    );
+}
+
 /// A key without a polling right is refused, and so is a call naming too
-/// many runs.
+/// many runs, or an id that can't be one.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn a_key_that_cannot_poll_is_refused() {
@@ -262,6 +310,10 @@ async fn a_key_that_cannot_poll_is_refused() {
     let over = service
         .check_runs(ask(mine, ServicePermissions::worker(), &too_many))
         .await;
+    let zero = "run\0id".to_string();
+    let not_an_id = service
+        .check_runs(ask(mine, ServicePermissions::worker(), &[&open, &zero]))
+        .await;
     cleanup(&pool, &[&open]).await;
 
     assert_eq!(
@@ -270,4 +322,9 @@ async fn a_key_that_cannot_poll_is_refused() {
         "a key that cannot poll may not check runs"
     );
     assert_eq!(over.expect_err("refused").code(), Code::InvalidArgument);
+    assert_eq!(
+        not_an_id.expect_err("refused").code(),
+        Code::InvalidArgument,
+        "an id with a zero byte is refused, not retried"
+    );
 }

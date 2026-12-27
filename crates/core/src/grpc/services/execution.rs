@@ -3460,6 +3460,8 @@ fn replay_judgement(
 
 /// The most runs one CheckRuns call may ask about.
 pub const MAX_CHECKED_RUNS: usize = 1000;
+/// The longest id CheckRuns takes as an execution id.
+const MAX_RUN_ID_LEN: usize = 256;
 
 #[tonic::async_trait]
 impl ExecutionServiceTrait for ExecutionService {
@@ -6498,11 +6500,23 @@ impl ExecutionServiceTrait for ExecutionService {
                 ids.len()
             )));
         }
+        if let Some(bad) = ids
+            .iter()
+            .find(|id| id.is_empty() || id.len() > MAX_RUN_ID_LEN || id.contains('\0'))
+        {
+            return Err(Status::invalid_argument(format!(
+                "not an execution id: {:?}",
+                bad.chars().take(64).collect::<String>()
+            )));
+        }
         let open = self
             .workflow_execution_repository
             .open_runs(caller, &namespace, ids)
             .await
-            .map_err(|e| Status::unavailable(format!("could not check the runs: {e}")))?;
+            .map_err(|e| {
+                warn!(error = %e, runs = ids.len(), "CheckRuns could not read the runs");
+                Status::unavailable("could not check the runs; try again")
+            })?;
         let mut closed: Vec<String> = ids
             .iter()
             .filter(|id| !open.contains(*id))
