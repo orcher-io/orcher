@@ -60,6 +60,9 @@
 //! - **V022 execution_log**: Step-level durable execution tracking
 //! - **V024 journal**: Workflow-level event-sourced history (this module)
 
+pub mod event_sends;
 pub mod repository;
+
+pub use event_sends::EventSend;
 
 pub use repository::JournalRepository;
