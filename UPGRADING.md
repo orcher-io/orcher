@@ -7,14 +7,44 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## 0.7.21
+## Unreleased
 
+- Actors with several engines. When engines restarted or stopped, two
+  exclusive operations could run on one actor instance at once, and a
+  change one of them made and confirmed could be overwritten. Migration V126
+  adds `actor_key_holders`: a worker taking an exclusive operation records
+  it as the one its instance runs, and a state write is accepted only from
+  that operation. A write from one a later operation replaced fails with
+  ABORTED, and the operation fails to its caller, who may call again. An
+  instance whose last operation was taken by an older engine takes writes
+  as before, so a rolling upgrade keeps working.
+- A stopping engine first finishes the actor operations it admitted, for at
+  most `ORCHER_SHUTDOWN_DRAIN_SECS`, while still serving, and admits no new
+  ones: an invoke reaching it is answered UNAVAILABLE, and one still queued
+  behind an earlier operation fails the same way without running. It then
+  stops serving and refuses new connections, which a client or balancer
+  sends elsewhere at once. Before, it kept owning its actor instances while
+  it no longer served, and calls for them waited until it exited.
+- A state write or completion for an actor operation is decided on the
+  engine that admitted the operation, and is answered UNAVAILABLE (retried)
+  while that engine cannot be reached, instead of being dropped and leaving
+  the operation to wait out its completion timeout.
 - New call `ExecutionService.CheckRuns` (orcher-proto 0.43): a worker names
   up to 1,000 execution ids and learns which runs are no longer open, and
   nothing else about them. It needs a polling right (`workers:run`). A run
   that is missing, or in another organization or namespace, answers "not
   open". Workers use it to close what they hold for a run once it closes;
   an older engine answers UNIMPLEMENTED.
+- Long runs no longer get slower with each step. Migration V125 adds
+  statistics on the journal's (workflow_id, execution_id) and analyzes the
+  journal, which reads a sample of it. Before, PostgreSQL estimated every run
+  at under one journal entry, so each append read all of a run's entries to
+  find the next event id, and when runs share task ids, as SDKs number them,
+  a task's completion could read all of them too. `get_next_event_id` now
+  reads the run's last entry directly.
+
+## 0.7.21
+
 - An event one workflow sends another (the SendEvent command) is now
   delivered once and never lost. The send is recorded in the sender's
   journal and owed in a new table, `event_sends`, in one transaction; the

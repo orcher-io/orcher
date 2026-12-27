@@ -307,18 +307,15 @@ impl GrpcServerManager {
         // own setting applies only to listeners it opens itself.
         let listener = ClosingListener::new(listener);
         let close_listener = listener.closer();
-        let incoming = tokio_stream::StreamExt::map(
-            listener,
-            move |accepted| {
-                accepted
+        let incoming = tokio_stream::StreamExt::map(listener, move |accepted| {
+            accepted
                     .inspect(|stream| {
                         if let Err(e) = stream.set_nodelay(true) {
                             warn!(error = %e, "Could not turn off Nagle's algorithm on a gRPC connection");
                         }
                     })
                     .map(|stream| TrackedStream::new(stream, liveness.clone()))
-            },
-        );
+        });
 
         // Told to stop, both servers take no new connection and let the calls
         // in flight finish, for at most the drain timeout; dropped at once,

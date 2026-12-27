@@ -216,11 +216,13 @@ impl ActorServiceImpl {
             return Ok(None);
         };
         match owner_of_operation(operation_id) {
-            Some(admitted_by) => match forwarder.route_to_admitting(admitted_by.clone(), metadata) {
-                Some(Route::Owner { node, address }) => Ok(Some((forwarder, node, address))),
-                Some(Route::Local) => Ok(None),
-                None => Err(admitting_node_unreachable(&admitted_by)),
-            },
+            Some(admitted_by) => {
+                match forwarder.route_to_admitting(admitted_by.clone(), metadata) {
+                    Some(Route::Owner { node, address }) => Ok(Some((forwarder, node, address))),
+                    Some(Route::Local) => Ok(None),
+                    None => Err(admitting_node_unreachable(&admitted_by)),
+                }
+            }
             None => Ok(self.owner_elsewhere(metadata, caller, namespace, actor_name, key)),
         }
     }

@@ -99,10 +99,14 @@ async fn a_once_only_check_is_planned_through_the_execution() {
         !plan.contains("idx_journal_event_type"),
         "the check scans every entry of its type in the table:\n{plan}"
     );
+    // Any index that leads with the execution reads only its entries: with
+    // the run statistics of V125 the planner may take the one on
+    // (execution_id, event_id).
     assert!(
         plan.contains("idx_journal_workflow_execution")
             || plan.contains("uq_journal_event_id")
-            || plan.contains("idx_journal_event_id"),
+            || plan.contains("idx_journal_event_id")
+            || plan.contains("idx_journal_execution_event"),
         "the check does not go through the execution's own entries:\n{plan}"
     );
 }

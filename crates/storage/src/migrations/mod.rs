@@ -593,6 +593,9 @@ pub mod sql {
         /// V124 — find an event or a send in a run's journal by its id.
         pub const V124_JOURNAL_SEND_LOOKUP: &str =
             include_str!("sql/postgres/V124__journal_send_lookup.sql");
+        /// V125 — plan a run's journal lookups for the run's real length.
+        pub const V125_JOURNAL_RUN_STATISTICS: &str =
+            include_str!("sql/postgres/V125__journal_run_statistics.sql");
         /// V126 — the exclusive actor operation each actor instance is running.
         pub const V126_ACTOR_KEY_HOLDERS: &str =
             include_str!("sql/postgres/V126__actor_key_holders.sql");

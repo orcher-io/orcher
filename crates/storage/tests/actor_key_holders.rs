@@ -85,7 +85,11 @@ async fn a_replaced_operation_cannot_write_over_the_one_that_took_the_instance()
 
     let first = take(&repo, &actor, "k", EXCLUSIVE).await;
     writes
-        .upsert(&write(&actor, "k", &first), state_key(&actor, "k"), b"1".to_vec())
+        .upsert(
+            &write(&actor, "k", &first),
+            state_key(&actor, "k"),
+            b"1".to_vec(),
+        )
         .await
         .expect("the holder writes");
 
@@ -93,7 +97,11 @@ async fn a_replaced_operation_cannot_write_over_the_one_that_took_the_instance()
     // worker took it while the first still ran.
     let second = take(&repo, &actor, "k", EXCLUSIVE).await;
     let refused = writes
-        .upsert(&write(&actor, "k", &first), state_key(&actor, "k"), b"2".to_vec())
+        .upsert(
+            &write(&actor, "k", &first),
+            state_key(&actor, "k"),
+            b"2".to_vec(),
+        )
         .await
         .expect_err("the replaced operation's write is refused");
     assert!(is_superseded(&refused), "refused as superseded: {refused}");
@@ -104,7 +112,11 @@ async fn a_replaced_operation_cannot_write_over_the_one_that_took_the_instance()
     assert!(is_superseded(&refused), "refused as superseded: {refused}");
 
     let state = writes
-        .upsert(&write(&actor, "k", &second), state_key(&actor, "k"), b"3".to_vec())
+        .upsert(
+            &write(&actor, "k", &second),
+            state_key(&actor, "k"),
+            b"3".to_vec(),
+        )
         .await
         .expect("the operation holding it writes");
     assert_eq!(state.value, b"3".to_vec());
@@ -124,7 +136,11 @@ async fn a_shared_operation_leaves_the_holder_and_instances_are_apart() {
     // Nor does an operation on another instance.
     take(&repo, &actor, "other", EXCLUSIVE).await;
     writes
-        .upsert(&write(&actor, "k", &exclusive), state_key(&actor, "k"), b"1".to_vec())
+        .upsert(
+            &write(&actor, "k", &exclusive),
+            state_key(&actor, "k"),
+            b"1".to_vec(),
+        )
         .await
         .expect("the exclusive operation still holds its instance");
 }
