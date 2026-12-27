@@ -19,12 +19,12 @@
 
 <br />
 
-ORCHER runs workflows written as ordinary async code in Rust, Python or
-TypeScript, and journals every step in PostgreSQL. When a worker crashes or is
+ORCHER runs workflows written as ordinary code in Rust, Python, TypeScript, Go
+or Java, and journals every step in PostgreSQL. When a worker crashes or is
 redeployed, the run resumes from its last completed step on another worker.
 
 - <img height="14" src="https://octicons-col.vercel.app/sync/38BDF0"> **Durable execution**: a completed step is recorded once and not repeated when a run resumes; a step cut off by a crash runs again, so give side effects an idempotency key ([guarantees](https://docs.orcher.io/guides/core/guarantees))
-- <img height="14" src="https://octicons-col.vercel.app/code/38BDF0"> **Three SDKs**: [Rust](https://github.com/orcher-io/sdk-rust), [Python](https://github.com/orcher-io/sdk-py) and [TypeScript](https://github.com/orcher-io/sdk-ts), sharing one core
+- <img height="14" src="https://octicons-col.vercel.app/code/38BDF0"> **Five SDKs**: [Rust](https://github.com/orcher-io/sdk-rust), [Python](https://github.com/orcher-io/sdk-py), [TypeScript](https://github.com/orcher-io/sdk-ts), [Go](https://github.com/orcher-io/sdk-go) and [Java](https://github.com/orcher-io/sdk-java), sharing one core
 - <img height="14" src="https://octicons-col.vercel.app/database/38BDF0"> **PostgreSQL only**: one engine process and one database; no other service to run
 - <img height="14" src="https://octicons-col.vercel.app/clock/38BDF0"> **Timers and schedules**: durable timers, cron schedules and delayed starts that outlive the worker
 - <img height="14" src="https://octicons-col.vercel.app/broadcast/38BDF0"> **Events and child workflows**: send events to running workflows, and compose workflows from others
@@ -69,14 +69,16 @@ terminal.
 ### <img height="16" src="https://octicons-col.vercel.app/rocket/38BDF0"> Run a workflow
 
 The [quickstart](https://github.com/orcher-io/quickstart) runs one order
-workflow in Rust, Python and TypeScript against this image, then kills the
-worker midway and shows the run resume. To write your own, pick an SDK:
+workflow in Rust, Python, TypeScript, Go and Java against this image, then kills
+the worker midway and shows the run resume. To write your own, pick an SDK:
 
 | SDK | Repository | Install |
 |-----|-----------|---------|
 | Rust | [orcher-io/sdk-rust](https://github.com/orcher-io/sdk-rust) | `cargo add orcher-sdk` |
 | Python | [orcher-io/sdk-py](https://github.com/orcher-io/sdk-py) | `pip install orcher-sdk` |
 | TypeScript | [orcher-io/sdk-ts](https://github.com/orcher-io/sdk-ts) | `npm install @orcher/sdk` |
+| Go | [orcher-io/sdk-go](https://github.com/orcher-io/sdk-go) | `go get github.com/orcher-io/sdk-go` |
+| Java | [orcher-io/sdk-java](https://github.com/orcher-io/sdk-java) | `io.orcher:orcher-sdk` on [Maven Central](https://central.sonatype.com/artifact/io.orcher/orcher-sdk) |
 
 The SDKs share a core, [orcher-io/sdk-core](https://github.com/orcher-io/sdk-core),
 and speak the API defined in [orcher-io/protos](https://github.com/orcher-io/protos).
@@ -90,8 +92,8 @@ dashboard, health checks and metrics on its HTTP port. Workers connect to the
 engine and poll it for work; the engine never calls them.
 
 <p>
-  <img alt="SDK clients and the CLI call the engine over gRPC on port 50051; scripts, HTTP clients and the dashboard use REST on port 8080. The engine stores everything in PostgreSQL. Workers in Rust, Python and TypeScript poll the engine over gRPC for work." src="./assets/architecture.svg#gh-dark-mode-only" width="100%">
-  <img alt="SDK clients and the CLI call the engine over gRPC on port 50051; scripts, HTTP clients and the dashboard use REST on port 8080. The engine stores everything in PostgreSQL. Workers in Rust, Python and TypeScript poll the engine over gRPC for work." src="./assets/architecture-light.svg#gh-light-mode-only" width="100%">
+  <img alt="SDK clients and the CLI call the engine over gRPC on port 50051; scripts, HTTP clients and the dashboard use REST on port 8080. The engine stores everything in PostgreSQL. Workers in Rust, Python, TypeScript, Go and Java poll the engine over gRPC for work." src="./assets/architecture.svg#gh-dark-mode-only" width="100%">
+  <img alt="SDK clients and the CLI call the engine over gRPC on port 50051; scripts, HTTP clients and the dashboard use REST on port 8080. The engine stores everything in PostgreSQL. Workers in Rust, Python, TypeScript, Go and Java poll the engine over gRPC for work." src="./assets/architecture-light.svg#gh-light-mode-only" width="100%">
 </p>
 
 <br />
