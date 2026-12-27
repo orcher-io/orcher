@@ -200,7 +200,9 @@ impl ActorReadyOperationRepository {
                 ON CONFLICT (organization_id, namespace, actor_name, key) DO UPDATE
                 SET operation_id = EXCLUDED.operation_id, taken_at = EXCLUDED.taken_at
             )
-            SELECT * FROM claimed
+            SELECT seq, operation_id, owner_node, organization_id, namespace, actor_name,
+                   operation, key, payload, mode, execution_id, metadata, priority
+            FROM claimed
             "#
         );
         let mut rows: Vec<Row> = sqlx::query_as(&sql)
