@@ -162,6 +162,23 @@ pub enum AuthError {
     /// organisation on a deployment that has organisations.
     #[error("{0}")]
     Forbidden(String),
+    /// Whether the credential is good could not be decided: the store that
+    /// holds credentials, or the identity provider's keys, could not be read.
+    /// The caller should try again; the message is fixed; the reason is
+    /// logged.
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+impl AuthError {
+    /// The one message a caller is given when its credential could not be
+    /// checked.
+    pub const UNAVAILABLE: &'static str = "credentials cannot be checked right now; try again";
+
+    /// [`AuthError::Unavailable`] with [`UNAVAILABLE`](Self::UNAVAILABLE).
+    pub fn unavailable() -> Self {
+        Self::Unavailable(Self::UNAVAILABLE.to_string())
+    }
 }
 
 /// Turns a request's credential into the caller it identifies.

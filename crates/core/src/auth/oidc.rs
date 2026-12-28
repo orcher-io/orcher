@@ -65,27 +65,39 @@ const ALGORITHMS: [Algorithm; 9] = [
     Algorithm::EdDSA,
 ];
 
-/// The least time between two fetches of the provider's keys: an unknown key
-/// id fetches them again (the provider rotated its keys), but a stream of
-/// tokens naming keys that do not exist must not become a stream of fetches.
+/// The least time between two attempts to fetch the provider's keys: an
+/// unknown key id fetches them again (the provider rotated its keys), at
+/// most this often.
 const MIN_REFETCH: Duration = Duration::from_secs(30);
 
-/// The provider's published keys, and when they were fetched.
+/// The least time between two attempts while no keys are held at all: every
+/// token is refused until a fetch succeeds, so a provider that is back soon
+/// is asked again sooner.
+const MIN_REFETCH_WITHOUT_KEYS: Duration = Duration::from_secs(5);
+
+/// The provider's published keys, and the last attempt to fetch them.
+#[derive(Default)]
 struct Keys {
-    set: JwkSet,
-    fetched_at: Instant,
+    /// The keys last fetched, if any fetch has succeeded.
+    set: Option<JwkSet>,
+    /// When a fetch was last attempted, whether or not it succeeded.
+    attempted_at: Option<Instant>,
+    /// Whether that attempt failed: until the next one, a token whose key is
+    /// not held may be signed with a key the provider has since published,
+    /// so it is answered "try again", not refused.
+    failed: bool,
 }
 
 /// Accepts access tokens the configured provider issued for this engine.
 ///
 /// The provider's discovery document and keys are fetched on first use, not
 /// at startup, so a provider that is briefly unreachable when the engine
-/// starts does not stop it; tokens are refused, as unauthenticated, until the
-/// keys can be fetched.
+/// starts does not stop it; until the keys can be fetched, callers are told to
+/// try again ([`AuthError::Unavailable`]), not that their token is bad.
 pub struct OidcAuthenticator {
     config: OidcConfig,
     http: reqwest::Client,
-    keys: RwLock<Option<Keys>>,
+    keys: RwLock<Keys>,
 }
 
 impl OidcAuthenticator {
@@ -98,7 +110,7 @@ impl OidcAuthenticator {
         Self {
             config,
             http,
-            keys: RwLock::new(None),
+            keys: RwLock::new(Keys::default()),
         }
     }
 
@@ -143,54 +155,60 @@ impl OidcAuthenticator {
 
     /// The key a token signed with `kid` (or with no key id) verifies with,
     /// fetching the provider's keys when none are held or `kid` is not among
-    /// them and they were not fetched within [`MIN_REFETCH`].
+    /// them and no fetch was attempted within [`MIN_REFETCH`] (or
+    /// [`MIN_REFETCH_WITHOUT_KEYS`] while none are held). When `kid` is
+    /// not held and the last fetch failed, the caller is told to try again.
     async fn key_for(&self, kid: Option<&str>) -> Result<DecodingKey, AuthError> {
         if let Some(key) = self.held_key(kid).await? {
             return Ok(key);
         }
         {
             let mut keys = self.keys.write().await;
-            let fetched_recently = keys
-                .as_ref()
-                .is_some_and(|k| k.fetched_at.elapsed() < MIN_REFETCH);
-            if !fetched_recently {
+            let wait = if keys.set.is_some() {
+                MIN_REFETCH
+            } else {
+                MIN_REFETCH_WITHOUT_KEYS
+            };
+            let attempted_recently = keys.attempted_at.is_some_and(|at| at.elapsed() < wait);
+            if !attempted_recently {
+                keys.attempted_at = Some(Instant::now());
                 match self.fetch_keys().await {
                     Ok(set) => {
                         debug!(
                             keys = set.keys.len(),
                             "Fetched the identity provider's keys"
                         );
-                        *keys = Some(Keys {
-                            set,
-                            fetched_at: Instant::now(),
-                        });
+                        keys.set = Some(set);
+                        keys.failed = false;
                     }
                     Err(e) => {
                         warn!(error = %e, "Could not fetch the identity provider's keys");
-                        if keys.is_none() {
-                            return Err(AuthError::Unauthenticated(
-                                "the identity provider's keys are unavailable".to_string(),
-                            ));
-                        }
+                        keys.failed = true;
                     }
                 }
             }
         }
-        self.held_key(kid)
-            .await?
-            .ok_or_else(|| AuthError::Unauthenticated("token signed with an unknown key".into()))
+        if let Some(key) = self.held_key(kid).await? {
+            return Ok(key);
+        }
+        if self.keys.read().await.failed {
+            return Err(AuthError::unavailable());
+        }
+        Err(AuthError::Unauthenticated(
+            "token signed with an unknown key".into(),
+        ))
     }
 
     /// The held key for `kid`: the one with that id, or, for a token with no
     /// key id, the only key when there is exactly one.
     async fn held_key(&self, kid: Option<&str>) -> Result<Option<DecodingKey>, AuthError> {
         let keys = self.keys.read().await;
-        let Some(keys) = keys.as_ref() else {
+        let Some(set) = keys.set.as_ref() else {
             return Ok(None);
         };
         let jwk = match kid {
-            Some(kid) => keys.set.find(kid),
-            None if keys.set.keys.len() == 1 => keys.set.keys.first(),
+            Some(kid) => set.find(kid),
+            None if set.keys.len() == 1 => set.keys.first(),
             None => None,
         };
         jwk.map(|jwk| {
@@ -442,8 +460,11 @@ mod tests {
         assert!(refused.to_string().contains("HS256"), "{refused}");
     }
 
+    /// A provider that cannot be reached says nothing about the token, so the
+    /// caller is told to try again, not that its token is bad; and the next
+    /// token within [`MIN_REFETCH`] does not try the provider again.
     #[tokio::test]
-    async fn without_the_providers_keys_a_token_is_refused_as_unauthenticated() {
+    async fn without_the_providers_keys_a_caller_is_told_to_try_again() {
         // Nothing answers on this address.
         let unreachable = OidcAuthenticator::new(OidcConfig {
             issuer: "http://127.0.0.1:9/realms/none".into(),
@@ -456,8 +477,64 @@ mod tests {
             serde_json::json!({"alg": "RS256", "kid": "k1"}),
             serde_json::json!({"sub": "x"}),
         );
+        let refused = unreachable
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, AuthError::Unavailable(_)), "{refused:?}");
+        assert_eq!(refused.to_string(), AuthError::UNAVAILABLE);
+        let attempted = unreachable.keys.read().await.attempted_at;
         assert!(matches!(
             unreachable.authenticate(Credential::Bearer(&token)).await,
+            Err(AuthError::Unavailable(_))
+        ));
+        assert_eq!(
+            unreachable.keys.read().await.attempted_at,
+            attempted,
+            "a failed fetch is not retried within MIN_REFETCH_WITHOUT_KEYS"
+        );
+        // Holding no keys, the provider is asked again after the shorter wait.
+        unreachable.keys.write().await.attempted_at =
+            Instant::now().checked_sub(MIN_REFETCH_WITHOUT_KEYS);
+        let _ = unreachable.authenticate(Credential::Bearer(&token)).await;
+        assert_ne!(unreachable.keys.read().await.attempted_at, attempted);
+    }
+
+    /// Holding keys, a failed fetch waits the full [`MIN_REFETCH`]: the held
+    /// keys still serve every token signed with them.
+    #[tokio::test]
+    async fn holding_keys_a_failed_fetch_waits_the_full_interval() {
+        let held = holding_the_test_key().await;
+        let stale = Instant::now().checked_sub(MIN_REFETCH_WITHOUT_KEYS);
+        held.keys.write().await.attempted_at = stale;
+        let token = shaped_token(
+            serde_json::json!({"alg": "EdDSA", "kid": "never"}),
+            serde_json::json!({"sub": "x"}),
+        );
+        assert!(matches!(
+            held.authenticate(Credential::Bearer(&token)).await,
+            Err(AuthError::Unauthenticated(_))
+        ));
+        assert_eq!(
+            held.keys.read().await.attempted_at,
+            stale,
+            "not asked again"
+        );
+    }
+
+    /// With the provider's keys held, a key id it never published is a bad
+    /// token, not a reason to try again.
+    #[tokio::test]
+    async fn a_key_the_provider_never_published_is_refused() {
+        let token = shaped_token(
+            serde_json::json!({"alg": "EdDSA", "kid": "never"}),
+            serde_json::json!({"sub": "x"}),
+        );
+        assert!(matches!(
+            holding_the_test_key()
+                .await
+                .authenticate(Credential::Bearer(&token))
+                .await,
             Err(AuthError::Unauthenticated(_))
         ));
     }
@@ -522,10 +599,11 @@ mod tests {
             "kid": "test-rsa", "alg": "RS256", "use": "sig",
         }]}))
         .unwrap();
-        *authenticator.keys.write().await = Some(Keys {
-            set,
-            fetched_at: Instant::now(),
-        });
+        *authenticator.keys.write().await = Keys {
+            set: Some(set),
+            attempted_at: Some(Instant::now()),
+            failed: false,
+        };
         authenticator
     }
 

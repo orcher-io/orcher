@@ -137,6 +137,9 @@ async fn authenticate_with(
         Err(AuthError::Forbidden(message)) => {
             return crate::error::ServerError::forbidden(message).into_response();
         }
+        Err(AuthError::Unavailable(message)) => {
+            return crate::error::ServerError::service_unavailable(message).into_response();
+        }
     };
 
     let claimed = orcher_core::grpc::tenant::organization_from_headers(request.headers());

@@ -9,6 +9,16 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A credential the engine cannot check right now, because its database or
+  the identity provider cannot be reached, is answered UNAVAILABLE (HTTP 503)
+  with a fixed message, instead of UNAUTHENTICATED (401). Clients retry it
+  as any call the engine could not serve, rather than dropping the call as
+  refused. API key lookups use at most a quarter of
+  `ORCHER_PG_MAX_CONNECTIONS` (at least 2) at once; a lookup that waits more
+  than 2 seconds is answered UNAVAILABLE too. Refused credentials are logged
+  as a count every 10 seconds. An identity provider that cannot be reached
+  is asked again every 30 seconds, or every 5 while the engine holds none of
+  its keys.
 - **Upgrading a cluster that runs actors: stop every older engine before
   starting the new ones, for this one upgrade (or pause actor calls while
   you upgrade).** An older engine writes actor state without the check
@@ -50,6 +60,18 @@ is missing). The release pull request names that section with its version.
   that is missing, or in another organization or namespace, answers "not
   open". Workers use it to close what they hold for a run once it closes;
   an older engine answers UNIMPLEMENTED.
+- Worker stream metrics. `orcher_worker_sessions_open` (gauge),
+  `orcher_worker_sessions_opened_total{resumed}`,
+  `orcher_worker_sessions_ended_total{reason}` (`shutdown`, `disconnected`,
+  `error`, `refused`) and `orcher_worker_session_work_handed_back_total{kind}`
+  (`task`, `activation`: work a resuming worker never received, handed out
+  again). Work pushed over a session is claimed by the poll's code, so it
+  was counted as polls with nothing to tell them apart: `orcher_poll_total`,
+  `orcher_poll_duration_seconds`, `orcher_schedule_to_start_seconds` and
+  `orcher_task_schedule_to_start_seconds` now carry `transport` (`poll` or
+  `stream`). Queries that sum over those series are unchanged; a query that
+  matches every label exactly needs the new one.
+
 - Long runs no longer get slower with each step. Migration V125 adds
   statistics on the journal's (workflow_id, execution_id) and analyzes the
   journal, which reads a sample of it. Before, PostgreSQL estimated every run

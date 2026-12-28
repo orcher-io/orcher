@@ -262,6 +262,11 @@ where
                                 ))
                                 .into_http())
                             }
+                            // Not a bad credential: the caller retries, as it
+                            // would any call the engine could not serve.
+                            Err(AuthError::Unavailable(message)) => {
+                                Ok(tonic::Status::unavailable(message).into_http())
+                            }
                         }
                     })
                 }

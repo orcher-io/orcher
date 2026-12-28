@@ -75,6 +75,8 @@ use uuid::Uuid;
 use super::actor::ActorServiceImpl;
 use super::execution::ExecutionService;
 use super::worker::WorkerServiceImpl;
+use orcher_monitoring::metrics::polling::over_stream;
+use orcher_monitoring::metrics::worker_session::{self as session_metrics, HandedBack, SessionEnd};
 use orcher_proto::orcher::v1::cancel_requested;
 
 mod cancels;
@@ -838,7 +840,8 @@ impl WorkerSession for WorkerSessionService {
             inbound,
             tx,
         )
-        .await?;
+        .await
+        .inspect_err(|_| session_metrics::record_session_ended(SessionEnd::Refused))?;
         tokio::spawn(session.run());
         Ok(Response::new(Box::pin(receiver_stream(rx))))
     }
@@ -1074,6 +1077,7 @@ impl Shared {
                 "worker session: handing back tasks the resuming worker never received"
             );
         }
+        session_metrics::record_handed_back(HandedBack::Task, unheld.len());
         for token in unheld {
             self.delivery
                 .release_task(&self.caller, token, "not received by the worker")
@@ -1097,11 +1101,14 @@ impl Shared {
             .await
         {
             Ok(0) => {}
-            Ok(released) => info!(
-                worker_instance_id = %self.hello.worker_instance_id,
-                activations = released,
-                "worker session: handing out again activations the resuming worker never received"
-            ),
+            Ok(released) => {
+                session_metrics::record_handed_back(HandedBack::Activation, released);
+                info!(
+                    worker_instance_id = %self.hello.worker_instance_id,
+                    activations = released,
+                    "worker session: handing out again activations the resuming worker never received"
+                )
+            }
             Err(e) => debug!(
                 error = %e,
                 "worker session: could not hand out again the activations the worker never received"
@@ -1272,7 +1279,7 @@ impl Shared {
                         candidate_activations: hello.candidate_activations,
                         reads_journal_parts: hello.reads_journal_parts,
                     };
-                    match self.delivery.activations(&self.caller, poll, max).await {
+                    match over_stream(self.delivery.activations(&self.caller, poll, max)).await {
                         Ok(items) => {
                             self.push(ledger, items, engine_message::Message::Activation)
                                 .await
@@ -1290,7 +1297,7 @@ impl Shared {
                         worker_instance_id: hello.worker_instance_id.clone(),
                         task_capabilities: hello.task_capabilities,
                     };
-                    match self.delivery.tasks(&self.caller, poll, max).await {
+                    match over_stream(self.delivery.tasks(&self.caller, poll, max)).await {
                         Ok(items) => {
                             self.watch_tasks(&items);
                             self.push(ledger, items, engine_message::Message::Task)
@@ -1309,7 +1316,7 @@ impl Shared {
                         namespace: hello.namespace.clone(),
                     };
                     let asked = tokio::time::Instant::now();
-                    match self.delivery.actor_operations(&self.caller, poll).await {
+                    match over_stream(self.delivery.actor_operations(&self.caller, poll)).await {
                         Ok(items)
                             if items.is_empty()
                                 && asked.elapsed() < self.settings.poll_wait / 2 =>
@@ -1455,12 +1462,14 @@ where
             opened_at: session_id::opened_at(&accepted.session_id),
             stopped_tasks,
         });
+        let resumed = accepted.resumed;
         if !shared
             .send(engine_message::Message::Accepted(accepted))
             .await
         {
             return Err(Status::cancelled("the worker went away"));
         }
+        session_metrics::record_session_opened(resumed);
         Ok(Self {
             shared,
             inbound,
@@ -1524,6 +1533,11 @@ where
                 () = self.shared.out.closed() => break None,
             }
         };
+        session_metrics::record_session_ended(match (&ended, self.draining) {
+            (Some(_), _) => SessionEnd::Error,
+            (None, true) => SessionEnd::Shutdown,
+            (None, false) => SessionEnd::Disconnected,
+        });
         if let Some(status) = ended {
             let _ = self.shared.out.send(Err(status)).await;
         }

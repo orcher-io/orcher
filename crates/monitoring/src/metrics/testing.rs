@@ -54,6 +54,21 @@ impl Recorded {
             .sum()
     }
 
+    /// The counter `name` over the series whose label `label` is `value`.
+    pub fn counter_with(&self, name: &str, label: &str, value: &str) -> u64 {
+        self.named(name)
+            .filter(|(key, _)| {
+                key.key()
+                    .labels()
+                    .any(|l| l.key() == label && l.value() == value)
+            })
+            .map(|(_, value)| match value {
+                DebugValue::Counter(n) => *n,
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// The last value of the gauge `name` (one label set expected).
     pub fn gauge(&self, name: &str) -> Option<f64> {
         self.named(name).find_map(|(_, value)| match value {
