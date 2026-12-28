@@ -9,6 +9,15 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Upgrading a cluster that runs actors: stop every older engine before
+  starting the new ones, for this one upgrade (or pause actor calls while
+  you upgrade).** An older engine writes actor state without the check
+  below, so while old and new engines run side by side the old problem
+  remains: a confirmed actor change can be lost, and keys can stop
+  answering until the old engines are gone (in a test, a rolling upgrade
+  from 0.7.21 lost 3 of 1,728 confirmed writes). The same applies when
+  rolling back. Workflows are not affected and upgrade one engine at a time
+  as before.
 - Actors with several engines. When engines restarted or stopped, two
   exclusive operations could run on one actor instance at once, and a
   change one of them made and confirmed could be overwritten. Migration V126
