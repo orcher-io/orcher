@@ -1600,7 +1600,10 @@ async fn a_worker_that_stops_reading_does_not_hold_the_engine_stop() {
         .await
         .unwrap()
         .expect("the server stopped before its drain deadline");
-    assert!(took < Duration::from_secs(3), "the server took {took:?}");
+    assert!(
+        took < Duration::from_secs(2) + crate::grpc::connections::QUIET,
+        "the server took {took:?}"
+    );
     drop(worker);
 }
 
@@ -1659,6 +1662,9 @@ async fn a_worker_that_moves_beside_a_stalled_one_leaves_cleanly() {
         .await
         .unwrap()
         .expect("the server stopped before its drain deadline");
-    assert!(took < Duration::from_secs(3), "the server took {took:?}");
+    assert!(
+        took < Duration::from_secs(2) + crate::grpc::connections::QUIET,
+        "the server took {took:?}"
+    );
     drop(stalled);
 }

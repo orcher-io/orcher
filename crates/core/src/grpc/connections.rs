@@ -18,8 +18,10 @@
 //!
 //! Either way, the connection is closed only once nothing has been written
 //! to it for [`QUIET`]: a call's answer counts as sent once it is handed to
-//! HTTP/2, before it is written, and a client that reads takes what is left
-//! (and finishes the server's own close) well within that.
+//! HTTP/2, before it is written, and a client that reads keeps the writes
+//! going until it has it all, so its connection is not closed on it. A
+//! client that pauses longer than that with an answer still unsent looks
+//! frozen, and can lose that answer.
 //!
 //! [`ConnectionsLayer`] counts the calls, [`ClosableIo`] closes the
 //! connection, and a handler gives up on its call with [`Call::abandon`],
@@ -40,8 +42,9 @@ use tonic::transport::server::{Connected, TcpConnectInfo, TlsConnectInfo};
 use tower::{Layer, Service};
 
 /// How long a connection on which nothing is served any more must go with
-/// nothing written to it before it is closed.
-pub const QUIET: Duration = Duration::from_secs(1);
+/// nothing written to it before it is closed: past a client's short pauses
+/// (a garbage collection, a busy machine).
+pub const QUIET: Duration = Duration::from_secs(3);
 
 /// A connection's peer and local address: unique among open connections,
 /// where the peer address alone is not when the engine listens on more than
@@ -150,9 +153,12 @@ impl Connections {
         let close = Arc::clone(&connection.close);
         let connections = self.clone();
         tokio::spawn(async move {
+            // Looked at a few times a quiet time, so the connection closes
+            // about QUIET after its last write.
+            let mut written = close.written.load(Ordering::Acquire);
+            let mut last_write = tokio::time::Instant::now();
             loop {
-                let written = close.written.load(Ordering::Acquire);
-                tokio::time::sleep(QUIET).await;
+                tokio::time::sleep(QUIET / 4).await;
                 let mut open = connections.open.lock().expect("connections lock");
                 let Some(connection) = open
                     .get_mut(&key)
@@ -164,7 +170,11 @@ impl Connections {
                     connection.closing = false;
                     return;
                 }
-                if close.written.load(Ordering::Acquire) == written {
+                let now_written = close.written.load(Ordering::Acquire);
+                if now_written != written {
+                    written = now_written;
+                    last_write = tokio::time::Instant::now();
+                } else if last_write.elapsed() >= QUIET {
                     let abandoned = connection.calls.len();
                     if abandoned > 0 {
                         tracing::info!(
@@ -510,8 +520,8 @@ mod tests {
             io.close.wrote(&Poll::Ready(Ok(10)));
         }
         assert!(!is_closed(&io), "the client still takes what is written");
-        // Quiet for a whole check, which may have begun before the last write.
-        quiet().await;
+        // Quiet for a whole quiet time after the last write seen.
+        tokio::time::sleep(QUIET / 2).await;
         quiet().await;
         assert!(is_closed(&io));
     }
