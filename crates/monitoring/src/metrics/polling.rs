@@ -27,6 +27,40 @@ pub mod names {
     pub const WORKER_TASK_PERMITS_TOTAL: &str = "orcher_worker_task_permits_total";
 }
 
+/// How work reached the worker: a poll it sent, or its worker session's
+/// stream, which claims with the poll's own code. The `transport` label on
+/// poll and schedule-to-start metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Poll,
+    Stream,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Transport::Poll => "poll",
+            Transport::Stream => "stream",
+        }
+    }
+
+    /// The transport of the work being claimed now: [`Transport::Stream`]
+    /// inside [`over_stream`], otherwise [`Transport::Poll`].
+    pub fn current() -> Self {
+        TRANSPORT.try_with(|t| *t).unwrap_or(Transport::Poll)
+    }
+}
+
+tokio::task_local! {
+    static TRANSPORT: Transport;
+}
+
+/// Run `f`, a claim a worker session makes for its stream, so the metrics it
+/// records are labelled `transport="stream"`.
+pub async fn over_stream<F: Future>(f: F) -> F::Output {
+    TRANSPORT.scope(Transport::Stream, f).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollOutcome {
     Success,
@@ -107,18 +141,21 @@ pub fn record_poll_latency(
     duration: Duration,
     outcome: PollOutcome,
 ) {
+    let transport = Transport::current().as_str();
     histogram!(
         names::POLL_DURATION_SECONDS,
         "task_queue" => task_queue.to_string(),
         "namespace" => namespace.to_string(),
-        "outcome" => outcome.as_str().to_string()
+        "outcome" => outcome.as_str().to_string(),
+        "transport" => transport
     )
     .record(duration.as_secs_f64());
 
     counter!(
         names::POLL_TOTAL,
         "task_queue" => task_queue.to_string(),
-        "namespace" => namespace.to_string()
+        "namespace" => namespace.to_string(),
+        "transport" => transport
     )
     .increment(1);
 
@@ -235,7 +272,8 @@ pub fn record_schedule_to_start_latency(
     histogram!(
         names::SCHEDULE_TO_START_SECONDS,
         "task_queue" => task_queue.to_string(),
-        "namespace" => namespace.to_string()
+        "namespace" => namespace.to_string(),
+        "transport" => Transport::current().as_str()
     )
     .record(latency.as_secs_f64());
 }
@@ -250,7 +288,8 @@ pub fn record_task_schedule_to_start_latency(
     histogram!(
         names::TASK_SCHEDULE_TO_START_SECONDS,
         "task_queue" => task_queue.to_string(),
-        "namespace" => namespace.to_string()
+        "namespace" => namespace.to_string(),
+        "transport" => Transport::current().as_str()
     )
     .record(latency.as_secs_f64());
 }
@@ -406,6 +445,35 @@ mod tests {
         assert_eq!(PollOutcome::Success.as_str(), "success");
         assert_eq!(PollOutcome::Timeout.as_str(), "timeout");
         assert_eq!(PollOutcome::Error.as_str(), "error");
+    }
+
+    #[test]
+    fn work_claimed_over_a_stream_is_labelled_stream() {
+        let polled = Recorded::capture(|| {
+            record_task_schedule_to_start_latency("q", "default", Duration::from_millis(5))
+        });
+        assert_eq!(
+            polled
+                .label(names::TASK_SCHEDULE_TO_START_SECONDS, "transport")
+                .as_deref(),
+            Some("poll")
+        );
+        let streamed = Recorded::capture_async(over_stream(async {
+            record_schedule_to_start_latency("q", "default", Duration::from_millis(5));
+            record_poll_latency(
+                "q",
+                "default",
+                Duration::from_millis(5),
+                PollOutcome::Success,
+            );
+        }));
+        for name in [names::SCHEDULE_TO_START_SECONDS, names::POLL_TOTAL] {
+            assert_eq!(
+                streamed.label(name, "transport").as_deref(),
+                Some("stream"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

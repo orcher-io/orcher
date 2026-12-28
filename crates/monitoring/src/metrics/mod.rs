@@ -10,6 +10,7 @@ pub mod storage;
 pub mod sync_match;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod worker_session;
 
 // Re-export commonly used items for convenience
 pub use async_writer::names as async_writer_names;
