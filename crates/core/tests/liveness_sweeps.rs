@@ -810,7 +810,7 @@ async fn sweep_database() -> (PgPool, tokio::sync::MutexGuard<'static, ()>) {
             .await
             .expect("look for the sweep database");
     if !exists {
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&pool)
             .await
             .expect("create the sweep database");

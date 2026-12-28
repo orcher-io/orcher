@@ -162,9 +162,10 @@ impl WorkflowExecutionRepository {
         runs.sort();
 
         let check_id = orcher_common::types::identifiers::new_record_id();
-        let mut tx = crate::begin(&self.pool)
-            .await
-            .map_err(|e| OrcherError::internal(format!("Failed to begin a release check: {e}")))?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to begin a release check: {e}"))
+            })?;
         sqlx::query(
             "INSERT INTO release_checks \
                  (check_id, organization_id, namespace, task_queue, version_id) \

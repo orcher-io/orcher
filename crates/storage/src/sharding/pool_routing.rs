@@ -48,6 +48,28 @@ pub trait ShardPoolResolver: Send + Sync + std::fmt::Debug {
     /// a check against another database would not be atomic with the write.
     fn pools_for_shard(&self, shard_id: i32) -> Vec<&PgPool>;
 
+    /// Of `databases` databases in a shard space of `vshards` shards, the
+    /// position of the one a run routed by `routing_id` is written to, as
+    /// [`Self::pool_for_workflow`] picks it among [`Self::all_pools`]. For a
+    /// list of databases other than the current one, such as one engines ran
+    /// with before a database was added. `None` when this router cannot say:
+    /// callers then read every database.
+    fn position_among(&self, _routing_id: Uuid, _databases: usize, _vshards: u32) -> Option<usize> {
+        None
+    }
+
+    /// The number of virtual shards, when the router has one shard space for
+    /// every run.
+    fn vshards(&self) -> Option<u32> {
+        None
+    }
+
+    /// The lists of databases engines have run with
+    /// ([`super::database_layouts`]), when kept.
+    fn database_layouts(&self) -> Option<&super::database_layouts::DatabaseLayouts> {
+        None
+    }
+
     /// Every pool that can hold a shard in any of the inclusive `ranges`, each
     /// once — the databases an engine owning those ranges has to read.
     ///

@@ -180,7 +180,7 @@ async fn apply_together<R>(
     batch: &[(TaskCompletion, R)],
 ) -> OrcherResult<Vec<CompletionOutcome>> {
     let first = &batch[0].0;
-    let mut tx = orcher_storage::begin(pool).await.map_err(|e| {
+    let mut tx = pool.begin().await.map_err(|e| {
         OrcherError::internal(format!(
             "Failed to begin task completion transaction: {}",
             e

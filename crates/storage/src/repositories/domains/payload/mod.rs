@@ -203,11 +203,11 @@ impl PayloadBlobRepository {
         namespace: &str,
         key: &str,
     ) -> OrcherResult<Option<PayloadBlob>> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {BLOB_COLUMNS} FROM payload_blobs \
              WHERE organization_id IS NOT DISTINCT FROM $1 AND namespace = $2 \
                AND payload_key = $3 AND complete"
-        ))
+        )))
         .bind(organization_id)
         .bind(namespace)
         .bind(key)
@@ -343,10 +343,10 @@ impl PayloadBlobRepository {
         before: Timestamptz,
         limit: i64,
     ) -> OrcherResult<Vec<PayloadBlob>> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {BLOB_COLUMNS} FROM payload_blobs WHERE created_at < $1 \
              ORDER BY created_at LIMIT $2"
-        ))
+        )))
         .bind(before)
         .bind(limit)
         .fetch_all(&self.pool)

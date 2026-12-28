@@ -508,12 +508,10 @@ impl WorkflowRetryScheduler {
             Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes())
         };
         match (workflow.holds_workflow_id, workflow.workflow_id.as_deref()) {
-            (true, Some(workflow_id)) => self.repository.id_beside_workflow_id(
-                workflow.organization_id,
-                &workflow.namespace,
-                workflow_id,
-                derived,
-            ),
+            // Beside the run it succeeds, which is on its id's database, and
+            // made under that run's list of databases: every engine derives
+            // the same id, whatever list new runs are made under.
+            (true, Some(_)) => self.repository.id_beside(workflow.id.as_uuid(), derived),
             _ => derived(0),
         }
     }

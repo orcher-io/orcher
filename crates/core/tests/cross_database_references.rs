@@ -98,7 +98,7 @@ async fn second_database(primary: &PgPool) -> PgPool {
             .await
             .expect("look for the second database");
     if !exists {
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(primary)
             .await
             .expect("create the second database");

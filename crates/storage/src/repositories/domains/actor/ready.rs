@@ -252,7 +252,7 @@ impl ActorReadyOperationRepository {
             FROM claimed
             "#
         );
-        let mut rows: Vec<Row> = sqlx::query_as(&sql)
+        let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(organization_id)
             .bind(&actors)
             .bind(&operations)

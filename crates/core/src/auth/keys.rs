@@ -124,12 +124,12 @@ impl ApiKeyStore {
     /// Issue a key.
     pub async fn issue(&self, new: NewKey) -> Result<IssuedKey, sqlx::Error> {
         let key = Self::generate();
-        let info = sqlx::query_as::<_, ApiKeyInfo>(&format!(
+        let info = sqlx::query_as::<_, ApiKeyInfo>(sqlx::AssertSqlSafe(format!(
             "INSERT INTO api_keys (name, description, organization_id, key_prefix, key_hash, \
                                    scopes, created_by, expires_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              RETURNING {COLUMNS}"
-        ))
+        )))
         .bind(&new.name)
         .bind(&new.description)
         .bind(new.organization_id)
@@ -150,11 +150,11 @@ impl ApiKeyStore {
         &self,
         organization_id: Option<Uuid>,
     ) -> Result<Vec<ApiKeyInfo>, sqlx::Error> {
-        sqlx::query_as::<_, ApiKeyInfo>(&format!(
+        sqlx::query_as::<_, ApiKeyInfo>(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM api_keys \
              WHERE organization_id IS NOT DISTINCT FROM $1 AND NOT can_delegate_organization \
              ORDER BY created_at DESC, id"
-        ))
+        )))
         .bind(organization_id)
         .fetch_all(&self.pool)
         .await
@@ -166,11 +166,11 @@ impl ApiKeyStore {
         organization_id: Option<Uuid>,
         id: Uuid,
     ) -> Result<Option<ApiKeyInfo>, sqlx::Error> {
-        sqlx::query_as::<_, ApiKeyInfo>(&format!(
+        sqlx::query_as::<_, ApiKeyInfo>(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM api_keys \
              WHERE id = $1 AND organization_id IS NOT DISTINCT FROM $2 \
                AND NOT can_delegate_organization"
-        ))
+        )))
         .bind(id)
         .bind(organization_id)
         .fetch_optional(&self.pool)
@@ -186,13 +186,13 @@ impl ApiKeyStore {
         id: Uuid,
         revoked_by: &str,
     ) -> Result<Option<ApiKeyInfo>, sqlx::Error> {
-        let mut tx = orcher_storage::begin(&self.pool).await?;
-        let revoked = sqlx::query_as::<_, ApiKeyInfo>(&format!(
+        let mut tx = self.pool.begin().await?;
+        let revoked = sqlx::query_as::<_, ApiKeyInfo>(sqlx::AssertSqlSafe(format!(
             "UPDATE api_keys SET revoked_at = NOW(), revoked_by = $3 \
              WHERE id = $1 AND organization_id IS NOT DISTINCT FROM $2 \
                AND NOT can_delegate_organization AND revoked_at IS NULL \
              RETURNING {COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(organization_id)
         .bind(revoked_by)
