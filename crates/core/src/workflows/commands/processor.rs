@@ -960,6 +960,15 @@ fn log_command_failure(
             error = %e,
             "Command refused: this engine no longer owns the workflow"
         );
+    } else if orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+        // Counted, and logged once every few seconds with the others.
+        debug!(
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
+            command_index,
+            error = %e,
+            "Command failed: the workflow's database does not answer"
+        );
     } else {
         error!(
             workflow_id = %workflow_id,
