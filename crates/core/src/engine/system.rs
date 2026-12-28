@@ -225,9 +225,6 @@ impl OrchestrationSystem {
             config.timer_processor.clone(),
         ));
 
-        // Let a scheduled timer wake the processor immediately instead of
-        // waiting out its idle sleep.
-        coordinator.set_timer_wake(timer_processor.wake_handle());
         // Likewise a committed task dispatch wakes the outbox processor, which
         // otherwise picks it up only on its next poll.
         coordinator.set_outbox_wake(outbox_processor.wake_handle());
@@ -268,6 +265,20 @@ impl OrchestrationSystem {
                 config.timer_processor.clone(),
             )));
         }
+
+        // Let a scheduled timer wake the processor of its own database at
+        // once instead of waiting out its idle sleep. A shard's processor
+        // that is never woken sleeps out its idle time with timers due.
+        coordinator.set_timer_wakes(
+            std::iter::once(((*pool).clone(), timer_processor.wake_handle()))
+                .chain(
+                    shard_pools
+                        .iter()
+                        .zip(&shard_timer_processors)
+                        .map(|(sp, p)| ((**sp).clone(), p.wake_handle())),
+                )
+                .collect(),
+        );
 
         // Create shutdown channel
         let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
