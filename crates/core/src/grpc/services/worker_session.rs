@@ -56,18 +56,19 @@ use orcher_proto::orcher::v1::{
     worker_service_server::WorkerService as _,
     worker_session_server::{WorkerSession, WorkerSessionServer},
     ActorOperation, CancelRequested, DeregisterHandlersRequest, DeregisterWorkerRequest,
-    EngineMessage, HeartbeatRequest, HeldRuns, PollActorOperationRequest, PollTaskExecutionRequest,
-    PollTaskExecutionResponse, PollTaskExecutionsRequest, PollWorkflowExecutionRequest,
-    PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest, Pong, RegisterHandlersRequest,
-    RegisterWorkerRequest, ReleaseTask, SessionAccepted, SessionError, SessionHello, SessionReply,
-    ShutdownWorkerRequest, WorkKind, WorkerHeartbeatRequest, WorkerLoadMetrics, WorkerMessage,
-    WorkerRegistrationStatus, WorkerStatus,
+    DrainRequested, EngineMessage, HeartbeatRequest, HeldRuns, PollActorOperationRequest,
+    PollTaskExecutionRequest, PollTaskExecutionResponse, PollTaskExecutionsRequest,
+    PollWorkflowExecutionRequest, PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest,
+    Pong, RegisterHandlersRequest, RegisterWorkerRequest, ReleaseTask, SessionAccepted,
+    SessionError, SessionHello, SessionReply, ShutdownWorkerRequest, WorkKind,
+    WorkerHeartbeatRequest, WorkerLoadMetrics, WorkerMessage, WorkerRegistrationStatus,
+    WorkerStatus,
 };
 use orcher_proto::tonic::{
     self, metadata::MetadataMap, Extensions, Request, Response, Status, Streaming,
 };
 use orcher_storage::repositories::domains::worker::{PollKind, WorkerInstanceRepository};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -125,6 +126,49 @@ pub struct SessionSettings {
     /// How long to wait before asking again after the poll path failed with
     /// an error worth retrying.
     pub retry_after: Duration,
+    /// Tells every session when the engine is stopping.
+    pub stop: EngineStop,
+}
+
+/// The engine stopping, as its sessions hear of it.
+///
+/// A gRPC server stops only once every call has ended, and a session's
+/// stream never ends by itself. So when the engine stops, each open session
+/// stops taking work and asks its worker to drain (`DrainRequested`): the
+/// worker ends the stream and opens one through another engine, resuming the
+/// session there, so the work it holds stays its own. A session still open at
+/// the close-by time is closed by the engine, its claims kept for the resume
+/// window as for any dropped stream. New sessions are refused with
+/// UNAVAILABLE, which a worker retries elsewhere.
+#[derive(Debug, Clone)]
+pub struct EngineStop(Arc<watch::Sender<Option<tokio::time::Instant>>>);
+
+impl Default for EngineStop {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(None).0))
+    }
+}
+
+impl EngineStop {
+    /// The engine is stopping: every session is to end by `close_by`.
+    pub fn stop(&self, close_by: tokio::time::Instant) {
+        self.0.send_if_modified(|stopping| {
+            let first = stopping.is_none();
+            if first {
+                *stopping = Some(close_by);
+            }
+            first
+        });
+    }
+
+    /// When sessions are to end by, once the engine is stopping.
+    fn close_by(&self) -> Option<tokio::time::Instant> {
+        *self.0.borrow()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Option<tokio::time::Instant>> {
+        self.0.subscribe()
+    }
 }
 
 impl Default for SessionSettings {
@@ -136,6 +180,7 @@ impl Default for SessionSettings {
             retry_after: Duration::from_secs(1),
             worker_instances: None,
             actor_heartbeat: Duration::from_secs(10),
+            stop: EngineStop::default(),
         }
     }
 }
@@ -827,6 +872,11 @@ impl WorkerSession for WorkerSessionService {
         &self,
         request: Request<Streaming<WorkerMessage>>,
     ) -> Result<Response<Outbound>, Status> {
+        if self.settings.stop.close_by().is_some() {
+            return Err(Status::unavailable(
+                "this engine is shutting down: open the session through another",
+            ));
+        }
         let (metadata, extensions, inbound) = request.into_parts();
         let caller = Caller {
             metadata,
@@ -844,6 +894,14 @@ impl WorkerSession for WorkerSessionService {
         .inspect_err(|_| session_metrics::record_session_ended(SessionEnd::Refused))?;
         tokio::spawn(session.run());
         Ok(Response::new(Box::pin(receiver_stream(rx))))
+    }
+}
+
+/// Sleep until `at`, or forever when there is none.
+async fn sleep_until_or_never(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1223,6 +1281,12 @@ impl Shared {
                 .claim(kind, &task_queue, &ledger, wait, max, state)
                 .await;
             ledger.answered(max);
+            if self.settings.stop.close_by().is_some() {
+                // The engine is stopping: what this request was handed is
+                // pushed, and none is made again (the poll path would answer
+                // at once with nothing, again and again).
+                return;
+            }
             match pushed {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -1318,6 +1382,13 @@ impl Shared {
                     let asked = tokio::time::Instant::now();
                     match over_stream(self.delivery.actor_operations(&self.caller, poll)).await {
                         Ok(items)
+                            if items.is_empty() && self.settings.stop.close_by().is_some() =>
+                        {
+                            // Answered at once because the engine is
+                            // stopping: the session asks no more.
+                            Ok(true)
+                        }
+                        Ok(items)
                             if items.is_empty()
                                 && asked.elapsed() < self.settings.poll_wait / 2 =>
                         {
@@ -1405,6 +1476,11 @@ struct Session<S> {
     serving: JoinSet<()>,
     replies: JoinSet<()>,
     draining: bool,
+    /// Tells the session the engine is stopping.
+    engine_stop: watch::Receiver<Option<tokio::time::Instant>>,
+    /// Once the engine is stopping: when the session is closed if the worker
+    /// has not ended it.
+    close_by: Option<tokio::time::Instant>,
     /// Tokens of the session's tasks a cancellation stopped.
     stopped: mpsc::UnboundedReceiver<Vec<u8>>,
 }
@@ -1432,6 +1508,7 @@ where
             ));
         };
         let hello = accept_hello(&caller, hello)?;
+        let engine_stop = settings.stop.subscribe();
         let actor_registration = delivery.register_handlers(&caller, &hello).await?;
         let (stopped_tasks, stopped) = mpsc::unbounded_channel();
         let (session_id, resumed) = delivery.open_session(&caller, &hello).await;
@@ -1480,6 +1557,8 @@ where
             serving: JoinSet::new(),
             replies: JoinSet::new(),
             draining: false,
+            engine_stop,
+            close_by: None,
             stopped,
         })
     }
@@ -1502,8 +1581,28 @@ where
         let mut actor_heartbeat = tokio::time::interval(self.shared.settings.actor_heartbeat);
         actor_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         actor_heartbeat.reset();
+        // Stopping before the session was open: told at once.
+        let stopping = *self.engine_stop.borrow_and_update();
+        if let Some(close_by) = stopping {
+            self.engine_stopping(close_by).await;
+        }
         let ended = loop {
+            let close_by = self.close_by;
             tokio::select! {
+                Ok(()) = self.engine_stop.changed(), if close_by.is_none() => {
+                    let stopping = *self.engine_stop.borrow_and_update();
+                    if let Some(close_by) = stopping {
+                        self.engine_stopping(close_by).await;
+                    }
+                }
+                () = sleep_until_or_never(close_by) => {
+                    info!(
+                        identity = %self.shared.hello.identity,
+                        worker_instance_id = %self.shared.hello.worker_instance_id,
+                        "worker session: still open as the engine stops; closing it"
+                    );
+                    break None;
+                }
                 _ = actor_heartbeat.tick() => {
                     self.shared.keep_actor_registration().await;
                 }
@@ -1564,6 +1663,30 @@ where
             identity = %self.shared.hello.identity,
             worker_instance_id = %self.shared.hello.worker_instance_id,
             "worker session closed"
+        );
+    }
+
+    /// The engine is stopping: take no more work and ask the worker to end
+    /// the stream by `close_by`.
+    async fn engine_stopping(&mut self, close_by: tokio::time::Instant) {
+        self.close_by = Some(close_by);
+        // With no credit, each request on the poll path ends with what it was
+        // handed, which is pushed, and none is made again. Not aborted: one
+        // that had claimed work would leave it claimed and never pushed.
+        for ledger in self.ledgers.values() {
+            ledger.state.lock().expect("ledger lock").credit = 0;
+        }
+        let deadline = close_by.saturating_duration_since(tokio::time::Instant::now());
+        self.shared
+            .send(engine_message::Message::Drain(DrainRequested {
+                deadline: prost_types::Duration::try_from(deadline).ok(),
+                reason: "the engine is shutting down".to_string(),
+            }))
+            .await;
+        debug!(
+            identity = %self.shared.hello.identity,
+            deadline_ms = deadline.as_millis() as u64,
+            "worker session: the engine is stopping; asked the worker to drain"
         );
     }
 
@@ -1695,6 +1818,11 @@ where
                 credit.task_queue
             }
         };
+        if self.close_by.is_some() {
+            // The engine is stopping and has asked the worker to drain: credit
+            // it granted before it heard is of no use.
+            return Ok(());
+        }
         if self.draining && credit.grant > 0 {
             return Err(Status::failed_precondition(
                 "the session is draining: it takes no more credit",

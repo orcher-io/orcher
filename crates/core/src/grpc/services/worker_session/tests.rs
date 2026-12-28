@@ -403,10 +403,19 @@ fn tasks(task_queue: &str, grant: u32) -> Credit {
 }
 
 async fn serve(fake: Arc<Fake>) -> WorkerSessionClient<tonic::transport::Channel> {
+    serve_until(fake, EngineStop::default()).await
+}
+
+/// Serve sessions on an engine that `stop` stops.
+async fn serve_until(
+    fake: Arc<Fake>,
+    stop: EngineStop,
+) -> WorkerSessionClient<tonic::transport::Channel> {
     let settings = SessionSettings {
         poll_wait: Duration::from_millis(200),
         actor_heartbeat: Duration::from_millis(50),
         retry_after: Duration::from_millis(10),
+        stop,
         ..Default::default()
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -427,7 +436,14 @@ async fn serve(fake: Arc<Fake>) -> WorkerSessionClient<tonic::transport::Channel
 
 /// Open a session with `hello` and read its acceptance.
 async fn open(fake: &Arc<Fake>, hello: SessionHello) -> (Worker, SessionAccepted) {
-    let mut client = serve(Arc::clone(fake)).await;
+    open_on(serve(Arc::clone(fake)).await, hello).await
+}
+
+/// Open a session with `hello` through `client` and read its acceptance.
+async fn open_on(
+    mut client: WorkerSessionClient<tonic::transport::Channel>,
+    hello: SessionHello,
+) -> (Worker, SessionAccepted) {
     let (send, rx) = mpsc::channel(16);
     send.send(WorkerMessage {
         request_id: 0,
@@ -785,6 +801,77 @@ async fn a_drain_stops_the_work() {
     assert!(*fake.drained.lock().unwrap());
     fake.add_tasks(2);
     worker.quiet().await;
+}
+
+/// A stopping engine asks each open session to drain, asks the poll path for
+/// no more work on its behalf, and closes the stream at the close-by time if
+/// the worker has not ended it: a stream never ends by itself, and the gRPC
+/// server stops only once every call has.
+#[tokio::test]
+async fn a_stopping_engine_drains_its_sessions_and_closes_them() {
+    let fake = Arc::new(Fake::default());
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker.grant(vec![tasks("orders", 5)]).await;
+    until("the poll path is asked", || {
+        !fake.asked.lock().unwrap().is_empty()
+    })
+    .await;
+
+    let close_in = Duration::from_millis(800);
+    stop.stop(tokio::time::Instant::now() + close_in);
+    let engine_message::Message::Drain(drain) = worker.next().await else {
+        panic!("expected the engine to ask for a drain");
+    };
+    let deadline = Duration::try_from(drain.deadline.expect("a deadline")).unwrap();
+    assert!(
+        deadline > Duration::ZERO && deadline <= close_in,
+        "deadline {deadline:?}"
+    );
+
+    // The request open when the engine stopped ends (the poll path answers a
+    // stopping engine at once); none is made after it, even with credit
+    // granted again and work waiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = fake.asked.lock().unwrap().len();
+    worker.grant(vec![tasks("orders", 5)]).await;
+    fake.add_tasks(3);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.asked.lock().unwrap().len(), asked, "asked again");
+    assert_eq!(fake.tasks.lock().unwrap().len(), 3, "work was taken");
+
+    // The worker does not end the stream: the engine does, in time.
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match worker.receive.next().await {
+                Some(Ok(_)) => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the stream closed by the close-by time");
+    assert!(ended.is_none(), "closed without an error: {ended:?}");
+}
+
+/// A stopping engine opens no session: the worker is told to try another
+/// engine.
+#[tokio::test]
+async fn a_stopping_engine_refuses_new_sessions() {
+    let fake = Arc::new(Fake::default());
+    let stop = EngineStop::default();
+    let mut client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(5));
+    let (send, rx) = mpsc::channel(1);
+    send.send(WorkerMessage {
+        request_id: 0,
+        message: Some(worker_message::Message::Hello(hello())),
+    })
+    .await
+    .unwrap();
+    let refused = client.open(receiver_stream(rx)).await.expect_err("refused");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
 }
 
 /// A queue the poll path refuses for good ends the session with its refusal.
