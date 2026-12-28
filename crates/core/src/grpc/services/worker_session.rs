@@ -1272,6 +1272,9 @@ impl Shared {
         loop {
             let (max, state) = loop {
                 let granted = ledger.granted.notified();
+                if self.settings.stop.close_by().is_some() {
+                    return;
+                }
                 if let Some(reserved) = ledger.reserve() {
                     break reserved;
                 }
@@ -1481,6 +1484,9 @@ struct Session<S> {
     /// Once the engine is stopping: when the session is closed if the worker
     /// has not ended it.
     close_by: Option<tokio::time::Instant>,
+    /// Whether the worker has been asked to drain (once the requests for
+    /// work under way when the engine stopped have ended).
+    drain_sent: bool,
     /// Tokens of the session's tasks a cancellation stopped.
     stopped: mpsc::UnboundedReceiver<Vec<u8>>,
 }
@@ -1559,6 +1565,7 @@ where
             draining: false,
             engine_stop,
             close_by: None,
+            drain_sent: false,
             stopped,
         })
     }
@@ -1618,7 +1625,9 @@ where
                     }
                     None => break None,
                 },
-                Some(_) = self.serving.join_next(), if !self.serving.is_empty() => {}
+                Some(_) = self.serving.join_next(), if !self.serving.is_empty() => {
+                    self.drain_when_served().await;
+                }
                 Some(_) = self.replies.join_next(), if !self.replies.is_empty() => {}
                 Some(token) = self.stopped.recv() => {
                     self.shared.running_tasks.lock().expect("running tasks lock").remove(&token);
@@ -1675,7 +1684,25 @@ where
         // that had claimed work would leave it claimed and never pushed.
         for ledger in self.ledgers.values() {
             ledger.state.lock().expect("ledger lock").credit = 0;
+            // A request waiting for credit ends now rather than wait.
+            ledger.granted.notify_waiters();
         }
+        self.drain_when_served().await;
+    }
+
+    /// Once the engine is stopping and no request for work is under way any
+    /// more, ask the worker to drain. Not before: the worker answers by ending
+    /// the stream and resuming the session elsewhere, and a request that ended
+    /// after that, having claimed work, would push it to a stream no one reads
+    /// and leave it claimed until its timeout.
+    async fn drain_when_served(&mut self) {
+        let Some(close_by) = self.close_by else {
+            return;
+        };
+        if self.drain_sent || !self.serving.is_empty() {
+            return;
+        }
+        self.drain_sent = true;
         let deadline = close_by.saturating_duration_since(tokio::time::Instant::now());
         self.shared
             .send(engine_message::Message::Drain(DrainRequested {

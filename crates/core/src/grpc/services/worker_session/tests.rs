@@ -855,6 +855,39 @@ async fn a_stopping_engine_drains_its_sessions_and_closes_them() {
     assert!(ended.is_none(), "closed without an error: {ended:?}");
 }
 
+/// Work a request had claimed when the engine stopped reaches the worker
+/// before the drain does: the worker answers the drain by ending the stream,
+/// and work pushed after that would sit claimed until its timeout.
+#[tokio::test]
+async fn work_claimed_as_the_engine_stops_is_pushed_before_the_drain() {
+    let fake = Arc::new(Fake::default());
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker.grant(vec![tasks("orders", 5)]).await;
+    until("the poll path is asked", || {
+        !fake.asked.lock().unwrap().is_empty()
+    })
+    .await;
+
+    // The request under way is handed work just after the engine stops.
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    fake.add_tasks(2);
+
+    for _ in 0..2 {
+        let message = worker.next().await;
+        assert!(
+            matches!(message, engine_message::Message::Task(_)),
+            "expected the claimed task before the drain, got {message:?}"
+        );
+    }
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Drain(_)
+    ));
+}
+
 /// A stopping engine opens no session: the worker is told to try another
 /// engine.
 #[tokio::test]
