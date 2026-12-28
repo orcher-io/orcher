@@ -298,13 +298,7 @@ impl CommandProcessor {
                 .process_single_command(workflow_id, execution_id, namespace, command)
                 .await
             {
-                error!(
-                    workflow_id = %workflow_id,
-                    execution_id = %execution_id,
-                    command_index = index,
-                    error = %e,
-                    "Failed to process command"
-                );
+                log_command_failure(workflow_id, execution_id, index, &e);
                 return Err(e);
             }
         }
@@ -440,14 +434,24 @@ impl CommandProcessor {
                 )
                 .await
                 .inspect_err(|e| {
-                    error!(
-                        workflow_id = %workflow_id,
-                        execution_id = %execution_id,
-                        command_index = next,
-                        commands = run.len(),
-                        error = %e,
-                        "Failed to process a run of ScheduleTask commands"
-                    );
+                    if is_lost_claim(e) {
+                        debug!(
+                            workflow_id = %workflow_id,
+                            execution_id = %execution_id,
+                            command_index = next,
+                            error = %e,
+                            "A run of ScheduleTask commands refused: this engine no longer owns the workflow"
+                        );
+                    } else {
+                        error!(
+                            workflow_id = %workflow_id,
+                            execution_id = %execution_id,
+                            command_index = next,
+                            commands = run.len(),
+                            error = %e,
+                            "Failed to process a run of ScheduleTask commands"
+                        );
+                    }
                 })?;
                 for task in scheduled.into_iter().flatten() {
                     debug!(
@@ -563,13 +567,7 @@ impl CommandProcessor {
                     return Ok(result);
                 }
                 Err(e) => {
-                    error!(
-                        workflow_id = %workflow_id,
-                        execution_id = %execution_id,
-                        command_index = index,
-                        error = %e,
-                        "Failed to process command"
-                    );
+                    log_command_failure(workflow_id, execution_id, index, &e);
                     return Err(e);
                 }
             }
@@ -935,5 +933,57 @@ impl CommandProcessor {
         );
 
         Ok(())
+    }
+}
+
+/// Whether `e` is a write refused because another engine has taken over the
+/// workflow's shard. That is expected around an engine start or stop, while
+/// shards move: the completion is answered UNAVAILABLE and sent again to the
+/// owner, and the caller logs it once as a warning.
+fn is_lost_claim(e: &OrcherError) -> bool {
+    orcher_storage::sharding::is_ownership_lost(&e.to_string())
+}
+
+/// Log a command that failed: at debug when the engine no longer owns the
+/// workflow (see [`is_lost_claim`]), as an error otherwise.
+fn log_command_failure(
+    workflow_id: &str,
+    execution_id: &str,
+    command_index: usize,
+    e: &OrcherError,
+) {
+    if is_lost_claim(e) {
+        debug!(
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
+            command_index,
+            error = %e,
+            "Command refused: this engine no longer owns the workflow"
+        );
+    } else {
+        error!(
+            workflow_id = %workflow_id,
+            execution_id = %execution_id,
+            command_index,
+            error = %e,
+            "Failed to process command"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lost_claim_tests {
+    use super::*;
+
+    #[test]
+    fn a_shard_taken_over_is_a_lost_claim_and_other_failures_are_not() {
+        let lost = OrcherError::internal(format!(
+            "shard-guarded begin failed: {}: shard 3961 held generation 1, current Some(2)",
+            orcher_storage::sharding::OWNERSHIP_LOST
+        ));
+        assert!(is_lost_claim(&lost));
+        assert!(!is_lost_claim(&OrcherError::internal(
+            "Failed to begin transaction: pool timed out"
+        )));
     }
 }
