@@ -141,8 +141,13 @@ impl TimerQueue {
     /// Put a timer whose fire failed back in the queue, due again after a
     /// backoff; it is retried until it fires. Returns whether this attempt
     /// still held it and put it back.
-    pub async fn mark_failed(&self, task_id: Uuid, error_msg: String) -> OrcherResult<bool> {
-        self.repository.fail(task_id, error_msg).await
+    pub async fn mark_failed(
+        &self,
+        task_id: Uuid,
+        attempt: i32,
+        error_msg: String,
+    ) -> OrcherResult<bool> {
+        self.repository.fail(task_id, attempt, error_msg).await
     }
 
     /// Move a failed timer to the dead letter queue
@@ -183,9 +188,10 @@ impl TimerQueue {
     }
 
     /// Put back timers this processor claimed and did not fire, due as they
-    /// were. Returns how many were put back.
-    pub async fn put_back(&self, task_ids: &[Uuid]) -> OrcherResult<u64> {
-        self.repository.put_back(task_ids).await
+    /// were. Each comes with its `attempt_count` as claimed. Returns how many
+    /// were put back.
+    pub async fn put_back(&self, claims: &[(Uuid, i32)]) -> OrcherResult<u64> {
+        self.repository.put_back(claims).await
     }
 
     /// Clean up stuck timers (timers that have been processing for too long)
