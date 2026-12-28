@@ -15,6 +15,19 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// What a call about one operation is answered when the node that admitted
+/// it, the only one that can answer it, cannot be reached now: retryable.
+fn admitting_node_unreachable(node: &NodeId) -> Status {
+    Status::unavailable(format!(
+        "the engine that admitted this actor operation ({}) cannot be reached; try again",
+        node.as_str()
+    ))
+}
+
+/// What a stopping engine answers an invoke it will not admit or wait for.
+const ENGINE_STOPPING: &str =
+    "this engine is stopping and admits no actor operation; call again, another engine will take it";
+
 use crate::actor::handler_directory::HandlerDirectory;
 use crate::actor::ready_operations::owner_of_operation;
 use crate::actor::router::{ActorRouter, PollRegistration, StateWriteRefusal};
@@ -182,6 +195,38 @@ impl ActorServiceImpl {
         }
     }
 
+    /// The node a state write is decided on, when that is another node a
+    /// request can be relayed to: the node that admitted the operation
+    /// making it, which alone knows whether that operation is still running,
+    /// or, for a write naming no operation, the instance's owner. Once the
+    /// instance has moved, a write from an operation admitted before the
+    /// move is so still decided by the node waiting for that operation, and
+    /// the database refuses it if a later operation has taken the instance.
+    #[allow(clippy::too_many_arguments)]
+    fn write_home(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        caller: Option<Uuid>,
+        namespace: &str,
+        actor_name: &str,
+        key: &str,
+        operation_id: &str,
+    ) -> Result<Option<(&Arc<OwnerForwarder>, NodeId, String)>, Status> {
+        let Some(forwarder) = self.owner_forwarder.as_ref() else {
+            return Ok(None);
+        };
+        match owner_of_operation(operation_id) {
+            Some(admitted_by) => {
+                match forwarder.route_to_admitting(admitted_by.clone(), metadata) {
+                    Some(Route::Owner { node, address }) => Ok(Some((forwarder, node, address))),
+                    Some(Route::Local) => Ok(None),
+                    None => Err(admitting_node_unreachable(&admitted_by)),
+                }
+            }
+            None => Ok(self.owner_elsewhere(metadata, caller, namespace, actor_name, key)),
+        }
+    }
+
     /// Create a gRPC server for this service
     ///
     /// This method follows the Orcher pattern for converting service implementations
@@ -206,6 +251,20 @@ impl ActorServiceImpl {
     pub fn registry(&self) -> &Arc<dyn HandlerDirectory> {
         &self.registry
     }
+}
+
+/// The answer to a state write from an operation another has replaced on its
+/// instance: a retryable `ABORTED`, so the operation fails, its caller is
+/// told, and the invoke may be made again, instead of its write overwriting
+/// state the later operation read.
+fn superseded(
+    rpc: &str,
+    actor_name: &str,
+    key: &str,
+    error: &orcher_common::error::OrcherError,
+) -> Status {
+    warn!(actor = %actor_name, key = %key, error = %error, "{rpc} refused: the operation no longer holds the instance");
+    Status::aborted(error.to_string())
 }
 
 /// The namespace a request is in: the one it names, or "default". A
@@ -359,7 +418,10 @@ impl ActorService for ActorServiceImpl {
             .as_ref()
             .zip(owner_of_operation(&req.operation_id));
         if let Some((forwarder, owner)) = owner {
-            if let Route::Owner { node, address } = forwarder.route_to_node(owner, &metadata) {
+            let route = forwarder
+                .route_to_admitting(owner.clone(), &metadata)
+                .ok_or_else(|| admitting_node_unreachable(&owner))?;
+            if let Route::Owner { node, address } = route {
                 debug!(
                     operation_id = %req.operation_id,
                     owner = %node.as_str(),
@@ -370,7 +432,11 @@ impl ActorService for ActorServiceImpl {
                     .await
                 {
                     Relayed::Answered(answer) => return answer,
-                    Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+                    // Still a member, it may be back in a moment: the worker
+                    // sends the completion again. Answered here, it would
+                    // find nothing waiting, and be dropped.
+                    Relayed::NotSent(_) => return Err(admitting_node_unreachable(&node)),
+                    Relayed::Unsupported(body) => req = body,
                 }
             }
         }
@@ -504,16 +570,26 @@ impl ActorService for ActorServiceImpl {
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, mut req) = request.into_parts();
 
-        // Whether shared operations are running is known where they were
-        // admitted: on the instance's owner.
-        if let Some((forwarder, node, address)) =
-            self.owner_elsewhere(&metadata, caller, &namespace, &req.actor_name, &req.key)
-        {
+        // Whether the operation is still running, and whether shared ones
+        // are, is known where they were admitted.
+        let req_operation_id = req.operation_id.clone();
+        if let Some((forwarder, node, address)) = self.write_home(
+            &metadata,
+            caller,
+            &namespace,
+            &req.actor_name,
+            &req.key,
+            &req.operation_id,
+        )? {
             match forwarder
                 .set_state(&node, &address, &metadata, req, received_at)
                 .await
             {
                 Relayed::Answered(answer) => return answer,
+                // Decided only where the operation was admitted.
+                Relayed::NotSent(_) if owner_of_operation(&req_operation_id).is_some() => {
+                    return Err(admitting_node_unreachable(&node))
+                }
                 // The owner is gone, and with it what it admitted.
                 Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
             }
@@ -550,36 +626,24 @@ impl ActorService for ActorServiceImpl {
             .parse::<i32>()
             .ok()
             .filter(|expected| *expected > 0);
-        // Scoped to the caller's organisation, as `get_state` is.
-        let write = async {
-            match expected {
-                Some(expected) => {
-                    self.storage
-                        .set_state_with_version(
-                            &namespace,
-                            &req.actor_name,
-                            &req.key,
-                            &req.state_key,
-                            &req.value,
-                            expected,
-                        )
-                        .await
-                }
-                None => {
-                    self.storage
-                        .set_state(
-                            &namespace,
-                            &req.actor_name,
-                            &req.key,
-                            &req.state_key,
-                            &req.value,
-                        )
-                        .await
-                }
-            }
-        };
+        // Scoped to the caller's organisation, as `get_state` is; accepted
+        // only while the operation holds the instance.
+        let write = self.storage.set_state_for(
+            &namespace,
+            &req.actor_name,
+            &req.key,
+            &req.state_key,
+            &req.value,
+            expected,
+            &req.operation_id,
+        );
         let result = crate::grpc::tenant::with_organization(caller, write).await;
 
+        if let Err(e) = &result {
+            if orcher_storage::repositories::domains::actor::is_superseded(e) {
+                return Err(superseded("SetState", &req.actor_name, &req.key, e));
+            }
+        }
         match result {
             Ok(state) => {
                 info!(
@@ -630,15 +694,25 @@ impl ActorService for ActorServiceImpl {
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, mut req) = request.into_parts();
 
-        // A deletion is a write, decided on the owner as `set_state` is.
-        if let Some((forwarder, node, address)) =
-            self.owner_elsewhere(&metadata, caller, &namespace, &req.actor_name, &req.key)
-        {
+        // A deletion is a write, decided where `set_state` is.
+        let req_operation_id = req.operation_id.clone();
+        if let Some((forwarder, node, address)) = self.write_home(
+            &metadata,
+            caller,
+            &namespace,
+            &req.actor_name,
+            &req.key,
+            &req.operation_id,
+        )? {
             match forwarder
                 .delete_state(&node, &address, &metadata, req, received_at)
                 .await
             {
                 Relayed::Answered(answer) => return answer,
+                // Decided only where the operation was admitted.
+                Relayed::NotSent(_) if owner_of_operation(&req_operation_id).is_some() => {
+                    return Err(admitting_node_unreachable(&node))
+                }
                 Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
             }
         }
@@ -666,11 +740,19 @@ impl ActorService for ActorServiceImpl {
         // Scoped to the caller's organisation, as `get_state` is.
         match crate::grpc::tenant::with_organization(
             caller,
-            self.storage
-                .delete_state(&namespace, &req.actor_name, &req.key, &req.state_key),
+            self.storage.delete_state_for(
+                &namespace,
+                &req.actor_name,
+                &req.key,
+                &req.state_key,
+                &req.operation_id,
+            ),
         )
         .await
         {
+            Err(e) if orcher_storage::repositories::domains::actor::is_superseded(&e) => {
+                Err(superseded("DeleteState", &req.actor_name, &req.key, &e))
+            }
             Ok(existed) => {
                 info!(
                     "State deleted: actor={}, key={}, state_key={}, existed={}",
@@ -805,6 +887,12 @@ impl ActorService for ActorServiceImpl {
             }
         }
 
+        // A stopping engine admits nothing: the call goes to another engine,
+        // which takes over the instance once this one has left.
+        if self.router.is_stopping() {
+            return Err(Status::unavailable(ENGINE_STOPPING));
+        }
+
         let execution_id = orcher_common::types::identifiers::new_record_id().to_string();
 
         info!(
@@ -896,6 +984,15 @@ impl ActorService for ActorServiceImpl {
                             execution_id,
                             duration_ms,
                         }))
+                    }
+                    // Not run, or not waited for, as this engine stopped:
+                    // the caller may call again on another.
+                    Ok(Err(e)) if crate::actor::router::is_engine_stopping(&e) => {
+                        warn!(
+                            "Operation not waited for, the engine is stopping: actor={}, key={}, operation={}, execution_id={}",
+                            req.actor_name, req.key, req.operation, execution_id
+                        );
+                        Err(Status::unavailable(ENGINE_STOPPING))
                     }
                     Ok(Err(e)) => {
                         let duration_ms = start_time.elapsed().as_millis() as u64;

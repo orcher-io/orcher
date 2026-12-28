@@ -49,6 +49,10 @@ pub struct ActorStateStorage {
     /// `version` for optimistic locking.
     repository: Arc<ActorStateRepository>,
 
+    /// Writes made for an exclusive operation, accepted only while it holds
+    /// its instance.
+    held: orcher_storage::repositories::domains::actor::HeldStateWrites,
+
     /// Whether to enable write-through to PostgreSQL
     enable_postgres_persistence: bool,
 }
@@ -61,6 +65,7 @@ impl ActorStateStorage {
     /// * `pool` - PostgreSQL connection pool
     pub fn new(pool: PgPool) -> Self {
         Self {
+            held: orcher_storage::repositories::domains::actor::HeldStateWrites::new(pool.clone()),
             repository: Arc::new(ActorStateRepository::new(pool)),
             enable_postgres_persistence: true,
         }
@@ -74,6 +79,7 @@ impl ActorStateStorage {
     /// * `enable_postgres` - Whether to persist to PostgreSQL
     pub fn new_with_config(pool: PgPool, enable_postgres: bool) -> Self {
         Self {
+            held: orcher_storage::repositories::domains::actor::HeldStateWrites::new(pool.clone()),
             repository: Arc::new(ActorStateRepository::new(pool)),
             enable_postgres_persistence: enable_postgres,
         }
@@ -211,6 +217,85 @@ impl ActorStateStorage {
                 expires_at: None,
             })
         }
+    }
+
+    /// A state write made for `operation_id`, refused
+    /// ([`is_superseded`](orcher_storage::repositories::domains::actor::is_superseded))
+    /// once another operation has taken the instance; `expected_version`, when
+    /// given, must still be the state's version. A write made for no
+    /// operation is made as [`set_state`](Self::set_state) and
+    /// [`set_state_with_version`](Self::set_state_with_version) make it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_state_for(
+        &self,
+        namespace: &str,
+        actor_name: &str,
+        key: &str,
+        state_key: &str,
+        value: &[u8],
+        expected_version: Option<i32>,
+        operation_id: &str,
+    ) -> OrcherResult<orcher_storage::schema::types::actor::ActorState> {
+        if operation_id.is_empty() || !self.enable_postgres_persistence {
+            return match expected_version {
+                Some(expected) => {
+                    self.set_state_with_version(
+                        namespace, actor_name, key, state_key, value, expected,
+                    )
+                    .await
+                }
+                None => {
+                    self.set_state(namespace, actor_name, key, state_key, value)
+                        .await
+                }
+            };
+        }
+        let organization_id = crate::grpc::tenant::current_organization();
+        let full_key =
+            ActorState::build_key_in(organization_id, namespace, actor_name, key, state_key);
+        let write = orcher_storage::repositories::domains::actor::WriteFor {
+            organization_id,
+            namespace,
+            actor_name,
+            key,
+            operation_id,
+        };
+        match expected_version {
+            Some(expected) => {
+                self.held
+                    .update_with_version(&write, full_key, value.to_vec(), expected)
+                    .await
+            }
+            None => self.held.upsert(&write, full_key, value.to_vec()).await,
+        }
+    }
+
+    /// A deletion made for `operation_id`, refused as
+    /// [`set_state_for`](Self::set_state_for) refuses a write.
+    pub async fn delete_state_for(
+        &self,
+        namespace: &str,
+        actor_name: &str,
+        key: &str,
+        state_key: &str,
+        operation_id: &str,
+    ) -> OrcherResult<bool> {
+        if operation_id.is_empty() || !self.enable_postgres_persistence {
+            return self
+                .delete_state(namespace, actor_name, key, state_key)
+                .await;
+        }
+        let organization_id = crate::grpc::tenant::current_organization();
+        let full_key =
+            ActorState::build_key_in(organization_id, namespace, actor_name, key, state_key);
+        let write = orcher_storage::repositories::domains::actor::WriteFor {
+            organization_id,
+            namespace,
+            actor_name,
+            key,
+            operation_id,
+        };
+        self.held.delete(&write, &full_key).await
     }
 
     /// Delete actor state - for gRPC handler

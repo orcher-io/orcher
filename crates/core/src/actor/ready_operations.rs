@@ -21,7 +21,7 @@ use orcher_cluster::{Membership, NodeId};
 use orcher_common::OrcherResult;
 use orcher_proto::orcher::v1::ActorOperation;
 use orcher_storage::repositories::domains::actor::{
-    ActorReadyOperationRepository, ReadyOperationRow, ACTOR_READY_CHANNEL,
+    ActorReadyOperationRepository, ReadyOperationRow, TakenBy, ACTOR_READY_CHANNEL,
 };
 use sqlx::PgPool;
 use tokio::sync::{Mutex, Notify};
@@ -74,6 +74,15 @@ pub trait ReadyOperations: Send + Sync {
     /// Take back an operation no worker has taken: its invoker has stopped
     /// waiting.
     async fn withdraw(&self, operation_id: &str);
+
+    /// Of the operations admitted here and still waited for, `waiting`,
+    /// those whose answer will not come: the engine whose poll took one has
+    /// left the cluster, or the worker it was for has not been heard from
+    /// for `worker_gone_after`. Each is reported once. Operations kept in
+    /// this engine's memory are never lost so.
+    async fn lost(&self, _waiting: &[String], _worker_gone_after: Duration) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A poll waiting in [`ReadyOperations::take`].
@@ -85,6 +94,11 @@ pub trait Poll: Send + Sync {
     /// Whether the poll may still be handed operations: false once its
     /// client has gone, or the registration it was made under has ended.
     async fn wanted(&self) -> bool;
+
+    /// The worker the poll is for; empty when not known.
+    fn service_id(&self) -> &str {
+        ""
+    }
 }
 
 /// A poll that is wanted until it times out.
@@ -439,12 +453,16 @@ impl ReadyOperations for DbReadyOperations {
                 Vec::new()
             } else {
                 self.repository
-                    .claim(
+                    .claim_for(
                         organization_id,
                         namespace,
                         &handlers,
                         &self.live_owners(),
                         max as i64,
+                        &TakenBy {
+                            service_id: poll.service_id().to_string(),
+                            node: self.membership.this_node().as_str().to_string(),
+                        },
                     )
                     .await?
             };
@@ -510,6 +528,26 @@ impl ReadyOperations for DbReadyOperations {
         if let Err(e) = self.repository.wake_polls().await {
             warn!(error = %e, "Could not wake other engines' actor polls");
             self.offered.notify_waiters();
+        }
+    }
+
+    async fn lost(&self, waiting: &[String], worker_gone_after: Duration) -> Vec<String> {
+        let live = self.live_owners();
+        match self
+            .repository
+            .lost(
+                self.membership.this_node().as_str(),
+                waiting,
+                &live,
+                worker_gone_after.as_secs_f64(),
+            )
+            .await
+        {
+            Ok(lost) => lost,
+            Err(e) => {
+                warn!(error = %e, "Could not tell which actor operations' takers are gone");
+                Vec::new()
+            }
         }
     }
 
