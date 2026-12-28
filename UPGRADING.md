@@ -9,6 +9,16 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A worker killed while it runs an exclusive actor operation frees the
+  operation's key within a few seconds, instead of once its heartbeats have
+  stopped (about a minute): the engine its polls reached sees its
+  connections close, and after `ORCHER_WORKER_DISCONNECT_GRACE_MS` (2
+  seconds by default; 0 turns this off) the operations it took are failed
+  with "call again". A worker that cannot reach that engine for longer
+  than the grace, while it still runs an operation, is taken for gone too:
+  its caller is told to call again. Migration V129 adds two columns to
+  `actor_operation_takers`; run `orcher-migrate` first. Engines from before
+  this version keep using heartbeats alone.
 - **Shard databases can be added.** Before, a run's database was worked
   out from its id and the number of databases, so adding one, with engines
   running or all stopped, sent about half of the open runs' requests to the
