@@ -2425,6 +2425,34 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         None => ActorRouter::new(),
     };
     let actor_router = Arc::new(actor_router);
+    // Kept to drain at shutdown, before the gRPC server stops serving.
+    let draining_actors = actor_router.clone();
+    // An operation handed to a poll on an engine that has left, or to a
+    // worker that stopped heartbeating, gets no answer: failed within
+    // seconds, its instance moves on rather than at the completion timeout.
+    if actor_ready.is_some() {
+        let router = actor_router.clone();
+        let worker_gone_after = ServiceRegistry::new()
+            .heartbeat_timeout()
+            .unsigned_abs()
+            .saturating_mul(2);
+        let mut stop = shutdown.subscribe();
+        engine_loops.spawn("lost actor operations", async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let failed = router.fail_lost(worker_gone_after).await;
+                        if failed > 0 {
+                            info!(failed, "Failed actor operations whose engine or worker is gone");
+                        }
+                    }
+                    _ = stop.recv() => break,
+                }
+            }
+        });
+    }
     info!("ActorRouter initialized with fair readers-writer per-key scheduling");
 
     // Create ActorServiceImpl (clone the registry Arc so the stale-service
@@ -2823,7 +2851,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // From here on the servers answer, so a stop signal must be caught, not
     // left to kill the process: listen before they start.
     let stop_signals = shutdown::StopSignals::listen()?;
-    let mut grpc_handle = grpc_manager.start(shutdown.subscribe()).await?;
+    // The gRPC server stops serving only once what this engine admitted has
+    // been answered (see the shutdown below), within one drain deadline.
+    let stop_serving = shutdown::ShutdownCoordinator::new();
+    let drain_deadline = Arc::new(std::sync::OnceLock::new());
+    let grpc_manager = grpc_manager.with_drain_deadline(drain_deadline.clone());
+    let mut grpc_handle = grpc_manager.start(stop_serving.subscribe()).await?;
     info!(
         protocol = "grpc",
         address = %config.server.grpc_addr,
@@ -2926,6 +2959,22 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // work, while the gRPC server lets the calls in flight finish.
     stop_every_poll();
     stop_result_waits();
+
+    // Still served, this engine finishes the actor operations it admitted
+    // and admits no more: their workers answer them here or through another
+    // engine, and the others take its instances over once it has left.
+    // Stopped serving first, every call reaching it until it exited, its
+    // peers' relays included, waited for nothing.
+    let drain = std::time::Duration::from_secs(config.server.drain_timeout_secs);
+    let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
+    let unfinished = draining_actors.drain(drain).await;
+    if unfinished > 0 {
+        warn!(
+            unfinished,
+            "Actor operations still running at the drain deadline were failed for their callers to call again"
+        );
+    }
+    stop_serving.trigger();
 
     // Mark service as not ready
     health.set_ready(false).await;

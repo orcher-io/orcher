@@ -393,6 +393,25 @@ impl OwnerForwarder {
         }
     }
 
+    /// Where the request about one operation, which only `node` (the node
+    /// that admitted it, and waits for it) can answer, is handled: here when
+    /// it was already relayed once or `node` is this one, and otherwise on
+    /// `node`, even if it just refused a connection or this node does not
+    /// know its address now. A node refuses connections while it stops, and
+    /// leaves the membership as it exits, and a node of that name may be
+    /// back a moment later; answered here instead, the request would find
+    /// nothing waiting, and the operation would wait out its completion
+    /// timeout there. `None` when `node` has no address now: the caller is
+    /// to try again.
+    pub fn route_to_admitting(&self, node: NodeId, metadata: &MetadataMap) -> Option<Route> {
+        if metadata.contains_key(FORWARDED_BY_HEADER) || &node == self.directory.this_node() {
+            return Some(Route::Local);
+        }
+        self.directory
+            .address_of(&node)
+            .map(|address| Route::Owner { node, address })
+    }
+
     /// Whether this node is where `workflow_id`'s work is handed out: it owns
     /// the workflow, or no node it could relay to does. Only the owner claims
     /// a run for a poll.

@@ -180,6 +180,7 @@ GUARDS=(
   "Fairness — every claim asks the gate, a blocked key's work waits, every handout is counted under its key|--test fairness_claims -- --include-ignored --test-threads=1"
   "Fairness — claims take turns between the keys of a queue with a backlog, in proportion to their weights|--test fair_turn_claims -- --include-ignored --test-threads=1"
   "Dispatch — priority holds on every handout path, and the starvation guard serves the oldest tier|--test dispatch_priority -- --include-ignored --test-threads=1"
+  "Actors — a state write is taken only from the exclusive operation a worker took last on its instance; an operation whose engine or worker is gone is reported lost|--test actor_key_holders -- --include-ignored --test-threads=1"
   "Dispatch — a run is ready from its last release, or the wake-up deferred to its activation, otherwise from when it came due or was submitted; every release of a run's claim says so|--test run_ready_since -- --include-ignored --test-threads=1"
   "Dispatch — a poll for the runs its worker holds takes only those|--test held_runs_poll -- --include-ignored --test-threads=1"
   "Dispatch — a run woken by its task goes straight to a poll waiting for it, and with none waiting is left to the scan of its database|--test woken_runs_go_to_waiting_polls -- --include-ignored --test-threads=1"
