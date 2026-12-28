@@ -46,13 +46,13 @@ run_check() {
   # in a rolling upgrade, every claim the old build makes.
   step "SQL names its columns"
   bash scripts/check-sql-columns.sh
-  # An upgrade runs the new migrations under engines of the previous release,
-  # and a rollback puts those engines back on the new schema without a
-  # restore: so a migration added since that release may only expand it.
   # A transaction started by sending BEGIN as SQL is not counted by sqlx,
   # so nothing ends it when its caller goes away.
   step "SQL starts no transaction by itself"
   bash scripts/check-raw-begin.sh
+  # An upgrade runs the new migrations under engines of the previous release,
+  # and a rollback puts those engines back on the new schema without a
+  # restore: so a migration added since that release may only expand it.
   step "migrations keep the previous release's schema"
   python3 scripts/check-migrations-expand.py
   step "compile (offline, all targets, deny warnings)"
