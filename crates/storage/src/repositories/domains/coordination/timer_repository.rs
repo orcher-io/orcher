@@ -225,6 +225,11 @@ impl TimerRepository {
         organization_id: Option<Uuid>,
         batch_size: usize,
     ) -> OrcherResult<Vec<TimerTask>> {
+        // A database that does not answer has nothing to hand out: passed
+        // over until it does, as every claim passes over it.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(Vec::new());
+        }
         let tasks = sqlx::query_as::<_, TimerTask>(concat!(
             r#"
             UPDATE timer_queue

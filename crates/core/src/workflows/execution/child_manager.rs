@@ -278,6 +278,10 @@ impl ChildWorkflowManager {
             )
             .await
             .map_err(|e| {
+                // Counted where the command that started it fails.
+                if orcher_storage::sharding::database_health::failed_because_down(&e.to_string()) {
+                    return e;
+                }
                 error!(
                     parent_workflow_id = %parent_workflow_id,
                     parent_execution_id = %parent_execution_id,

@@ -346,6 +346,11 @@ impl OutboxRepository {
         batch_size: usize,
         exclude_types: &[&str],
     ) -> OrcherResult<Vec<OutboxTask>> {
+        // A database that does not answer has nothing to hand out: passed
+        // over until it does, as every claim passes over it.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(Vec::new());
+        }
         tracing::debug!(
             organization_id = ?organization_id,
             batch_size = batch_size,

@@ -727,6 +727,10 @@ impl WorkflowExecutionService {
             .create_with_outbox_task(&execution, outbox_payload, idempotency_key, task_queue)
             .await
             .map_err(|e| {
+                // Counted where the call that asked for it fails.
+                if orcher_storage::sharding::database_health::failed_because_down(&e.to_string()) {
+                    return e;
+                }
                 error!(
                     execution_id = %execution_id,
                     error = %e,

@@ -3071,6 +3071,17 @@ impl ExecutionService {
                     );
                     return Err(Status::unavailable(message));
                 }
+                // Counted and logged every few seconds instead, as the
+                // command's own failure was (see database_health).
+                if orcher_storage::sharding::database_health::failed_because_down(&message) {
+                    debug!(
+                        workflow_id = %req.workflow_id,
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Commands failed: the workflow's database does not answer"
+                    );
+                    return Err(Status::unavailable(message));
+                }
                 error!(
                     workflow_id = %req.workflow_id,
                     execution_id = %req.execution_id,
@@ -4952,11 +4963,13 @@ impl ExecutionServiceTrait for ExecutionService {
                 return Err(Status::not_found("Task execution not found"));
             }
             Err(e) => {
-                error!(
-                    error = %e,
-                    task_token = %token.raw,
-                    "Failed to lookup task execution by task_token"
-                );
+                if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                    error!(
+                        error = %e,
+                        task_token = %token.raw,
+                        "Failed to lookup task execution by task_token"
+                    );
+                }
                 return Err(Status::unavailable(format!(
                     "Could not load the task: {}",
                     e

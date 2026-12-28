@@ -2197,7 +2197,11 @@ impl TaskExecutionRepository {
                 .fetch_optional(pool)
                 .await
                 .map_err(|e| {
-                    error!("Failed to find task execution by task_token: {}", e);
+                    // A database that does not answer is counted where the
+                    // call fails (see database_health).
+                    if !crate::sharding::database_health::failed_because_down(&e.to_string()) {
+                        error!("Failed to find task execution by task_token: {}", e);
+                    }
                     OrcherError::internal(format!("Failed to find task execution: {}", e))
                 })?;
             if let Some(row) = row {
