@@ -100,6 +100,9 @@ pub struct TimerProcessor {
 
     /// The processing and cleanup loops, once started.
     loops: Loops,
+
+    /// The processing loop, once started, for [`Self::stop`] to wait on.
+    processing: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl TimerProcessor {
@@ -112,6 +115,7 @@ impl TimerProcessor {
             shutdown: Arc::new(Mutex::new(false)),
             wake: Arc::new(Notify::new()),
             loops: Loops::new(),
+            processing: std::sync::Mutex::new(None),
         }
     }
 
@@ -146,9 +150,10 @@ impl TimerProcessor {
         // Spawn processing loop
         let processor = self.clone();
         let exec = executor.clone();
-        self.loops.spawn("timer processing", async move {
+        let processing = self.loops.spawn("timer processing", async move {
             processor.run_processing_loop(exec).await;
         });
+        *self.processing.lock().unwrap_or_else(|e| e.into_inner()) = Some(processing);
 
         // Spawn cleanup loop
         let processor = self.clone();
@@ -164,6 +169,27 @@ impl TimerProcessor {
         info!("Shutting down timer processor");
         self.loops.stop();
         *self.shutdown.lock().await = true;
+    }
+
+    /// Stop, and wait up to `within` for the processing loop to end: timers
+    /// already firing finish, and timers claimed but not yet fired are put
+    /// back, due as they were, for another engine to fire at once.
+    pub async fn stop(&self, within: Duration) {
+        self.shutdown().await;
+        self.wake.notify_waiters();
+        let processing = self
+            .processing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(processing) = processing {
+            if tokio::time::timeout(within, processing).await.is_err() {
+                warn!(
+                    within_ms = within.as_millis() as u64,
+                    "Timer processing did not end in time; its claimed timers wait for the stuck-timer sweep"
+                );
+            }
+        }
     }
 
     /// The processor's loops, to ask whether they still run.
@@ -216,11 +242,19 @@ impl TimerProcessor {
                 // which its journal lock orders), so nothing here depends on
                 // the order they fire in.
                 let this = &self;
+                // Timers claimed here but not fired because the processor
+                // is stopping: put back below, not left for the sweep.
+                let unfired = std::sync::Mutex::new(Vec::new());
+                let unfired_ref = &unfired;
                 futures::stream::iter(timers)
                     .for_each_concurrent(self.config.concurrency.max(1), |timer| {
                         let executor = executor.clone();
                         async move {
                             if *this.shutdown.lock().await {
+                                unfired_ref
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(timer.task_id);
                                 return;
                             }
                             if let Err(e) = this.execute_timer(&timer, executor).await {
@@ -234,6 +268,16 @@ impl TimerProcessor {
                         }
                     })
                     .await;
+                let unfired = unfired.into_inner().unwrap_or_else(|e| e.into_inner());
+                if !unfired.is_empty() {
+                    match self.timer_queue.put_back(&unfired).await {
+                        Ok(put_back) => info!(put_back, "Put back timers claimed and not fired"),
+                        Err(e) => warn!(
+                            error = %e,
+                            "Failed to put back unfired timers; the stuck-timer sweep will"
+                        ),
+                    }
+                }
 
                 // After processing, immediately check for more expired timers
                 continue;

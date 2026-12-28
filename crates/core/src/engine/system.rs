@@ -760,6 +760,15 @@ impl OrchestrationSystem {
         info!("ScheduleProcessor handle registered for health tracking");
     }
 
+    /// Stop every timer processor, the primary database's and each shard's,
+    /// waiting up to `within` for each: timers already firing finish, and
+    /// timers claimed but not fired are put back for another engine.
+    pub async fn stop_timers(&self, within: std::time::Duration) {
+        let processors =
+            std::iter::once(&self.timer_processor).chain(self.shard_timer_processors.iter());
+        futures::future::join_all(processors.map(|p| p.stop(within))).await;
+    }
+
     /// Gracefully shutdown the system
     ///
     /// This will:

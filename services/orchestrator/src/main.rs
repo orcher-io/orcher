@@ -3026,6 +3026,13 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         }
     }
 
+    // Stop the timers whatever holds the system: a timer claimed and not
+    // fired would otherwise wait for another engine's stuck-timer sweep.
+    info!("Stopping timer processors");
+    orchestration_system
+        .stop_timers(std::time::Duration::from_secs(10))
+        .await;
+
     // Shutdown OrchestrationSystem gracefully
     info!("Shutting down OrchestrationSystem");
     if let Ok(system) = Arc::try_unwrap(orchestration_system) {

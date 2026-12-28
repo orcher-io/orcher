@@ -182,6 +182,12 @@ impl TimerQueue {
         Ok(task_id)
     }
 
+    /// Put back timers this processor claimed and did not fire, due as they
+    /// were. Returns how many were put back.
+    pub async fn put_back(&self, task_ids: &[Uuid]) -> OrcherResult<u64> {
+        self.repository.put_back(task_ids).await
+    }
+
     /// Clean up stuck timers (timers that have been processing for too long)
     ///
     /// Resets stuck tasks back to pending status for retry.

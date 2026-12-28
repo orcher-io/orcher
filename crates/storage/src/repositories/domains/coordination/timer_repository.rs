@@ -501,6 +501,38 @@ impl TimerRepository {
         Ok(rows_affected as i64)
     }
 
+    /// Put back timers claimed and not fired, due as they were, and not
+    /// counted as an attempt: an engine that stops hands them to the others
+    /// at once instead of leaving them to the stuck-timer sweep. Only timers
+    /// still being processed are put back. Returns how many were.
+    pub async fn put_back(&self, task_ids: &[Uuid]) -> OrcherResult<u64> {
+        if task_ids.is_empty() {
+            return Ok(0);
+        }
+        let rows_affected = sqlx::query(
+            r#"
+            UPDATE timer_queue
+            SET status = 'pending',
+                processing_started_at = NULL,
+                attempt_count = GREATEST(attempt_count - 1, 0)
+            WHERE task_id = ANY($1)
+              AND status = 'processing'
+            "#,
+        )
+        .bind(task_ids)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| {
+            error!("Failed to put back unfired timer tasks: {}", e);
+            orcher_common::error::OrcherError::Internal {
+                message: format!("Failed to put back unfired timer tasks: {}", e),
+                source: None,
+            }
+        })?
+        .rows_affected();
+        Ok(rows_affected)
+    }
+
     /// Reset stuck processing tasks back to pending
     pub async fn reset_stuck_tasks(&self, stuck_threshold: SignedDuration) -> OrcherResult<i64> {
         let stuck_time = Timestamptz::now() - stuck_threshold;
