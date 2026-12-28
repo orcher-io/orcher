@@ -1056,6 +1056,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             for sp in &shard_pools {
                 pools.push((**sp).clone());
             }
+            // Claims and sweeps pass over a database these checks find
+            // down, so one database's outage stops only its own runs.
+            orcher_storage::sharding::database_health::watch(
+                std::iter::once("database".to_string())
+                    .chain((1..pools.len()).map(|i| format!("shard database {i}")))
+                    .zip(pools.iter().cloned())
+                    .collect(),
+            );
             std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools))
         });
     let single_router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));

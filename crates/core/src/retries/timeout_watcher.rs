@@ -9,6 +9,7 @@ use orcher_storage::repositories::domains::workflow_execution::repository::{
 use orcher_storage::schema::types::execution::{
     TaskExecution, EXECUTION_TIMED_OUT_FAILURE_TYPE, RUN_TIMED_OUT_FAILURE_TYPE,
 };
+use orcher_storage::sharding::database_health;
 use orcher_storage::sharding::pool_routing::ShardPoolResolver;
 use orcher_storage::sharding::{
     shard_predicate, workflow_shard_predicate, ClaimScope, ScopedPools,
@@ -657,7 +658,7 @@ impl TimeoutWatcher {
             LIMIT $5
             "#;
         let mut count = 0;
-        for pool in self.scan_pools() {
+        for pool in database_health::answering(self.scan_pools()) {
             // A process can be running more attempts than one batch holds,
             // and once released it is not looked at again: take them all.
             loop {
@@ -754,7 +755,7 @@ impl TimeoutWatcher {
             LIMIT $5
             "#;
         let mut count = 0;
-        for pool in self.scan_pools() {
+        for pool in database_health::answering(self.scan_pools()) {
             // As for a lapsed process: every attempt, not just one batch.
             loop {
                 let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
@@ -1085,7 +1086,7 @@ impl TimeoutWatcher {
             FROM task_executions
             WHERE task_queue = $1 AND status IN ('scheduled', 'started') AND id <> $2
             "#;
-        for pool in self.scan_pools() {
+        for pool in database_health::answering(self.scan_pools()) {
             let rows = match sqlx::query_as::<_, TaskExecutionRow>(sql)
                 .bind(queue)
                 .bind(except.as_uuid())

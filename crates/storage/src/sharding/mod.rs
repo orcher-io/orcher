@@ -18,6 +18,7 @@
 //! ├── pool_routing.rs   # ShardPoolResolver — shard → database pool (writes)
 //! ├── claim_scope.rs    # ClaimScope        — node → owned shards (claims)
 //! ├── scoped_pools.rs   # the databases a claim or sweep reads
+//! ├── database_health.rs # which databases answer; claims pass over the rest
 //! └── write_fence.rs    # WriteFence        — shard → generation (authority)
 //! ```
 //!
@@ -50,6 +51,7 @@
 //! writes after its claim has already been reassigned.
 
 pub mod claim_scope;
+pub mod database_health;
 pub mod pool_routing;
 pub mod scoped_pools;
 pub mod work_signals;

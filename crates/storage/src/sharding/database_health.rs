@@ -1,0 +1,234 @@
+//! Which databases answer, so that one that does not is passed over.
+//!
+//! With shard databases, a claim or a sweep reads several databases in turn.
+//! One that stopped answering held every such read up: acquiring a connection
+//! to it waits out the pool's acquire timeout, and the read either fails or
+//! runs out of time before it reaches the databases after it. With one shard
+//! database down, nearly all work stopped, on the databases that answer too.
+//!
+//! [`watch`] checks each database once a [`CHECK_EVERY`], on a connection of
+//! its own, outside the database's pool: a pool busy with work is not taken
+//! for a database that is down. A database that fails [`DOWN_AFTER`] checks in
+//! a row is down until a check succeeds again. The reads that look for work
+//! ([`super::scoped_pools`]) leave a down database out, so its runs wait for
+//! it while the others' go on. A read of one run, by its id, still goes to its
+//! database and fails there: it is never answered as if the run did not exist.
+//!
+//! Databases are told apart by where they are (host, port and name), so every
+//! pool to one database, and every clone of a pool, shares its state. A
+//! database never checked counts as answering.
+
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::{Connection, PgPool};
+use tracing::{info, warn};
+
+/// How often each database is checked.
+pub const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// How long one check may take, connecting included.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Failed checks in a row that make a database down. More than one, so a
+/// single slow answer under load does not take a database out of the reads.
+pub const DOWN_AFTER: u32 = 2;
+
+/// The databases found down, by where they are.
+fn down() -> &'static RwLock<HashMap<String, ()>> {
+    static DOWN: OnceLock<RwLock<HashMap<String, ()>>> = OnceLock::new();
+    DOWN.get_or_init(Default::default)
+}
+
+/// Where `options` connect: host, port and database.
+fn place(options: &PgConnectOptions) -> String {
+    format!(
+        "{}:{}/{}",
+        options.get_host(),
+        options.get_port(),
+        options.get_database().unwrap_or_default()
+    )
+}
+
+/// Whether `pool`'s database answers, as far as the checks have found.
+pub fn answers(pool: &PgPool) -> bool {
+    let down = down().read().unwrap_or_else(|e| e.into_inner());
+    down.is_empty() || !down.contains_key(&place(&pool.connect_options()))
+}
+
+/// Of `pools`, those whose database answers.
+pub fn answering(pools: Vec<&PgPool>) -> Vec<&PgPool> {
+    if down().read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return pools;
+    }
+    pools.into_iter().filter(|pool| answers(pool)).collect()
+}
+
+fn set(place: &str, answering: bool) -> bool {
+    let mut down = down().write().unwrap_or_else(|e| e.into_inner());
+    if answering {
+        down.remove(place).is_some()
+    } else {
+        down.insert(place.to_string(), ()).is_none()
+    }
+}
+
+/// Check each of `databases`, a label and a pool each, until the process
+/// ends, logging each change.
+pub fn watch(databases: Vec<(String, PgPool)>) {
+    for (label, pool) in databases {
+        tokio::spawn(async move {
+            Watched::new(label, &pool).run().await;
+        });
+    }
+}
+
+/// One database's checks.
+struct Watched {
+    label: String,
+    place: String,
+    options: PgConnectOptions,
+    connection: Option<PgConnection>,
+    failed: u32,
+    answering: Option<bool>,
+}
+
+impl Watched {
+    fn new(label: String, pool: &PgPool) -> Self {
+        let options = (*pool.connect_options()).clone();
+        Self {
+            label,
+            place: place(&options),
+            options,
+            connection: None,
+            failed: 0,
+            answering: None,
+        }
+    }
+
+    async fn run(mut self) {
+        let mut every = tokio::time::interval(CHECK_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let answered = tokio::time::timeout(CHECK_TIMEOUT, self.check())
+                .await
+                .unwrap_or(false);
+            if let Some(answering) = self.record(answered) {
+                let changed = set(&self.place, answering);
+                if answering && changed {
+                    info!(database = %self.label, "database answers again");
+                } else if !answering {
+                    warn!(
+                        database = %self.label,
+                        "database does not answer: claims and sweeps pass over it until it does"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One check, on the connection kept for the checks.
+    async fn check(&mut self) -> bool {
+        if self.connection.is_none() {
+            match PgConnection::connect_with(&self.options).await {
+                Ok(connection) => self.connection = Some(connection),
+                Err(_) => return false,
+            }
+        }
+        let Some(connection) = self.connection.as_mut() else {
+            return false;
+        };
+        let answered = sqlx::query("SELECT 1")
+            .execute(&mut *connection)
+            .await
+            .is_ok();
+        if !answered {
+            // Connect afresh next time.
+            self.connection = None;
+        }
+        answered
+    }
+
+    /// Count a check, and say whether the database's state changes: to down
+    /// after [`DOWN_AFTER`] failures in a row, to answering on a success.
+    fn record(&mut self, answered: bool) -> Option<bool> {
+        let now = if answered {
+            self.failed = 0;
+            true
+        } else {
+            // A failed check leaves the connection to be made again; one cut
+            // in the middle of the check leaves nothing to drop here.
+            self.failed += 1;
+            if self.failed < DOWN_AFTER && self.answering != Some(false) {
+                return None;
+            }
+            false
+        };
+        (self.answering != Some(now)).then(|| {
+            self.answering = Some(now);
+            now
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    fn watched() -> Watched {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://u@127.0.0.1:1/health_record")
+            .expect("a lazy pool");
+        Watched::new("shard database 9".into(), &pool)
+    }
+
+    /// One failed check is not enough to take a database out; a second in a
+    /// row is, and one success brings it back.
+    #[tokio::test]
+    async fn a_database_is_down_after_failed_checks_in_a_row() {
+        let mut db = watched();
+        assert_eq!(
+            db.record(true),
+            Some(true),
+            "the first check says it answers"
+        );
+        assert_eq!(db.record(false), None, "one failure changes nothing");
+        assert_eq!(db.record(true), None, "and is forgotten on a success");
+        assert_eq!(db.record(false), None);
+        assert_eq!(db.record(false), Some(false), "two in a row: down");
+        assert_eq!(db.record(false), None, "still down");
+        assert_eq!(db.record(true), Some(true), "back on the first success");
+    }
+
+    /// A pool whose database is down is left out; every pool to another
+    /// database, and every clone of the down one, follows its own database.
+    #[tokio::test]
+    async fn only_the_pools_of_a_down_database_are_left_out() {
+        let url = |db: &str| format!("postgresql://u@127.0.0.1:2/{db}");
+        let lazy = |db: &str| {
+            PgPoolOptions::new()
+                .connect_lazy(&url(db))
+                .expect("a lazy pool")
+        };
+        let (gone, kept) = (lazy("health_gone"), lazy("health_kept"));
+        let gone_again = lazy("health_gone");
+        assert!(answers(&gone), "a database never checked answers");
+
+        let place = place(&gone.connect_options());
+        set(&place, false);
+        assert!(!answers(&gone));
+        assert!(!answers(&gone_again), "another pool to the same database");
+        assert!(answers(&kept));
+        let left = answering(vec![&gone, &kept, &gone_again]);
+        assert_eq!(left.len(), 1);
+        assert!(std::ptr::eq(left[0], &kept));
+
+        set(&place, true);
+        assert!(answers(&gone));
+        assert_eq!(answering(vec![&gone, &kept]).len(), 2);
+    }
+}

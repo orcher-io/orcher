@@ -1099,9 +1099,11 @@ impl TaskExecutionRepository {
     /// before `mark_started_eager` stopped giving them a TTL — have the claim cleared and
     /// are left to their timeouts, since resetting a task that is running runs it twice.
     pub async fn reclaim_expired_eager_tasks(&self) -> OrcherResult<Vec<ReclaimedEagerTask>> {
-        // Every pool: an eager claim expires wherever its task lives.
+        // Every pool: an eager claim expires wherever its task lives. One that
+        // does not answer waits for the next pass, rather than holding up the
+        // others' until its connections time out.
         let mut reclaimed: Vec<ReclaimedEagerTask> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in crate::sharding::database_health::answering(self.scan_pools()) {
             sqlx::query(
                 r#"
             UPDATE task_executions
