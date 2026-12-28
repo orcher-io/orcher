@@ -20,11 +20,23 @@
 //! its id's databases, [`DatabaseLayouts::homes`] answers `None` and starts
 //! read every database, as before.
 //!
-//! An engine reads the lists again every [`REFRESH_EVERY`]. One that records a
-//! new list waits [`NEW_LIST_SETTLES`] before it starts runs, so that every
-//! engine already running knows the new list before a run is written under
-//! it. The list must not change while engines older than this one run: they
-//! do not record theirs.
+//! # A run keeps its database
+//!
+//! A run's database was worked out from its id and the number of databases,
+//! so adding a database moved runs already written, and while engines were
+//! restarted one at a time, engines with the old list and the new one sent a
+//! run's rows to different databases. Each list now has a number, its
+//! *epoch*, and the id of a new run carries the epoch of the list in use when
+//! it was made ([`stamp`]): every engine finds the run's database from its id
+//! alone, under that list, whatever lists come after. An id that carries no
+//! epoch, such as every run written before, belongs to the first list.
+//!
+//! New runs use a list only once every running engine has it. Each engine
+//! says which list it runs with every [`REFRESH_EVERY`], and the list in use
+//! moves on to the newest when no engine seen in the last [`ENGINE_GONE`]
+//! runs an older one. An engine started with a list older than the one in
+//! use refuses to start. The list must not change while engines older than
+//! this one run: they do not say which list they have.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -40,9 +52,40 @@ use crate::OrcherResult;
 /// How often an engine reads the lists of databases again.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
-/// How long an engine that recorded a new list waits before it starts runs:
-/// longer than every running engine takes to read the lists again.
-pub const NEW_LIST_SETTLES: Duration = Duration::from_secs(12);
+/// How long after an engine last said which list it runs with it is taken
+/// to have stopped.
+pub const ENGINE_GONE: Duration = Duration::from_secs(30);
+
+/// The highest epoch a run id can carry.
+pub const MAX_EPOCH: u32 = 0x0fff;
+
+/// How long after the list in use changed engines may still disagree on it:
+/// each reads it again within [`REFRESH_EVERY`], so twice that, with room.
+pub const SWITCH_SETTLES: Duration = Duration::from_secs(30);
+
+/// `id` carrying `epoch`: the same id, its version made 8 and its 12 bits
+/// after the version the epoch. An id made from the time, as new run ids
+/// are, keeps its time first, so it stays in order in an index.
+pub fn stamp(id: Uuid, epoch: u32) -> Uuid {
+    let mut bytes = *id.as_bytes();
+    let epoch = epoch.min(MAX_EPOCH);
+    bytes[6] = 0x80 | ((epoch >> 8) as u8 & 0x0f);
+    bytes[7] = epoch as u8;
+    // The RFC 4122 variant, as a version-7 id already has.
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// The epoch `id` carries: the one [`stamp`] put in it, or 0, the first
+/// list, for an id that carries none.
+pub fn epoch_of(id: Uuid) -> u32 {
+    let bytes = id.as_bytes();
+    if id.get_version_num() == 8 {
+        (u32::from(bytes[6] & 0x0f) << 8) | u32::from(bytes[7])
+    } else {
+        0
+    }
+}
 
 /// How often, at most, runs' places are checked while they are not known.
 pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -83,9 +126,14 @@ pub struct Layout {
 
 #[derive(Debug, Clone, Default)]
 struct Known {
+    /// By epoch.
     layouts: Vec<Layout>,
     /// Whether every run's place is known: every list is complete.
     complete: bool,
+    /// The epoch new runs are made under.
+    active: u32,
+    /// When it became the one in use, by this engine's clock.
+    active_since: Option<std::time::Instant>,
 }
 
 /// The lists of databases engines have run with, as last read.
@@ -94,6 +142,10 @@ pub struct DatabaseLayouts {
     /// This engine's list: its databases' identities in
     /// [`ShardPoolResolver::all_pools`] order.
     this: Layout,
+    /// This engine's list's epoch.
+    this_epoch: u32,
+    /// The name this engine says which list it runs with under.
+    engine: String,
     known: RwLock<Known>,
 }
 
@@ -123,9 +175,17 @@ impl DatabaseLayouts {
     /// Lists known without reading them, for tests: this engine's is the
     /// last.
     pub fn known(layouts: Vec<Layout>, complete: bool) -> Self {
+        let active = layouts.len().saturating_sub(1) as u32;
         Self {
             this: layouts.last().cloned().expect("this engine's list"),
-            known: RwLock::new(Known { layouts, complete }),
+            this_epoch: active,
+            engine: Uuid::new_v4().to_string(),
+            known: RwLock::new(Known {
+                layouts,
+                complete,
+                active,
+                active_since: None,
+            }),
         }
     }
 
@@ -188,34 +248,78 @@ impl DatabaseLayouts {
             // they are; one after it does: every engine running since
             // recorded its list.
             let complete = if known.layouts.is_empty() {
+                if this.databases.len() > 1 && !nothing_written(&pools).await? {
+                    // Runs written before lists were recorded were placed by
+                    // the list engines ran with then. If it was another,
+                    // this list would look for them elsewhere.
+                    if let Some(at) = misplaced_sample(&pools, resolver, vshards).await? {
+                        return Err(OrcherError::internal(format!(
+                            "runs on database {at} of ORCHER_SHARD_DATABASE_URLS were written \
+                             under another list of databases than this one. Start this version \
+                             with the list they were written under first, and change the list \
+                             after: runs keep their database from then on"
+                        )));
+                    }
+                }
                 this.databases.len() == 1 || nothing_written(&pools).await?
             } else {
                 true
             };
+            let first = known.layouts.is_empty();
             sqlx::query(
-                "INSERT INTO database_layouts (databases, vshards, complete) VALUES ($1, $2, $3) \
-                 ON CONFLICT DO NOTHING",
+                "INSERT INTO database_layouts (databases, vshards, complete, epoch) \
+                 VALUES ($1, $2, $3, $4)",
             )
             .bind(&this.databases)
             .bind(this.vshards as i32)
             .bind(complete)
+            .bind(known.layouts.len() as i32)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
+            if first {
+                sqlx::query(
+                    "INSERT INTO database_layout_active (epoch) VALUES (0) \
+                     ON CONFLICT (only_row) DO NOTHING",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            }
             known.complete = known.complete && complete;
-            known.layouts.push(this);
+            known.layouts.push(this.clone());
             info!(
                 databases = known.layouts.last().map_or(0, |l| l.databases.len()),
                 "recorded a new list of databases"
             );
         }
+        let this_epoch = known
+            .layouts
+            .iter()
+            .position(|l| *l == this)
+            .unwrap_or_default() as u32;
+        if this_epoch < known.active {
+            return Err(OrcherError::internal(format!(
+                "this engine's list of databases ({} databases) is older than the one new runs \
+                 are made under ({} databases): start it with the current list in \
+                 ORCHER_SHARD_DATABASE_URLS",
+                this.databases.len(),
+                known
+                    .layouts
+                    .get(known.active as usize)
+                    .map_or(0, |l| l.databases.len())
+            )));
+        }
+        let engine = Uuid::new_v4().to_string();
+        say_list(&mut tx, &engine, this_epoch)
+            .await
+            .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(Some(Recorded {
             layouts: Self {
-                this: Layout {
-                    databases: current,
-                    vshards,
-                },
+                this,
+                this_epoch,
+                engine,
                 known: RwLock::new(known),
             },
             new,
@@ -230,8 +334,150 @@ impl DatabaseLayouts {
         let known = read(&mut connection).await.map_err(|e| {
             OrcherError::internal(format!("Failed to read the lists of databases: {e}"))
         })?;
-        *self.known.write().unwrap_or_else(|e| e.into_inner()) = known;
+        let mut held = self.known.write().unwrap_or_else(|e| e.into_inner());
+        if known.active != held.active {
+            info!(
+                epoch = known.active,
+                "new runs are now made under list of databases {}", known.active
+            );
+        }
+        // The epoch in use never goes back, even on a read that lags.
+        let active = known.active.max(held.active);
+        let active_since = if active == held.active && held.active_since.is_some() {
+            held.active_since.min(known.active_since)
+        } else {
+            known.active_since
+        };
+        *held = Known {
+            active,
+            active_since,
+            ..known
+        };
         Ok(())
+    }
+
+    /// Say which list this engine runs with, and, when it runs the newest
+    /// and no engine seen lately runs an older one, make it the list new runs
+    /// are made under.
+    pub async fn say_list(&self, primary: &PgPool) -> OrcherResult<()> {
+        let failed = |e: sqlx::Error| {
+            OrcherError::internal(format!("Failed to say which list of databases: {e}"))
+        };
+        let mut connection = primary.acquire().await.map_err(failed)?;
+        say_list(&mut connection, &self.engine, self.this_epoch)
+            .await
+            .map_err(failed)?;
+        let newest = {
+            let known = self.known.read().unwrap_or_else(|e| e.into_inner());
+            (known.layouts.len() as u32).saturating_sub(1)
+        };
+        if self.this_epoch == newest {
+            let moved = sqlx::query(
+                "UPDATE database_layout_active SET epoch = $1, since = NOW() \
+                 WHERE epoch < $1 AND NOT EXISTS ( \
+                     SELECT 1 FROM engine_database_lists \
+                     WHERE epoch < $1 AND seen_at > NOW() - make_interval(secs => $2))",
+            )
+            .bind(newest as i32)
+            .bind(ENGINE_GONE.as_secs_f64())
+            .execute(&mut *connection)
+            .await
+            .map_err(failed)?
+            .rows_affected();
+            if moved == 1 {
+                info!(
+                    epoch = newest,
+                    "every running engine has the new list of databases: new runs use it"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop saying which list this engine runs with, as it stops, so that a
+    /// new list need not wait for it to be taken as gone.
+    pub async fn leave(&self, primary: &PgPool) {
+        let _ = sqlx::query("DELETE FROM engine_database_lists WHERE engine_id = $1")
+            .bind(&self.engine)
+            .execute(primary)
+            .await;
+    }
+
+    /// Whether engines may disagree on the list new runs are made under:
+    /// this engine has a list newer than the one in use, or that one came in
+    /// use in the last [`SWITCH_SETTLES`]. Two starts under one workflow id
+    /// can then be written to two databases, which no unique index spans,
+    /// so a start that holds its id takes a lock on the primary for it
+    /// meanwhile.
+    pub fn switching(&self) -> bool {
+        let known = self.known.read().unwrap_or_else(|e| e.into_inner());
+        self.this_epoch > known.active
+            || known
+                .active_since
+                .is_some_and(|since| since.elapsed() < SWITCH_SETTLES)
+    }
+
+    /// The epoch new runs are made under.
+    pub fn active_epoch(&self) -> u32 {
+        self.known.read().unwrap_or_else(|e| e.into_inner()).active
+    }
+
+    /// The lists runs can have been made under, by epoch: up to the one in
+    /// use.
+    pub fn lists_in_use(&self) -> Vec<Layout> {
+        let known = self.known.read().unwrap_or_else(|e| e.into_inner());
+        known
+            .layouts
+            .iter()
+            .take(known.active as usize + 1)
+            .cloned()
+            .collect()
+    }
+
+    /// Call `f` with each list runs can have been made under, by epoch.
+    pub fn each_list_in_use(&self, mut f: impl FnMut(&Layout)) {
+        let known = self.known.read().unwrap_or_else(|e| e.into_inner());
+        for layout in known.layouts.iter().take(known.active as usize + 1) {
+            f(layout);
+        }
+    }
+
+    /// The position among this engine's databases of `database`.
+    pub fn position_here(&self, database: &Uuid) -> Option<usize> {
+        self.this.databases.iter().position(|d| d == database)
+    }
+
+    /// The position among this engine's databases of the one a run routed by
+    /// `routing_id` is on: the one its id routes to under the list of the
+    /// epoch it carries. `None` when this engine does not have that database,
+    /// or does not know that list.
+    pub fn database_of(&self, resolver: &dyn ShardPoolResolver, routing_id: Uuid) -> Option<usize> {
+        self.database_under(resolver, epoch_of(routing_id), routing_id)
+    }
+
+    /// As [`Self::database_of`], under the list of `epoch`.
+    pub fn database_under(
+        &self,
+        resolver: &dyn ShardPoolResolver,
+        epoch: u32,
+        routing_id: Uuid,
+    ) -> Option<usize> {
+        let known = self.known.read().unwrap_or_else(|e| e.into_inner());
+        let layout = known.layouts.get(epoch as usize)?;
+        let position =
+            resolver.position_among(routing_id, layout.databases.len(), layout.vshards)?;
+        self.position_here(layout.databases.get(position)?)
+    }
+
+    /// `candidate` as the id of a new run: carrying the epoch in use, unless
+    /// it already carries one runs can have been made under.
+    pub fn mint(&self, candidate: Uuid) -> Uuid {
+        let active = self.active_epoch();
+        if candidate.get_version_num() == 8 && epoch_of(candidate) <= active {
+            candidate
+        } else {
+            stamp(candidate, active)
+        }
     }
 
     /// Whether every run's place is known.
@@ -257,7 +503,10 @@ impl DatabaseLayouts {
             return Homes::Every;
         };
         let mut homes: Vec<usize> = Vec::new();
-        for (at, layout) in known.layouts.iter().enumerate() {
+        // No run is made under a list before it is in use, but this
+        // engine's own may come in use any moment.
+        let upto = known.active.max(self.this_epoch) as usize;
+        for (at, layout) in known.layouts.iter().enumerate().take(upto + 1) {
             let Some(database) = resolver
                 .position_among(anchor, layout.databases.len(), layout.vshards)
                 .and_then(|position| layout.databases.get(position))
@@ -398,6 +647,9 @@ impl DatabaseLayouts {
                 if let Err(e) = self.refresh(&primary).await {
                     warn!(error = %e, "could not read the lists of databases; keeping the last read");
                 }
+                if let Err(e) = self.say_list(&primary).await {
+                    warn!(error = %e, "could not say which list of databases this engine runs");
+                }
                 if !self.complete() {
                     if let Err(e) = self.check_places(&primary, resolver.as_ref()).await {
                         warn!(error = %e, "could not check runs' places; trying again");
@@ -410,13 +662,23 @@ impl DatabaseLayouts {
 
 /// Every list recorded.
 async fn read(connection: &mut sqlx::PgConnection) -> Result<Known, sqlx::Error> {
-    let rows: Vec<(Vec<Uuid>, i32, bool)> = sqlx::query_as(
-        "SELECT databases, vshards, complete FROM database_layouts ORDER BY recorded_at",
+    let rows: Vec<(Vec<Uuid>, i32, bool)> =
+        sqlx::query_as("SELECT databases, vshards, complete FROM database_layouts ORDER BY epoch")
+            .fetch_all(&mut *connection)
+            .await?;
+    let active: Option<(i32, f64)> = sqlx::query_as(
+        "SELECT epoch, EXTRACT(EPOCH FROM NOW() - since)::float8 FROM database_layout_active",
     )
-    .fetch_all(connection)
+    .fetch_optional(&mut *connection)
     .await?;
     let complete = rows.iter().all(|(_, _, complete)| *complete);
     Ok(Known {
+        active: active.map_or(0, |(epoch, _)| epoch.max(0) as u32),
+        // The database's clock says how long ago; this engine's clock keeps
+        // counting from there, so the two need not agree.
+        active_since: active.and_then(|(_, ago)| {
+            std::time::Instant::now().checked_sub(Duration::from_secs_f64(ago.clamp(0.0, 1e9)))
+        }),
         layouts: rows
             .into_iter()
             .map(|(databases, vshards, _)| Layout {
@@ -426,6 +688,47 @@ async fn read(connection: &mut sqlx::PgConnection) -> Result<Known, sqlx::Error>
             .collect(),
         complete,
     })
+}
+
+/// Say on `connection` that `engine` runs with the list of `epoch`.
+async fn say_list(
+    connection: &mut sqlx::PgConnection,
+    engine: &str,
+    epoch: u32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO engine_database_lists (engine_id, epoch, seen_at) VALUES ($1, $2, NOW()) \
+         ON CONFLICT (engine_id) DO UPDATE SET epoch = EXCLUDED.epoch, seen_at = NOW()",
+    )
+    .bind(engine)
+    .bind(epoch as i32)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Of a sample of the runs on each of `pools`, the position of the first
+/// database holding one that the current list routes elsewhere.
+async fn misplaced_sample(
+    pools: &[&PgPool],
+    resolver: &dyn ShardPoolResolver,
+    vshards: u32,
+) -> OrcherResult<Option<usize>> {
+    for (at, pool) in pools.iter().enumerate() {
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM workflow_executions LIMIT 200")
+            .fetch_all(*pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to read runs: {e}")))?;
+        let elsewhere = ids.iter().filter(|id| {
+            resolver
+                .position_among(**id, pools.len(), vshards)
+                .is_some_and(|p| p != at)
+        });
+        if elsewhere.count() > 0 {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether no database holds a run yet.
@@ -509,9 +812,13 @@ mod tests {
         // recorded, cannot read the database added for 200.
         let behind = DatabaseLayouts {
             this: two.clone(),
+            this_epoch: 0,
+            engine: String::new(),
             known: RwLock::new(Known {
                 layouts: vec![two, three],
                 complete: true,
+                active: 1,
+                active_since: None,
             }),
         };
         assert_eq!(behind.homes(&lazy(2), id(200)), Homes::Behind);
@@ -592,5 +899,47 @@ mod tests {
             workflow_id_anchor(None, "default", "order-1"),
             Uuid::new_v5(&Uuid::NAMESPACE_OID, b"orcher:workflow-id::default:order-1")
         );
+    }
+
+    #[test]
+    fn an_id_carries_its_epoch_and_keeps_its_time() {
+        let id = Uuid::now_v7();
+        for epoch in [0, 1, 7, 255, 256, MAX_EPOCH] {
+            let stamped = stamp(id, epoch);
+            assert_eq!(epoch_of(stamped), epoch);
+            assert_eq!(stamped.get_version_num(), 8);
+            assert_eq!(stamped.get_variant(), uuid::Variant::RFC4122);
+            assert_eq!(stamped.as_bytes()[..6], id.as_bytes()[..6], "time first");
+            assert_eq!(stamped.as_bytes()[9..], id.as_bytes()[9..]);
+        }
+        assert_eq!(epoch_of(id), 0, "an id with no epoch is of the first list");
+        assert_eq!(epoch_of(Uuid::new_v4()), 0);
+        assert_eq!(epoch_of(Uuid::new_v5(&Uuid::NAMESPACE_OID, b"x")), 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_id_is_made_under_the_list_in_use() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let lists = vec![
+            Layout {
+                databases: vec![a, b],
+                vshards: 256,
+            },
+            Layout {
+                databases: vec![a, b, c],
+                vshards: 256,
+            },
+        ];
+        let layouts = DatabaseLayouts::known(lists, true);
+        let router = lazy(3);
+        let minted = layouts.mint(id(200));
+        assert_eq!(epoch_of(minted), 1);
+        assert_eq!(layouts.mint(minted), minted, "minted once");
+        // Byte 0 decides the place here, and stamping leaves it.
+        assert_eq!(layouts.database_of(&router, minted), Some(2));
+        // The same id under the first list stays where it was.
+        assert_eq!(layouts.database_of(&router, id(200)), Some(1));
+        // An id claiming a list not in use is made again under the one in use.
+        assert_eq!(epoch_of(layouts.mint(stamp(id(200), 9))), 1);
     }
 }

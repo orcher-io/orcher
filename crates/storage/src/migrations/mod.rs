@@ -602,6 +602,9 @@ pub mod sql {
         /// V127 — each database's identity, and the lists of databases engines ran with.
         pub const V127_DATABASE_LAYOUTS: &str =
             include_str!("sql/postgres/V127__database_layouts.sql");
+        /// V128 — a number for each list of databases, carried in new runs' ids.
+        pub const V128_DATABASE_LIST_NUMBERS: &str =
+            include_str!("sql/postgres/V128__database_list_numbers.sql");
     }
 }
 

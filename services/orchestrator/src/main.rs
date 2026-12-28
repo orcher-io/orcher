@@ -1079,24 +1079,20 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // ids it holds. Kept with one database too: when databases are added,
     // the runs written before are then known to be on the primary.
     {
-        use orcher_storage::sharding::database_layouts::{DatabaseLayouts, NEW_LIST_SETTLES};
+        use orcher_storage::sharding::database_layouts::DatabaseLayouts;
         if let Some(recorded) = DatabaseLayouts::record(&pool, databases.as_ref())
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))?
         {
             let layouts = std::sync::Arc::new(recorded.layouts);
+            if recorded.new {
+                // New runs keep the list in use until every running engine
+                // has this one.
+                info!("new list of databases recorded: new runs use it once every engine has it");
+            }
             if let Some(placement) = &placement {
                 placement.set_layouts(layouts.clone());
                 layouts.keep(pool.clone(), databases.clone());
-            }
-            if recorded.new && placement.is_some() {
-                // Every engine already running reads the new list before
-                // this one writes a run under it.
-                info!(
-                    wait_secs = NEW_LIST_SETTLES.as_secs(),
-                    "new list of databases: waiting for the other engines to read it"
-                );
-                tokio::time::sleep(NEW_LIST_SETTLES).await;
             }
         }
     }
