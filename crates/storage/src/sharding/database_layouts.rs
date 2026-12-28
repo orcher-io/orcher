@@ -247,6 +247,15 @@ impl DatabaseLayouts {
         let mut known = read(&mut tx).await.map_err(failed)?;
         let new = !known.layouts.contains(&this);
         if new {
+            if let Some(newest) = known.layouts.last() {
+                if let Some(wrong) = not_grown_from(newest, &this) {
+                    return Err(OrcherError::internal(format!(
+                        "refusing to start: {wrong}. ORCHER_SHARD_DATABASE_URLS may only add \
+                         databases after the ones engines last ran with, in the same order; \
+                         runs are on those databases and would not be found"
+                    )));
+                }
+            }
             // The first list over runs already written does not know where
             // they are; one after it does: every engine running since
             // recorded its list.
@@ -699,6 +708,54 @@ async fn read(connection: &mut sqlx::PgConnection) -> Result<Known, sqlx::Error>
     })
 }
 
+/// Why `this` is not `newest` with databases added after it, if it is not.
+/// Databases are named as engines name them: the primary is "the primary
+/// database", the next "shard database 1", and so on.
+fn not_grown_from(newest: &Layout, this: &Layout) -> Option<String> {
+    let name = |at: usize| match at {
+        0 => "the primary database".to_string(),
+        at => format!("shard database {at}"),
+    };
+    if this.vshards != newest.vshards {
+        return Some(format!(
+            "the number of virtual shards changed from {} to {}",
+            newest.vshards, this.vshards
+        ));
+    }
+    let missing: Vec<String> = newest
+        .databases
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !this.databases.contains(d))
+        .map(|(at, d)| format!("{} (identity {d})", name(at)))
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "the list of databases leaves out {} of the {} engines last ran with: {}",
+            missing.len(),
+            newest.databases.len(),
+            missing.join(", ")
+        ));
+    }
+    if this.databases.len() < newest.databases.len()
+        || this.databases[..newest.databases.len()] != newest.databases[..]
+    {
+        let moved = newest
+            .databases
+            .iter()
+            .enumerate()
+            .find(|(at, d)| this.databases.get(*at) != Some(*d))
+            .map(|(at, _)| at)
+            .unwrap_or_default();
+        return Some(format!(
+            "the databases are in another order than engines last ran with them: {} is not \
+             where it was",
+            name(moved)
+        ));
+    }
+    None
+}
+
 /// Say on `connection` that `engine` runs with the list of `epoch`.
 async fn say_list(
     connection: &mut sqlx::PgConnection,
@@ -951,5 +1008,29 @@ mod tests {
         assert_eq!(layouts.database_of(&router, id(200)), Some(1));
         // An id claiming a list not in use is made again under the one in use.
         assert_eq!(epoch_of(layouts.mint(stamp(id(200), 9))), 1);
+    }
+
+    #[test]
+    fn a_list_may_only_add_databases_after_the_last() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let list = |databases: Vec<Uuid>| Layout {
+            databases,
+            vshards: 256,
+        };
+        let newest = list(vec![a, b]);
+        assert_eq!(not_grown_from(&newest, &list(vec![a, b, c])), None);
+        let left_out = not_grown_from(&newest, &list(vec![a])).expect("refused");
+        assert!(left_out.contains("shard database 1"), "{left_out}");
+        let replaced = not_grown_from(&newest, &list(vec![a, c])).expect("refused");
+        assert!(replaced.contains("shard database 1"), "{replaced}");
+        let reordered = not_grown_from(&newest, &list(vec![b, a])).expect("refused");
+        assert!(reordered.contains("order"), "{reordered}");
+        let inserted = not_grown_from(&newest, &list(vec![a, c, b])).expect("refused");
+        assert!(inserted.contains("order"), "{inserted}");
+        let shards = Layout {
+            databases: vec![a, b, c],
+            vshards: 512,
+        };
+        assert!(not_grown_from(&newest, &shards).is_some());
     }
 }

@@ -396,6 +396,24 @@ async fn a_workflow_id_stays_held_when_a_database_is_added() {
     // Recording the same list again changes nothing.
     let (_, _, new) = Engine::recording(pools.clone()).await;
     assert!(!new);
+
+    // A list that leaves out or reorders a database is refused, names it,
+    // and records nothing, so the right list still starts after it.
+    for (wrong, names) in [
+        (vec![pools[0].clone()], "shard database"),
+        (
+            vec![pools[0].clone(), pools[2].clone(), pools[1].clone()],
+            "order",
+        ),
+    ] {
+        let engine = Engine::older(wrong);
+        let refused = DatabaseLayouts::record(&pools[0], engine.placement.as_ref())
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains(names), "{refused}");
+    }
+    let (_, _, new) = Engine::recording(pools.clone()).await;
+    assert!(!new, "the right list still starts");
     for pool in pools {
         pool.close().await;
     }

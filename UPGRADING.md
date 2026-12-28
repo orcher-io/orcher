@@ -24,7 +24,10 @@ is missing). The release pull request names that section with its version.
   version with the list your runs were written under first: an engine
   started with another list over older runs refuses to start and says so.
   Engines older than this one do not say which list they run with, so do
-  not change the list while any of them runs.
+  not change the list while any of them runs. An engine started with a list
+  that leaves out, replaces or reorders a database refuses to start and
+  names it. Once the list has grown, do not go back to an older version:
+  it would look for runs by the number of databases, not their list.
 - **Shard databases: one that stops answering no longer stops the others.**
   Each database is checked every second on a connection of its own. After
   two failed checks, claims and sweeps pass over it, and requests for its
