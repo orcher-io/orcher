@@ -181,7 +181,7 @@ impl DatabaseLayouts {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        let mut known = read(&mut *tx).await.map_err(failed)?;
+        let mut known = read(&mut tx).await.map_err(failed)?;
         let new = !known.layouts.contains(&this);
         if new {
             // The first list over runs already written does not know where
@@ -227,7 +227,7 @@ impl DatabaseLayouts {
         let mut connection = primary.acquire().await.map_err(|e| {
             OrcherError::internal(format!("Failed to read the lists of databases: {e}"))
         })?;
-        let known = read(&mut *connection).await.map_err(|e| {
+        let known = read(&mut connection).await.map_err(|e| {
             OrcherError::internal(format!("Failed to read the lists of databases: {e}"))
         })?;
         *self.known.write().unwrap_or_else(|e| e.into_inner()) = known;

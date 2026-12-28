@@ -14,6 +14,13 @@
 //! it while the others' go on. A read of one run, by its id, still goes to its
 //! database and fails there: it is never answered as if the run did not exist.
 //!
+//! A request that has to reach a down database, such as a completion for one
+//! of its runs, fails at once rather than waiting out the pool's acquire
+//! timeout: the pool is pointed at a socket that does not exist until the
+//! database answers again. Those requests held workers' slots and engines'
+//! connections for the whole outage, so work on the other databases waited
+//! for them.
+//!
 //! Databases are told apart by where they are (host, port and name), so every
 //! pool to one database, and every clone of a pool, shares its state. A
 //! database never checked counts as answering.
@@ -85,10 +92,16 @@ pub fn watch(databases: Vec<(String, PgPool)>) {
     }
 }
 
+/// Where a pool connects while its database is down: a socket that does not
+/// exist, so a connection fails at once. The host, port and database stay as
+/// they were, and so does the database's [`place`].
+const NOWHERE: &str = "/nonexistent/orcher-database-does-not-answer";
+
 /// One database's checks.
 struct Watched {
     label: String,
     place: String,
+    pool: PgPool,
     options: PgConnectOptions,
     connection: Option<PgConnection>,
     failed: u32,
@@ -101,6 +114,7 @@ impl Watched {
         Self {
             label,
             place: place(&options),
+            pool: pool.clone(),
             options,
             connection: None,
             failed: 0,
@@ -118,12 +132,18 @@ impl Watched {
                 .unwrap_or(false);
             if let Some(answering) = self.record(answered) {
                 let changed = set(&self.place, answering);
+                self.pool.set_connect_options(if answering {
+                    self.options.clone()
+                } else {
+                    self.options.clone().socket(NOWHERE)
+                });
                 if answering && changed {
                     info!(database = %self.label, "database answers again");
                 } else if !answering {
                     warn!(
                         database = %self.label,
-                        "database does not answer: claims and sweeps pass over it until it does"
+                        "database does not answer: claims and sweeps pass over it, and requests \
+                         for its runs fail at once, until it does"
                     );
                 }
             }
@@ -230,5 +250,26 @@ mod tests {
         set(&place, true);
         assert!(answers(&gone));
         assert_eq!(answering(vec![&gone, &kept]).len(), 2);
+    }
+
+    /// A pool pointed nowhere fails at once, and is still taken for its
+    /// database.
+    #[tokio::test]
+    async fn a_down_database_fails_its_requests_at_once() {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(20))
+            .connect_lazy("postgresql://u@127.0.0.1:3/health_nowhere")
+            .expect("a lazy pool");
+        let before = place(&pool.connect_options());
+        let options = (*pool.connect_options()).clone();
+        pool.set_connect_options(options.socket(NOWHERE));
+        assert_eq!(place(&pool.connect_options()), before);
+        let started = std::time::Instant::now();
+        assert!(pool.acquire().await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "failed in {:?}",
+            started.elapsed()
+        );
     }
 }
