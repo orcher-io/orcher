@@ -18,7 +18,14 @@ is missing). The release pull request names that section with its version.
   under `degraded` in `/health`, and the new gauge `orcher_database_up`
   (`database="primary"` or `"shard N"`) says which. If you alerted on
   `orcher_ready` to catch a shard database outage, alert on
-  `orcher_database_up == 0` instead.
+  `orcher_database_up == 0` instead. Calls that fail because a shard
+  database does not answer are answered UNAVAILABLE ("a shard database does
+  not answer; retry"), which clients retry, not INTERNAL. In the engine's
+  log their errors read "No such file or directory": the database's pool
+  points at a socket that does not exist until it answers again. A database
+  that stops answering without closing its connections (a frozen server)
+  is passed over the same way: its idle connections are no longer handed
+  out, and each is given 5 seconds to answer the check before use.
 - Migration V127 gives each database an identity (`database_identity`) and
   keeps on the primary every list of databases engines have run with
   (`database_layouts`). A start under a workflow id then reads only the

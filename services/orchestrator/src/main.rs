@@ -497,8 +497,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .parse::<sqlx::postgres::PgConnectOptions>()
             .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?
             .statement_cache_capacity(256);
-        let shard_pool = orcher_storage::backends::postgres::engine_pool_options(
-            sqlx::postgres::PgPoolOptions::new(),
+        // Its idle connections are not handed out while it does not answer.
+        let shard_pool = orcher_storage::sharding::database_health::pool_options(
+            orcher_storage::backends::postgres::engine_pool_options(
+                sqlx::postgres::PgPoolOptions::new(),
+            ),
+            &opts,
         )
         .max_connections(pg_max_connections)
         .min_connections(pg_min_connections)
