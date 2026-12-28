@@ -291,6 +291,9 @@ pub struct NamespacePlacement {
     layouts: std::sync::OnceLock<
         std::sync::Arc<orcher_storage::sharding::database_layouts::DatabaseLayouts>,
     >,
+    /// A pool that fails at once, for a run on a database this engine does
+    /// not have: made when first needed.
+    nowhere: std::sync::OnceLock<PgPool>,
 }
 
 impl NamespacePlacement {
@@ -301,6 +304,7 @@ impl NamespacePlacement {
             default_set: PoolSet::new(default_pools),
             overrides: std::collections::HashMap::new(),
             layouts: std::sync::OnceLock::new(),
+            nowhere: std::sync::OnceLock::new(),
         }
     }
 
@@ -319,10 +323,83 @@ impl NamespacePlacement {
         self
     }
 
-    fn set_for(&self, namespace_id: Option<uuid::Uuid>) -> &PoolSet {
-        namespace_id
-            .and_then(|ns| self.overrides.get(&ns))
-            .unwrap_or(&self.default_set)
+    /// The pool of the run routed by `routing_id` in the default set: its
+    /// database under the list of databases its id carries the number of
+    /// ([`orcher_storage::sharding::database_layouts`]), so that adding a
+    /// database moves no run. Routed by the current list until the lists are
+    /// read, or when a namespace is pinned to a set of its own.
+    fn route(&self, routing_id: uuid::Uuid) -> &PgPool {
+        let set = &self.default_set;
+        match self.layouts.get() {
+            Some(layouts) if self.overrides.is_empty() => {
+                match layouts.database_of(self, routing_id) {
+                    Some(position) if position < set.pools.len() => &set.pools[position],
+                    _ => self.nowhere(),
+                }
+            }
+            _ => set.pool_for_workflow(&routing_id.to_string()),
+        }
+    }
+
+    fn nowhere(&self) -> &PgPool {
+        self.nowhere.get_or_init(|| {
+            orcher_storage::sharding::database_health::nowhere_pool(
+                self.default_set.pools[0].connect_options().as_ref().clone(),
+            )
+        })
+    }
+
+    /// Each pool of the default set that can hold `shard` under a list of
+    /// databases runs are made under, once. `None` when that is not known:
+    /// then the current list's alone.
+    fn pools_of_shard_in_use<'a>(&'a self, shard: ShardId, out: &mut Vec<&'a PgPool>) -> bool {
+        let Some(layouts) = self.layouts.get() else {
+            return false;
+        };
+        if !self.overrides.is_empty() {
+            return false;
+        }
+        let set = &self.default_set;
+        let mut known = true;
+        layouts.each_list_in_use(|layout| {
+            if layout.vshards != set.vshards || layout.databases.is_empty() {
+                known = false;
+                return;
+            }
+            let at = pool_index(shard, layout.databases.len(), layout.vshards);
+            if let Some(position) = layouts.position_here(&layout.databases[at]) {
+                if position < set.pools.len() {
+                    orcher_storage::sharding::pool_routing::push_distinct(
+                        out,
+                        &set.pools[position],
+                    );
+                }
+            }
+        });
+        if !known {
+            out.clear();
+            out.extend(set.pools.iter());
+        }
+        true
+    }
+
+    /// The first shard after `shard` where the pool of some list in use
+    /// changes: the next block start under any of them.
+    fn next_block(&self, shard: u32) -> u32 {
+        let vshards = self.default_set.vshards;
+        let mut next = vshards;
+        if let Some(layouts) = self.layouts.get() {
+            layouts.each_list_in_use(|layout| {
+                let n = layout.databases.len().max(1) as u64;
+                let at = pool_index(ShardId(shard), n as usize, vshards) as u64;
+                // The first shard of block at+1: ceil((at+1) * vshards / n).
+                let start = ((at + 1) * vshards as u64).div_ceil(n) as u32;
+                if start > shard {
+                    next = next.min(start);
+                }
+            });
+        }
+        next.max(shard + 1)
     }
 }
 
@@ -332,8 +409,10 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for NamespacePlac
         namespace_id: Option<uuid::Uuid>,
         workflow_id: uuid::Uuid,
     ) -> &PgPool {
-        self.set_for(namespace_id)
-            .pool_for_workflow(&workflow_id.to_string())
+        match namespace_id.and_then(|ns| self.overrides.get(&ns)) {
+            Some(set) => set.pool_for_workflow(&workflow_id.to_string()),
+            None => self.route(workflow_id),
+        }
     }
     fn all_pools(&self) -> Vec<&PgPool> {
         let mut pools: Vec<&PgPool> = self.default_set.pools().collect();
@@ -352,6 +431,10 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for NamespacePlac
         // The shard's pool in the default set and in every pinned set: a
         // namespace pinned elsewhere writes the same shard id to its own set.
         let shard = ShardId(shard_id as u32);
+        let mut pools = Vec::new();
+        if self.pools_of_shard_in_use(shard, &mut pools) {
+            return pools;
+        }
         std::iter::once(&self.default_set)
             .chain(self.overrides.values())
             .map(|set| &set.pools[pool_index(shard, set.pools.len(), set.vshards)])
@@ -360,6 +443,30 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for NamespacePlac
 
     fn pools_for_ranges(&self, ranges: &[(i32, i32)]) -> Vec<&PgPool> {
         let mut pools = Vec::new();
+        if self.layouts.get().is_some() && self.overrides.is_empty() {
+            // Under each list in use a range's pools are those between its
+            // ends' pools, as below; the lists are few, so walk the ends of
+            // each block instead of every shard.
+            for &(lo, hi) in ranges {
+                if hi < lo || hi < 0 {
+                    continue;
+                }
+                let (lo, hi) = (lo.max(0) as u32, hi as u32);
+                let mut shard = lo;
+                loop {
+                    let mut here = Vec::new();
+                    self.pools_of_shard_in_use(ShardId(shard), &mut here);
+                    for pool in here {
+                        orcher_storage::sharding::pool_routing::push_distinct(&mut pools, pool);
+                    }
+                    if shard >= hi || pools.len() == self.default_set.pools.len() {
+                        break;
+                    }
+                    shard = self.next_block(shard).min(hi);
+                }
+            }
+            return pools;
+        }
         for set in std::iter::once(&self.default_set).chain(self.overrides.values()) {
             pools_in_ranges(&set.pools, set.vshards, ranges, &mut pools);
         }
@@ -398,6 +505,12 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for NamespacePlac
 // default set — i.e. all of OSS. Threading `namespace_id` through the coordinator is
 // required only once dedicated pool-sets exist (Cloud) and is tracked as a follow-up.
 impl ShardRouter for NamespacePlacement {
+    fn pool_for_workflow(&self, workflow_id: &str) -> &PgPool {
+        match uuid::Uuid::parse_str(workflow_id) {
+            Ok(id) => self.route(id),
+            Err(_) => self.pool_for_shard(ShardId::of(workflow_id, self.default_set.vshards)),
+        }
+    }
     fn pool_for_shard(&self, shard: ShardId) -> &PgPool {
         let set = &self.default_set;
         &set.pools[pool_index(shard, set.pools.len(), set.vshards)]
@@ -509,6 +622,7 @@ mod tests {
             default_set: PoolSet::with_vshards(vec![lazy(), lazy(), lazy()], vshards),
             overrides: Default::default(),
             layouts: Default::default(),
+            nowhere: Default::default(),
         };
         let walk = |ranges: &[(i32, i32)]| {
             let mut pools: Vec<&PgPool> = Vec::new();

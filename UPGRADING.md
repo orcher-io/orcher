@@ -9,6 +9,25 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Shard databases can be added.** Before, a run's database was worked
+  out from its id and the number of databases, so adding one, with engines
+  running or all stopped, sent about half of the open runs' requests to the
+  wrong database, where they stood still (or ran twice while engines
+  disagreed). Migration V128 numbers each list of databases engines run
+  with, and a new run's id carries the number of the list in use when it
+  was made: every engine finds a run's database from its id alone, under
+  that list. Ids made before carry no number and belong to the first list
+  recorded. To add a database: run `orcher-migrate` on it, then restart
+  engines with it appended to `ORCHER_SHARD_DATABASE_URLS`, one at a time
+  or all at once. New runs use the new list once no running engine has the
+  old one. Never remove or reorder a database in the list. Start this
+  version with the list your runs were written under first: an engine
+  started with another list over older runs refuses to start and says so.
+  Engines older than this one do not say which list they run with, so do
+  not change the list while any of them runs. An engine started with a list
+  that leaves out, replaces or reorders a database refuses to start and
+  names it. Once the list has grown, do not go back to an older version:
+  it would look for runs by the number of databases, not their list.
 - **Shard databases: one that stops answering no longer stops the others.**
   Each database is checked every second on a connection of its own. After
   two failed checks, claims and sweeps pass over it, and requests for its

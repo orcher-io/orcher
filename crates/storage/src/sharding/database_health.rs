@@ -162,6 +162,16 @@ pub fn watch(databases: Vec<(String, PgPool)>) {
 /// they were, and so does the database's [`place`].
 const NOWHERE: &str = "/nonexistent/orcher-database-does-not-answer";
 
+/// A pool whose every request fails at once: for runs on a database this
+/// engine does not have. `options` are any database's; only the socket
+/// changes.
+pub fn nowhere_pool(options: sqlx::postgres::PgConnectOptions) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_lazy_with(options.socket(NOWHERE))
+}
+
 /// One database's checks.
 struct Watched {
     label: String,

@@ -102,6 +102,8 @@ async fn prepare(set: &str, count: usize) -> Vec<PgPool> {
             "workflow_executions",
             "database_layouts",
             "database_layout_checks",
+            "database_layout_active",
+            "engine_database_lists",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
                 .execute(&pool)
@@ -170,6 +172,10 @@ impl Engine {
     }
 
     async fn create(&self, run: &WorkflowExecution) {
+        self.try_create(run).await.expect("create a run");
+    }
+
+    async fn try_create(&self, run: &WorkflowExecution) -> orcher_common::error::OrcherResult<()> {
         self.runs
             .create_with_outbox_task(
                 run,
@@ -178,7 +184,46 @@ impl Engine {
                 NAME,
             )
             .await
-            .expect("create a run");
+            .map(|_| ())
+    }
+
+    /// A run holding `workflow_id` as this engine makes one, not written.
+    fn holding(&self, workflow_id: &str) -> WorkflowExecution {
+        let id = self.runs.new_run_id(None, NAMESPACE, Some(workflow_id));
+        let mut run = new_run(workflow_id);
+        run.id = orcher_common::types::identifiers::ExecutionId::from_uuid(id);
+        run.execution_id = id.to_string();
+        run
+    }
+
+    /// Start a run with no workflow id, as this engine makes one.
+    async fn start(&self) -> WorkflowExecution {
+        let id = self.runs.new_run_id(None, NAMESPACE, None);
+        let mut run = new_run("");
+        run.workflow_id = None;
+        run.holds_workflow_id = false;
+        run.id = orcher_common::types::identifiers::ExecutionId::from_uuid(id);
+        run.execution_id = id.to_string();
+        self.create(&run).await;
+        run
+    }
+
+    /// The position among `pools` of the database this engine routes `id` to.
+    fn database_of(&self, id: Uuid) -> usize {
+        let pool = ShardPoolResolver::pool_for_workflow(self.placement.as_ref(), None, id);
+        ShardPoolResolver::all_pools(self.placement.as_ref())
+            .iter()
+            .position(|p| std::ptr::eq(*p, pool))
+            .expect("routed to one of the engine's databases")
+    }
+
+    /// Whether this engine finds run `id` by its id, where it routes it.
+    async fn finds(&self, id: Uuid) -> bool {
+        self.runs
+            .find_by_id(id)
+            .await
+            .expect("look up a run")
+            .is_some()
     }
 
     async fn holder(&self, workflow_id: &str) -> Option<String> {
@@ -224,22 +269,21 @@ async fn a_workflow_id_stays_held_when_a_database_is_added() {
     assert!(new, "the first list is recorded");
     assert!(two_layouts.complete(), "nothing was written before");
 
-    // A run held on database 1, which its id stops routing to once a third
-    // database is added: it routes to database 2 then.
+    // A run held on database 1, which its id routes to database 2 under a
+    // list of three.
     let moved = id_routed(&two, 1, 2);
     let held = two.hold(&moved).await;
 
+    // An engine restarted with a third database, while the first still runs.
     let (three, three_layouts, new) = Engine::recording(pools.clone()).await;
     assert!(new, "a database added is a new list");
-    assert!(
-        three_layouts.complete(),
-        "every engine since recorded its list"
-    );
     assert_eq!(
-        three.holder(&moved).await,
-        Some(held.execution_id.clone()),
-        "an engine with the new list finds the run held under the old one"
+        three_layouts.active_epoch(),
+        0,
+        "new runs keep the old list while an engine with it runs"
     );
+    assert!(three_layouts.switching());
+    assert_eq!(three.holder(&moved).await, Some(held.execution_id.clone()));
     let found = three
         .runs
         .start_lookups(None, NAMESPACE, Some(&moved), None)
@@ -251,35 +295,98 @@ async fn a_workflow_id_stays_held_when_a_database_is_added() {
         "a start under the id sees it held"
     );
 
-    // A run the new list puts on the added database.
-    // (Shards are laid out in blocks, so every id on the added database was
-    // on database 1 before.)
+    // Meanwhile the new engine makes runs under the old list, which the old
+    // engine finds where it looks.
+    let early = id_routed(&two, 1, 2);
+    let early_run = three.hold(&early).await;
+    let plain = three.start().await;
+    two_layouts
+        .refresh(&pools[0])
+        .await
+        .expect("read the lists");
+    for run in [&early_run, &plain] {
+        assert!(two.finds(run.id.as_uuid()).await, "the old engine finds it");
+        assert!(three.finds(run.id.as_uuid()).await);
+    }
+    assert_eq!(
+        two.holder(&early).await,
+        Some(early_run.execution_id.clone())
+    );
+
+    // A shard's generation is published, before the switch, to the database
+    // its runs will go to after it: a shard held from before still takes
+    // their writes then.
+    let after_switch = loop {
+        let id = orcher_storage::sharding::database_layouts::stamp(Uuid::now_v7(), 1);
+        if three.database_of(id) == 2 {
+            break id;
+        }
+    };
+    let shard = ShardPoolResolver::shard_of(three.placement.as_ref(), after_switch);
+    let all = ShardPoolResolver::all_pools(three.placement.as_ref());
+    assert!(
+        ShardPoolResolver::pools_for_shard(three.placement.as_ref(), shard)
+            .iter()
+            .any(|p| std::ptr::eq(*p, all[2])),
+        "the added database holds the shard's generation before the switch"
+    );
+
+    // The old engine stops: new runs move to the new list.
+    two_layouts.leave(&pools[0]).await;
+    three_layouts
+        .say_list(&pools[0])
+        .await
+        .expect("say the list");
+    three_layouts
+        .refresh(&pools[0])
+        .await
+        .expect("read the lists");
+    assert_eq!(three_layouts.active_epoch(), 1);
+
     let added = id_routed(&two, 1, 2);
     let on_added = three.hold(&added).await;
+    assert_eq!(
+        three.database_of(on_added.id.as_uuid()),
+        2,
+        "on the added database"
+    );
     assert_eq!(
         three.holder(&added).await,
         Some(on_added.execution_id.clone())
     );
+    // Every run made before is still found where it was written.
+    for run in [&held, &early_run, &plain] {
+        assert!(
+            three.finds(run.id.as_uuid()).await,
+            "{} found",
+            run.execution_id
+        );
+    }
+    assert_eq!(three.holder(&moved).await, Some(held.execution_id.clone()));
+    // A second start under an id held under the old list is refused.
+    assert!(three
+        .runs
+        .start_lookups(None, NAMESPACE, Some(&moved), None)
+        .await
+        .expect("look up a start")
+        .holder
+        .is_some());
 
-    // An engine not yet restarted with the added database cannot read it:
-    // once it has read the new list, it refuses a start under an id that
-    // routes there, rather than start a second run of it.
+    // An engine with the old list cannot read the added database: it
+    // refuses a start under an id that routes there rather than start a
+    // second run of it, and it cannot start again with that list.
     two_layouts
         .refresh(&pools[0])
         .await
-        .expect("read the lists again");
-    for id in [&added, &moved] {
-        assert!(
-            two.runs
-                .start_lookups(None, NAMESPACE, Some(id), None)
-                .await
-                .is_err(),
-            "an id on the added database is not taken for free"
-        );
-    }
-    let stayed = id_routed(&two, 0, 0);
-    let on_first = two.hold(&stayed).await;
-    assert_eq!(three.holder(&stayed).await, Some(on_first.execution_id));
+        .expect("read the lists");
+    assert!(two
+        .runs
+        .start_lookups(None, NAMESPACE, Some(&added), None)
+        .await
+        .is_err());
+    assert!(DatabaseLayouts::record(&pools[0], two.placement.as_ref())
+        .await
+        .is_err());
 
     // An engine older than the lists reads every database, and so finds both.
     let older = Engine::older(pools.clone());
@@ -289,6 +396,24 @@ async fn a_workflow_id_stays_held_when_a_database_is_added() {
     // Recording the same list again changes nothing.
     let (_, _, new) = Engine::recording(pools.clone()).await;
     assert!(!new);
+
+    // A list that leaves out or reorders a database is refused, names it,
+    // and records nothing, so the right list still starts after it.
+    for (wrong, names) in [
+        (vec![pools[0].clone()], "shard database"),
+        (
+            vec![pools[0].clone(), pools[2].clone(), pools[1].clone()],
+            "order",
+        ),
+    ] {
+        let engine = Engine::older(wrong);
+        let refused = DatabaseLayouts::record(&pools[0], engine.placement.as_ref())
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains(names), "{refused}");
+    }
+    let (_, _, new) = Engine::recording(pools.clone()).await;
+    assert!(!new, "the right list still starts");
     for pool in pools {
         pool.close().await;
     }
@@ -401,6 +526,238 @@ async fn runs_written_before_the_lists_are_read_everywhere_until_checked() {
         engine.holder(kept.workflow_id.as_deref().unwrap()).await,
         Some(kept.execution_id)
     );
+    for pool in pools {
+        pool.close().await;
+    }
+}
+
+/// Docs' case: runs open before the list of databases grows, from one to two
+/// and from two to three, are all found after it, with every engine stopped
+/// for the change or with engines restarted one at a time.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn runs_open_before_the_list_grows_are_found_after_it() {
+    for (from, to, one_at_a_time) in [(1, 2, false), (2, 3, false), (1, 2, true), (2, 3, true)] {
+        let set = format!("grow{from}{to}{}", if one_at_a_time { "r" } else { "s" });
+        let pools = prepare(&set, to).await;
+        let (old, old_layouts, _) = Engine::recording(pools[..from].to_vec()).await;
+        let mut runs = Vec::new();
+        for n in 0..60 {
+            runs.push(match n % 2 {
+                0 => old.start().await,
+                _ => {
+                    old.hold(&format!("{NAME}-{}", Uuid::new_v4().simple()))
+                        .await
+                }
+            });
+        }
+        if !one_at_a_time {
+            old_layouts.leave(&pools[0]).await;
+        }
+        let (new, new_layouts, _) = Engine::recording(pools.clone()).await;
+        if one_at_a_time {
+            // Both run for a while: runs either makes are found by both.
+            for _ in 0..10 {
+                runs.push(new.start().await);
+            }
+            old_layouts
+                .refresh(&pools[0])
+                .await
+                .expect("read the lists");
+            for run in &runs {
+                assert!(
+                    old.finds(run.id.as_uuid()).await,
+                    "{set}: old engine finds it"
+                );
+            }
+            new_layouts.say_list(&pools[0]).await.expect("say the list");
+            assert_eq!(
+                new_layouts.active_epoch(),
+                0,
+                "{set}: the old engine still runs"
+            );
+            old_layouts.leave(&pools[0]).await;
+        }
+        new_layouts.say_list(&pools[0]).await.expect("say the list");
+        new_layouts
+            .refresh(&pools[0])
+            .await
+            .expect("read the lists");
+        assert_eq!(
+            new_layouts.active_epoch(),
+            1,
+            "{set}: no engine has the old list"
+        );
+        for run in &runs {
+            assert!(
+                new.finds(run.id.as_uuid()).await,
+                "{set}: {} found",
+                run.execution_id
+            );
+            if let Some(workflow_id) = run.workflow_id.as_deref() {
+                assert_eq!(
+                    new.holder(workflow_id).await,
+                    Some(run.execution_id.clone()),
+                    "{set}: its id still held"
+                );
+            }
+        }
+        // New runs spread over the added database too.
+        let mut on_added = 0;
+        for _ in 0..60 {
+            let run = new.start().await;
+            assert!(new.finds(run.id.as_uuid()).await);
+            on_added += usize::from(new.database_of(run.id.as_uuid()) == to - 1);
+        }
+        assert!(on_added > 0, "{set}: new runs reach the added database");
+        for pool in pools {
+            pool.close().await;
+        }
+    }
+}
+
+/// A cluster whose runs were written before this version, started with a
+/// list that would look for them elsewhere, refuses to start, rather than
+/// lose them; started with their list first, it keeps them.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_grown_list_over_older_runs_is_refused_until_their_list_is_recorded() {
+    for (from, to) in [(1, 2), (2, 3)] {
+        let set = format!("first{from}{to}");
+        let pools = prepare(&set, to).await;
+        let older = Engine::older(pools[..from].to_vec());
+        let mut runs = Vec::new();
+        for _ in 0..40 {
+            runs.push(older.start().await);
+        }
+        let grown = Engine::older(pools.clone());
+        assert!(
+            DatabaseLayouts::record(&pools[0], grown.placement.as_ref())
+                .await
+                .is_err(),
+            "{set}: refused"
+        );
+        let (_, first, _) = Engine::recording(pools[..from].to_vec()).await;
+        first.leave(&pools[0]).await;
+        let (new, layouts, _) = Engine::recording(pools.clone()).await;
+        layouts.say_list(&pools[0]).await.expect("say the list");
+        for run in &runs {
+            assert!(new.finds(run.id.as_uuid()).await, "{set}: found");
+        }
+        for pool in pools {
+            pool.close().await;
+        }
+    }
+}
+
+/// Engines that disagree on the list new runs are made under, as they can
+/// for a few seconds after it changes, start one run per workflow id
+/// between them, though each writes it to another database.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn starts_racing_across_a_switch_hold_one_run() {
+    let pools = prepare("race", 3).await;
+    let (two, two_layouts, _) = Engine::recording(pools[..2].to_vec()).await;
+    let (behind, behind_layouts, _) = Engine::recording(pools.clone()).await;
+    let (ahead, ahead_layouts, _) = Engine::recording(pools.clone()).await;
+    two_layouts.leave(&pools[0]).await;
+    ahead_layouts
+        .say_list(&pools[0])
+        .await
+        .expect("say the list");
+    ahead_layouts
+        .refresh(&pools[0])
+        .await
+        .expect("read the lists");
+    // One engine has read the switch, the other not yet.
+    assert_eq!(ahead_layouts.active_epoch(), 1);
+    assert_eq!(behind_layouts.active_epoch(), 0);
+
+    let mut held = 0;
+    for _ in 0..20 {
+        let workflow_id = id_routed(&two, 1, 2);
+        let a = behind.holding(&workflow_id);
+        let b = ahead.holding(&workflow_id);
+        assert_eq!(behind.database_of(a.id.as_uuid()), 1);
+        assert_eq!(ahead.database_of(b.id.as_uuid()), 2);
+        let (ra, rb) = tokio::join!(behind.try_create(&a), ahead.try_create(&b));
+        assert_eq!(
+            usize::from(ra.is_ok()) + usize::from(rb.is_ok()),
+            1,
+            "one run holds {workflow_id}: {ra:?} {rb:?}"
+        );
+        for refused in [ra, rb].into_iter().filter_map(Result::err) {
+            assert!(
+                orcher_storage::repositories::domains::workflow_execution::is_workflow_id_held(
+                    &refused
+                ),
+                "refused as held: {refused}"
+            );
+        }
+        held += 1;
+    }
+    assert_eq!(held, 20);
+    for pool in pools {
+        pool.close().await;
+    }
+}
+
+/// A run's database comes from the list number in its id, not from any
+/// clock: engines whose clocks are hours apart make ids every engine routes
+/// alike, before and after the list changes.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn engines_with_skewed_clocks_route_every_run_alike() {
+    use orcher_storage::sharding::database_layouts::epoch_of;
+    use uuid::{NoContext, Timestamp};
+    let pools = prepare("clocks", 3).await;
+    let (two, two_layouts, _) = Engine::recording(pools[..2].to_vec()).await;
+    let (a, a_layouts, _) = Engine::recording(pools.clone()).await;
+    let (b, b_layouts, _) = Engine::recording(pools.clone()).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Ids as engines with clocks a day behind, on time, and a day ahead make
+    // them.
+    let at = |skew: i64| {
+        Uuid::new_v7(Timestamp::from_unix(
+            NoContext,
+            (now as i64 + skew) as u64,
+            0,
+        ))
+    };
+    let skews = [-86_400, -3_600, 0, 3_600, 86_400];
+    let before: Vec<Uuid> = skews.iter().map(|&s| a_layouts.mint(at(s))).collect();
+    let made_by_old: Vec<Uuid> = skews.iter().map(|&s| at(s)).collect();
+
+    two_layouts.leave(&pools[0]).await;
+    a_layouts.say_list(&pools[0]).await.expect("say the list");
+    a_layouts.refresh(&pools[0]).await.expect("read the lists");
+    // b reads the switch late, as an engine can.
+    let after: Vec<Uuid> = skews
+        .iter()
+        .flat_map(|&s| (0..20).map(move |_| s))
+        .map(|s| a_layouts.mint(at(s)))
+        .collect();
+    b_layouts.refresh(&pools[0]).await.expect("read the lists");
+
+    for id in before.iter().chain(&made_by_old) {
+        assert_eq!(epoch_of(*id), 0);
+        assert_eq!(a.database_of(*id), b.database_of(*id));
+        assert_eq!(
+            a.database_of(*id),
+            two.database_of(*id),
+            "as the old engine did"
+        );
+    }
+    let mut on_added = 0;
+    for id in &after {
+        assert_eq!(epoch_of(*id), 1);
+        assert_eq!(a.database_of(*id), b.database_of(*id));
+        on_added += usize::from(a.database_of(*id) == 2);
+    }
+    assert!(on_added > 0);
     for pool in pools {
         pool.close().await;
     }
