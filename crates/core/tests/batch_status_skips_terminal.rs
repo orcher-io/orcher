@@ -276,7 +276,7 @@ async fn a_workflow_completing_mid_batch_is_not_overwritten() {
     let repo = WorkflowExecutionRepository::new((*pool).clone());
 
     // 1. Hold the row completed but uncommitted.
-    let mut holder = pool.begin().await.expect("begin holder tx");
+    let mut holder = orcher_storage::begin(&pool).await.expect("begin holder tx");
     sqlx::query("UPDATE workflow_executions SET status = 'completed' WHERE id = $1")
         .bind(id)
         .execute(&mut *holder)

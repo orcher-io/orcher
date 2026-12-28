@@ -91,8 +91,7 @@ pub(crate) async fn cancel_task(
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record the cancelled step: {e}")))?;
 
-    let mut tx = workflow_pool
-        .begin()
+    let mut tx = orcher_storage::begin(workflow_pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to begin: {e}")))?;
     let ended = TaskExecutionRepository::cancel_before_start_on(

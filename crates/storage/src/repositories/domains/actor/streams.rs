@@ -167,7 +167,9 @@ impl ActorStreamRepository {
         let failed = |what: &str, e: sqlx::Error| {
             OrcherError::internal(format!("Failed to append to an actor stream ({what}): {e}"))
         };
-        let mut tx = self.pool.begin().await.map_err(|e| failed("begin", e))?;
+        let mut tx = crate::begin(&self.pool)
+            .await
+            .map_err(|e| failed("begin", e))?;
 
         // Lock each stream's row, in key order so concurrent appends to the
         // same streams cannot deadlock. A stream is created by its first
@@ -328,7 +330,7 @@ impl ActorStreamRepository {
             |e: sqlx::Error| OrcherError::internal(format!("Failed to read an actor stream: {e}"));
         // One snapshot for the stream's row and its chunks, so a trim between
         // the two cannot hide chunks the row says are held.
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = crate::begin(&self.pool).await.map_err(failed)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await
@@ -412,7 +414,7 @@ impl ActorStreamRepository {
         let mut after = 0i64;
         let mut removed = 0u64;
         loop {
-            let mut tx = self.pool.begin().await.map_err(failed)?;
+            let mut tx = crate::begin(&self.pool).await.map_err(failed)?;
             // The streams of this batch, and the lowest offset each keeps:
             // the first chunk young enough, but no lower than the last
             // keep_chunks. Chunks are appended in offset order, so every

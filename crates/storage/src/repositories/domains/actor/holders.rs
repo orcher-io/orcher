@@ -64,10 +64,9 @@ impl HeldStateWrites {
     /// another operation while the write is made. An instance with no
     /// holder recorded accepts the write.
     async fn holding(&self, write: &WriteFor<'_>) -> OrcherResult<Transaction<'static, Postgres>> {
-        let mut tx =
-            self.pool.begin().await.map_err(|e| {
-                OrcherError::internal(format!("Failed to begin a state write: {e}"))
-            })?;
+        let mut tx = crate::begin(&self.pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to begin a state write: {e}")))?;
         let holder: Option<String> = sqlx::query_scalar(
             "SELECT operation_id FROM actor_key_holders \
              WHERE organization_id = COALESCE($1, '00000000-0000-0000-0000-000000000000'::uuid) \

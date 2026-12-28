@@ -1318,7 +1318,7 @@ async fn apply_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
 
             record_migration(&mut conn, migration).await?;
         } else {
-            let mut tx = pool.begin().await.map_err(|e| {
+            let mut tx = crate::begin(pool).await.map_err(|e| {
                 orcher_common::error::OrcherError::internal(format!(
                     "Failed to start transaction: {}",
                     e

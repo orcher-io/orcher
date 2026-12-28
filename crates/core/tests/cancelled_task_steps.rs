@@ -583,7 +583,7 @@ async fn a_scheduled_task_can_be_cancelled_or_failed() {
     assert_eq!(cancelled.status, "cancelled");
     assert!(cancelled.started_at.is_some());
 
-    let mut tx = pool.begin().await.expect("begin");
+    let mut tx = orcher_storage::begin(&pool).await.expect("begin");
     let cancelled_on =
         TaskExecutionRepository::mark_cancelled_on(&mut tx, scheduled("b_0").await.unwrap().id)
             .await
@@ -605,7 +605,7 @@ async fn a_scheduled_task_can_be_cancelled_or_failed() {
     assert_eq!(failed.status, "failed");
     assert!(failed.started_at.is_some());
 
-    let mut tx = pool.begin().await.expect("begin");
+    let mut tx = orcher_storage::begin(&pool).await.expect("begin");
     let failed_on = TaskExecutionRepository::mark_failed_on(
         &mut tx,
         scheduled("d_0").await.unwrap().id,

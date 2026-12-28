@@ -189,7 +189,8 @@ impl JournalRepository {
     /// Here the lock is taken inside the transaction that inserts, so it is
     /// held until the row is committed and appends to one execution serialize.
     pub async fn append_next(&self, entry: JournalEntry) -> OrcherResult<JournalEntry> {
-        let mut conn = self.acquire_for(&entry.workflow_id).await?;
+        let mut conn =
+            crate::BeginnableConnection::new(self.acquire_for(&entry.workflow_id).await?);
         // An entry that refers to no stored payload is one statement, which
         // allocates its id and inserts it in a transaction of its own: the
         // lock is held until it commits. One that does is written with its
@@ -204,7 +205,7 @@ impl JournalRepository {
                 if !refers {
                     return Self::insert_next_on(&mut conn, &entry).await;
                 }
-                let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+                let mut tx = crate::begin_on(&mut conn).await?;
                 let row = Self::insert_next_on(&mut tx, &entry).await?;
                 tx.commit().await?;
                 Ok::<_, sqlx::Error>(row)
@@ -228,10 +229,11 @@ impl JournalRepository {
         key: &str,
         value: &str,
     ) -> OrcherResult<Option<JournalEntry>> {
-        let mut conn = self.acquire_for(&entry.workflow_id).await?;
+        let mut conn =
+            crate::BeginnableConnection::new(self.acquire_for(&entry.workflow_id).await?);
         retry_on_stale_plan!("journal append", conn => {
             async {
-                let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+                let mut tx = crate::begin_on(&mut conn).await?;
                 let row = Self::insert_next_once_on(&mut tx, &entry, event_types, key, value).await?;
                 tx.commit().await?;
                 Ok::<_, sqlx::Error>(row)
@@ -1493,7 +1495,7 @@ mod tests {
                 })
                 .collect();
             tokio::spawn(async move {
-                let mut tx = pool.begin().await.unwrap();
+                let mut tx = crate::begin(&pool).await.unwrap();
                 let ids = JournalRepository::append_all_next_on(&mut tx, &entries)
                     .await
                     .expect("append a batch");

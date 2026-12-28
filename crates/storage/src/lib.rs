@@ -51,6 +51,10 @@ pub mod utils;
 /// Database setup and migration management
 pub mod setup;
 
+/// Starting a transaction so that it is always ended
+pub mod transactions;
+pub use transactions::{begin, begin_on, BeginnableConnection};
+
 /// Whether a connection hears `NOTIFY`, which engines tell each other changes with.
 pub mod notifications;
 

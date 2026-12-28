@@ -93,7 +93,7 @@ const TASKS: i64 = 5_000;
 /// one long run (`wf-long`, `ex-long`) of [`TASKS`] tasks;
 /// statements are planned generically.
 async fn many_runs_and_a_long_one(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut tx = pool.begin().await.expect("a transaction");
+    let mut tx = orcher_storage::begin(pool).await.expect("a transaction");
     for statement in [
         "CREATE SCHEMA journal_plans".to_string(),
         "CREATE TABLE journal_plans.workflow_execution_journal \

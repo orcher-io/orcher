@@ -17,3 +17,15 @@ await-holding-invalid-types = [
   { path = "dashmap::iter::Iter", reason = "holds DashMap shard locks; collect before awaiting" },
   { path = "dashmap::iter::IterMut", reason = "holds DashMap shard locks; collect before awaiting" },
 ]
+
+# Transactions start through orcher_storage::begin, whose BEGIN always
+# finishes, or orcher_storage::begin_on.
+disallowed-methods = [
+  { path = "sqlx::Pool::begin", reason = "use orcher_storage::begin, which always finishes the BEGIN" },
+  { path = "sqlx::Pool::try_begin", reason = "use orcher_storage::begin, which always finishes the BEGIN" },
+  { path = "sqlx::Connection::begin", reason = "use orcher_storage::begin_on, which closes a connection whose BEGIN went unanswered" },
+  { path = "sqlx::Pool::begin_with", reason = "use orcher_storage::begin, which always finishes the BEGIN" },
+  { path = "sqlx::Pool::try_begin_with", reason = "use orcher_storage::begin, which always finishes the BEGIN" },
+  { path = "sqlx::Connection::begin_with", reason = "use orcher_storage::begin_on, which closes a connection whose BEGIN went unanswered" },
+  { path = "sqlx::Acquire::begin", reason = "use orcher_storage::begin, which always finishes the BEGIN" },
+]

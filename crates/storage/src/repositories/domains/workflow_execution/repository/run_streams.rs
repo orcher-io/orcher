@@ -112,9 +112,7 @@ impl WorkflowExecutionRepository {
         let failed = |what: &str, e: sqlx::Error| {
             OrcherError::internal(format!("Failed to append to a run stream ({what}): {e}"))
         };
-        let mut tx = self
-            .pool_for(None, run_id)
-            .begin()
+        let mut tx = crate::begin(self.pool_for(None, run_id))
             .await
             .map_err(|e| failed("begin", e))?;
 
@@ -272,7 +270,9 @@ impl WorkflowExecutionRepository {
     ) -> OrcherResult<()> {
         let failed =
             |e: sqlx::Error| OrcherError::internal(format!("Failed to seal a run stream: {e}"));
-        let mut tx = self.pool_for(None, run_id).begin().await.map_err(failed)?;
+        let mut tx = crate::begin(self.pool_for(None, run_id))
+            .await
+            .map_err(failed)?;
         let sealed_now = sqlx::query(
             "INSERT INTO run_streams (execution_id, stream, sealed) VALUES ($1, $2, TRUE) \
              ON CONFLICT (execution_id, stream) DO UPDATE SET sealed = TRUE \

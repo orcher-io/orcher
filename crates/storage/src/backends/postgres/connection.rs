@@ -65,7 +65,11 @@ impl PostgresConnection {
 /// Set with SQL once connected rather than as a startup parameter, which a
 /// connection pooler such as PgBouncer refuses, or drops when told to ignore
 /// it.
+///
+/// A connection that comes back to the pool inside a transaction is closed
+/// (see [`crate::transactions::close_connections_left_in_a_transaction`]).
 pub fn engine_pool_options(options: PgPoolOptions) -> PgPoolOptions {
+    let options = crate::transactions::close_connections_left_in_a_transaction(options);
     crate::stale_plan::recycle_stale_connections(options).after_connect(|conn, _meta| {
         Box::pin(async move {
             sqlx::Executor::execute(&mut *conn, "SET jit = off").await?;

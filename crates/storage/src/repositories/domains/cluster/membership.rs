@@ -468,7 +468,7 @@ pub async fn begin_shard_guarded_tx(
     shard_id: i32,
     held_gen: i64,
 ) -> OrcherResult<sqlx::Transaction<'_, sqlx::Postgres>> {
-    let mut tx = pool.begin().await.map_err(|e| {
+    let mut tx = crate::begin(pool).await.map_err(|e| {
         OrcherError::internal(format!("Failed to begin shard-guarded transaction: {e}"))
     })?;
 
