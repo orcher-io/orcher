@@ -9,6 +9,41 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Upgrading a cluster that runs actors: stop every older engine before
+  starting the new ones, for this one upgrade (or pause actor calls while
+  you upgrade).** An older engine writes actor state without the check
+  below, so while old and new engines run side by side the old problem
+  remains: a confirmed actor change can be lost, and keys can stop
+  answering until the old engines are gone (in a test, a rolling upgrade
+  from 0.7.21 lost 3 of 1,728 confirmed writes). The same applies when
+  rolling back. Workflows are not affected and upgrade one engine at a time
+  as before.
+- Actors with several engines. When engines restarted or stopped, two
+  exclusive operations could run on one actor instance at once, and a
+  change one of them made and confirmed could be overwritten. Migration V126
+  adds `actor_key_holders`: a worker taking an exclusive operation records
+  it as the one its instance runs, and a state write is accepted only from
+  that operation. A write from one a later operation replaced fails with
+  ABORTED, and the operation fails to its caller, who may call again. An
+  instance whose last operation was taken by an older engine takes writes
+  as before, so a rolling upgrade keeps working.
+- A stopping engine first finishes the actor operations it admitted, for at
+  most `ORCHER_SHUTDOWN_DRAIN_SECS`, while still serving, and admits no new
+  ones: an invoke reaching it is answered UNAVAILABLE, and one still queued
+  behind an earlier operation fails the same way without running. It then
+  stops serving and refuses new connections, which a client or balancer
+  sends elsewhere at once. Before, it kept owning its actor instances while
+  it no longer served, and calls for them waited until it exited.
+- A state write or completion for an actor operation is decided on the
+  engine that admitted the operation, and is answered UNAVAILABLE (retried)
+  while that engine cannot be reached, instead of being dropped and leaving
+  the operation to wait out its completion timeout.
+- An actor operation handed to a worker that then stopped heartbeating
+  (for twice the heartbeat timeout, 60 seconds by default), or to a poll on
+  an engine that has left the cluster, fails within seconds of that, and
+  its instance moves on. Before, it held its instance for the completion
+  timeout, 5 minutes. V126 also adds `actor_operation_takers`, which records
+  who took each operation.
 - New call `ExecutionService.CheckRuns` (orcher-proto 0.43): a worker names
   up to 1,000 execution ids and learns which runs are no longer open, and
   nothing else about them. It needs a polling right (`workers:run`). A run
