@@ -248,7 +248,7 @@ async fn cleanup_workflow_executions(
 ) -> Result<(u64, Vec<Uuid>), sqlx::Error> {
     // A task names its run by the run's execution id as a UUID; one that
     // isn't one names no task.
-    let (runs, journal, tasks, ids): (i64, i64, i64, Vec<Uuid>) = sqlx::query_as(&format!(
+    let (runs, journal, tasks, ids): (i64, i64, i64, Vec<Uuid>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         WITH gone AS (
             DELETE FROM workflow_executions we
@@ -280,7 +280,7 @@ async fn cleanup_workflow_executions(
         shortest = shortest_retention_days("$1"),
         kept = retention_days_of("we", "$1"),
         own = own_retention_of("we"),
-    ))
+    )))
     .bind(days)
     .fetch_one(pool)
     .await?;
@@ -389,14 +389,14 @@ pub async fn sweep_step_rows(
     // this engine isn't configured with yet holds runs it can't see, and a
     // run's rows are what a run from before journaled step results replays
     // from; neither has rows that old unless the run is gone by any period.
-    let mut gone: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let mut gone: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT workflow_id FROM execution_log WHERE workflow_id = ANY($1)
          GROUP BY workflow_id, organization_id
          HAVING max(GREATEST(created_at, COALESCE(started_at, created_at),
                              COALESCE(completed_at, created_at)))
                 < NOW() - make_interval(days => {longest})",
         longest = longest_retention_days("$2", "execution_log.organization_id")
-    ))
+    )))
     .bind(&candidates)
     .bind(days)
     .fetch_all(db)
@@ -417,7 +417,7 @@ pub async fn sweep_step_rows(
     } else {
         // Checked again where the rows are, in the statement that deletes
         // them.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM execution_log e WHERE e.workflow_id = ANY($1)
                AND NOT EXISTS (SELECT 1 FROM workflow_executions w WHERE w.id = e.workflow_id)
                AND NOT EXISTS (SELECT 1 FROM execution_log n
@@ -426,7 +426,7 @@ pub async fn sweep_step_rows(
                                               COALESCE(n.completed_at, n.created_at))
                                      >= NOW() - make_interval(days => {longest}))",
             longest = longest_retention_days("$2", "n.organization_id")
-        ))
+        )))
         .bind(&gone)
         .bind(days)
         .execute(db)
@@ -487,7 +487,7 @@ async fn cleanup_execution_logs(pool: &PgPool, days: i32) -> Result<u64, sqlx::E
 /// next activation failed as non-deterministic or did the work again
 /// (orcher-io/orcher#44).
 async fn cleanup_journal_entries(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(&format!(
+    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         DELETE FROM workflow_execution_journal j
         WHERE j.created_at < NOW() - make_interval(days => {shortest})
@@ -504,7 +504,7 @@ async fn cleanup_journal_entries(pool: &PgPool, days: i32) -> Result<u64, sqlx::
         "#,
         shortest = shortest_retention_days("$1"),
         kept = retention_days_of("we", "$1"),
-    ))
+    )))
     .bind(days)
     .execute(pool)
     .await?;
@@ -534,7 +534,7 @@ async fn cleanup_journal_entries(pool: &PgPool, days: i32) -> Result<u64, sqlx::
 async fn cleanup_task_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::Error> {
     let cutoff = Timestamptz::now() - SignedDuration::from_hours(days as i64 * 24);
 
-    let result = sqlx::query(&format!(
+    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         DELETE FROM task_executions t
         WHERE t.completed_at < $1
@@ -545,7 +545,7 @@ async fn cleanup_task_executions(pool: &PgPool, days: i32) -> Result<u64, sqlx::
           )
         "#,
         own = own_retention_of("we"),
-    ))
+    )))
     .bind(cutoff)
     .execute(pool)
     .await?;

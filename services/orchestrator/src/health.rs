@@ -742,7 +742,8 @@ async fn write_workflows_executing(output: &mut String, pools: &[sqlx::PgPool]) 
     // One timeout for the whole count, however many databases it reads.
     let deadline = tokio::time::Instant::now() + COUNT_TIMEOUT;
     for pool in pools {
-        let query = sqlx::query_as::<_, (String, String, i64)>(&sql).fetch_all(pool);
+        let query =
+            sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(&*sql)).fetch_all(pool);
         match tokio::time::timeout_at(deadline, query).await {
             Ok(Ok(rows)) => {
                 for (namespace, workflow_type, n) in rows {

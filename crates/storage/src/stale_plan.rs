@@ -295,8 +295,8 @@ mod tests {
         })
     }
 
-    /// A statement kept from before a column was added is refused without the
-    /// retry, and cleared and run again with it — against a real Postgres, on
+    /// A statement kept from before a column was added is refused inside a
+    /// transaction, and cleared and run again by the retry — against a real Postgres, on
     /// a table of the test's own.
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
@@ -307,41 +307,46 @@ mod tests {
             .await
             .expect("connect to the test database");
         let table = format!("stale_plan_{}", uuid::Uuid::new_v4().simple());
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE {table} (id INT PRIMARY KEY); INSERT INTO {table} VALUES (1)"
-        ))
+        )))
         .execute(&mut conn)
         .await
         .expect("create the table");
 
         // The failure, on purpose. sql-columns: allow
         let whole_row = format!("SELECT * FROM {table}");
-        sqlx::query(&whole_row)
+        sqlx::query(sqlx::AssertSqlSafe(&*whole_row))
             .fetch_all(&mut conn)
             .await
             .expect("read before the column is added");
-        sqlx::raw_sql(&format!("ALTER TABLE {table} ADD COLUMN added TEXT"))
-            .execute(&mut conn)
-            .await
-            .expect("add a column");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD COLUMN added TEXT"
+        )))
+        .execute(&mut conn)
+        .await
+        .expect("add a column");
 
-        let refused = sqlx::query(&whole_row)
-            .fetch_all(&mut conn)
+        // Inside a transaction sqlx cannot prepare it again by itself.
+        let mut tx = conn.begin().await.expect("begin");
+        let refused = sqlx::query(sqlx::AssertSqlSafe(&*whole_row))
+            .fetch_all(&mut *tx)
             .await
             .expect_err("the kept statement was not refused");
         assert!(
             is_stale_plan(&refused),
             "refused for another reason: {refused}"
         );
+        tx.rollback().await.expect("rollback");
 
         let rows = retry_on_stale_plan!("test", conn => {
-            sqlx::query(&whole_row).fetch_all(&mut conn).await
+            sqlx::query(sqlx::AssertSqlSafe(&*whole_row)).fetch_all(&mut conn).await
         })
         .expect("the retry did not recover the statement");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].columns().len(), 2, "the retry read the new shape");
 
-        sqlx::raw_sql(&format!("DROP TABLE {table}"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
             .execute(&mut conn)
             .await
             .expect("drop the table");

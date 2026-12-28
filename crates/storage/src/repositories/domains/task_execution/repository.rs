@@ -906,7 +906,7 @@ impl TaskExecutionRepository {
         );
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
-            match sqlx::query_as::<_, TaskExecutionRow>(&sql)
+            match sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
                 .bind(id.as_uuid())
                 .bind(&service_identity)
                 .bind(&task_token)
@@ -978,7 +978,7 @@ impl TaskExecutionRepository {
         let sql = Self::mark_started_eager_sql();
         let mut last_err: Option<sqlx::Error> = None;
         for pool in self.scan_pools() {
-            match sqlx::query_as::<_, TaskExecutionRow>(&sql)
+            match sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
                 .bind(id.as_uuid())
                 .bind(&service_identity)
                 .bind(&task_token)
@@ -1031,19 +1031,21 @@ impl TaskExecutionRepository {
         auto_heartbeat_timeout_secs: Option<i32>,
         worker_instance_id: Option<&str>,
     ) -> OrcherResult<Option<TaskExecution>> {
-        let row = sqlx::query_as::<_, TaskExecutionRow>(&Self::mark_started_eager_sql())
-            .bind(id.as_uuid())
-            .bind(service_identity)
-            .bind(task_token)
-            .bind(started_at)
-            .bind(eager_claim_expires_at)
-            .bind(auto_heartbeat_timeout_secs)
-            .bind(worker_instance_id)
-            .fetch_optional(conn)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!("Failed to mark task as eagerly started: {}", e))
-            })?;
+        let row = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(
+            &*Self::mark_started_eager_sql(),
+        ))
+        .bind(id.as_uuid())
+        .bind(service_identity)
+        .bind(task_token)
+        .bind(started_at)
+        .bind(eager_claim_expires_at)
+        .bind(auto_heartbeat_timeout_secs)
+        .bind(worker_instance_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to mark task as eagerly started: {}", e))
+        })?;
         Ok(row.map(Into::into))
     }
 
@@ -1160,8 +1162,10 @@ impl TaskExecutionRepository {
             SELECT workflow_id, task_queue, namespace FROM started
             "#
             );
-            let rows: Vec<ReclaimedEagerTask> =
-                sqlx::query_as(&sql).fetch_all(pool).await.map_err(|e| {
+            let rows: Vec<ReclaimedEagerTask> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
                     error!("Failed to reclaim expired eager task claims: {}", e);
                     OrcherError::internal(format!("Failed to reclaim eager tasks: {}", e))
                 })?;
@@ -1469,7 +1473,7 @@ impl TaskExecutionRepository {
             "#
         );
         for pool in self.pools_for_workflow_id(workflow_id) {
-            let released: Option<ReclaimedEagerTask> = sqlx::query_as(&sql)
+            let released: Option<ReclaimedEagerTask> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                 .bind(task_token)
                 .fetch_optional(pool)
                 .await
@@ -1544,11 +1548,11 @@ impl TaskExecutionRepository {
             }
             let tokens: Vec<&str> = indexes.iter().map(|&i| attempts[i].0.as_str()).collect();
             let positions: Vec<i32> = indexes.iter().map(|&i| i as i32).collect();
-            let found: Vec<i32> = sqlx::query_scalar(&format!(
+            let found: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT a.i FROM unnest($1::text[], $2::int[]) AS a(task_token, i) \
                  JOIN task_executions t ON t.task_token = a.task_token \
                  WHERE {STOPPED_BY_CANCELLATION}"
-            ))
+            )))
             .bind(&tokens)
             .bind(&positions)
             .fetch_all(*pool)
@@ -1580,9 +1584,9 @@ impl TaskExecutionRepository {
         executor: E,
         id: TaskExecutionId,
     ) -> OrcherResult<bool> {
-        let stopped: Option<bool> = sqlx::query_scalar(&format!(
+        let stopped: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT {STOPPED_BY_CANCELLATION} FROM task_executions t WHERE t.id = $1"
-        ))
+        )))
         .bind(id.as_uuid())
         .fetch_optional(executor)
         .await
@@ -1609,7 +1613,7 @@ impl TaskExecutionRepository {
         limit: i64,
         shard: &crate::sharding::ClaimParams,
     ) -> OrcherResult<u64> {
-        let ended = sqlx::query(&format!(
+        let ended = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE task_executions t
             SET status = 'cancelled',
@@ -1632,7 +1636,7 @@ impl TaskExecutionRepository {
               AND (t.status = 'scheduled') IS TRUE
             "#,
             shard = crate::sharding::shard_predicate("w", 2),
-        ))
+        )))
         .bind(limit)
         .bind(shard.0.clone())
         .bind(shard.1.clone())
@@ -1686,7 +1690,8 @@ impl TaskExecutionRepository {
             LIMIT $1
             "#
         );
-        let mut query = sqlx::query_as::<_, TaskExecutionRow>(&sql).bind(limit);
+        let mut query =
+            sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql)).bind(limit);
         query = match workflow_id {
             Some(workflow_id) => query.bind(workflow_id),
             None => query
@@ -1719,7 +1724,7 @@ impl TaskExecutionRepository {
         error_details: &JsonValue,
     ) -> OrcherResult<Option<TaskExecution>> {
         let now = Timestamptz::now();
-        let row = sqlx::query_as::<_, TaskExecutionRow>(&format!(
+        let row = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE task_executions t
             SET status = 'cancelled',
@@ -1741,7 +1746,7 @@ impl TaskExecutionRepository {
                       error_details, retry_policy, headers, metadata,
                       last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
             "#
-        ))
+        )))
         .bind(id.as_uuid())
         .bind(error_message)
         .bind(error_type)
@@ -1976,7 +1981,7 @@ impl TaskExecutionRepository {
         let mut recorded = Vec::new();
         // Each task row lives on one database; the others match none of it.
         for pool in self.scan_pools() {
-            let rows: Vec<(Uuid, bool)> = sqlx::query_as(&sql)
+            let rows: Vec<(Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                 .bind(&ids)
                 .bind(&details)
                 .bind(now)

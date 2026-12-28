@@ -111,7 +111,7 @@ metrics = { workspace = true }
 async-stream = "0.3"
 
 # Database integration
-sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres", "uuid"] }
+sqlx = { workspace = true, features = ["postgres", "uuid"] }
 
 # WebSocket support
 

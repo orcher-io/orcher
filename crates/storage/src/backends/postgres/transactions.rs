@@ -16,7 +16,7 @@ impl<'a> PgTransaction<'a> {
     /// Create a new transaction from a pool
     pub async fn begin(pool: &'a PgPool) -> OrcherResult<Self> {
         debug!("Beginning PostgreSQL transaction");
-        let tx = crate::begin(pool).await.map_err(|e| {
+        let tx = pool.begin().await.map_err(|e| {
             orcher_common::error::OrcherError::internal(format!(
                 "Failed to begin transaction: {}",
                 e

@@ -509,7 +509,8 @@ impl ChildWorkflowRepository {
         }
 
         // Build query with bindings
-        let mut sql_query = sqlx::query_as::<_, ChildWorkflowExecutionRow>(&query);
+        let mut sql_query =
+            sqlx::query_as::<_, ChildWorkflowExecutionRow>(sqlx::AssertSqlSafe(&*query));
 
         if let Some(ref parent_wf_id) = filters.parent_workflow_id {
             sql_query = sql_query.bind(parent_wf_id);
@@ -578,7 +579,7 @@ impl ChildWorkflowRepository {
 
         update_query.push_str(&format!(" WHERE id = ${}", bind_index));
 
-        let mut query = sqlx::query(&update_query)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(&*update_query))
             .bind(state.as_str())
             .bind(&result)
             .bind(now);

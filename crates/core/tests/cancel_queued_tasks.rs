@@ -599,7 +599,7 @@ async fn a_task_is_scheduled_by_the_database_clock() {
     let engine = Engine::new().await;
     let (id, execution_id) = engine.parked_workflow().await;
 
-    let mut tx = orcher_storage::begin(&engine.pool).await.expect("begin");
+    let mut tx = engine.pool.begin().await.expect("begin");
     let (database_now,): (orcher_common::types::time::Timestamptz,) =
         sqlx::query_as("SELECT NOW()")
             .fetch_one(&mut *tx)

@@ -89,9 +89,9 @@ async fn journal(pool: &PgPool, run: Uuid, event_type: &str, payload: serde_json
 async fn cleanup(pool: &PgPool) {
     let runs = "SELECT id FROM workflow_executions WHERE workflow_name = $1";
     for table in ["outbox_queue", "timer_queue"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE workflow_id IN ({runs})"
-        ))
+        )))
         .bind(NAME)
         .execute(pool)
         .await

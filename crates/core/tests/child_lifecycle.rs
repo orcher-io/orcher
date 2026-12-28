@@ -206,7 +206,7 @@ impl Engine {
         wakes
     }
 
-    async fn sql(&self, sql: &str, id: &str) {
+    async fn sql(&self, sql: &'static str, id: &str) {
         sqlx::query(sql)
             .bind(id)
             .execute(&self.pool)
@@ -1121,14 +1121,14 @@ async fn an_undecided_failure_from_before_the_upgrade_is_still_retried() {
         let pool = engine.pool.clone();
         async move {
             let execution_id = Uuid::new_v4().to_string();
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO workflow_executions \
                  (id, execution_id, workflow_id, workflow_name, workflow_version, namespace, \
                   task_queue, status, max_retries, retry_count, trigger_type, root_execution_id, \
                   submitted_at, created_at, updated_at) \
                  VALUES ($1, $2, 'legacy-failure', 'legacy', '1.0', 'default', 'q', 'failed', \
                          1, 0, 'api', $2, NOW(), NOW(), NOW() - INTERVAL '{age}')"
-            ))
+            )))
             .bind(Uuid::new_v4())
             .bind(&execution_id)
             .execute(&pool)

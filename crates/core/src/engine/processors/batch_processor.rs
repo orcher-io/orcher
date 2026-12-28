@@ -514,11 +514,11 @@ impl BatchProcessor {
             sleep(self.config.cleanup_interval).await;
 
             match sqlx::query(
-                &format!(
+                sqlx::AssertSqlSafe(format!(
                     "UPDATE batch_operations SET status = 'pending', claimed_at = NULL, claimed_by = NULL \
                      WHERE status = 'processing' AND claimed_at < NOW() - INTERVAL '{} seconds'",
                     self.config.stuck_threshold_secs
-                ),
+                )),
             )
             .execute(&self.pool)
             .await

@@ -413,7 +413,7 @@ impl WriteBatcher {
         }
 
         // Build and execute the query
-        let mut sqlx_query = sqlx::query(&query);
+        let mut sqlx_query = sqlx::query(sqlx::AssertSqlSafe(&*query));
         for (workflow_id, execution_id, event_id, event_type, payload, timestamp) in params {
             sqlx_query = sqlx_query
                 .bind(workflow_id)
@@ -489,7 +489,7 @@ impl WriteBatcher {
         query.push_str(&updates.join(", "));
         query.push_str(&format!(" WHERE execution_id = ${}", param_idx));
 
-        let mut sqlx_query = sqlx::query(&query);
+        let mut sqlx_query = sqlx::query(sqlx::AssertSqlSafe(&*query));
 
         if let Some(ref status) = op.status {
             sqlx_query = sqlx_query.bind(status);
@@ -551,7 +551,7 @@ impl WriteBatcher {
 
         query.push_str(&values.join(", "));
 
-        let mut sqlx_query = sqlx::query(&query);
+        let mut sqlx_query = sqlx::query(sqlx::AssertSqlSafe(&*query));
         let now = Timestamptz::now();
 
         for write in writes.iter() {
@@ -613,7 +613,7 @@ impl WriteBatcher {
                 placeholders.join(", ")
             );
 
-            let mut sqlx_query = sqlx::query(&query);
+            let mut sqlx_query = sqlx::query(sqlx::AssertSqlSafe(&*query));
             for id in &success_ids {
                 sqlx_query = sqlx_query.bind(id);
             }
