@@ -379,7 +379,24 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
         "a worker finishing what it holds is not lost; one whose session ended is"
     );
 
-    // Its heartbeats keep it: answered false, as it is no longer registered.
+    // Its polls closing does not mark it gone: it is finishing its work.
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' \
+         WHERE operation_id = $1",
+    )
+    .bind(&of_stopping)
+    .execute(&pool)
+    .await
+    .expect("age the take");
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &stopping, "r", 2.0)
+            .await
+            .expect("mark"),
+        0
+    );
+
+    // Its heartbeats keep it, and are answered as from a registered worker,
+    // so it does not register again while it stops.
     sqlx::query(
         "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '50 seconds' \
          WHERE service_id = $1",
@@ -388,7 +405,7 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     .execute(&pool)
     .await
     .expect("age");
-    assert!(!handlers
+    assert!(handlers
         .heartbeat(nil, NAMESPACE, &stopping, 1)
         .await
         .expect("heartbeat"));

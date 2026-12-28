@@ -129,8 +129,8 @@ impl ActorHandlerRepository {
 
     /// Count the worker as heard from now, with `status`. False when it is
     /// not registered, or was forgotten. A worker whose registration ended
-    /// while it finishes what it holds is counted as heard from too, though
-    /// it is still answered false.
+    /// while it finishes what it holds is counted as heard from too, and
+    /// answered true, so it does not register again while it stops.
     pub async fn heartbeat(
         &self,
         organization_id: Uuid,
@@ -155,7 +155,7 @@ impl ActorHandlerRepository {
         if updated.rows_affected() > 0 {
             return Ok(true);
         }
-        sqlx::query(
+        let draining = sqlx::query(
             r#"
             UPDATE actor_draining_registrations
             SET last_heartbeat = NOW()
@@ -170,7 +170,7 @@ impl ActorHandlerRepository {
         .map_err(|e| {
             OrcherError::internal(format!("Failed to record a draining actor heartbeat: {e}"))
         })?;
-        Ok(false)
+        Ok(draining.rows_affected() > 0)
     }
 
     /// The worker's current registration, if it was heard from within

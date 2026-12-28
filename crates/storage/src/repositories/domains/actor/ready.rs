@@ -500,6 +500,14 @@ impl ActorReadyOperationRepository {
                     AND s.registration_id = t.registration_id
                     AND s.last_heartbeat > NOW() - make_interval(secs => $5)
               )
+              -- A worker stopping gracefully closes its polls and finishes
+              -- what it holds: its heartbeats, in lost(), say when it went.
+              AND NOT EXISTS (
+                  SELECT 1 FROM actor_draining_registrations d
+                  WHERE d.organization_id = t.organization_id
+                    AND d.service_id = t.service_id
+                    AND d.registration_id = t.registration_id
+              )
             "#,
         )
         .bind(taker_node)
