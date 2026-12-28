@@ -16,7 +16,12 @@ is missing). The release pull request names that section with its version.
   seconds by default; 0 turns this off) the operations it took are failed
   with "call again". A worker that cannot reach that engine for longer
   than the grace, while it still runs an operation, is taken for gone too:
-  its caller is told to call again. Migration V129 adds two columns to
+  its caller is told to call again. This needs the worker's own connection
+  to reach the engine: behind a proxy or load balancer that pools
+  connections to the engines (Envoy, nginx, most Kubernetes ingresses), the
+  engine sees the proxy's connection, which stays open when a worker dies,
+  and the key is freed once the worker's heartbeats stop, as before.
+  Migration V129 adds two columns to
   `actor_operation_takers`; run `orcher-migrate` first. Engines from before
   this version keep using heartbeats alone.
 - **Shard databases can be added.** Before, a run's database was worked
