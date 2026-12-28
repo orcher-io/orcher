@@ -104,6 +104,9 @@ const MAX_HELD_RUNS: usize = 1000;
 /// Messages queued for the worker before the session stops reading more.
 const OUTBOUND_BUFFER: usize = 256;
 
+/// How long a stream may stay open before it says hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How a session is served.
 #[derive(Debug, Clone)]
 pub struct SessionSettings {
@@ -897,6 +900,28 @@ impl WorkerSession for WorkerSessionService {
     }
 }
 
+/// Resolves once the engine is stopping.
+async fn engine_stopping(stop: &EngineStop) {
+    let mut stopping = stop.subscribe();
+    if stopping.wait_for(Option::is_some).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves once the engine is stopping and the time its sessions are to end
+/// by has come.
+async fn engine_closed(stop: &EngineStop) {
+    let mut stopping = stop.subscribe();
+    let close_by = match stopping.wait_for(Option::is_some).await {
+        Ok(close_by) => *close_by,
+        Err(_) => None,
+    };
+    match close_by {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Sleep until `at`, or forever when there is none.
 async fn sleep_until_or_never(at: Option<tokio::time::Instant>) {
     match at {
@@ -1176,12 +1201,17 @@ impl Shared {
 
     /// Send to the worker. False once the stream has ended.
     async fn send(&self, message: engine_message::Message) -> bool {
-        self.out
-            .send(Ok(EngineMessage {
+        // A worker that stops reading fills the buffer, and the send waits
+        // for room: not past the close-by time of a stopping engine, so the
+        // session itself ends then. (What is already queued for the worker
+        // can still hold its HTTP/2 stream open, under flow control, until
+        // the gRPC server's own drain deadline.)
+        tokio::select! {
+            sent = self.out.send(Ok(EngineMessage {
                 message: Some(message),
-            }))
-            .await
-            .is_ok()
+            })) => sent.is_ok(),
+            () = engine_closed(&self.settings.stop) => false,
+        }
     }
 
     fn held_runs(&self, or_journal_up_to: u32) -> HeldRuns {
@@ -1305,7 +1335,10 @@ impl Shared {
                     // Refused for good (a queue the credential may not poll,
                     // a malformed setting): end the session with it, as the
                     // poll would have answered.
-                    let _ = self.out.send(Err(status)).await;
+                    tokio::select! {
+                        _ = self.out.send(Err(status)) => {}
+                        () = engine_closed(&self.settings.stop) => {}
+                    }
                     return;
                 }
             }
@@ -1487,6 +1520,11 @@ struct Session<S> {
     /// Whether the worker has been asked to drain (once the requests for
     /// work under way when the engine stopped have ended).
     drain_sent: bool,
+    /// The worker's requests being answered when the engine stopped. An
+    /// answer may carry work started for the worker (tasks returned with a
+    /// completion), so the drain waits for them: once asked to drain, the
+    /// worker leaves the stream and would never read it.
+    replies_at_stop: JoinSet<()>,
     /// Tokens of the session's tasks a cancellation stopped.
     stopped: mpsc::UnboundedReceiver<Vec<u8>>,
 }
@@ -1504,10 +1542,23 @@ where
         mut inbound: S,
         out: mpsc::Sender<Result<EngineMessage, Status>>,
     ) -> Result<Self, Status> {
-        let first = inbound
-            .next()
-            .await
-            .ok_or_else(|| Status::invalid_argument("the stream ended before its hello"))??;
+        // A stream that never says hello holds a call open: not past
+        // HELLO_TIMEOUT, nor once the engine is stopping, whose server would
+        // otherwise wait for it to its drain deadline.
+        let first = tokio::select! {
+            first = inbound.next() => first,
+            () = tokio::time::sleep(HELLO_TIMEOUT) => {
+                return Err(Status::deadline_exceeded(format!(
+                    "no hello within {HELLO_TIMEOUT:?} of opening the stream"
+                )));
+            }
+            () = engine_stopping(&settings.stop) => {
+                return Err(Status::unavailable(
+                    "this engine is shutting down: open the session through another",
+                ));
+            }
+        }
+        .ok_or_else(|| Status::invalid_argument("the stream ended before its hello"))??;
         let Some(worker_message::Message::Hello(hello)) = first.message else {
             return Err(Status::invalid_argument(
                 "the first message of a session must be its hello",
@@ -1566,6 +1617,7 @@ where
             engine_stop,
             close_by: None,
             drain_sent: false,
+            replies_at_stop: JoinSet::new(),
             stopped,
         })
     }
@@ -1629,6 +1681,9 @@ where
                     self.drain_when_served().await;
                 }
                 Some(_) = self.replies.join_next(), if !self.replies.is_empty() => {}
+                Some(_) = self.replies_at_stop.join_next(), if !self.replies_at_stop.is_empty() => {
+                    self.drain_when_served().await;
+                }
                 Some(token) = self.stopped.recv() => {
                     self.shared.running_tasks.lock().expect("running tasks lock").remove(&token);
                     self.shared
@@ -1647,7 +1702,10 @@ where
             (None, false) => SessionEnd::Disconnected,
         });
         if let Some(status) = ended {
-            let _ = self.shared.out.send(Err(status)).await;
+            tokio::select! {
+                _ = self.shared.out.send(Err(status)) => {}
+                () = engine_closed(&self.shared.settings.stop) => {}
+            }
         }
         self.serving.abort_all();
         self.presences.clear();
@@ -1679,6 +1737,9 @@ where
     /// the stream by `close_by`.
     async fn engine_stopping(&mut self, close_by: tokio::time::Instant) {
         self.close_by = Some(close_by);
+        // Requests from now on are answered with no work started for the
+        // worker (the engine is stopping), so only these need waiting for.
+        self.replies_at_stop = std::mem::take(&mut self.replies);
         // With no credit, each request on the poll path ends with what it was
         // handed, which is pushed, and none is made again. Not aborted: one
         // that had claimed work would leave it claimed and never pushed.
@@ -1699,7 +1760,7 @@ where
         let Some(close_by) = self.close_by else {
             return;
         };
-        if self.drain_sent || !self.serving.is_empty() {
+        if self.drain_sent || !self.serving.is_empty() || !self.replies_at_stop.is_empty() {
             return;
         }
         self.drain_sent = true;

@@ -3023,13 +3023,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // server stops only once every call has. Those still open a moment
     // before the drain deadline are closed, so the server can stop in time.
     let drain = std::time::Duration::from_secs(config.server.drain_timeout_secs);
+    // Polls first: from then on no answer hands out work, so a session that
+    // hears of the stop waits only for the answers already under way.
+    stop_every_poll();
     stop_sessions.stop(
         tokio::time::Instant::now()
             + drain
                 .saturating_sub(SESSION_CLOSE_MARGIN)
                 .max(SESSION_CLOSE_MARGIN),
     );
-    stop_every_poll();
     stop_result_waits();
 
     // Still served, this engine finishes the actor operations it admitted
