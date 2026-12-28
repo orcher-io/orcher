@@ -38,15 +38,19 @@ async fn generic_plan(
     statement: &str,
     args: &str,
 ) -> String {
-    sqlx::query(&format!("PREPARE {name} AS {statement}"))
-        .execute(&mut *conn)
-        .await
-        .unwrap_or_else(|e| panic!("prepare {name}: {e}"));
-    let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN EXECUTE {name}({args})"))
-        .fetch_all(&mut *conn)
-        .await
-        .unwrap_or_else(|e| panic!("explain {name}: {e}"));
-    sqlx::query(&format!("DEALLOCATE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PREPARE {name} AS {statement}"
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap_or_else(|e| panic!("prepare {name}: {e}"));
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN EXECUTE {name}({args})"
+    )))
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap_or_else(|e| panic!("explain {name}: {e}"));
+    sqlx::query(sqlx::AssertSqlSafe(format!("DEALLOCATE {name}")))
         .execute(&mut *conn)
         .await
         .expect("deallocate");
@@ -67,7 +71,7 @@ const ID: &str = "'00000000-0000-0000-0000-000000000000'";
 #[ignore] // Requires PostgreSQL
 async fn keyed_lookups_seek_their_key_when_statistics_say_every_task_is_finished() {
     let pool = pool().await;
-    let mut tx = orcher_storage::begin(&pool).await.expect("a transaction");
+    let mut tx = pool.begin().await.expect("a transaction");
     // A copy of the table with all its indexes, in a schema of its own, so
     // the statistics made here touch no other test. All of it is rolled back.
     for statement in [
@@ -185,7 +189,7 @@ async fn a_tasks_attempts_are_found_by_workflow_and_task() {
     // Planned in a copy of the table with all its indexes and statistics of
     // its own, so what other tests leave in the shared table, and when it was
     // last analyzed, cannot change the plan. All of it is rolled back.
-    let mut tx = orcher_storage::begin(&pool).await.expect("a transaction");
+    let mut tx = pool.begin().await.expect("a transaction");
     for statement in [
         "CREATE SCHEMA attempts_lookup",
         "CREATE TABLE attempts_lookup.task_executions \

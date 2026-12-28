@@ -9,6 +9,7 @@ use orcher_storage::repositories::domains::workflow_execution::repository::{
 use orcher_storage::schema::types::execution::{
     TaskExecution, EXECUTION_TIMED_OUT_FAILURE_TYPE, RUN_TIMED_OUT_FAILURE_TYPE,
 };
+use orcher_storage::sharding::database_health;
 use orcher_storage::sharding::pool_routing::ShardPoolResolver;
 use orcher_storage::sharding::{
     shard_predicate, workflow_shard_predicate, ClaimScope, ScopedPools,
@@ -439,7 +440,7 @@ impl TimeoutWatcher {
             pools,
         } = self.owned_scope();
         for &pool in &pools {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
                 .bind(grace_period_secs)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
@@ -502,7 +503,7 @@ impl TimeoutWatcher {
             pools,
         } = self.owned_scope();
         for &pool in &pools {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
                 .bind(grace_period_secs)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
@@ -571,7 +572,7 @@ impl TimeoutWatcher {
             pools,
         } = self.owned_scope();
         for &pool in &pools {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
                 .bind(grace_period_secs)
                 .bind(now)
                 .bind(self.config.batch_size as i64)
@@ -657,7 +658,7 @@ impl TimeoutWatcher {
             LIMIT $5
             "#;
         let mut count = 0;
-        for pool in self.scan_pools() {
+        for pool in database_health::answering(self.scan_pools()) {
             // A process can be running more attempts than one batch holds,
             // and once released it is not looked at again: take them all.
             loop {
@@ -754,7 +755,7 @@ impl TimeoutWatcher {
             LIMIT $5
             "#;
         let mut count = 0;
-        for pool in self.scan_pools() {
+        for pool in database_health::answering(self.scan_pools()) {
             // As for a lapsed process: every attempt, not just one batch.
             loop {
                 let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
@@ -840,20 +841,21 @@ impl TimeoutWatcher {
             pools,
         } = self.owned_scope();
         for &pool in &pools {
-            let batch = sqlx::query_as::<_, WorkflowExecutionTimeoutRow>(&sql)
-                .bind(grace_period_secs)
-                .bind(now)
-                .bind(self.config.batch_size as i64)
-                .bind(los.clone())
-                .bind(his.clone())
-                .bind(min)
-                .bind(max)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    error!("Failed to query workflow execution timeouts: {}", e);
-                    OrcherError::internal(format!("Failed to query workflow timeouts: {}", e))
-                })?;
+            let batch =
+                sqlx::query_as::<_, WorkflowExecutionTimeoutRow>(sqlx::AssertSqlSafe(&*sql))
+                    .bind(grace_period_secs)
+                    .bind(now)
+                    .bind(self.config.batch_size as i64)
+                    .bind(los.clone())
+                    .bind(his.clone())
+                    .bind(min)
+                    .bind(max)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        error!("Failed to query workflow execution timeouts: {}", e);
+                        OrcherError::internal(format!("Failed to query workflow timeouts: {}", e))
+                    })?;
             timed_out.extend(batch);
         }
 
@@ -908,7 +910,7 @@ impl TimeoutWatcher {
             pools,
         } = self.owned_scope();
         for &pool in &pools {
-            let ended: Vec<String> = sqlx::query_scalar(&sql)
+            let ended: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
                 .bind(now)
                 .bind(self.config.batch_size as i64)
                 .bind(los.clone())
@@ -1084,7 +1086,7 @@ impl TimeoutWatcher {
             FROM task_executions
             WHERE task_queue = $1 AND status IN ('scheduled', 'started') AND id <> $2
             "#;
-        for pool in self.scan_pools() {
+        for pool in database_health::answering(self.scan_pools()) {
             let rows = match sqlx::query_as::<_, TaskExecutionRow>(sql)
                 .bind(queue)
                 .bind(except.as_uuid())
@@ -1203,7 +1205,9 @@ impl TimeoutWatcher {
         // retry of a task that already ran, which the default heartbeat
         // timeout, applying to every attempt of a worker that heartbeats on
         // its own, would make far from rare.
-        let mut tx = orcher_storage::begin(self.pool_for(task.workflow_id.as_uuid()))
+        let mut tx = self
+            .pool_for(task.workflow_id.as_uuid())
+            .begin()
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to begin: {e}")))?;
         let marked = sqlx::query(
@@ -1818,18 +1822,18 @@ mod tests {
 
         // Make every write of this workflow's step rows fail.
         let tag = workflow.simple().to_string();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION refuse_{tag}() RETURNS trigger AS $$ BEGIN \
              IF NEW.workflow_id = '{workflow}' THEN RAISE EXCEPTION 'refused'; END IF; \
              RETURN NEW; END $$ LANGUAGE plpgsql"
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("create the refusal");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER refuse_{tag} BEFORE INSERT OR UPDATE ON execution_log \
              FOR EACH ROW EXECUTE FUNCTION refuse_{tag}()"
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("install the refusal");
@@ -1843,11 +1847,13 @@ mod tests {
         assert_eq!(tasks_failed(&pool, workflow).await, 0);
         assert_eq!(claimed_by(&pool, workflow).await.as_deref(), Some("worker"));
 
-        sqlx::query(&format!("DROP TRIGGER refuse_{tag} ON execution_log"))
-            .execute(&pool)
-            .await
-            .expect("remove the refusal");
-        sqlx::query(&format!("DROP FUNCTION refuse_{tag}()"))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER refuse_{tag} ON execution_log"
+        )))
+        .execute(&pool)
+        .await
+        .expect("remove the refusal");
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION refuse_{tag}()")))
             .execute(&pool)
             .await
             .expect("remove the refusal");

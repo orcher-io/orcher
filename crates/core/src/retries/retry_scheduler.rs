@@ -598,7 +598,7 @@ impl TaskRetryScheduler {
             pools,
         } = self.owned_scope();
         for &pool in &pools {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
                 .bind(now)
                 .bind(lease_cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)
@@ -695,7 +695,7 @@ impl TaskRetryScheduler {
             pools,
         } = self.owned_scope();
         for &pool in &pools {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(&sql)
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
                 .bind(scheduled_since)
                 .bind(cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)

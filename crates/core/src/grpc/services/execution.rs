@@ -5514,7 +5514,7 @@ impl ExecutionServiceTrait for ExecutionService {
         let pool = self
             .task_execution_repository
             .pool_for_workflow(workflow_id_uuid);
-        let mut tx = orcher_storage::begin(pool).await.map_err(|e| {
+        let mut tx = pool.begin().await.map_err(|e| {
             Status::unavailable(format!("Could not record the task failure: {}", e))
         })?;
 
@@ -5786,7 +5786,7 @@ impl ExecutionServiceTrait for ExecutionService {
         let pool = self
             .task_execution_repository
             .pool_for_workflow(workflow_id_uuid);
-        let mut tx = orcher_storage::begin(pool).await.map_err(|e| {
+        let mut tx = pool.begin().await.map_err(|e| {
             Status::unavailable(format!("Could not record the cancellation: {}", e))
         })?;
         let marked = TaskExecutionRepository::mark_cancelled_on(&mut tx, task_exec.id)

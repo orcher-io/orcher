@@ -466,7 +466,7 @@ async fn shard_database(pool: &PgPool) -> PgPool {
             .await
             .expect("look for the shard database");
     if !exists {
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(pool)
             .await
             .expect("create the shard database");

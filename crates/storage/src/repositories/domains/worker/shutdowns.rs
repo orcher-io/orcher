@@ -111,7 +111,7 @@ impl WorkerShutdownRepository {
             resource: "worker_shutdowns".to_string(),
             message,
         };
-        let mut tx = crate::begin(&self.pool).await.map_err(failed)?;
+        let mut tx = self.pool.begin().await.map_err(failed)?;
 
         sqlx::query("DELETE FROM worker_shutdowns WHERE expires_at <= NOW()")
             .execute(&mut *tx)

@@ -310,31 +310,38 @@ async fn an_added_column_breaks_no_claim_and_no_journal_read_or_write() {
     // The migration, under that connection.
     let column = format!("added_{}", &Uuid::new_v4().simple().to_string()[..12]);
     for table in TABLES {
-        sqlx::raw_sql(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("add a column to {table}: {e}"));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD COLUMN {column} TEXT"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("add a column to {table}: {e}"));
     }
 
-    // The failure is real here: the whole-row statement it prepared before
+    // The failure is real here: inside a transaction, where sqlx cannot
+    // prepare it again by itself, the whole-row statement it prepared before
     // is refused now.
+    let mut tx = pool.begin().await.expect("begin");
     let refused = sqlx::query(whole_row)
         .bind(before)
-        .fetch_one(&pool)
+        .fetch_one(&mut *tx)
         .await
         .expect_err("a whole-row statement prepared before the migration was not refused");
     assert!(
         is_stale_plan(&refused),
         "a whole-row statement was refused for another reason: {refused}"
     );
+    tx.rollback().await.expect("rollback");
 
     // And none of the engine's statements has it.
     run_the_engine(&pool, &repos, &task_queue, "after the migration").await;
 
     for table in TABLES {
-        sqlx::raw_sql(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("drop the added column from {table}: {e}"));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP COLUMN {column}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("drop the added column from {table}: {e}"));
     }
 }

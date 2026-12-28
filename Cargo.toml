@@ -57,7 +57,10 @@ tower-http = { version = "0.5", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
 
 # Database and storage
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "macros"] }
+# sqlx::AssertSqlSafe marks SQL text the engine builds itself, from its own
+# constants and numbers. Anything a caller sends is bound, never written into
+# the text.
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "macros"] }
 
 # Security and cryptography
 jsonwebtoken = { version = "10.3", default-features = false, features = ["use_pem", "rust_crypto"] }

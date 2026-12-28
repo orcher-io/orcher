@@ -62,13 +62,15 @@ async fn the_next_event_id_reads_one_entry_of_a_long_journal() {
              WHERE workflow_id = $1 AND execution_id = $2",
         ),
     ] {
-        sqlx::query(&format!("PREPARE {name}(varchar, varchar) AS {statement}"))
-            .execute(&mut *tx)
-            .await
-            .expect("prepare");
-        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PREPARE {name}(varchar, varchar) AS {statement}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .expect("prepare");
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}('wf-long', 'ex-long')"
-        ))
+        )))
         .fetch_one(&mut *tx)
         .await
         .expect("explain");
@@ -93,7 +95,7 @@ const TASKS: i64 = 5_000;
 /// one long run (`wf-long`, `ex-long`) of [`TASKS`] tasks;
 /// statements are planned generically.
 async fn many_runs_and_a_long_one(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut tx = orcher_storage::begin(pool).await.expect("a transaction");
+    let mut tx = pool.begin().await.expect("a transaction");
     for statement in [
         "CREATE SCHEMA journal_plans".to_string(),
         "CREATE TABLE journal_plans.workflow_execution_journal \
@@ -116,7 +118,7 @@ async fn many_runs_and_a_long_one(pool: &PgPool) -> sqlx::Transaction<'static, s
         "ANALYZE workflow_execution_journal".to_string(),
         "SET LOCAL plan_cache_mode = force_generic_plan".to_string(),
     ] {
-        sqlx::query(&statement)
+        sqlx::query(sqlx::AssertSqlSafe(&*statement))
             .execute(&mut *tx)
             .await
             .unwrap_or_else(|e| panic!("{statement}: {e}"));
@@ -155,15 +157,15 @@ const COMPLETION_LOOKUP: &str = "\
 async fn a_completion_finds_its_tasks_entry_among_many() {
     let pool = pool().await;
     let mut tx = many_runs_and_a_long_one(&pool).await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "PREPARE lookup(varchar, varchar, varchar) AS {COMPLETION_LOOKUP}"
-    ))
+    )))
     .execute(&mut *tx)
     .await
     .expect("prepare");
-    let plan: serde_json::Value = sqlx::query_scalar(&format!(
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE lookup('wf-long', 'ex-long', 'task-{TASKS}')"
-    ))
+    )))
     .fetch_one(&mut *tx)
     .await
     .expect("explain");

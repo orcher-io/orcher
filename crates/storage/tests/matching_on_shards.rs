@@ -66,10 +66,12 @@ async fn databases() -> [PgPool; 2] {
             .await
             .unwrap();
     if !exists {
-        sqlx::query(&format!("CREATE DATABASE \"{second_name}\""))
-            .execute(&first)
-            .await
-            .expect("create the second database");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{second_name}\""
+        )))
+        .execute(&first)
+        .await
+        .expect("create the second database");
     }
     let second = PgPool::connect_with(options.database(&second_name))
         .await
