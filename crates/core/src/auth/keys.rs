@@ -186,7 +186,7 @@ impl ApiKeyStore {
         id: Uuid,
         revoked_by: &str,
     ) -> Result<Option<ApiKeyInfo>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = orcher_storage::begin(&self.pool).await?;
         let revoked = sqlx::query_as::<_, ApiKeyInfo>(&format!(
             "UPDATE api_keys SET revoked_at = NOW(), revoked_by = $3 \
              WHERE id = $1 AND organization_id IS NOT DISTINCT FROM $2 \

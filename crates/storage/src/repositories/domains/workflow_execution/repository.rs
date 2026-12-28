@@ -2104,8 +2104,7 @@ impl WorkflowExecutionRepository {
         workflow_id: Uuid,
     ) -> OrcherResult<sqlx::Transaction<'p, sqlx::Postgres>> {
         let Some(fence) = self.write_fence.get() else {
-            return pool
-                .begin()
+            return crate::begin(pool)
                 .await
                 .map_err(|e| OrcherError::internal(format!("Failed to begin transaction: {}", e)));
         };
@@ -2471,10 +2470,9 @@ impl WorkflowExecutionRepository {
         // not routed to. Left NULL when no resolver is injected (no ownership, so
         // nothing consumes it); the partial indexes on shard_id skip those rows.
         let shard_id: Option<i32> = self.shard_resolver.get().map(|r| r.shard_of(routed_id));
-        let mut tx =
-            self.pool_for(None, routed_id).begin().await.map_err(|e| {
-                OrcherError::internal(format!("Failed to begin transaction: {}", e))
-            })?;
+        let mut tx = crate::begin(self.pool_for(None, routed_id))
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to begin transaction: {}", e)))?;
 
         let (created_execution, task_id_result) = insert_new_run(
             &mut tx,
@@ -2548,8 +2546,7 @@ impl WorkflowExecutionRepository {
             .shard_resolver
             .get()
             .map(|r| r.shard_of(successor.id.as_uuid()));
-        let mut tx = pool
-            .begin()
+        let mut tx = crate::begin(pool)
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to begin the reset: {}", e)))?;
 
@@ -2733,7 +2730,7 @@ impl WorkflowExecutionRepository {
         for idxs in &groups {
             // Re-resolve the pool from the first execution in this group.
             let pool = self.pool_for(None, executions[idxs[0]].id.as_uuid());
-            let mut tx = pool.begin().await.map_err(|e| {
+            let mut tx = crate::begin(pool).await.map_err(|e| {
                 OrcherError::internal(format!("Failed to begin transaction: {}", e))
             })?;
 
@@ -3271,7 +3268,7 @@ impl WorkflowExecutionRepository {
             format!("{organization} AND namespace = $2 AND awaiting_start AND start_after IS NULL");
         let mut released = Vec::new();
         for (i, pool) in pools.iter().enumerate() {
-            let mut tx = pool.begin().await.map_err(|e| {
+            let mut tx = crate::begin(pool).await.map_err(|e| {
                 OrcherError::internal(format!("Failed to begin the release of held starts: {e}"))
             })?;
             sqlx::query(
@@ -3847,8 +3844,7 @@ impl WorkflowExecutionRepository {
             .await
             .map_err(|e| OrcherError::internal(format!("activation fence closed: {e}")))?;
 
-        let mut tx = pool
-            .begin()
+        let mut tx = crate::begin(pool)
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to begin transaction: {}", e)))?;
 
@@ -5666,9 +5662,13 @@ impl WorkflowExecutionRepository {
                     .handout_gate
                     .holds_places(organization_id, Some(namespace));
                 for &pool in &pools {
-                    let mut conn = pool.acquire().await.map_err(|e| {
-                        OrcherError::internal(format!("Failed to claim workflow execution: {}", e))
-                    })?;
+                    let mut conn =
+                        crate::BeginnableConnection::new(pool.acquire().await.map_err(|e| {
+                            OrcherError::internal(format!(
+                                "Failed to claim workflow execution: {}",
+                                e
+                            ))
+                        })?);
                     let mut attempts = 0;
                     // A run left for a key that filled: the database has runs.
                     let mut refused = false;
@@ -5722,7 +5722,7 @@ impl WorkflowExecutionRepository {
                             })
                             .map_err(failed)?;
                         }
-                        let mut tx = sqlx::Connection::begin(&mut *conn).await.map_err(failed)?;
+                        let mut tx = crate::begin_on(&mut conn).await.map_err(failed)?;
                         let Some(row) = claim_query!()
                             .fetch_optional(&mut *tx)
                             .await
@@ -6192,7 +6192,7 @@ impl WorkflowExecutionRepository {
         let failed =
             |e: sqlx::Error| OrcherError::internal(format!("Failed to hand the run over: {e}"));
         for pool in self.pools_for_execution(execution_id) {
-            let mut tx = pool.begin().await.map_err(failed)?;
+            let mut tx = crate::begin(pool).await.map_err(failed)?;
             match release_claim_to_resume_on(
                 &mut *tx,
                 "execution_id = $1",
@@ -6248,6 +6248,9 @@ impl WorkflowExecutionRepository {
                 );
                 return Ok(HandOver::Claimed(Box::new(row.into())));
             }
+            // A savepoint inside `tx`: given up before it is answered, `tx`
+            // is given up too, and its rollback ends both.
+            #[allow(clippy::disallowed_methods)]
             let mut claim = sqlx::Connection::begin(&mut *tx).await.map_err(failed)?;
             let row = claim_query!()
                 .fetch_optional(&mut *claim)
@@ -6804,7 +6807,7 @@ impl WorkflowExecutionRepository {
     /// refused: the database then has runs left for the queue.
     async fn claim_batch_admitted<'q, F>(
         &self,
-        conn: &mut sqlx::PgConnection,
+        conn: &mut crate::BeginnableConnection,
         want: i32,
         blocked: &[String],
         organization_id: Option<Uuid>,
@@ -6829,7 +6832,7 @@ impl WorkflowExecutionRepository {
             if attempt > 1 {
                 blocked = self.handout_gate.blocked(organization_id, namespace);
             }
-            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            let mut tx = crate::begin_on(conn).await?;
             let batch = query(want, blocked.clone()).fetch_all(&mut *tx).await?;
             let mut admitted = 0;
             for row in &batch {
@@ -7084,12 +7087,13 @@ impl WorkflowExecutionRepository {
                     break;
                 }
                 let remaining = limit - rows.len() as i32;
-                let mut conn = pool.acquire().await.map_err(|e| {
-                    OrcherError::internal(format!(
-                        "Failed to batch claim workflow executions: {}",
-                        e
-                    ))
-                })?;
+                let mut conn =
+                    crate::BeginnableConnection::new(pool.acquire().await.map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to batch claim workflow executions: {}",
+                            e
+                        ))
+                    })?);
                 macro_rules! batch_query {
                     ($want:expr, $blocked:expr) => {{
                         let batch = sqlx::query_as::<_, WorkflowExecutionRow>(&sql)
@@ -7598,7 +7602,7 @@ impl WorkflowExecutionRepository {
             // run's key, as a claim from the queue is: refused, it is undone
             // and the run waits, as a run of a blocked key does.
             let row: Option<WorkflowExecutionRow> = if places {
-                let mut tx = pool.begin().await.map_err(failed)?;
+                let mut tx = crate::begin(pool).await.map_err(failed)?;
                 match query.fetch_optional(&mut *tx).await.map_err(failed)? {
                     Some(row) => {
                         let key = crate::repositories::handout_gate::effective_key(

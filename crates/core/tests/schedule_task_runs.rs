@@ -327,7 +327,7 @@ async fn a_task_scheduled_alone_is_journaled_with_its_dispatch() {
     let (id, execution_id) = workflow(&pool).await;
 
     // The lock every append to this execution's journal takes.
-    let mut holder = pool.begin().await.expect("begin");
+    let mut holder = orcher_storage::begin(&pool).await.expect("begin");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
         .bind(id.to_string())
         .bind(&execution_id)

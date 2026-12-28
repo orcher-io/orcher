@@ -269,9 +269,7 @@ impl ProjectionStateStore for PostgresProjectionStateStore {
         position: u64,
     ) -> super::Result<()> {
         // Use a transaction to update both state and metadata atomically
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = orcher_storage::begin(&self.pool)
             .await
             .map_err(|e| super::ProjectionError::StateError(e.to_string()))?;
 

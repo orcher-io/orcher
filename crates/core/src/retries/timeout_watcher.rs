@@ -1203,9 +1203,7 @@ impl TimeoutWatcher {
         // retry of a task that already ran, which the default heartbeat
         // timeout, applying to every attempt of a worker that heartbeats on
         // its own, would make far from rare.
-        let mut tx = self
-            .pool_for(task.workflow_id.as_uuid())
-            .begin()
+        let mut tx = orcher_storage::begin(self.pool_for(task.workflow_id.as_uuid()))
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to begin: {e}")))?;
         let marked = sqlx::query(
