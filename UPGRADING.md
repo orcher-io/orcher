@@ -9,6 +9,13 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- Events one workflow sends another arrive in the order they were sent. A
+  send whose delivery failed used to be retried after a backoff while a
+  later send from the same run to the same workflow went through at once.
+  Now a send waits while an earlier one from the same run to the same
+  target is owed. Migration V130 numbers the sends owed in `event_sends`;
+  run `orcher-migrate` first. Engines from before this version deliver as
+  before, so the order holds once every engine runs this one.
 - **Shard databases can be added.** Before, a run's database was worked
   out from its id and the number of databases, so adding one, with engines
   running or all stopped, sent about half of the open runs' requests to the
