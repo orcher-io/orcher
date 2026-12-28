@@ -466,6 +466,12 @@ impl WorkerShutdowns {
         }
     }
 
+    /// Whether this engine is stopping (see
+    /// [`stop_every_poll`](Self::stop_every_poll)).
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     /// Whether `poll` belongs to a worker that is shutting down, or this
     /// engine is stopping.
     pub fn is_shut_down(&self, poll: &Poll<'_>) -> bool {
