@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::schema::types::execution::WorkflowExecution;
+use crate::sharding::database_health::answering;
 use crate::sharding::pool_routing::ShardPoolResolver;
 use crate::sharding::scoped_pools;
 use crate::sharding::work_signals::{PollClass, Read, WorkKey, WorkSignals};
@@ -2306,6 +2307,42 @@ impl WorkflowExecutionRepository {
         }
     }
 
+    /// The databases the runs of `workflow_id` can be on: the one its id
+    /// routes to under each list of databases engines have run with
+    /// ([`crate::sharding::database_layouts`]). Every database while that is
+    /// not known. A start reads only these, so it neither costs a statement on
+    /// every database nor waits for one its id never routed to.
+    ///
+    /// An error when one of them is a database added since this engine
+    /// started: it cannot read that database, so it cannot tell whether the
+    /// id is held there.
+    fn workflow_id_pools(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        workflow_id: &str,
+    ) -> OrcherResult<Vec<&PgPool>> {
+        use crate::sharding::database_layouts::{workflow_id_anchor, Homes};
+        let Some(resolver) = self.shard_resolver.get() else {
+            return Ok(vec![&self.pool]);
+        };
+        let all = resolver.all_pools();
+        let Some(layouts) = resolver.database_layouts() else {
+            return Ok(all);
+        };
+        let anchor = workflow_id_anchor(organization_id, namespace, workflow_id);
+        match layouts.homes(resolver.as_ref(), anchor) {
+            Homes::These(homes) if homes.iter().all(|&i| i < all.len()) => {
+                Ok(homes.into_iter().map(|i| all[i]).collect())
+            }
+            Homes::Behind => Err(OrcherError::internal(format!(
+                "workflow id {workflow_id} routes to a database added since this engine started: \
+                 restart it with the current list of databases"
+            ))),
+            _ => Ok(all),
+        }
+    }
+
     /// Of the runs `execution_ids` names, those that are open ([`OPEN_TO_WORKERS`])
     /// in `namespace` and, when given, `organization_id`, on every database.
     /// A run that is missing, closed, or in another organization or namespace
@@ -2974,7 +3011,7 @@ impl WorkflowExecutionRepository {
         workflow_id: &str,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         let mut found: Option<WorkflowExecutionRow> = None;
-        for pool in self.scan_pools() {
+        for pool in self.workflow_id_pools(organization_id, namespace, workflow_id)? {
             let row = sqlx::query_as::<_, WorkflowExecutionRow>(sqlx::AssertSqlSafe(format!(
                 concat!(
                     "SELECT ",
@@ -3054,7 +3091,20 @@ impl WorkflowExecutionRepository {
             HOLDS_OPEN = HOLDS_OPEN,
         );
         let (mut by_request, mut holder, mut latest) = (None, None, None);
-        for pool in self.scan_pools() {
+        // Under a workflow id, every run of it, and so the run this start's
+        // request made if it made one, is on the id's databases.
+        let pools = match workflow_id {
+            Some(workflow_id) => self.workflow_id_pools(organization_id, namespace, workflow_id)?,
+            None => self.scan_pools(),
+        };
+        let others: Vec<&PgPool> = match (workflow_id, request_id) {
+            (Some(_), Some(_)) => answering(self.scan_pools())
+                .into_iter()
+                .filter(|other| !pools.iter().any(|p| std::ptr::eq(*p, *other)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for pool in pools {
             let rows: Vec<Found> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                 .bind(organization_id)
                 .bind(namespace)
@@ -3068,6 +3118,30 @@ impl WorkflowExecutionRepository {
                     "request" => by_request = by_request.or(Some(row)),
                     "holder" => holder = later_submitted(holder, Some(row)),
                     _ => latest = later_submitted(latest, Some(row)),
+                }
+            }
+        }
+        // A request id used before for a start of another workflow id: its run
+        // is on that id's databases. Looked for on the others that answer, so
+        // that reusing a request id is refused as before; one that does not
+        // answer holds up no start of an id that never routed to it, and a
+        // request id reused while it is away is not refused.
+        if by_request.is_none() {
+            if let Some(request_id) = request_id {
+                for pool in others {
+                    match self
+                        .find_by_start_request_in(pool, organization_id, namespace, request_id)
+                        .await
+                    {
+                        Ok(Some(row)) => {
+                            by_request = Some(row);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            debug!(error = %e, "a start's request id not looked for on a database")
+                        }
+                    }
                 }
             }
         }
@@ -3091,30 +3165,42 @@ impl WorkflowExecutionRepository {
         request_id: &str,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         for pool in self.scan_pools() {
-            let row = sqlx::query_as::<_, WorkflowExecutionRow>(concat!(
-                "SELECT ",
-                crate::repositories::columns::workflow_executions!(),
-                " FROM workflow_executions \
-                 WHERE COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid) \
-                       = COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid) \
-                   AND namespace = $2 AND start_request_id = $3"
-            ))
-            .bind(organization_id)
-            .bind(namespace)
-            .bind(request_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| {
-                OrcherError::internal(format!(
-                    "Failed to find the run of start request {}: {}",
-                    request_id, e
-                ))
-            })?;
-            if let Some(row) = row {
+            if let Some(row) = self
+                .find_by_start_request_in(pool, organization_id, namespace, request_id)
+                .await?
+            {
                 return Ok(Some(row.into()));
             }
         }
         Ok(None)
+    }
+
+    async fn find_by_start_request_in(
+        &self,
+        pool: &PgPool,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        request_id: &str,
+    ) -> OrcherResult<Option<WorkflowExecutionRow>> {
+        sqlx::query_as::<_, WorkflowExecutionRow>(concat!(
+            "SELECT ",
+            crate::repositories::columns::workflow_executions!(),
+            " FROM workflow_executions \
+             WHERE COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid) \
+                   = COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid) \
+               AND namespace = $2 AND start_request_id = $3"
+        ))
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(request_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!(
+                "Failed to find the run of start request {}: {}",
+                request_id, e
+            ))
+        })
     }
 
     /// Release the delayed runs that are due: up to `limit` of them, the
@@ -3360,7 +3446,7 @@ impl WorkflowExecutionRepository {
         workflow_id: &str,
     ) -> OrcherResult<Option<WorkflowExecution>> {
         let mut latest: Option<WorkflowExecutionRow> = None;
-        for pool in self.scan_pools() {
+        for pool in self.workflow_id_pools(organization_id, namespace, workflow_id)? {
             let row = sqlx::query_as::<_, WorkflowExecutionRow>(sqlx::AssertSqlSafe(format!(
                 concat!(
                     "SELECT ",
@@ -3404,15 +3490,10 @@ impl WorkflowExecutionRepository {
         workflow_id: &str,
         candidate: impl FnMut(u32) -> Uuid,
     ) -> Uuid {
-        let anchor = Uuid::new_v5(
-            &Uuid::NAMESPACE_OID,
-            format!(
-                "orcher:workflow-id:{}:{}:{}",
-                organization_id.map(|o| o.to_string()).unwrap_or_default(),
-                namespace,
-                workflow_id
-            )
-            .as_bytes(),
+        let anchor = crate::sharding::database_layouts::workflow_id_anchor(
+            organization_id,
+            namespace,
+            workflow_id,
         );
         self.id_beside(anchor, candidate)
     }
@@ -5405,7 +5486,7 @@ impl WorkflowExecutionRepository {
             "#
         );
         let mut backlog = QueueBacklog::default();
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             let (waiting, oldest): (i64, Option<Timestamptz>) =
                 sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                     .bind(task_queue)
@@ -5857,8 +5938,13 @@ impl WorkflowExecutionRepository {
         namespace: &str,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<Vec<(String, i32)>> {
-        self.ready_keys_in(task_queue, namespace, organization_id, &self.scan_pools())
-            .await
+        self.ready_keys_in(
+            task_queue,
+            namespace,
+            organization_id,
+            &answering(self.scan_pools()),
+        )
+        .await
     }
 
     /// [`Self::ready_keys`] on `pools` only.
@@ -5971,7 +6057,7 @@ impl WorkflowExecutionRepository {
 
         // Every pool, for the same reason as reclaim_expired.
         let mut count = 0;
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             count += sqlx::query(
                 r#"
                 UPDATE workflow_executions
@@ -6539,7 +6625,7 @@ impl WorkflowExecutionRepository {
 
         // Every pool; each returns at most `limit`, and the total is cut to it.
         let mut rows: Vec<(String, String, String)> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             rows.extend(
                 sqlx::query_as::<_, (String, String, String)>(
                     r#"
@@ -7800,7 +7886,7 @@ impl WorkflowExecutionRepository {
         // left every claim it held on the other shards in place for good —
         // in a two-shard run, fourteen of twenty workflows never finished.
         let mut execution_ids: Vec<String> = Vec::new();
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             let rows = sqlx::query_as::<_, (String,)>(
                 r#"
                 UPDATE workflow_executions
@@ -7900,7 +7986,7 @@ impl WorkflowExecutionRepository {
         let mut released = Vec::new();
         // Every pool: a dead engine's claims are wherever the executions it
         // claimed live, which with shard databases is all of them.
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             let rows = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(format!(
                 r#"
                 UPDATE workflow_executions we
@@ -8032,7 +8118,7 @@ impl WorkflowExecutionRepository {
         let mut released = Vec::new();
         // Every pool: a process's claims are wherever the executions it was
         // handed live, which with shard databases is all of them.
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             let rows = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(format!(
                 r#"
                 UPDATE workflow_executions we
@@ -8261,7 +8347,7 @@ impl WorkflowExecutionRepository {
         let bound = self.in_flight_bound_secs();
         let mut woken = Vec::new();
         let mut remaining = limit;
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             if remaining <= 0 {
                 break;
             }
@@ -8371,7 +8457,7 @@ impl WorkflowExecutionRepository {
         activation: i64,
         claimed_by: &str,
     ) -> OrcherResult<Option<DeferredResume>> {
-        for pool in self.scan_pools() {
+        for pool in answering(self.scan_pools()) {
             let released: Option<(String, String, String, Option<Uuid>)> = sqlx::query_as(
                 "UPDATE workflow_executions \
                  SET claimed_by = NULL, claimed_at = NULL, ready_at = CASE WHEN claimed_at IS NULL THEN ready_at WHEN pending_requeue THEN COALESCE(pending_requeue_at, NOW()) ELSE NOW() END, claim_timeout_at = NULL, claim_renewed_at = NULL, \

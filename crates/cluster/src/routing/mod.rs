@@ -175,6 +175,19 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for SinglePoolRou
     fn pools_for_shard(&self, shard_id: i32) -> Vec<&PgPool> {
         vec![ShardRouter::pool_for_shard(self, ShardId(shard_id as u32))]
     }
+
+    fn position_among(
+        &self,
+        routing_id: uuid::Uuid,
+        databases: usize,
+        vshards: u32,
+    ) -> Option<usize> {
+        position_among(routing_id, databases, vshards)
+    }
+
+    fn vshards(&self) -> Option<u32> {
+        Some(self.vshards)
+    }
 }
 
 impl orcher_storage::sharding::pool_routing::ShardPoolResolver for MultiPoolRouter {
@@ -203,6 +216,32 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for MultiPoolRout
         pools_in_ranges(&self.pools, self.vshards, ranges, &mut pools);
         pools
     }
+
+    fn position_among(
+        &self,
+        routing_id: uuid::Uuid,
+        databases: usize,
+        vshards: u32,
+    ) -> Option<usize> {
+        position_among(routing_id, databases, vshards)
+    }
+
+    fn vshards(&self) -> Option<u32> {
+        Some(self.vshards)
+    }
+}
+
+/// Of `databases` databases in a shard space of `vshards`, the position of the
+/// one a run routed by `routing_id` is written to: the derivation every
+/// router here routes by.
+fn position_among(routing_id: uuid::Uuid, databases: usize, vshards: u32) -> Option<usize> {
+    (databases > 0 && vshards > 0).then(|| {
+        pool_index(
+            ShardId::of(&routing_id.to_string(), vshards),
+            databases,
+            vshards,
+        )
+    })
 }
 
 /// A set of database pools that a namespace's workflows are distributed across by
@@ -248,6 +287,10 @@ impl PoolSet {
 pub struct NamespacePlacement {
     default_set: PoolSet,
     overrides: std::collections::HashMap<uuid::Uuid, PoolSet>,
+    /// The lists of databases engines have run with, once read.
+    layouts: std::sync::OnceLock<
+        std::sync::Arc<orcher_storage::sharding::database_layouts::DatabaseLayouts>,
+    >,
 }
 
 impl NamespacePlacement {
@@ -257,7 +300,17 @@ impl NamespacePlacement {
         Self {
             default_set: PoolSet::new(default_pools),
             overrides: std::collections::HashMap::new(),
+            layouts: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Route starts under a workflow id by the lists of databases engines
+    /// have run with. Set once; a second call is ignored.
+    pub fn set_layouts(
+        &self,
+        layouts: std::sync::Arc<orcher_storage::sharding::database_layouts::DatabaseLayouts>,
+    ) {
+        let _ = self.layouts.set(layouts);
     }
 
     /// Pin `namespace_id` to a dedicated pool-set (a Cloud placement policy).
@@ -311,6 +364,32 @@ impl orcher_storage::sharding::pool_routing::ShardPoolResolver for NamespacePlac
             pools_in_ranges(&set.pools, set.vshards, ranges, &mut pools);
         }
         pools
+    }
+
+    // Only with the default set alone: a namespace pinned to a set of its own
+    // routes among other databases than `all_pools` lists first.
+    fn position_among(
+        &self,
+        routing_id: uuid::Uuid,
+        databases: usize,
+        vshards: u32,
+    ) -> Option<usize> {
+        if !self.overrides.is_empty() {
+            return None;
+        }
+        position_among(routing_id, databases, vshards)
+    }
+
+    fn vshards(&self) -> Option<u32> {
+        self.overrides
+            .is_empty()
+            .then_some(self.default_set.vshards)
+    }
+
+    fn database_layouts(
+        &self,
+    ) -> Option<&orcher_storage::sharding::database_layouts::DatabaseLayouts> {
+        self.layouts.get().map(|layouts| &**layouts)
     }
 }
 
@@ -395,6 +474,32 @@ mod tests {
 
     /// A range's databases, read from its ends, are exactly those the
     /// walk over every shard in it finds.
+    /// A start reads the databases `position_among` names: it has to be the
+    /// database `pool_for_workflow` writes the run to, or the run is missed.
+    #[tokio::test]
+    async fn a_run_is_placed_where_position_among_says() {
+        use orcher_storage::sharding::ShardPoolResolver;
+        let lazy = || PgPool::connect_lazy("postgres://localhost/none").unwrap();
+        let placement = NamespacePlacement::new(vec![lazy(), lazy(), lazy()]);
+        let vshards = ShardPoolResolver::vshards(&placement).expect("one shard space");
+        let all = ShardPoolResolver::all_pools(&placement);
+        for _ in 0..500 {
+            let id = uuid::Uuid::new_v4();
+            let at = placement.position_among(id, all.len(), vshards).unwrap();
+            assert!(std::ptr::eq(
+                all[at],
+                ShardPoolResolver::pool_for_workflow(&placement, None, id)
+            ));
+        }
+        let pinned =
+            NamespacePlacement::new(vec![lazy()]).with_override(uuid::Uuid::new_v4(), vec![lazy()]);
+        assert_eq!(
+            pinned.position_among(uuid::Uuid::new_v4(), 2, vshards),
+            None
+        );
+        assert_eq!(ShardPoolResolver::vshards(&pinned), None);
+    }
+
     #[tokio::test]
     async fn the_databases_of_a_range_are_those_of_its_shards() {
         use orcher_storage::sharding::ShardPoolResolver;
@@ -403,6 +508,7 @@ mod tests {
         let placement = NamespacePlacement {
             default_set: PoolSet::with_vshards(vec![lazy(), lazy(), lazy()], vshards),
             overrides: Default::default(),
+            layouts: Default::default(),
         };
         let walk = |ranges: &[(i32, i32)]| {
             let mut pools: Vec<&PgPool> = Vec::new();

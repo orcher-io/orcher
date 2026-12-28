@@ -497,8 +497,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .parse::<sqlx::postgres::PgConnectOptions>()
             .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?
             .statement_cache_capacity(256);
-        let shard_pool = orcher_storage::backends::postgres::engine_pool_options(
-            sqlx::postgres::PgPoolOptions::new(),
+        // Its idle connections are not handed out while it does not answer.
+        let shard_pool = orcher_storage::sharding::database_health::pool_options(
+            orcher_storage::backends::postgres::engine_pool_options(
+                sqlx::postgres::PgPoolOptions::new(),
+            ),
+            &opts,
         )
         .max_connections(pg_max_connections)
         .min_connections(pg_min_connections)
@@ -1056,6 +1060,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             for sp in &shard_pools {
                 pools.push((**sp).clone());
             }
+            // Claims and sweeps pass over a database these checks find
+            // down, so one database's outage stops only its own runs.
+            orcher_storage::sharding::database_health::watch(
+                std::iter::once("database".to_string())
+                    .chain((1..pools.len()).map(|i| format!("shard database {i}")))
+                    .zip(pools.iter().cloned())
+                    .collect(),
+            );
             std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools))
         });
     let single_router = std::sync::Arc::new(orcher_cluster::SinglePoolRouter::new(pool.clone()));
@@ -1064,6 +1076,34 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             Some(placement) => placement.clone(),
             None => single_router.clone(),
         };
+
+    // Every list of databases engines have run with is kept on the primary,
+    // so a start under a workflow id reads only the databases the id has
+    // routed to, and one shard database's outage holds up only the starts of
+    // ids it holds. Kept with one database too: when databases are added,
+    // the runs written before are then known to be on the primary.
+    {
+        use orcher_storage::sharding::database_layouts::{DatabaseLayouts, NEW_LIST_SETTLES};
+        if let Some(recorded) = DatabaseLayouts::record(&pool, databases.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+        {
+            let layouts = std::sync::Arc::new(recorded.layouts);
+            if let Some(placement) = &placement {
+                placement.set_layouts(layouts.clone());
+                layouts.keep(pool.clone(), databases.clone());
+            }
+            if recorded.new && placement.is_some() {
+                // Every engine already running reads the new list before
+                // this one writes a run under it.
+                info!(
+                    wait_secs = NEW_LIST_SETTLES.as_secs(),
+                    "new list of databases: waiting for the other engines to read it"
+                );
+                tokio::time::sleep(NEW_LIST_SETTLES).await;
+            }
+        }
+    }
 
     // Initialize background jobs system from configuration
     use orcher_core::jobs::{
