@@ -9,6 +9,33 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Shard databases: one that stops answering no longer stops the others.**
+  Each database is checked every second on a connection of its own. After
+  two failed checks, claims and sweeps pass over it, and requests for its
+  runs fail at once (and are retried) instead of waiting 30 seconds for a
+  connection. An engine now stays ready (`/health/ready` answers 200) while
+  the primary answers; a shard database that does not answer is listed
+  under `degraded` in `/health`, and the new gauge `orcher_database_up`
+  (`database="primary"` or `"shard N"`) says which. If you alerted on
+  `orcher_ready` to catch a shard database outage, alert on
+  `orcher_database_up == 0` instead. Calls that fail because a shard
+  database does not answer are answered UNAVAILABLE ("a shard database does
+  not answer; retry"), which clients retry, not INTERNAL. In the engine's
+  log their errors read "No such file or directory": the database's pool
+  points at a socket that does not exist until it answers again. A database
+  that stops answering without closing its connections (a frozen server)
+  is passed over the same way: its idle connections are no longer handed
+  out, and each is given 5 seconds to answer the check before use.
+- Migration V127 gives each database an identity (`database_identity`) and
+  keeps on the primary every list of databases engines have run with
+  (`database_layouts`). A start under a workflow id then reads only the
+  databases that id can be on. Runs written before are read on every
+  database until a check, run by one engine at most every 6 hours, finds
+  each on its id's database. Run `orcher-migrate` on every shard database
+  as well as the primary. A shard database made as a copy of another (for
+  example restored from its dump) has the same identity: give it its own
+  with `UPDATE database_identity SET id = gen_random_uuid()`, or starts
+  read every database.
 - **Upgrading a cluster that runs actors: stop every older engine before
   starting the new ones, for this one upgrade (or pause actor calls while
   you upgrade).** An older engine writes actor state without the check

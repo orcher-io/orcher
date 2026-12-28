@@ -75,7 +75,7 @@ pub fn note_stale_plan(operation: &str) {
 
 /// Whether a connection `age` old was opened before a stale plan was last
 /// seen, and so may hold statements prepared against the older schema.
-fn opened_before_stale_plan(age: Duration) -> bool {
+pub(crate) fn opened_before_stale_plan(age: Duration) -> bool {
     let last_seen = LAST_SEEN.load(Ordering::SeqCst);
     if last_seen == 0 {
         return false;

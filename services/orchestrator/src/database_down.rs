@@ -8,6 +8,11 @@
 //! Telling the cases apart where each error is made would take every one of
 //! them; this asks the database instead, once a second, on a connection of
 //! its own so a busy pool never makes it look down.
+//!
+//! The same holds for a shard database: while one does not answer, requests
+//! for its runs fail at once ([`orcher_storage::sharding::database_health`]),
+//! and their INTERNAL answers are UNAVAILABLE too, with a message that says
+//! so in place of the connection's error.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -29,6 +34,23 @@ const MISSES_FOR_DOWN: u32 = 2;
 
 const INTERNAL: &[u8] = b"13";
 const MESSAGE: &str = "the database does not answer; retry";
+const SHARD_MESSAGE: &str = "a shard database does not answer; retry";
+
+/// Whether a call answered `status` failed because a shard database does not
+/// answer: one is down, and the call failed on a connection, as a request to
+/// a down database does (its pool points at a socket that does not exist),
+/// or waited out the pool.
+fn failed_on_a_down_shard(status: &tonic::Status) -> bool {
+    const CONNECTION_FAILED: [&str; 3] = [
+        "No such file or directory",
+        "pool timed out while waiting for an open connection",
+        "error communicating with database",
+    ];
+    orcher_storage::sharding::database_health::any_down()
+        && CONNECTION_FAILED
+            .iter()
+            .any(|text| status.message().contains(text))
+}
 
 /// Whether the database answers, as last asked.
 #[derive(Debug, Default)]
@@ -156,10 +178,18 @@ where
                 .get("grpc-status")
                 .map(HeaderValue::as_bytes)
                 == Some(INTERNAL);
-            if failed_inside && probe.is_some_and(|probe| probe.is_down()) {
-                let status = tonic::Status::unavailable(MESSAGE);
-                let headers = response.headers_mut();
-                let _ = status.add_header(headers);
+            if failed_inside {
+                let replace = if probe.is_some_and(|probe| probe.is_down()) {
+                    Some(MESSAGE)
+                } else {
+                    tonic::Status::from_header_map(response.headers())
+                        .filter(failed_on_a_down_shard)
+                        .map(|_| SHARD_MESSAGE)
+                };
+                if let Some(message) = replace {
+                    let headers = response.headers_mut();
+                    let _ = tonic::Status::unavailable(message).add_header(headers);
+                }
             }
             Ok(response)
         })
@@ -251,6 +281,49 @@ mod tests {
             assert!(refusal_is_an_answer(Some(answers)), "{answers}");
         }
         assert!(refusal_is_an_answer(None));
+    }
+
+    fn failing(
+        message: &'static str,
+    ) -> impl Service<
+        http::Request<()>,
+        Response = http::Response<()>,
+        Error = std::convert::Infallible,
+        Future = std::future::Ready<Result<http::Response<()>, std::convert::Infallible>>,
+    > + Clone {
+        tower::service_fn(move |_: http::Request<()>| {
+            let mut response = http::Response::new(());
+            let _ = tonic::Status::internal(message).add_header(response.headers_mut());
+            std::future::ready(Ok(response))
+        })
+    }
+
+    #[tokio::test]
+    async fn a_request_failed_by_a_down_shard_database_is_unavailable() {
+        use orcher_storage::sharding::database_health;
+        let failed = "Failed to load run: error communicating with database: \
+                      No such file or directory (os error 2)";
+        let through = |message: &'static str| async move {
+            let layer = DatabaseDownLayer::new(Some(Arc::new(DatabaseProbe::default())));
+            let mut service = layer.layer(failing(message));
+            let response = service.call(http::Request::new(())).await.unwrap();
+            tonic::Status::from_header_map(response.headers()).unwrap()
+        };
+        assert_eq!(
+            through(failed).await.code(),
+            tonic::Code::Internal,
+            "no database is down"
+        );
+        database_health::mark_down_for_test("127.0.0.1:9/down_shard");
+        let status = through(failed).await;
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), SHARD_MESSAGE);
+        assert_eq!(
+            through("Failed to decode the input").await.code(),
+            tonic::Code::Internal,
+            "another failure stays as it was"
+        );
+        database_health::mark_up_for_test("127.0.0.1:9/down_shard");
     }
 
     #[tokio::test]

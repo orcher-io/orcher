@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::{Connection, PgPool};
 use tracing::{info, warn};
 
@@ -57,6 +57,71 @@ fn place(options: &PgConnectOptions) -> String {
         options.get_port(),
         options.get_database().unwrap_or_default()
     )
+}
+
+/// How long a connection taken from a shard database's pool may take to
+/// answer the check before it is handed out.
+pub const PING_AT_MOST: Duration = Duration::from_secs(5);
+
+/// `options` for a pool to the shard database at `connect`, whose idle
+/// connections are not handed out while the checks find it down.
+///
+/// A pool checks a connection it takes from its idle ones by sending it a
+/// ping, and waits for the answer for as long as it takes. A database that
+/// stopped answering without closing its connections, such as one whose
+/// server is frozen, never answers, so every request that took an idle
+/// connection waited, holding up whatever waited on the request, while new
+/// connections failed at once. Here a connection of a down database is
+/// closed without a word to it, and the ping is given [`PING_AT_MOST`].
+pub fn pool_options(options: PgPoolOptions, connect: &PgConnectOptions) -> PgPoolOptions {
+    let place = place(connect);
+    options
+        .test_before_acquire(false)
+        .before_acquire(move |connection, meta| {
+            let place = place.clone();
+            Box::pin(async move {
+                if crate::stale_plan::opened_before_stale_plan(meta.age) {
+                    return Ok(false);
+                }
+                if is_down(&place) {
+                    return Err(sqlx::Error::Io(std::io::Error::other(
+                        "the database does not answer",
+                    )));
+                }
+                match tokio::time::timeout(PING_AT_MOST, connection.ping()).await {
+                    Ok(answered) => answered.map(|()| true),
+                    Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the connection did not answer a ping",
+                    ))),
+                }
+            })
+        })
+}
+
+fn is_down(place: &str) -> bool {
+    down()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(place)
+}
+
+/// Whether a database the checks watch does not answer.
+pub fn any_down() -> bool {
+    !down().read().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Count the database at `place` (`host:port/database`) down, for a test
+/// elsewhere.
+#[doc(hidden)]
+pub fn mark_down_for_test(place: &str) {
+    set(place, false);
+}
+
+/// Count it as answering again.
+#[doc(hidden)]
+pub fn mark_up_for_test(place: &str) {
+    set(place, true);
 }
 
 /// Whether `pool`'s database answers, as far as the checks have found.
@@ -153,7 +218,9 @@ impl Watched {
                     warn!(
                         database = %self.label,
                         "database does not answer: claims and sweeps pass over it, and requests \
-                         for its runs fail at once, until it does"
+                         for its runs fail at once, answered UNAVAILABLE, until it does (their \
+                         errors read \"No such file or directory\": its pool is pointed at a \
+                         socket that does not exist meanwhile)"
                     );
                 }
             }
@@ -281,5 +348,47 @@ mod tests {
             "failed in {:?}",
             started.elapsed()
         );
+    }
+
+    /// A pool made with [`pool_options`] hands out none of its idle
+    /// connections while its database is down: a request fails at once
+    /// rather than wait on a connection that may never answer.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_down_database_hands_out_no_idle_connection() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let connect: PgConnectOptions = url.parse().expect("TEST_DATABASE_URL");
+        let pool = pool_options(PgPoolOptions::new(), &connect)
+            .min_connections(2)
+            .acquire_timeout(Duration::from_secs(20))
+            .connect_with(connect.clone())
+            .await
+            .expect("connect");
+        sqlx::query("SELECT 1")
+            .execute(&pool)
+            .await
+            .expect("answers");
+        assert!(pool.num_idle() > 0, "an idle connection is kept");
+
+        let place = place(&connect);
+        set(&place, false);
+        pool.set_connect_options(connect.clone().socket(NOWHERE));
+        let started = std::time::Instant::now();
+        assert!(sqlx::query("SELECT 1").execute(&pool).await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(pool.num_idle(), 0, "the idle connections are closed");
+
+        set(&place, true);
+        pool.set_connect_options(connect);
+        sqlx::query("SELECT 1")
+            .execute(&pool)
+            .await
+            .expect("answers again");
     }
 }
