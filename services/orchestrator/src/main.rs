@@ -1096,8 +1096,26 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             }
             if let Some(placement) = &placement {
                 placement.set_layouts(layouts.clone());
-                layouts.keep(pool.clone(), databases.clone());
             }
+            // When no engine with an older list runs, new runs use this
+            // engine's list from the start.
+            if let Err(e) = layouts.say_list(&pool).await {
+                warn!(error = %e, "could not say which list of databases this engine runs");
+            }
+            if let Err(e) = layouts.refresh(&pool).await {
+                warn!(error = %e, "could not read the lists of databases");
+            }
+            // Kept with one database too: it says which list it runs with,
+            // so a list grown while it runs is not used before it stops.
+            layouts.clone().keep(pool.clone(), databases.clone());
+            // A stopping engine stops saying which list it runs with, so a
+            // new list need not wait for it to be taken as gone.
+            let mut stopping = shutdown.subscribe();
+            let primary = pool.clone();
+            tokio::spawn(async move {
+                let _ = stopping.recv().await;
+                layouts.leave(&primary).await;
+            });
         }
     }
 

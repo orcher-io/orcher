@@ -313,6 +313,24 @@ async fn a_workflow_id_stays_held_when_a_database_is_added() {
         Some(early_run.execution_id.clone())
     );
 
+    // A shard's generation is published, before the switch, to the database
+    // its runs will go to after it: a shard held from before still takes
+    // their writes then.
+    let after_switch = loop {
+        let id = orcher_storage::sharding::database_layouts::stamp(Uuid::now_v7(), 1);
+        if three.database_of(id) == 2 {
+            break id;
+        }
+    };
+    let shard = ShardPoolResolver::shard_of(three.placement.as_ref(), after_switch);
+    let all = ShardPoolResolver::all_pools(three.placement.as_ref());
+    assert!(
+        ShardPoolResolver::pools_for_shard(three.placement.as_ref(), shard)
+            .iter()
+            .any(|p| std::ptr::eq(*p, all[2])),
+        "the added database holds the shard's generation before the switch"
+    );
+
     // The old engine stops: new runs move to the new list.
     two_layouts.leave(&pools[0]).await;
     three_layouts

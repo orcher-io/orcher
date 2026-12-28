@@ -146,6 +146,8 @@ pub struct DatabaseLayouts {
     this_epoch: u32,
     /// The name this engine says which list it runs with under.
     engine: String,
+    /// Set as the engine stops: it no longer says which list it runs with.
+    left: std::sync::atomic::AtomicBool,
     known: RwLock<Known>,
 }
 
@@ -180,6 +182,7 @@ impl DatabaseLayouts {
             this: layouts.last().cloned().expect("this engine's list"),
             this_epoch: active,
             engine: Uuid::new_v4().to_string(),
+            left: Default::default(),
             known: RwLock::new(Known {
                 layouts,
                 complete,
@@ -320,6 +323,7 @@ impl DatabaseLayouts {
                 this,
                 this_epoch,
                 engine,
+                left: Default::default(),
                 known: RwLock::new(known),
             },
             new,
@@ -363,6 +367,9 @@ impl DatabaseLayouts {
         let failed = |e: sqlx::Error| {
             OrcherError::internal(format!("Failed to say which list of databases: {e}"))
         };
+        if self.left.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         let mut connection = primary.acquire().await.map_err(failed)?;
         say_list(&mut connection, &self.engine, self.this_epoch)
             .await
@@ -397,6 +404,7 @@ impl DatabaseLayouts {
     /// Stop saying which list this engine runs with, as it stops, so that a
     /// new list need not wait for it to be taken as gone.
     pub async fn leave(&self, primary: &PgPool) {
+        self.left.store(true, std::sync::atomic::Ordering::Release);
         let _ = sqlx::query("DELETE FROM engine_database_lists WHERE engine_id = $1")
             .bind(&self.engine)
             .execute(primary)
@@ -422,22 +430,23 @@ impl DatabaseLayouts {
         self.known.read().unwrap_or_else(|e| e.into_inner()).active
     }
 
-    /// The lists runs can have been made under, by epoch: up to the one in
-    /// use.
+    /// The lists runs can be made under while this engine runs
+    /// ([`Self::each_list_in_use`]).
     pub fn lists_in_use(&self) -> Vec<Layout> {
-        let known = self.known.read().unwrap_or_else(|e| e.into_inner());
-        known
-            .layouts
-            .iter()
-            .take(known.active as usize + 1)
-            .cloned()
-            .collect()
+        let mut lists = Vec::new();
+        self.each_list_in_use(|layout| lists.push(layout.clone()));
+        lists
     }
 
-    /// Call `f` with each list runs can have been made under, by epoch.
+    /// Call `f` with each list runs can be made under while this engine
+    /// runs, by epoch: up to the one in use, and this engine's own, which may
+    /// come in use any moment. A shard's generation is published to the
+    /// databases these put the shard on, so one held from before the switch
+    /// is already on the database the shard's new runs go to.
     pub fn each_list_in_use(&self, mut f: impl FnMut(&Layout)) {
         let known = self.known.read().unwrap_or_else(|e| e.into_inner());
-        for layout in known.layouts.iter().take(known.active as usize + 1) {
+        let upto = known.active.max(self.this_epoch) as usize;
+        for layout in known.layouts.iter().take(upto + 1) {
             f(layout);
         }
     }
@@ -814,6 +823,7 @@ mod tests {
             this: two.clone(),
             this_epoch: 0,
             engine: String::new(),
+            left: Default::default(),
             known: RwLock::new(Known {
                 layouts: vec![two, three],
                 complete: true,
