@@ -11,6 +11,10 @@ pub mod auth_layer;
 /// gRPC service implementations (servers)
 pub mod services;
 
+/// The engine's gRPC connections and the calls on each, so one left holding
+/// only calls given up on can be closed.
+pub mod connections;
+
 /// Carrying the calling tenant across a gRPC hop, so namespace lookups can be
 /// scoped to the organisation that asked. Optional: single-tenant deployments
 /// send nothing and behave exactly as before.
