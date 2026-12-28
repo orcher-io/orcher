@@ -72,6 +72,9 @@ struct Fake {
     /// The `claimed_before` and held runs of every hand-back of activations.
     activations_released: Mutex<Vec<(i64, Vec<String>)>>,
     released_any: Notify,
+    /// While set, workflow completions wait for its permits before they are
+    /// answered.
+    completion_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -104,6 +107,7 @@ impl Default for Fake {
             released: Default::default(),
             released_any: Default::default(),
             activations_released: Default::default(),
+            completion_gate: Default::default(),
         }
     }
 }
@@ -192,6 +196,10 @@ impl Delivery for Fake {
         message: worker_message::Message,
     ) -> Result<Option<session_reply::Answer>, Status> {
         if let worker_message::Message::CompleteWorkflow(_) = &message {
+            let gate = self.completion_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.expect("gate open");
+            }
             self.handled.lock().unwrap().push(message);
             return Ok(Some(session_reply::Answer::CompleteWorkflow(
                 orcher_proto::orcher::v1::CompleteWorkflowExecutionResponse {
@@ -886,6 +894,58 @@ async fn work_claimed_as_the_engine_stops_is_pushed_before_the_drain() {
         worker.next().await,
         engine_message::Message::Drain(_)
     ));
+}
+
+/// An answer under way when the engine stops reaches the worker before the
+/// drain does: it may carry tasks started for the worker, which the worker
+/// would never read once it has left the stream.
+#[tokio::test]
+async fn an_answer_under_way_as_the_engine_stops_comes_before_the_drain() {
+    let fake = Arc::new(Fake::default());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.completion_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .send(
+            9,
+            worker_message::Message::CompleteWorkflow(CompleteWorkflowExecutionRequest::default()),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(5));
+    worker.quiet().await;
+    gate.add_permits(1);
+
+    let engine_message::Message::Reply(reply) = worker.next().await else {
+        panic!("expected the completion's answer before the drain");
+    };
+    assert_eq!(reply.request_id, 9);
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Drain(_)
+    ));
+}
+
+/// A stream that has not said hello when the engine stops is ended then,
+/// rather than holding the server open to its drain deadline.
+#[tokio::test]
+async fn a_stream_without_its_hello_ends_when_the_engine_stops() {
+    let fake = Arc::new(Fake::default());
+    let stop = EngineStop::default();
+    let mut client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (_send, rx) = mpsc::channel::<WorkerMessage>(1);
+    let opening = tokio::spawn(async move { client.open(receiver_stream(rx)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(5));
+    let refused = tokio::time::timeout(Duration::from_secs(2), opening)
+        .await
+        .expect("ended in time")
+        .unwrap()
+        .expect_err("refused");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
 }
 
 /// A stopping engine opens no session: the worker is told to try another
