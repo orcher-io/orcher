@@ -382,7 +382,11 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
         }
         let mut scratch = [0u8; 8192];
         loop {
-            if this.close.closed.load(Ordering::Acquire) {
+            // The time limit first, every round: a client that never stops
+            // sending uses up the task's budget, and a read without budget
+            // returns pending as if there were nothing to read.
+            let linger = this.linger.as_mut().expect("set above");
+            if linger.as_mut().poll(cx).is_ready() || this.close.is_closed(&this.close.read, cx) {
                 return Poll::Ready(Ok(()));
             }
             let mut buf = tokio::io::ReadBuf::new(&mut scratch);
@@ -391,10 +395,8 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => continue,
                 // The client closed its side too, or the connection failed.
                 Poll::Ready(_) => return Poll::Ready(Ok(())),
-                Poll::Pending => {
-                    let linger = this.linger.as_mut().expect("set above");
-                    return linger.as_mut().poll(cx).map(Ok);
-                }
+                // Woken by the client, the time limit or a close.
+                Poll::Pending => return Poll::Pending,
             }
         }
     }
