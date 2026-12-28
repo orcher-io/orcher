@@ -52,6 +52,7 @@
 
 pub mod claim_scope;
 pub mod database_health;
+pub mod database_layouts;
 pub mod pool_routing;
 pub mod scoped_pools;
 pub mod work_signals;

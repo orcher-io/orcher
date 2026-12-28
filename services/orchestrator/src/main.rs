@@ -1073,6 +1073,34 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             None => single_router.clone(),
         };
 
+    // Every list of databases engines have run with is kept on the primary,
+    // so a start under a workflow id reads only the databases the id has
+    // routed to, and one shard database's outage holds up only the starts of
+    // ids it holds. Kept with one database too: when databases are added,
+    // the runs written before are then known to be on the primary.
+    {
+        use orcher_storage::sharding::database_layouts::{DatabaseLayouts, NEW_LIST_SETTLES};
+        if let Some(recorded) = DatabaseLayouts::record(&pool, databases.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+        {
+            let layouts = std::sync::Arc::new(recorded.layouts);
+            if let Some(placement) = &placement {
+                placement.set_layouts(layouts.clone());
+                layouts.keep(pool.clone(), databases.clone());
+            }
+            if recorded.new && placement.is_some() {
+                // Every engine already running reads the new list before
+                // this one writes a run under it.
+                info!(
+                    wait_secs = NEW_LIST_SETTLES.as_secs(),
+                    "new list of databases: waiting for the other engines to read it"
+                );
+                tokio::time::sleep(NEW_LIST_SETTLES).await;
+            }
+        }
+    }
+
     // Initialize background jobs system from configuration
     use orcher_core::jobs::{
         start_background_jobs, BackgroundJobsConfig, RetentionDays, RetentionScope,

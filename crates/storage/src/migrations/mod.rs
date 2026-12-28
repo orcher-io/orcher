@@ -599,6 +599,9 @@ pub mod sql {
         /// V126 — the exclusive actor operation each actor instance is running.
         pub const V126_ACTOR_KEY_HOLDERS: &str =
             include_str!("sql/postgres/V126__actor_key_holders.sql");
+        /// V127 — each database's identity, and the lists of databases engines ran with.
+        pub const V127_DATABASE_LAYOUTS: &str =
+            include_str!("sql/postgres/V127__database_layouts.sql");
     }
 }
 
