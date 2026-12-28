@@ -9,6 +9,16 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A credential the engine cannot check right now, because its database or
+  the identity provider cannot be reached, is answered UNAVAILABLE (HTTP 503)
+  with a fixed message, instead of UNAUTHENTICATED (401). Clients retry it
+  as any call the engine could not serve, rather than dropping the call as
+  refused. API key lookups use at most a quarter of
+  `ORCHER_PG_MAX_CONNECTIONS` (at least 2) at once; a lookup that waits more
+  than 2 seconds is answered UNAVAILABLE too. Refused credentials are logged
+  as a count every 10 seconds. An identity provider that cannot be reached
+  is asked again every 30 seconds, or every 5 while the engine holds none of
+  its keys.
 - **Upgrading a cluster that runs actors: stop every older engine before
   starting the new ones, for this one upgrade (or pause actor calls while
   you upgrade).** An older engine writes actor state without the check

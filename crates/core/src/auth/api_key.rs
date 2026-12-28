@@ -2,8 +2,56 @@
 
 use super::{AuthError, Authenticator, Credential, Principal, Scopes};
 use async_trait::async_trait;
-use orcher_common::error::OrcherError;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tracing::warn;
+
+/// How long a lookup waits for its turn before the caller is told to try
+/// again. A lookup reads one row by its unique key hash, so a turn comes quickly
+/// unless lookups are arriving faster than the database answers them.
+const LOOKUP_WAIT: Duration = Duration::from_secs(2);
+
+/// How often refused keys, and keys that could not be looked up, are logged:
+/// once per interval, as a count.
+const REPORT_EVERY: Duration = Duration::from_secs(10);
+
+/// Lookups that may run at once: a quarter of the pool, and at least two,
+/// leaving the rest of the pool to the engine's other work.
+fn lookup_limit(pool: &sqlx::PgPool) -> usize {
+    (pool.options().get_max_connections() as usize / 4).max(2)
+}
+
+/// Counts something that happens often and logs it at most once per
+/// [`REPORT_EVERY`].
+#[derive(Default)]
+struct Report {
+    count: AtomicU64,
+    last: Mutex<Option<Instant>>,
+}
+
+impl Report {
+    /// Count one, and say whether it is time to log: then the count since the
+    /// last log is returned, and the count starts again.
+    fn count(&self) -> Option<u64> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < REPORT_EVERY) {
+            return None;
+        }
+        *last = Some(Instant::now());
+        Some(self.count.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// Why a key was not accepted.
+enum Refusal {
+    /// The key is unknown, revoked or expired.
+    Bad,
+    /// The key could not be looked up; the reason is for the log only.
+    Unavailable(String),
+}
 
 /// Validates API keys against the `api_keys` table.
 ///
@@ -13,14 +61,29 @@ use tracing::warn;
 /// every request it authenticates is scoped to that organisation from the
 /// edge in. The identity has no namespace of its own — an organisation holds
 /// many — and every task queue; finer grants are a later concern.
+///
+/// Lookups take turns ([`lookup_limit`] at once), apart from the engine's
+/// other database work; a lookup that waits too long for its turn is answered
+/// "try again". A key that cannot be looked up is answered the same way, never
+/// as a bad key: a worker drops a result its call was refused for, and
+/// retries one the engine could not serve.
 pub struct ApiKeyAuthenticator {
     pool: sqlx::PgPool,
+    turns: Arc<Semaphore>,
+    refused: Report,
+    unavailable: Report,
 }
 
 impl ApiKeyAuthenticator {
     /// Validate against the given database.
     pub fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+        let turns = Arc::new(Semaphore::new(lookup_limit(&pool)));
+        Self {
+            pool,
+            turns,
+            refused: Report::default(),
+            unavailable: Report::default(),
+        }
     }
 
     /// The stored form of a key: lower-case hex of its SHA-256.
@@ -32,8 +95,18 @@ impl ApiKeyAuthenticator {
 
 impl ApiKeyAuthenticator {
     /// The caller `api_key` belongs to, or why it is refused.
-    async fn validate(&self, api_key: &str) -> Result<Principal, OrcherError> {
+    async fn validate(&self, api_key: &str) -> Result<Principal, Refusal> {
         let key_hash = Self::hash_key(api_key);
+        let _turn = match tokio::time::timeout(LOOKUP_WAIT, self.turns.acquire()).await {
+            Ok(Ok(turn)) => turn,
+            Ok(Err(_)) => return Err(Refusal::Unavailable("lookups closed".to_string())),
+            Err(_) => {
+                return Err(Refusal::Unavailable(format!(
+                    "no lookup turn within {}s",
+                    LOOKUP_WAIT.as_secs()
+                )))
+            }
+        };
 
         // Expiry is decided by the database clock, the same one that stamped
         // `expires_at`, rather than by comparing timestamps across machines.
@@ -57,7 +130,7 @@ impl ApiKeyAuthenticator {
         .bind(&key_hash)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| OrcherError::authentication(format!("API key lookup failed: {e}")))?;
+        .map_err(|e| Refusal::Unavailable(format!("API key lookup failed: {e}")))?;
 
         // One message for every way a key can be bad. Telling a caller which
         // it was (unknown, revoked, expired) tells an attacker which keys
@@ -66,7 +139,7 @@ impl ApiKeyAuthenticator {
             Some((id, name, organization_id, can_delegate, true, false, scopes)) => {
                 (id, name, organization_id, can_delegate, scopes)
             }
-            _ => return Err(OrcherError::authentication("invalid API key")),
+            _ => return Err(Refusal::Bad),
         };
 
         // What a key without an organisation may do is the deployment's
@@ -118,17 +191,25 @@ impl Authenticator for ApiKeyAuthenticator {
         let Credential::Bearer(api_key) = credential else {
             return Err(AuthError::Unauthenticated("no API key".to_string()));
         };
-        self.validate(api_key).await.map_err(|e| match e {
-            // A valid key that may not act (one with no organisation on a
-            // multi-tenant deployment) is refused as not permitted, not as
-            // unknown: the caller is who it says, it just may not do this.
-            OrcherError::Authorization { .. } => {
-                warn!(error = %e, "API key refused");
-                AuthError::Forbidden(e.to_string())
+        self.validate(api_key).await.map_err(|refusal| match refusal {
+            Refusal::Bad => {
+                if let Some(count) = self.refused.count() {
+                    warn!(
+                        count,
+                        "Refused unknown, revoked or expired API keys since the last report"
+                    );
+                }
+                AuthError::Unauthenticated("invalid API key".to_string())
             }
-            _ => {
-                warn!(error = %e, "API key validation failed");
-                AuthError::Unauthenticated(e.to_string())
+            Refusal::Unavailable(reason) => {
+                if let Some(count) = self.unavailable.count() {
+                    warn!(
+                        count,
+                        error = %reason,
+                        "Could not look up API keys since the last report; callers were told to try again"
+                    );
+                }
+                AuthError::unavailable()
             }
         })
     }
@@ -219,6 +300,58 @@ mod tests {
         orcher_storage::setup::run_migrations(pool)
             .await
             .expect("apply migrations");
+    }
+
+    /// A pool whose database never answers.
+    fn unreachable_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_millis(300))
+            .connect_lazy("postgresql://postgres:postgres@127.0.0.1:9/none")
+            .expect("a lazy pool")
+    }
+
+    /// A key that cannot be looked up is not a bad key: the caller is told to
+    /// try again, with the fixed message.
+    #[tokio::test]
+    async fn a_key_that_cannot_be_looked_up_is_answered_try_again() {
+        let keys = ApiKeyAuthenticator::new(unreachable_pool());
+        let refused = keys
+            .authenticate(Credential::Bearer("orch_maybe_good"))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, AuthError::unavailable());
+        assert!(!refused.to_string().contains("127.0.0.1"), "{refused}");
+    }
+
+    /// Lookups take turns: a caller that does not get one in time is told to
+    /// try again, without the database being asked.
+    #[tokio::test]
+    async fn a_lookup_without_a_turn_is_answered_try_again() {
+        let keys = ApiKeyAuthenticator::new(unreachable_pool());
+        assert_eq!(
+            keys.turns.available_permits(),
+            2,
+            "a quarter of 8, at least 2"
+        );
+        let _all = keys.turns.clone().acquire_many_owned(2).await.unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            keys.authenticate(Credential::Bearer("orch_any")).await,
+            Err(AuthError::unavailable())
+        );
+        assert!(started.elapsed() >= LOOKUP_WAIT);
+    }
+
+    /// Something counted often is logged once per interval, with the count.
+    #[test]
+    fn a_report_logs_once_per_interval_with_the_count() {
+        let report = Report::default();
+        assert_eq!(report.count(), Some(1));
+        assert_eq!(report.count(), None);
+        assert_eq!(report.count(), None);
+        *report.last.lock().unwrap() = Instant::now().checked_sub(REPORT_EVERY);
+        assert_eq!(report.count(), Some(3));
     }
 
     #[test]
