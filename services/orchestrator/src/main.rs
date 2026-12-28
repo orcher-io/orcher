@@ -2427,6 +2427,32 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let actor_router = Arc::new(actor_router);
     // Kept to drain at shutdown, before the gRPC server stops serving.
     let draining_actors = actor_router.clone();
+    // An operation handed to a poll on an engine that has left, or to a
+    // worker that stopped heartbeating, gets no answer: failed within
+    // seconds, its instance moves on rather than at the completion timeout.
+    if actor_ready.is_some() {
+        let router = actor_router.clone();
+        let worker_gone_after = ServiceRegistry::new()
+            .heartbeat_timeout()
+            .unsigned_abs()
+            .saturating_mul(2);
+        let mut stop = shutdown.subscribe();
+        engine_loops.spawn("lost actor operations", async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let failed = router.fail_lost(worker_gone_after).await;
+                        if failed > 0 {
+                            info!(failed, "Failed actor operations whose engine or worker is gone");
+                        }
+                    }
+                    _ = stop.recv() => break,
+                }
+            }
+        });
+    }
     info!("ActorRouter initialized with fair readers-writer per-key scheduling");
 
     // Create ActorServiceImpl (clone the registry Arc so the stale-service

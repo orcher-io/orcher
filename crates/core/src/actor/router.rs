@@ -615,7 +615,9 @@ impl ActorRouter {
             "Worker polling for operations: service_id={}, max_operations={}, timeout={:?}",
             service_id, max_operations, timeout
         );
-        let handoff = Arc::new(Handoff::new(registration, self.stopping.clone()));
+        let mut handoff = Handoff::new(registration, self.stopping.clone());
+        handoff.service_id = service_id.to_string();
+        let handoff = Arc::new(handoff);
         let _given_up = PutBackIfGivenUp {
             handoff: handoff.clone(),
             ready: self.ready.clone(),
@@ -1264,6 +1266,47 @@ impl ActorRouter {
         })
     }
 
+    /// Fail each operation admitted here whose answer will not come: the
+    /// engine whose poll took it has left the cluster, or the worker it was
+    /// for has not been heard from for `worker_gone_after`. Its instance
+    /// moves on at once, rather than at the completion timeout. Returns how
+    /// many were failed.
+    pub async fn fail_lost(&self, worker_gone_after: Duration) -> usize {
+        let waiting: Vec<String> = self
+            .pending_results
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        // Also forgets the takers of operations no longer waited for.
+        let lost = self.ready.lost(&waiting, worker_gone_after).await;
+        let mut failed = 0;
+        for operation_id in lost {
+            let gate = self
+                .pending_results
+                .get(&operation_id)
+                .map(|entry| entry.gate.clone());
+            if let Some(gate) = gate {
+                gate.end().await;
+            }
+            if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
+                failed += 1;
+                warn!(
+                    operation_id,
+                    actor = %entry.actor_name,
+                    key = %entry.key,
+                    "Actor operation failed: the engine or worker it was handed to is gone"
+                );
+                let _ = entry
+                    .response_tx
+                    .send(Err(orcher_common::error::OrcherError::internal(format!(
+                        "actor operation {operation_id} was lost: the engine or worker it was \
+                         handed to is gone; call again"
+                    ))));
+            }
+        }
+        failed
+    }
+
     /// Operations admitted and not yet ended, on every instance's queue.
     async fn queued(&self) -> usize {
         let counts: Vec<Arc<Mutex<usize>>> = self
@@ -1396,6 +1439,8 @@ struct Handoff {
     registration: Option<Arc<dyn PollRegistration>>,
     /// The router's: a stopping engine hands out nothing.
     stopping: Arc<AtomicBool>,
+    /// The worker the poll is for.
+    service_id: String,
 }
 
 enum HandoffState {
@@ -1408,6 +1453,7 @@ enum HandoffState {
 impl Handoff {
     fn new(registration: Option<Arc<dyn PollRegistration>>, stopping: Arc<AtomicBool>) -> Self {
         Self {
+            service_id: String::new(),
             state: std::sync::Mutex::new(HandoffState::Taking),
             delivered: tokio::sync::Notify::new(),
             given_up: tokio::sync::Notify::new(),
@@ -1491,6 +1537,10 @@ impl Poll for Handoff {
             Some(registration) => registration.is_current().await,
             None => true,
         }
+    }
+
+    fn service_id(&self) -> &str {
+        &self.service_id
     }
 }
 

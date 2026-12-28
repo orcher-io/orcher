@@ -23,6 +23,16 @@ pub const ACTOR_READY_CHANNEL: &str = "actor_ready";
 /// never hold their instance.
 const SHARED_MODE: i32 = 2;
 
+/// The poll an operation is claimed for: the engine it reached and the
+/// worker that made it.
+#[derive(Debug, Clone, Default)]
+pub struct TakenBy {
+    /// The worker's service id; empty when the poll names none.
+    pub service_id: String,
+    /// The engine the poll reached.
+    pub node: String,
+}
+
 /// An operation waiting for a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadyOperationRow {
@@ -145,6 +155,29 @@ impl ActorReadyOperationRepository {
         live_owners: &[String],
         limit: i64,
     ) -> OrcherResult<Vec<ReadyOperationRow>> {
+        self.claim_for(
+            organization_id,
+            namespace,
+            handlers,
+            live_owners,
+            limit,
+            &TakenBy::default(),
+        )
+        .await
+    }
+
+    /// [`claim`](Self::claim) for the poll `taken_by` names, recorded with
+    /// each operation claimed (see [`lost`](Self::lost)). A poll naming no
+    /// worker records nothing.
+    pub async fn claim_for(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        handlers: &[(String, String)],
+        live_owners: &[String],
+        limit: i64,
+        taken_by: &TakenBy,
+    ) -> OrcherResult<Vec<ReadyOperationRow>> {
         if handlers.is_empty() || limit <= 0 {
             return Ok(Vec::new());
         }
@@ -200,6 +233,20 @@ impl ActorReadyOperationRepository {
                 ON CONFLICT (organization_id, namespace, actor_name, key) DO UPDATE
                 SET operation_id = EXCLUDED.operation_id, taken_at = EXCLUDED.taken_at
             )
+            -- Who took them, for the engine waiting on each to tell when
+            -- no answer will come.
+            , taken AS (
+                INSERT INTO actor_operation_takers
+                    (operation_id, organization_id, namespace, service_id, taker_node, taken_at)
+                SELECT operation_id,
+                       COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid),
+                       namespace, $7, $8, NOW()
+                FROM claimed
+                WHERE $7 <> ''
+                ON CONFLICT (operation_id) DO UPDATE
+                SET service_id = EXCLUDED.service_id, taker_node = EXCLUDED.taker_node,
+                    taken_at = EXCLUDED.taken_at
+            )
             SELECT seq, operation_id, owner_node, organization_id, namespace, actor_name,
                    operation, key, payload, mode, execution_id, metadata, priority
             FROM claimed
@@ -212,6 +259,8 @@ impl ActorReadyOperationRepository {
             .bind(live_owners)
             .bind(limit)
             .bind(namespace)
+            .bind(&taken_by.service_id)
+            .bind(&taken_by.node)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
@@ -293,6 +342,10 @@ impl ActorReadyOperationRepository {
                 ON CONFLICT (operation_id) DO NOTHING
                 RETURNING 1
             )
+            -- Taken by no one again.
+            , untaken AS (
+                DELETE FROM actor_operation_takers WHERE operation_id = ANY($2::text[])
+            )
             SELECT pg_notify($13, '') WHERE EXISTS (SELECT 1 FROM put_back)
             "#,
         )
@@ -337,6 +390,59 @@ impl ActorReadyOperationRepository {
                 OrcherError::internal(format!("Failed to withdraw an actor operation: {e}"))
             })?;
         Ok(withdrawn.rows_affected() > 0)
+    }
+
+    /// Of the operations `owner_node` admitted and waits for, `waiting`, those
+    /// whose answer will not come: the engine whose poll took one has left
+    /// (`live_nodes` are those in the cluster; empty when not known), or the
+    /// worker it was for has not been heard from for `gone_after_secs`.
+    /// Records of operations `owner_node` no longer waits for are deleted.
+    pub async fn lost(
+        &self,
+        owner_node: &str,
+        waiting: &[String],
+        live_nodes: &[String],
+        gone_after_secs: f64,
+    ) -> OrcherResult<Vec<String>> {
+        let prefix = format!("{owner_node}.%");
+        sqlx::query(
+            "DELETE FROM actor_operation_takers \
+             WHERE operation_id LIKE $1 AND operation_id <> ALL($2)",
+        )
+        .bind(&prefix)
+        .bind(waiting)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to forget who took actor operations: {e}"))
+        })?;
+        let lost: Vec<String> = sqlx::query_scalar(
+            r#"
+            DELETE FROM actor_operation_takers t
+            WHERE t.operation_id LIKE $1
+              AND t.operation_id = ANY($2)
+              AND (
+                  (cardinality($3::text[]) > 0 AND t.taker_node <> ALL($3))
+                  OR NOT EXISTS (
+                      SELECT 1 FROM actor_services s
+                      WHERE s.organization_id = t.organization_id
+                        AND s.service_id = t.service_id
+                        AND s.last_heartbeat > NOW() - make_interval(secs => $4)
+                  )
+              )
+            RETURNING t.operation_id
+            "#,
+        )
+        .bind(&prefix)
+        .bind(waiting)
+        .bind(live_nodes)
+        .bind(gone_after_secs)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to read who took actor operations: {e}"))
+        })?;
+        Ok(lost)
     }
 
     /// Delete every operation `owner_node` offered: no one there waits for

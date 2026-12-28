@@ -29,6 +29,12 @@ is missing). The release pull request names that section with its version.
   engine that admitted the operation, and is answered UNAVAILABLE (retried)
   while that engine cannot be reached, instead of being dropped and leaving
   the operation to wait out its completion timeout.
+- An actor operation handed to a worker that then stopped heartbeating
+  (for twice the heartbeat timeout, 60 seconds by default), or to a poll on
+  an engine that has left the cluster, fails within seconds of that, and
+  its instance moves on. Before, it held its instance for the completion
+  timeout, 5 minutes. V126 also adds `actor_operation_takers`, which records
+  who took each operation.
 - New call `ExecutionService.CheckRuns` (orcher-proto 0.43): a worker names
   up to 1,000 execution ids and learns which runs are no longer open, and
   nothing else about them. It needs a polling right (`workers:run`). A run

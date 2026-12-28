@@ -24,3 +24,19 @@ CREATE TABLE IF NOT EXISTS actor_key_holders (
     taken_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (organization_id, namespace, actor_name, key)
 );
+
+-- Who took each operation: the engine whose poll claimed it and the worker
+-- it was for. The engine that admitted the operation waits for its worker's
+-- answer; when that engine has left the cluster or that worker stopped
+-- heartbeating, no answer will come (the handout was lost with the engine,
+-- or the worker died), and the operation is failed at once rather than at
+-- its completion timeout. Rows of operations no longer waited for are
+-- deleted by the engine that admitted them.
+CREATE TABLE IF NOT EXISTS actor_operation_takers (
+    operation_id    TEXT PRIMARY KEY,
+    organization_id UUID NOT NULL,
+    namespace       TEXT NOT NULL,
+    service_id      TEXT NOT NULL,
+    taker_node      TEXT NOT NULL,
+    taken_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

@@ -43,7 +43,8 @@ pub mod streams;
 pub use handlers::{ActorHandlerRepository, Declaration, HandlerRow};
 pub use holders::{is_superseded, HeldStateWrites, WriteFor};
 pub use ready::{
-    ActorReadyOperationRepository, ReadyOperationRow, ACTOR_READY_CHANNEL, DEFAULT_NAMESPACE,
+    ActorReadyOperationRepository, ReadyOperationRow, TakenBy, ACTOR_READY_CHANNEL,
+    DEFAULT_NAMESPACE,
 };
 pub use repository::ActorStateRepository;
 pub use streams::{
