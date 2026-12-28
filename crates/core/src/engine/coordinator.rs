@@ -159,10 +159,11 @@ pub struct WorkflowCoordinator {
     task_dispatch_service:
         std::sync::OnceLock<Arc<crate::services::task_dispatch::TaskDispatchService>>,
 
-    /// Signals the timer processor that a timer was just scheduled, so it can
-    /// stop waiting out its idle sleep. Absent → the processor still picks the
-    /// timer up on its next poll, just later.
-    timer_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    /// Signals the timer processor of a database that a timer was just
+    /// scheduled there, so it can stop waiting out its idle sleep: one per
+    /// database, the primary's and each shard's. Absent → the processor still
+    /// picks the timer up on its next poll, just later.
+    timer_wakes: std::sync::OnceLock<Vec<(PgPool, Arc<tokio::sync::Notify>)>>,
 
     /// Signals the outbox processor that a task dispatch was just committed, so
     /// it moves the dispatch to the task pollers at once. Absent → the dispatch
@@ -258,7 +259,7 @@ impl WorkflowCoordinator {
             task_polling_manager: Arc::new(tokio::sync::RwLock::new(None)),
             workflow_retry_scheduler: None,
             task_dispatch_service: std::sync::OnceLock::new(),
-            timer_wake: std::sync::OnceLock::new(),
+            timer_wakes: std::sync::OnceLock::new(),
             outbox_wake: std::sync::OnceLock::new(),
             work_signals: std::sync::OnceLock::new(),
             dispatch_into_matching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -626,9 +627,7 @@ impl WorkflowCoordinator {
         // Tell the processor to look again. Signalled after commit so it cannot
         // read ahead of the row, and `notify_one` rather than `notify_waiters`
         // so a signal raised while the processor is mid-cycle is not lost.
-        if let Some(wake) = self.timer_wake.get() {
-            wake.notify_one();
-        }
+        self.wake_timers_on(self.pool_for(workflow_id));
 
         info!(
             workflow_id = %workflow_id,
@@ -1323,10 +1322,23 @@ impl WorkflowCoordinator {
         let _ = self.task_dispatch_service.set(service);
     }
 
-    /// Let the coordinator wake the timer processor when it schedules a timer
+    /// Let the coordinator wake the timer processor of the database it
+    /// schedules a timer on: one wake per database, with that database's pool
     /// (called once at startup). Until set, timers wait for the next poll.
-    pub fn set_timer_wake(&self, wake: Arc<tokio::sync::Notify>) {
-        let _ = self.timer_wake.set(wake);
+    pub fn set_timer_wakes(&self, wakes: Vec<(PgPool, Arc<tokio::sync::Notify>)>) {
+        let _ = self.timer_wakes.set(wakes);
+    }
+
+    /// Wake the timer processor of the database `pool` writes to; every one
+    /// when none is known to.
+    fn wake_timers_on(&self, pool: &PgPool) {
+        let Some(wakes) = self.timer_wakes.get() else {
+            return;
+        };
+        match wakes.iter().find(|(p, _)| same_pool(p, pool)) {
+            Some((_, wake)) => wake.notify_one(),
+            None => wakes.iter().for_each(|(_, wake)| wake.notify_one()),
+        }
     }
 
     /// Let the coordinator wake the outbox processor when it commits a task
@@ -1503,10 +1515,10 @@ impl Clone for WorkflowCoordinator {
                 }
                 lock
             },
-            timer_wake: {
+            timer_wakes: {
                 let lock = std::sync::OnceLock::new();
-                if let Some(wake) = self.timer_wake.get() {
-                    let _ = lock.set(wake.clone());
+                if let Some(wakes) = self.timer_wakes.get() {
+                    let _ = lock.set(wakes.clone());
                 }
                 lock
             },
@@ -1554,8 +1566,25 @@ impl Clone for WorkflowCoordinator {
 // Tests
 // ============================================================================
 
+/// Whether `a` and `b` are the same pool: clones of one pool share its
+/// connect options.
+fn same_pool(a: &PgPool, b: &PgPool) -> bool {
+    Arc::ptr_eq(&a.connect_options(), &b.connect_options())
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A clone of a pool is the same pool; another pool to the same
+    /// database is not.
+    #[tokio::test]
+    async fn a_pool_and_its_clone_are_the_same_pool() {
+        let a = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let b = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        assert!(same_pool(&a, &a.clone()));
+        assert!(!same_pool(&a, &b));
+    }
+
     use super::*;
 
     /// The key 0.4.1 gave a first attempt's dispatch, written out as it built

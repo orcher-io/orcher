@@ -89,6 +89,10 @@ const WORKER_DEGRADED_AFTER_SECS: i64 = 60;
 /// tells the reader about staleness.
 const WORKER_OFFLINE_AFTER_SECS: i64 = 300;
 
+/// How long before the drain deadline a stopping engine closes the worker
+/// sessions still open, so the gRPC server has ended every call by then.
+const SESSION_CLOSE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Load .env file from workspace root (best-effort, don't fail if missing)
@@ -2780,6 +2784,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         (None, None)
     };
 
+    // Tells open worker sessions when the engine stops (see the shutdown).
+    let stop_sessions = orcher_core::grpc::services::worker_session::EngineStop::default();
     // Start gRPC server with all services
     let grpc_manager = server::GrpcServerManager::new(
         config.server.clone(),
@@ -2801,6 +2807,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     )
     .with_worker_sessions(config.worker_sessions.enabled.then(|| {
         orcher_core::grpc::services::worker_session::SessionSettings {
+            stop: stop_sessions.clone(),
             resume_window: std::time::Duration::from_millis(
                 config.worker_liveness.disconnect_grace_ms,
             ),
@@ -2957,6 +2964,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     );
     // Waiting polls are answered now, with nothing, and none is handed more
     // work, while the gRPC server lets the calls in flight finish.
+    // Worker sessions take no more work either, and ask their workers to
+    // move to another engine: a stream never ends by itself, and the gRPC
+    // server stops only once every call has. Those still open a moment
+    // before the drain deadline are closed, so the server can stop in time.
+    let drain = std::time::Duration::from_secs(config.server.drain_timeout_secs);
+    stop_sessions.stop(
+        tokio::time::Instant::now()
+            + drain
+                .saturating_sub(SESSION_CLOSE_MARGIN)
+                .max(SESSION_CLOSE_MARGIN),
+    );
     stop_every_poll();
     stop_result_waits();
 
@@ -2965,7 +2983,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // engine, and the others take its instances over once it has left.
     // Stopped serving first, every call reaching it until it exited, its
     // peers' relays included, waited for nothing.
-    let drain = std::time::Duration::from_secs(config.server.drain_timeout_secs);
     let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
     let unfinished = draining_actors.drain(drain).await;
     if unfinished > 0 {
@@ -3025,6 +3042,13 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             Err(_) => warn!("Child reconciler did not stop within timeout, continuing shutdown"),
         }
     }
+
+    // Stop the timers whatever holds the system: a timer claimed and not
+    // fired would otherwise wait for another engine's stuck-timer sweep.
+    info!("Stopping timer processors");
+    orchestration_system
+        .stop_timers(std::time::Duration::from_secs(10))
+        .await;
 
     // Shutdown OrchestrationSystem gracefully
     info!("Shutting down OrchestrationSystem");

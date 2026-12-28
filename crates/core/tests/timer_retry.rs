@@ -331,3 +331,73 @@ async fn timers_due_together_fire_concurrently() {
         forget(&pool, *task_id).await;
     }
 }
+
+/// A processor told to stop finishes the timer it is firing and puts back,
+/// due as they were and with no attempt counted, the timers it claimed and
+/// had not fired, instead of leaving them claimed until the stuck-timer
+/// sweep finds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore] // Requires PostgreSQL
+async fn a_stopping_processor_puts_back_the_timers_it_did_not_fire() {
+    const TIMERS: usize = 6;
+    let pool = pool().await;
+    let timers = Arc::new(TimerRepository::new(Arc::new(pool.clone())));
+    let mut ours = Vec::new();
+    for _ in 0..TIMERS {
+        ours.push(due_timer(&timers).await.1);
+    }
+    let ours = Arc::new(ours);
+
+    let processor = Arc::new(TimerProcessor::new(
+        TimerQueue::new(timers.clone()),
+        TimerProcessorConfig {
+            batch_size: 1000,
+            concurrency: 1,
+            max_sleep_duration: Duration::from_millis(50),
+            ..TimerProcessorConfig::default()
+        },
+    ));
+    let firing = Arc::new(tokio::sync::Notify::new());
+    let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mine, told, record) = (ours.clone(), firing.clone(), fired.clone());
+    processor
+        .clone()
+        .start(move |timer: TimerTask| {
+            let (mine, told, record) = (mine.clone(), told.clone(), record.clone());
+            Box::pin(async move {
+                if !mine.contains(&timer.task_id) {
+                    // Another test's timer; leave it be.
+                    return Err(OrcherError::internal("not this test's timer"));
+                }
+                told.notify_one();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                record.lock().unwrap().push(timer.task_id);
+                Ok(())
+            })
+        })
+        .await
+        .expect("start the processor");
+
+    tokio::time::timeout(Duration::from_secs(10), firing.notified())
+        .await
+        .expect("one of the timers fires");
+    processor.stop(Duration::from_secs(5)).await;
+
+    let fired = fired.lock().unwrap().clone();
+    assert_eq!(
+        fired.len(),
+        1,
+        "the timer being fired finished, no other began"
+    );
+    for task_id in ours.iter() {
+        let (status, attempts, due_in) = timer_state(&pool, *task_id).await;
+        if fired.contains(task_id) {
+            assert_eq!(status, "completed");
+        } else {
+            assert_eq!(status, "pending", "put back at once");
+            assert_eq!(attempts, 0, "no attempt counted");
+            assert!(due_in <= 0.0, "due as it was: in {due_in}s");
+        }
+        forget(&pool, *task_id).await;
+    }
+}

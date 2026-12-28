@@ -3015,10 +3015,20 @@ impl ExecutionService {
         // learn from polls this replica may never have seen. They are chosen
         // and started in the transactions that schedule them, so no poller is
         // woken for, or handed, one of them (orcher-io/orcher#214).
-        let eager = (req.eager_task_slots > 0).then(|| {
+        //
+        // A stopping engine hands none: the worker may be moving to another
+        // engine as this answer is sent, and a task started for it in an
+        // answer it never reads would wait out its timeout. Scheduled on the
+        // queue instead, the task goes to whichever worker asks next.
+        let eager_slots = if self.worker_shutdowns.is_stopping() {
+            0
+        } else {
+            req.eager_task_slots
+        };
+        let eager = (eager_slots > 0).then(|| {
             let eager = crate::workflows::commands::EagerReturn::new(
                 req.identity.clone(),
-                req.eager_task_slots as usize,
+                eager_slots as usize,
                 receive_limit,
                 std::time::Duration::from_secs(10),
                 self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),

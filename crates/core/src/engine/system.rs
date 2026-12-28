@@ -225,9 +225,6 @@ impl OrchestrationSystem {
             config.timer_processor.clone(),
         ));
 
-        // Let a scheduled timer wake the processor immediately instead of
-        // waiting out its idle sleep.
-        coordinator.set_timer_wake(timer_processor.wake_handle());
         // Likewise a committed task dispatch wakes the outbox processor, which
         // otherwise picks it up only on its next poll.
         coordinator.set_outbox_wake(outbox_processor.wake_handle());
@@ -268,6 +265,20 @@ impl OrchestrationSystem {
                 config.timer_processor.clone(),
             )));
         }
+
+        // Let a scheduled timer wake the processor of its own database at
+        // once instead of waiting out its idle sleep. A shard's processor
+        // that is never woken sleeps out its idle time with timers due.
+        coordinator.set_timer_wakes(
+            std::iter::once(((*pool).clone(), timer_processor.wake_handle()))
+                .chain(
+                    shard_pools
+                        .iter()
+                        .zip(&shard_timer_processors)
+                        .map(|(sp, p)| ((**sp).clone(), p.wake_handle())),
+                )
+                .collect(),
+        );
 
         // Create shutdown channel
         let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
@@ -758,6 +769,15 @@ impl OrchestrationSystem {
     pub async fn set_schedule_running(&self, handle: JoinHandle<()>) {
         *self.schedule_handle.write().await = Some(handle);
         info!("ScheduleProcessor handle registered for health tracking");
+    }
+
+    /// Stop every timer processor, the primary database's and each shard's,
+    /// waiting up to `within` for each: timers already firing finish, and
+    /// timers claimed but not fired are put back for another engine.
+    pub async fn stop_timers(&self, within: std::time::Duration) {
+        let processors =
+            std::iter::once(&self.timer_processor).chain(self.shard_timer_processors.iter());
+        futures::future::join_all(processors.map(|p| p.stop(within))).await;
     }
 
     /// Gracefully shutdown the system

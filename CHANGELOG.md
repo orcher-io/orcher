@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.7.22](https://github.com/orcher-io/orcher/compare/v0.7.21...v0.7.22) (2026-12-28)
+
+
+### Features
+
+* **execution:** let a worker ask which runs are no longer open ([#352](https://github.com/orcher-io/orcher/issues/352)) ([1cc5517](https://github.com/orcher-io/orcher/commit/1cc55179956546c4e09dd414442b31b79ecbff59))
+* **worker-session:** metrics for worker sessions, and a transport label on poll metrics ([#358](https://github.com/orcher-io/orcher/issues/358)) ([dc8092a](https://github.com/orcher-io/orcher/commit/dc8092abf5eaa5ecbbcffb936c6093828feb4ab2))
+
+
+### Bug Fixes
+
+* **actors:** keep actor changes and keys answering when engines restart ([#361](https://github.com/orcher-io/orcher/issues/361)) ([318b0d6](https://github.com/orcher-io/orcher/commit/318b0d6e2f3ee6ab5e0b44f70441da1bd93d0db3))
+* **auth:** answer UNAVAILABLE when a credential cannot be checked ([#360](https://github.com/orcher-io/orcher/issues/360)) ([6f03561](https://github.com/orcher-io/orcher/commit/6f03561e84771d090c4d150d18bbcd03d6bb1429))
+* **journal:** plan a run's journal lookups for the run's real length ([#357](https://github.com/orcher-io/orcher/issues/357)) ([d0e0b7c](https://github.com/orcher-io/orcher/commit/d0e0b7c3e30ab505f0484e478a0dfa32f8533ac7))
+* **storage:** end transactions when a request is cancelled ([#362](https://github.com/orcher-io/orcher/issues/362)) ([af8c559](https://github.com/orcher-io/orcher/commit/af8c559eb3029fb7ad4c0dd8a4ded98a3182ac00))
+* **timers:** put back unfired timers when an engine stops ([#364](https://github.com/orcher-io/orcher/issues/364)) ([fa0cd0a](https://github.com/orcher-io/orcher/commit/fa0cd0a5578827fad5c103c0991c6e8e0589875c))
+* **timers:** wake the timer processor of the database a timer is on ([#366](https://github.com/orcher-io/orcher/issues/366)) ([e865483](https://github.com/orcher-io/orcher/commit/e86548310d6924deae1855d825eacf3a1211acc0))
+* **worker-sessions:** let an engine stop while worker streams are open ([#365](https://github.com/orcher-io/orcher/issues/365)) ([52fd6c4](https://github.com/orcher-io/orcher/commit/52fd6c4b70c57bcfbe4db0af78585ad1d8805f76))
+
+
+### Documentation
+
+* name the Go and Java SDKs in the README ([#355](https://github.com/orcher-io/orcher/issues/355)) ([3a5715b](https://github.com/orcher-io/orcher/commit/3a5715b7c6dec25d20e9150eca5681b150bdd070))
+
 ## [0.7.21](https://github.com/orcher-io/orcher/compare/v0.7.20...v0.7.21) (2026-12-27)
 
 
