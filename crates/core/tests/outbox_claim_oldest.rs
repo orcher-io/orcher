@@ -197,7 +197,7 @@ async fn a_row_another_claimer_holds_stands_in_front_of_nothing() {
     let free = row(&pool, org, workflow_id(0xff), 30, 0).await;
 
     // Another claimer, mid-claim, holding the oldest row.
-    let mut other = orcher_storage::begin(&pool).await.expect("begin");
+    let mut other = pool.begin().await.expect("begin");
     sqlx::query("SELECT 1 FROM outbox_queue WHERE task_id = $1 FOR UPDATE")
         .bind(held)
         .execute(&mut *other)

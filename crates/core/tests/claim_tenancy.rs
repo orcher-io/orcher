@@ -787,7 +787,7 @@ async fn the_backfill_stamps_rows_written_before_with_their_workflows_organizati
     // Each block as the runner executes it: on its own, outside a transaction.
     let sql = orcher_storage::migrations::sql::postgres::V055_STAMP_TASK_ORGANIZATION;
     for block in sql.split("\nDO $$").skip(1) {
-        sqlx::raw_sql(&format!("DO $${block}"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DO $${block}")))
             .execute(&pool)
             .await
             .expect("run a batch of the backfill");

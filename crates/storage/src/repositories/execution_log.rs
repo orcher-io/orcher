@@ -328,7 +328,7 @@ const ENTRY_COLUMNS: &str = "INSERT INTO execution_log (workflow_id, step_name, 
 
 /// A multi-row insert of `entries`, each step once.
 fn push_entries<'a>(
-    builder: &mut sqlx::QueryBuilder<'a, sqlx::Postgres>,
+    builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     entries: impl IntoIterator<Item = &'a ExecutionLogEntry>,
 ) {
     builder.push_values(entries, |mut b, entry| {
@@ -806,7 +806,7 @@ impl ExecutionLogRepository for PostgresExecutionLogRepository {
             query.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut q = sqlx::query_as::<_, ExecutionLogEntry>(&query);
+        let mut q = sqlx::query_as::<_, ExecutionLogEntry>(sqlx::AssertSqlSafe(&*query));
 
         if let Some(wf_id) = filter.workflow_id {
             q = q.bind(wf_id);
@@ -833,7 +833,7 @@ impl ExecutionLogRepository for PostgresExecutionLogRepository {
             query.push_str(" AND status = $2");
         }
 
-        let mut q = sqlx::query_scalar::<_, i64>(&query);
+        let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*query));
 
         if let Some(wf_id) = filter.workflow_id {
             q = q.bind(wf_id);

@@ -149,29 +149,31 @@ async fn a_reset_that_fails_part_way_leaves_the_run_as_it_was() {
 
     // Refuse the successor's row, and only this test's.
     let function = format!("refuse_reset_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN IF NEW.parent_execution_id = '{execution_id}' THEN \
          RAISE EXCEPTION 'refused by the test'; END IF; RETURN NEW; END $$"
-    ))
+    )))
     .execute(&pool)
     .await
     .expect("create the refusing function");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TRIGGER {function} BEFORE INSERT ON workflow_executions \
          FOR EACH ROW EXECUTE FUNCTION {function}()"
-    ))
+    )))
     .execute(&pool)
     .await
     .expect("create the refusing trigger");
 
     let refused = workflows.reset_workflow(reset_request(&execution_id)).await;
 
-    sqlx::query(&format!("DROP TRIGGER {function} ON workflow_executions"))
-        .execute(&pool)
-        .await
-        .expect("drop the trigger");
-    sqlx::query(&format!("DROP FUNCTION {function}()"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {function} ON workflow_executions"
+    )))
+    .execute(&pool)
+    .await
+    .expect("drop the trigger");
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION {function}()")))
         .execute(&pool)
         .await
         .expect("drop the function");

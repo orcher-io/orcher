@@ -246,11 +246,13 @@ async fn retention_deletes_runs_that_ended_long_ago_in_every_ended_status() {
 
     for execution_id in ended.iter().map(|(_, id)| id).chain([&restarting]) {
         for table in ["workflow_execution_journal", "workflow_executions"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
-                .bind(execution_id)
-                .execute(&pool)
-                .await
-                .expect("clean up");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE execution_id = $1"
+            )))
+            .bind(execution_id)
+            .execute(&pool)
+            .await
+            .expect("clean up");
         }
     }
 }
@@ -343,11 +345,13 @@ async fn retention_keeps_ended_runs_for_their_namespaces_own_period_where_set() 
         &gone_unset,
     ] {
         for table in ["workflow_execution_journal", "workflow_executions"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
-                .bind(execution_id)
-                .execute(&pool)
-                .await
-                .expect("clean up");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE execution_id = $1"
+            )))
+            .bind(execution_id)
+            .execute(&pool)
+            .await
+            .expect("clean up");
         }
     }
     sqlx::query("DELETE FROM namespaces WHERE name = ANY($1)")
@@ -530,11 +534,13 @@ async fn retention_reads_a_stored_period_as_at_most_the_longest_allowed() {
 
     for execution_id in [&kept_huge, &gone_short, &gone_default] {
         for table in ["workflow_execution_journal", "workflow_executions"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
-                .bind(execution_id)
-                .execute(&pool)
-                .await
-                .expect("clean up");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE execution_id = $1"
+            )))
+            .bind(execution_id)
+            .execute(&pool)
+            .await
+            .expect("clean up");
         }
     }
     sqlx::query("DELETE FROM namespaces WHERE name = ANY($1)")
@@ -654,11 +660,13 @@ async fn a_namespaces_own_period_holds_for_a_runs_journal_and_tasks() {
             .await
             .expect("clean up");
         for table in ["workflow_execution_journal", "workflow_executions"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE execution_id = $1"))
-                .bind(execution_id)
-                .execute(&pool)
-                .await
-                .expect("clean up");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE execution_id = $1"
+            )))
+            .bind(execution_id)
+            .execute(&pool)
+            .await
+            .expect("clean up");
         }
     }
     sqlx::query("DELETE FROM namespaces WHERE name = ANY($1)")

@@ -60,7 +60,8 @@ impl JournalRepository {
         retry_after: std::time::Duration,
     ) -> OrcherResult<bool> {
         let pool = self.pool_for(&send.sender_workflow_id);
-        let mut tx = crate::begin(pool)
+        let mut tx = pool
+            .begin()
             .await
             .map_err(|e| failed("begin recording a sent event", e))?;
         let recorded =

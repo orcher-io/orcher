@@ -39,12 +39,15 @@ impl<T> BaseRepository<T> {
     pub async fn execute_raw(&self, sql: &str) -> OrcherResult<u64> {
         debug!("Executing query on table '{}': {}", self.table_name, sql);
 
-        let result = sqlx::query(sql).execute(&self.pool).await.map_err(|e| {
-            orcher_common::error::OrcherError::internal(format!(
-                "Failed to execute query on table '{}': {}",
-                self.table_name, e
-            ))
-        })?;
+        let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                orcher_common::error::OrcherError::internal(format!(
+                    "Failed to execute query on table '{}': {}",
+                    self.table_name, e
+                ))
+            })?;
 
         let rows_affected = result.rows_affected();
         info!(
@@ -61,7 +64,7 @@ impl<T> BaseRepository<T> {
             self.table_name
         );
 
-        let exists: bool = sqlx::query_scalar(&sql)
+        let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -83,7 +86,7 @@ impl<T> BaseRepository<T> {
     pub async fn count_all(&self) -> OrcherResult<i64> {
         let sql = format!("SELECT COUNT(*) FROM {}", self.table_name);
 
-        let count: i64 = sqlx::query_scalar(&sql)
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
             .fetch_one(&self.pool)
             .await
             .map_err(|e| {

@@ -10,6 +10,9 @@
 //! strand a range. It reads this engine's databases and **one** other, a
 //! different one each sweep, rather than all of them. Every database is still
 //! swept in turn, and no poll reads all N.
+//!
+//! A database the checks found down ([`super::database_health`]) is left out
+//! of all of these, so the others' work goes on while it is away.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,6 +20,7 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 use super::claim_scope::{ClaimBounds, ClaimParams, ClaimScope};
+use super::database_health::answering;
 use super::pool_routing::ShardPoolResolver;
 
 /// The shard filter a read binds, and the databases it reads.
@@ -76,7 +80,7 @@ pub fn for_owned<'a>(
     let pools = owned(resolver, bounds.as_ref()).unwrap_or_else(|| every(resolver, own));
     ScopedPools {
         params: ClaimBounds::params(bounds.as_ref()),
-        pools,
+        pools: answering(pools),
     }
 }
 
@@ -94,17 +98,23 @@ pub fn for_poll<'a>(
     let params = ClaimBounds::params(filter.as_ref());
     if filter.is_some() {
         let pools = owned(resolver, filter.as_ref()).unwrap_or_else(|| every(resolver, own));
-        return ScopedPools { params, pools };
+        return ScopedPools {
+            params,
+            pools: answering(pools),
+        };
     }
     // A sweep, or nothing known: which of the two decides the databases.
     match owned_and_next_other(resolver, scope, cursor) {
         Some((mut pools, other)) => {
             pools.extend(other);
-            ScopedPools { params, pools }
+            ScopedPools {
+                params,
+                pools: answering(pools),
+            }
         }
         None => ScopedPools {
             params,
-            pools: every(resolver, own),
+            pools: answering(every(resolver, own)),
         },
     }
 }
@@ -126,8 +136,10 @@ pub fn owned_and_next_other<'a>(
         .into_iter()
         .filter(|p| !owned.iter().any(|o| std::ptr::eq(*o, *p)))
         .collect();
-    let other = (!others.is_empty()).then(|| others[cursor.next() % others.len()]);
-    Some((owned, other))
+    let other = (!others.is_empty())
+        .then(|| others[cursor.next() % others.len()])
+        .filter(|other| super::database_health::answers(other));
+    Some((answering(owned), other))
 }
 
 #[cfg(test)]

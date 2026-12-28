@@ -51,7 +51,7 @@ serde_json = { workspace = true }
 toml = "0.8"
 
 # Database
-sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres"] }
+sqlx = { workspace = true, features = ["postgres"] }
 
 # Metrics
 prometheus = { workspace = true }

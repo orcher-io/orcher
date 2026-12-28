@@ -75,7 +75,7 @@ impl ActorHandlerRepository {
         let operations: Vec<&str> = handlers.iter().map(|h| h.operation.as_str()).collect();
         let modes: Vec<i32> = handlers.iter().map(|h| h.mode).collect();
 
-        let mut tx = crate::begin(&self.pool).await.map_err(failed)?;
+        let mut tx = self.pool.begin().await.map_err(failed)?;
         sqlx::query(
             r#"
             INSERT INTO actor_services

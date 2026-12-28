@@ -226,7 +226,7 @@ async fn started_task_with_policy(
     token.into_bytes()
 }
 
-async fn count(pool: &PgPool, sql: &str, id: Uuid, task_id: &str) -> i64 {
+async fn count(pool: &PgPool, sql: &'static str, id: Uuid, task_id: &str) -> i64 {
     sqlx::query_scalar(sql)
         .bind(id)
         .bind(task_id)

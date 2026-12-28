@@ -107,7 +107,10 @@ impl PgMatchingStore {
         match scoped_pools::owned_and_next_other(resolver, self.claim_scope.get(), &self.other_pool)
         {
             Some((owned, other)) => (self.in_turn(owned), other),
-            None => (self.in_turn(self.pools()), None),
+            None => (
+                self.in_turn(crate::sharding::database_health::answering(self.pools())),
+                None,
+            ),
         }
     }
 
@@ -191,7 +194,7 @@ impl PgMatchingStore {
             Option<chrono::DateTime<chrono::Utc>>,
         );
         let heads: Vec<Head> = futures::future::try_join_all(pools.iter().map(|pool| {
-            sqlx::query_as::<_, Head>(&sql)
+            sqlx::query_as::<_, Head>(sqlx::AssertSqlSafe(&*sql))
                 .persistent(false)
                 .bind(namespace)
                 .bind(task_queue)
@@ -262,7 +265,7 @@ impl PgMatchingStore {
         let mut oldest: Option<orcher_common::types::time::Timestamptz> = None;
         for pool in self.pools() {
             let (count, first): (i64, Option<orcher_common::types::time::Timestamptz>) =
-                sqlx::query_as(&sql)
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                     .bind(namespace)
                     .bind(task_queue)
                     .bind(organization_id)
@@ -730,7 +733,7 @@ impl PgMatchingStore {
             let row = sqlx::query_as::<
                 _,
                 (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>),
-            >(&sql)
+            >(sqlx::AssertSqlSafe(&*sql))
             // Planned on every call, never from a cached plan. This table is a
             // queue: a few live rows among the dead ones every claim and ack
             // leave until vacuum. A plan cached while it looked empty (just
@@ -895,7 +898,7 @@ impl PgMatchingStore {
         // Each database's keys, merged: a key's highest priority anywhere.
         let mut keys: std::collections::BTreeMap<String, i32> = Default::default();
         for pool in self.pools() {
-            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(&sql)
+            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                 .persistent(false)
                 .bind(namespace)
                 .bind(task_queue)
@@ -1055,7 +1058,7 @@ impl MatchingStore for PgMatchingStore {
         let (los, his, min, max) = swept.params;
         let mut reclaimed = 0;
         for pool in swept.pools {
-            let res = sqlx::query(&sql)
+            let res = sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(limit)
                 .bind(los.clone())
                 .bind(his.clone())
