@@ -201,6 +201,7 @@ async fn take_for(
             &TakenBy {
                 service_id: service_id.to_string(),
                 node: node.to_string(),
+                registration_id: "r".to_string(),
             },
         )
         .await
@@ -265,4 +266,75 @@ async fn an_operation_whose_engine_or_worker_is_gone_is_lost() {
     .expect("read");
     assert_eq!(left, vec![running]);
     let _ = finished;
+}
+
+/// A worker the engine its poll reached saw go has its operations lost at
+/// once, though its heartbeat is recent; one that heartbeated after it went
+/// is alive elsewhere and keeps them; and an owner's node id is matched as a
+/// prefix, not a pattern.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("taken-{}", Uuid::new_v4().simple());
+    let owner = format!("own_{}", Uuid::new_v4().simple());
+    // `_` in a LIKE pattern matches any character: this one must not match.
+    let lookalike = owner.replacen('_', "x", 1);
+    let gone = format!("gone-{}", Uuid::new_v4().simple());
+    let moved = format!("moved-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &gone, 30.0).await;
+    heartbeat(&pool, &moved, 0.0).await;
+    let live = vec![owner.clone(), lookalike.clone(), "node-a".to_string()];
+
+    let of_gone = take_for(&repo, &actor, &owner, &gone, "node-a").await;
+    let of_moved = take_for(&repo, &actor, &owner, &moved, "node-a").await;
+    let not_ours = take_for(&repo, &actor, &lookalike, &gone, "node-a").await;
+    sqlx::query("UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' WHERE operation_id = ANY($1)")
+        .bind(vec![of_gone.clone(), of_moved.clone(), not_ours.clone()])
+        .execute(&pool)
+        .await
+        .expect("age the takes");
+
+    let nil = Uuid::nil();
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &gone, "r", 2.0)
+            .await
+            .expect("mark"),
+        2
+    );
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &moved, "r", 2.0)
+            .await
+            .expect("mark"),
+        0,
+        "it heartbeated after its connection closed"
+    );
+    assert_eq!(
+        repo.mark_gone("node-b", nil, &gone, "r", 2.0)
+            .await
+            .expect("mark"),
+        0,
+        "only what this engine's polls took"
+    );
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &gone, "r2", 2.0)
+            .await
+            .expect("mark"),
+        0,
+        "only under the registration that went"
+    );
+
+    let waiting = vec![of_gone.clone(), of_moved.clone(), not_ours.clone()];
+    let lost = repo
+        .lost(&owner, &waiting, &live, 60.0)
+        .await
+        .expect("lost");
+    assert_eq!(lost, vec![of_gone]);
+    // The lookalike's own operation is its own to report, and still there.
+    let lost = repo
+        .lost(&lookalike, std::slice::from_ref(&not_ours), &live, 60.0)
+        .await
+        .expect("lost");
+    assert_eq!(lost, vec![not_ours]);
 }

@@ -2488,19 +2488,37 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // An operation handed to a poll on an engine that has left, or to a
     // worker that stopped heartbeating, gets no answer: failed within
     // seconds, its instance moves on rather than at the completion timeout.
+    // A worker whose every connection to this engine closed, and that did not
+    // poll again within the disconnect grace, is taken for gone at once
+    // rather than once its heartbeats stop: what this engine's polls took
+    // for it is recorded lost, for the engine waiting on each to fail it.
     if actor_ready.is_some() {
         let router = actor_router.clone();
         let worker_gone_after = ServiceRegistry::new()
             .heartbeat_timeout()
             .unsigned_abs()
             .saturating_mul(2);
+        let disconnect_grace = (config.worker_liveness.disconnect_grace_ms > 0)
+            .then(|| Duration::from_millis(config.worker_liveness.disconnect_grace_ms));
+        if disconnect_grace.is_some() {
+            let polls = actor_router.poll_connections();
+            execution_service
+                .worker_liveness()
+                .on_connection_closed(Arc::new(move |peer| polls.connection_closed(peer)));
+        }
         let mut stop = shutdown.subscribe();
         engine_loops.spawn("lost actor operations", async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
             interval.tick().await;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        if let Some(grace) = disconnect_grace {
+                            let marked = router.mark_gone_workers(grace).await;
+                            if marked > 0 {
+                                info!(marked, "Recorded actor operations whose worker's connections closed");
+                            }
+                        }
                         let failed = router.fail_lost(worker_gone_after).await;
                         if failed > 0 {
                             info!(failed, "Failed actor operations whose engine or worker is gone");

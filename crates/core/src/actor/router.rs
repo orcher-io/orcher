@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use orcher_storage::repositories::domains::actor::DEFAULT_NAMESPACE;
 
+use super::poll_connections::ActorPollConnections;
 use super::ready_operations::{Handlers, InMemoryReadyOperations, Poll, ReadyOperations, Taken};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -332,6 +333,10 @@ pub struct ActorRouter {
     /// Set once this engine has begun to stop: it admits no operation, and
     /// waits only for those it already did.
     stopping: Arc<AtomicBool>,
+
+    /// The connections workers' polls come over, to tell when a worker that
+    /// took operations here has gone.
+    poll_connections: Arc<ActorPollConnections>,
 }
 
 impl ActorRouter {
@@ -346,7 +351,27 @@ impl ActorRouter {
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
             by_execution: Arc::new(DashMap::new()),
             stopping: Arc::new(AtomicBool::new(false)),
+            poll_connections: Arc::new(ActorPollConnections::new()),
         }
+    }
+
+    /// The connections workers' actor polls come over. The server reports
+    /// each connection closing to it; a poll notes its connection there.
+    pub fn poll_connections(&self) -> Arc<ActorPollConnections> {
+        self.poll_connections.clone()
+    }
+
+    /// Record as gone each worker whose every connection here closed at
+    /// least `grace` ago and has not polled here since: the operations this
+    /// engine's polls took for it will get no answer, and the engine waiting
+    /// for each fails it at its next [`fail_lost`](Self::fail_lost). Returns
+    /// how many operations were so recorded.
+    pub async fn mark_gone_workers(&self, grace: Duration) -> u64 {
+        let mut marked = 0;
+        for (taker, since) in self.poll_connections.gone(grace) {
+            marked += self.ready.mark_gone(&taker, since).await;
+        }
+        marked
     }
 
     /// Offer admitted operations to workers through `ready` rather than this
@@ -1427,6 +1452,11 @@ impl OperationResult {
 pub trait PollRegistration: Send + Sync {
     /// False once the registration has ended, or been replaced.
     async fn is_current(&self) -> bool;
+
+    /// The registration's id.
+    fn id(&self) -> &str {
+        ""
+    }
 }
 
 /// Where the operations taken for one poll are passed to it.
@@ -1541,6 +1571,13 @@ impl Poll for Handoff {
 
     fn service_id(&self) -> &str {
         &self.service_id
+    }
+
+    fn registration_id(&self) -> &str {
+        self.registration
+            .as_deref()
+            .map(PollRegistration::id)
+            .unwrap_or("")
     }
 }
 

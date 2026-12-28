@@ -306,7 +306,21 @@ impl ActorService for ActorServiceImpl {
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
+        let connection = request.remote_addr();
         let req = request.into_inner();
+        // Which connection the worker polls over, so that once it closes and
+        // the worker does not come back, the operations taken for it here are
+        // known to get no answer.
+        if let Some(peer) = connection.filter(|_| !req.service_id.is_empty()) {
+            self.router.poll_connections().seen(
+                peer,
+                &crate::actor::ActorTaker {
+                    organization_id: caller.unwrap_or_else(Uuid::nil),
+                    service_id: req.service_id.clone(),
+                    registration_id: req.registration_id.clone(),
+                },
+            );
+        }
 
         debug!(
             "PollActorOperation: service_id={}, max_operations={}, timeout_ms={}",
@@ -1278,6 +1292,10 @@ impl PollRegistration for CurrentRegistration {
                 true
             }
         }
+    }
+
+    fn id(&self) -> &str {
+        &self.registration_id
     }
 }
 
