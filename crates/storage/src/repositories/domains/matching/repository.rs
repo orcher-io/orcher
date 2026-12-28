@@ -107,7 +107,10 @@ impl PgMatchingStore {
         match scoped_pools::owned_and_next_other(resolver, self.claim_scope.get(), &self.other_pool)
         {
             Some((owned, other)) => (self.in_turn(owned), other),
-            None => (self.in_turn(self.pools()), None),
+            None => (
+                self.in_turn(crate::sharding::database_health::answering(self.pools())),
+                None,
+            ),
         }
     }
 

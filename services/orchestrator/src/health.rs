@@ -29,6 +29,17 @@ pub struct HealthManager {
     jobs: Arc<Loops>,
 }
 
+/// What the readiness checks found.
+#[derive(Default)]
+struct Checked {
+    /// Why the engine is not ready: empty when it is.
+    problems: Vec<String>,
+    /// Shard databases that do not answer: their runs wait, the rest go on.
+    missing: Vec<String>,
+    /// Whether each database answered, the primary first.
+    answered: Vec<bool>,
+}
+
 struct HealthState {
     ready: bool,
     live: bool,
@@ -44,6 +55,10 @@ struct HealthResponse {
     /// Why the engine is not ready, if it is not.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     problems: Vec<String>,
+    /// Shard databases that do not answer. The engine stays ready and passes
+    /// over them: their runs wait until they answer, the others' go on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    degraded: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -126,12 +141,18 @@ impl HealthManager {
     }
 
     /// Why the engine should not be sent work, if there is a reason: it has
-    /// not finished starting or is stopping, a database does not answer, or
-    /// a background loop has died.
-    async fn not_ready(&self) -> Vec<String> {
-        let mut problems = Vec::new();
+    /// not finished starting or is stopping, the primary database does not
+    /// answer, or a background loop has died. Also the shard databases that
+    /// do not answer: they hold up only their own runs, which the engine
+    /// passes over until they answer, so they do not make it unready. When
+    /// one shard database made every engine unready, a balancer had no engine
+    /// left to send the other databases' work to.
+    async fn not_ready(&self) -> Checked {
+        let mut checked = Checked::default();
         if !self.state.read().await.ready || self.jobs.stopping() {
-            problems.push("the engine is starting or stopping".to_string());
+            checked
+                .problems
+                .push("the engine is starting or stopping".to_string());
         }
 
         let mut pings = tokio::task::JoinSet::new();
@@ -148,27 +169,37 @@ impl HealthManager {
                 (index, answered)
             });
         }
-        let mut silent: Vec<usize> = Vec::new();
+        checked.answered = vec![true; self.metric_pools.len()];
+        let mut failed = false;
         while let Some(ping) = pings.join_next().await {
             match ping {
-                Ok((_, true)) => {}
-                Ok((index, false)) => silent.push(index),
-                Err(_) => silent.push(usize::MAX),
+                Ok((index, answered)) => checked.answered[index] = answered,
+                Err(_) => failed = true,
             }
         }
-        silent.sort_unstable();
-        for index in silent {
-            problems.push(match index {
-                0 => "the database does not answer".to_string(),
-                usize::MAX => "a database check failed".to_string(),
-                shard => format!("shard database {shard} does not answer"),
-            });
+        if checked.answered.first() == Some(&false) {
+            checked
+                .problems
+                .push("the database does not answer".to_string());
         }
+        if failed {
+            checked.problems.push("a database check failed".to_string());
+        }
+        checked.missing = checked
+            .answered
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, answered)| !**answered)
+            .map(|(shard, _)| format!("shard database {shard} does not answer"))
+            .collect();
 
         for name in self.dead_loops() {
-            problems.push(format!("the {name} loop has stopped"));
+            checked
+                .problems
+                .push(format!("the {name} loop has stopped"));
         }
-        problems
+        checked
     }
 
     /// Create the health check router
@@ -196,12 +227,12 @@ impl Default for HealthManager {
     }
 }
 
-/// Ready to be sent work: started and not stopping, every database answers,
-/// and every background loop runs. It used to report a flag set once at
+/// Ready to be sent work: started and not stopping, the primary database
+/// answers, and every background loop runs. It used to report a flag set once at
 /// start, so an engine whose database was gone, or whose timer loop had
 /// died, stayed in rotation.
 async fn readiness_handler(State(health): State<HealthManager>) -> impl IntoResponse {
-    let problems = health.not_ready().await;
+    let problems = health.not_ready().await.problems;
     if problems.is_empty() {
         (StatusCode::OK, "ready".to_string())
     } else {
@@ -235,7 +266,9 @@ async fn health_handler(State(health): State<HealthManager>) -> impl IntoRespons
         let state = health.state.read().await;
         (state.ready, state.live)
     };
-    let problems = health.not_ready().await;
+    let Checked {
+        problems, missing, ..
+    } = health.not_ready().await;
 
     // Get OrchestrationSystem health if available
     let orchestration_health = if let Some(ref system) = health.orchestration_system {
@@ -264,6 +297,7 @@ async fn health_handler(State(health): State<HealthManager>) -> impl IntoRespons
         live: live && health.dead_loops().is_empty(),
         orchestration: orchestration_health,
         problems,
+        degraded: missing,
     };
     Json(response)
 }
@@ -409,7 +443,7 @@ async fn prometheus_metrics_handler(State(health): State<HealthManager>) -> impl
     // Readiness and liveness, by the same checks as /health/ready and
     // /health/live. They used to report the flags set at start, so the gauge
     // said ready while the endpoint answered 503.
-    let ready = not_ready.is_empty();
+    let ready = not_ready.problems.is_empty();
     writeln!(
         output,
         "# HELP orcher_ready Whether the engine is ready to be sent work, as /health/ready says"
@@ -425,6 +459,29 @@ async fn prometheus_metrics_handler(State(health): State<HealthManager>) -> impl
     .unwrap();
     writeln!(output, "# TYPE orcher_live gauge").unwrap();
     writeln!(output, "orcher_live {}", u8::from(live)).unwrap();
+
+    // Each database on its own: a shard database that does not answer keeps
+    // the engine ready, so this is what tells it is missing.
+    if !not_ready.answered.is_empty() {
+        writeln!(
+            output,
+            "# HELP orcher_database_up Whether a database answered this scrape's check (1) or not (0): \"primary\", or \"shard N\" counted from 1 as listed in the shard database URLs"
+        )
+        .unwrap();
+        writeln!(output, "# TYPE orcher_database_up gauge").unwrap();
+        for (index, answered) in not_ready.answered.iter().enumerate() {
+            let database = match index {
+                0 => "primary".to_string(),
+                shard => format!("shard {shard}"),
+            };
+            writeln!(
+                output,
+                "orcher_database_up{{database=\"{database}\"}} {}",
+                u8::from(*answered)
+            )
+            .unwrap();
+        }
+    }
 
     output.push_str(&executing);
     output.push_str(&oldest);
