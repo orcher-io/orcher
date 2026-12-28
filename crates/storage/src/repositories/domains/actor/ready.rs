@@ -433,11 +433,22 @@ impl ActorReadyOperationRepository {
               AND (
                   t.gone_at IS NOT NULL
                   OR (cardinality($3::text[]) > 0 AND t.taker_node <> ALL($3))
-                  OR NOT EXISTS (
-                      SELECT 1 FROM actor_services s
-                      WHERE s.organization_id = t.organization_id
-                        AND s.service_id = t.service_id
-                        AND s.last_heartbeat > NOW() - make_interval(secs => $4)
+                  OR (
+                      NOT EXISTS (
+                          SELECT 1 FROM actor_services s
+                          WHERE s.organization_id = t.organization_id
+                            AND s.service_id = t.service_id
+                            AND s.last_heartbeat > NOW() - make_interval(secs => $4)
+                      )
+                      -- A worker that ended its registration to stop, and
+                      -- still heartbeats while it finishes what it holds.
+                      AND NOT EXISTS (
+                          SELECT 1 FROM actor_draining_registrations d
+                          WHERE d.organization_id = t.organization_id
+                            AND d.service_id = t.service_id
+                            AND d.registration_id = t.registration_id
+                            AND d.last_heartbeat > NOW() - make_interval(secs => $4)
+                      )
                   )
               )
             RETURNING t.operation_id

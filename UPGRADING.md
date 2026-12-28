@@ -22,8 +22,17 @@ is missing). The release pull request names that section with its version.
   engine sees the proxy's connection, which stays open when a worker dies,
   and the key is freed once the worker's heartbeats stop, as before.
   Migration V129 adds two columns to
-  `actor_operation_takers`; run `orcher-migrate` first. Engines from before
-  this version keep using heartbeats alone.
+  `actor_operation_takers` and the table `actor_draining_registrations`;
+  run `orcher-migrate` first. Engines from before this version keep using
+  heartbeats alone.
+- A worker that stops gracefully finishes the actor operations it is
+  running. Before, once it ended its registration (the first step of a
+  graceful stop), the operations it still ran were failed as lost a few
+  seconds later and the key's next operation started on another worker
+  beside them. The ended registration is now kept while the worker
+  heartbeats, and its operations are failed only once those heartbeats
+  stop. A worker session that ends without a graceful stop still frees its
+  keys at once.
 - **Shard databases can be added.** Before, a run's database was worked
   out from its id and the number of databases, so adding one, with engines
   running or all stopped, sent about half of the open runs' requests to the
