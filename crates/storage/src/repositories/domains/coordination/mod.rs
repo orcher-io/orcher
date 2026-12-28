@@ -191,7 +191,14 @@ impl CoordinationRepositoryTrait for CoordinationRepository {
     }
 
     async fn fail_timer_task(&self, task_id: Uuid, error_message: String) -> OrcherResult<()> {
-        self.timer.fail(task_id, error_message).await.map(|_| ())
+        // Fails the timer's current claim, whichever it is.
+        let Some(timer) = self.timer.find_by_id(task_id).await? else {
+            return Ok(());
+        };
+        self.timer
+            .fail(task_id, timer.attempt_count, error_message)
+            .await
+            .map(|_| ())
     }
 
     async fn cancel_timer_task(&self, task_id: Uuid) -> OrcherResult<()> {
