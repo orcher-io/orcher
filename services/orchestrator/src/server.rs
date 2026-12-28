@@ -20,10 +20,6 @@ use tonic::transport::Server;
 use tracing::{info, warn};
 
 /// Manages the gRPC server lifecycle with modern pull-based services
-/// How long after the gRPC server begins to stop a connection on which
-/// nothing is served any more is closed, if the client has not closed it.
-const CLOSE_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-
 pub struct GrpcServerManager {
     config: ServerConfig,
     /// The largest message any service sends or accepts.
@@ -378,15 +374,11 @@ impl GrpcServerManager {
             // has closed, it was accepted by the system and then waited,
             // unserved, until this engine exited.
             close_listener.close();
-            // A connection on which nothing is served any more is closed:
-            // the server's own graceful close waits for the client to
-            // acknowledge it, which a frozen process never does. A moment
-            // first, so that a client that reads has the server's own close.
-            let stopping = connections.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(CLOSE_IDLE_AFTER).await;
-                stopping.stopping();
-            });
+            // A connection on which nothing is served any more is closed
+            // once nothing is written to it: the server's own graceful close
+            // waits for the client to acknowledge it, which a frozen process
+            // never does, while one that reads finishes it first.
+            connections.stopping();
             let drain = match drain_deadline.get() {
                 Some(deadline) => deadline
                     .saturating_duration_since(tokio::time::Instant::now())
@@ -685,8 +677,9 @@ impl TrackedStream {
         connections: &orcher_core::grpc::connections::Connections,
     ) -> Self {
         let peer = inner.peer_addr().ok();
+        let local = inner.local_addr().ok();
         Self {
-            inner: connections.track(inner, peer),
+            inner: connections.track(inner, peer, local),
             peer,
             liveness,
         }

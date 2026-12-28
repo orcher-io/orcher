@@ -1507,7 +1507,10 @@ async fn serve_tracked(
         async move {
             let accepted = listener.accept().await.map(|(stream, peer)| {
                 stream.set_nodelay(true).ok();
-                tracking.track(stream, Some(peer))
+                {
+                    let local = stream.local_addr().ok();
+                    tracking.track(stream, Some(peer), local)
+                }
             });
             Some((accepted, listener))
         }

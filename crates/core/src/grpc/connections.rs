@@ -16,6 +16,11 @@
 //! connection waits for the client to acknowledge it, which a frozen process
 //! never does.
 //!
+//! Either way, the connection is closed only once nothing has been written
+//! to it for [`QUIET`]: a call's answer counts as sent once it is handed to
+//! HTTP/2, before it is written, and a client that reads takes what is left
+//! (and finishes the server's own close) well within that.
+//!
 //! [`ConnectionsLayer`] counts the calls, [`ClosableIo`] closes the
 //! connection, and a handler gives up on its call with [`Call::abandon`],
 //! found in the call's extensions. Without the layer a call has no [`Call`],
@@ -27,17 +32,27 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::task::AtomicWaker;
 use tonic::codegen::{http, BoxFuture};
 use tonic::transport::server::{Connected, TcpConnectInfo, TlsConnectInfo};
 use tower::{Layer, Service};
 
-/// The engine's open connections, by the peer address each was accepted
-/// from, and the calls open on each.
+/// How long a connection on which nothing is served any more must go with
+/// nothing written to it before it is closed.
+pub const QUIET: Duration = Duration::from_secs(1);
+
+/// A connection's peer and local address: unique among open connections,
+/// where the peer address alone is not when the engine listens on more than
+/// one local address.
+type Key = (SocketAddr, Option<SocketAddr>);
+
+/// The engine's open connections, by their addresses, and the calls open on
+/// each.
 #[derive(Debug, Clone, Default)]
 pub struct Connections {
-    open: Arc<Mutex<HashMap<SocketAddr, Connection>>>,
+    open: Arc<Mutex<HashMap<Key, Connection>>>,
     next_call: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
 }
@@ -47,6 +62,8 @@ struct Connection {
     close: Arc<CloseSignal>,
     /// The calls open on it, each with whether it has been given up on.
     calls: HashMap<u64, bool>,
+    /// Whether it is waiting for its writes to go quiet, to be closed.
+    closing: bool,
 }
 
 impl Connection {
@@ -61,6 +78,8 @@ impl Connection {
 #[derive(Debug, Default)]
 struct CloseSignal {
     closed: AtomicBool,
+    /// How many writes have made progress on it.
+    written: AtomicU64,
     read: AtomicWaker,
     write: AtomicWaker,
 }
@@ -72,6 +91,12 @@ impl CloseSignal {
         self.write.wake();
     }
 
+    fn wrote(&self, written: &Poll<std::io::Result<usize>>) {
+        if matches!(written, Poll::Ready(Ok(n)) if *n > 0) {
+            self.written.fetch_add(1, Ordering::Release);
+        }
+    }
+
     fn is_closed(&self, waker: &AtomicWaker, cx: &Context<'_>) -> bool {
         waker.register(cx.waker());
         self.closed.load(Ordering::Acquire)
@@ -79,22 +104,29 @@ impl CloseSignal {
 }
 
 impl Connections {
-    /// Track `io`, accepted from `peer`, so it can be closed.
-    pub fn track<T>(&self, io: T, peer: Option<SocketAddr>) -> ClosableIo<T> {
+    /// Track `io`, accepted from `peer` on `local`, so it can be closed.
+    pub fn track<T>(
+        &self,
+        io: T,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+    ) -> ClosableIo<T> {
         let close = Arc::new(CloseSignal::default());
-        if let Some(peer) = peer {
+        let key = peer.map(|peer| (peer, local));
+        if let Some(key) = key {
             self.open.lock().expect("connections lock").insert(
-                peer,
+                key,
                 Connection {
                     close: Arc::clone(&close),
                     calls: HashMap::new(),
+                    closing: false,
                 },
             );
         }
         ClosableIo {
             io,
             close,
-            tracked: peer.map(|peer| (self.clone(), peer)),
+            tracked: key.map(|key| (self.clone(), key)),
         }
     }
 
@@ -102,42 +134,77 @@ impl Connections {
     /// served, and each other one once nothing is.
     pub fn stopping(&self) {
         self.stopping.store(true, Ordering::Release);
-        let open = self.open.lock().expect("connections lock");
-        let idle = open
-            .values()
-            .filter(|connection| connection.nothing_served(true))
-            .inspect(|connection| connection.close.close())
-            .count();
-        if idle > 0 {
-            tracing::debug!(idle, "Closed the gRPC connections with no call left");
+        let mut open = self.open.lock().expect("connections lock");
+        for (key, connection) in open.iter_mut() {
+            self.close_when_quiet(*key, connection);
         }
     }
 
+    /// Close `connection` once nothing is served on it and nothing has been
+    /// written to it for [`QUIET`], if nothing is served on it now.
+    fn close_when_quiet(&self, key: Key, connection: &mut Connection) {
+        if connection.closing || !connection.nothing_served(self.stopping.load(Ordering::Acquire)) {
+            return;
+        }
+        connection.closing = true;
+        let close = Arc::clone(&connection.close);
+        let connections = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let written = close.written.load(Ordering::Acquire);
+                tokio::time::sleep(QUIET).await;
+                let mut open = connections.open.lock().expect("connections lock");
+                let Some(connection) = open
+                    .get_mut(&key)
+                    .filter(|connection| Arc::ptr_eq(&connection.close, &close))
+                else {
+                    return;
+                };
+                if !connection.nothing_served(connections.stopping.load(Ordering::Acquire)) {
+                    connection.closing = false;
+                    return;
+                }
+                if close.written.load(Ordering::Acquire) == written {
+                    let abandoned = connection.calls.len();
+                    if abandoned > 0 {
+                        tracing::info!(
+                            peer = %key.0,
+                            calls = abandoned,
+                            "Closing a gRPC connection: every call left on it was given up on"
+                        );
+                    }
+                    close.close();
+                    return;
+                }
+            }
+        });
+    }
+
     /// A call opened on the connection from `peer`, if it is tracked.
-    fn call_opened(&self, peer: SocketAddr) -> Option<(Call, CallEnd)> {
+    fn call_opened(&self, key: Key) -> Option<(Call, CallEnd)> {
         let mut open = self.open.lock().expect("connections lock");
-        let connection = open.get_mut(&peer)?;
+        let connection = open.get_mut(&key)?;
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
         connection.calls.insert(id, false);
         let call = Call {
             connections: self.clone(),
-            peer,
+            key,
             id,
         };
         let end = CallEnd {
             connections: self.clone(),
-            peer,
+            key,
             id,
         };
         Some((call, end))
     }
 
-    /// Mark call `id` on `peer`'s connection given up on (`Some(true)`) or
-    /// ended (`None`), and close the connection if only calls given up on are
-    /// left on it.
-    fn update(&self, peer: SocketAddr, id: u64, abandoned: Option<bool>) {
+    /// Mark call `id` on connection `key` given up on (`Some(true)`) or
+    /// ended (`None`), and close the connection once quiet if only calls
+    /// given up on are left on it.
+    fn update(&self, key: Key, id: u64, abandoned: Option<bool>) {
         let mut open = self.open.lock().expect("connections lock");
-        let Some(connection) = open.get_mut(&peer) else {
+        let Some(connection) = open.get_mut(&key) else {
             return;
         };
         match abandoned {
@@ -150,28 +217,16 @@ impl Connections {
                 connection.calls.remove(&id);
             }
         }
-        let abandoned = connection.calls.len();
-        if connection.nothing_served(self.stopping.load(Ordering::Acquire))
-            && !connection.close.closed.load(Ordering::Acquire)
-        {
-            if abandoned > 0 {
-                tracing::info!(
-                    %peer,
-                    calls = abandoned,
-                    "Closing a gRPC connection: every call left on it was given up on"
-                );
-            }
-            connection.close.close();
-        }
+        self.close_when_quiet(key, connection);
     }
 
-    fn forget(&self, peer: SocketAddr, close: &Arc<CloseSignal>) {
+    fn forget(&self, key: Key, close: &Arc<CloseSignal>) {
         let mut open = self.open.lock().expect("connections lock");
         if open
-            .get(&peer)
+            .get(&key)
             .is_some_and(|connection| Arc::ptr_eq(&connection.close, close))
         {
-            open.remove(&peer);
+            open.remove(&key);
         }
     }
 }
@@ -180,7 +235,7 @@ impl Connections {
 #[derive(Debug, Clone)]
 pub struct Call {
     connections: Connections,
-    peer: SocketAddr,
+    key: Key,
     id: u64,
 }
 
@@ -189,7 +244,7 @@ impl Call {
     /// it: once every call left on its connection has been given up on, the
     /// connection is closed.
     pub fn abandon(&self) {
-        self.connections.update(self.peer, self.id, Some(true));
+        self.connections.update(self.key, self.id, Some(true));
     }
 }
 
@@ -197,13 +252,13 @@ impl Call {
 #[derive(Debug)]
 struct CallEnd {
     connections: Connections,
-    peer: SocketAddr,
+    key: Key,
     id: u64,
 }
 
 impl Drop for CallEnd {
     fn drop(&mut self) {
-        self.connections.update(self.peer, self.id, None);
+        self.connections.update(self.key, self.id, None);
     }
 }
 
@@ -213,7 +268,7 @@ impl Drop for CallEnd {
 pub struct ClosableIo<T> {
     io: T,
     close: Arc<CloseSignal>,
-    tracked: Option<(Connections, SocketAddr)>,
+    tracked: Option<(Connections, Key)>,
 }
 
 impl<T> ClosableIo<T> {
@@ -225,8 +280,8 @@ impl<T> ClosableIo<T> {
 
 impl<T> Drop for ClosableIo<T> {
     fn drop(&mut self) {
-        if let Some((connections, peer)) = &self.tracked {
-            connections.forget(*peer, &self.close);
+        if let Some((connections, key)) = &self.tracked {
+            connections.forget(*key, &self.close);
         }
     }
 }
@@ -260,7 +315,9 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ClosableIo<T> {
         if self.close.is_closed(&self.close.write, cx) {
             return Poll::Ready(Err(closed()));
         }
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let written = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.close.wrote(&written);
+        written
     }
 
     fn poll_write_vectored(
@@ -271,7 +328,9 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ClosableIo<T> {
         if self.close.is_closed(&self.close.write, cx) {
             return Poll::Ready(Err(closed()));
         }
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        let written = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.close.wrote(&written);
+        written
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -298,17 +357,15 @@ impl<T: Connected> Connected for ClosableIo<T> {
     }
 }
 
-/// The peer a request came from, as tonic records it.
-fn peer_of<B>(request: &http::Request<B>) -> Option<SocketAddr> {
+/// The connection a request came on, as tonic records it.
+fn connection_of<B>(request: &http::Request<B>) -> Option<Key> {
     let extensions = request.extensions();
-    extensions
-        .get::<TcpConnectInfo>()
-        .and_then(TcpConnectInfo::remote_addr)
-        .or_else(|| {
-            extensions
-                .get::<TlsConnectInfo<TcpConnectInfo>>()
-                .and_then(|info| info.get_ref().remote_addr())
-        })
+    let info = extensions.get::<TcpConnectInfo>().or_else(|| {
+        extensions
+            .get::<TlsConnectInfo<TcpConnectInfo>>()
+            .map(TlsConnectInfo::get_ref)
+    })?;
+    Some((info.remote_addr()?, info.local_addr()))
 }
 
 /// Counts each call on its connection, from its request until its response
@@ -359,8 +416,8 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<ReqBody>) -> Self::Future {
-        let end = peer_of(&request)
-            .and_then(|peer| self.connections.call_opened(peer))
+        let end = connection_of(&request)
+            .and_then(|key| self.connections.call_opened(key))
             .map(|(call, end)| {
                 request.extensions_mut().insert(call);
                 end
@@ -404,69 +461,102 @@ impl<B: http_body::Body + Unpin> http_body::Body for CallBody<B> {
 mod tests {
     use super::*;
 
-    fn tracked(connections: &Connections, peer: SocketAddr) -> ClosableIo<()> {
-        connections.track((), Some(peer))
+    fn key(port: u16) -> Key {
+        (
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            Some(SocketAddr::from(([127, 0, 0, 1], 7233))),
+        )
+    }
+
+    fn tracked(connections: &Connections, key: Key) -> ClosableIo<()> {
+        connections.track((), Some(key.0), key.1)
     }
 
     fn is_closed(io: &ClosableIo<()>) -> bool {
         io.close.closed.load(Ordering::Acquire)
     }
 
-    #[test]
-    fn a_connection_whose_calls_were_all_given_up_on_is_closed() {
+    /// Past the quiet time, with nothing written meanwhile.
+    async fn quiet() {
+        tokio::time::sleep(QUIET + Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_calls_were_all_given_up_on_is_closed_once_quiet() {
         let connections = Connections::default();
-        let peer: SocketAddr = "127.0.0.1:4000".parse().unwrap();
-        let io = tracked(&connections, peer);
-        let (first, _first_end) = connections.call_opened(peer).unwrap();
-        let (second, second_end) = connections.call_opened(peer).unwrap();
+        let io = tracked(&connections, key(4000));
+        let (first, _first_end) = connections.call_opened(key(4000)).unwrap();
+        let (_second, second_end) = connections.call_opened(key(4000)).unwrap();
         first.abandon();
+        quiet().await;
         assert!(!is_closed(&io), "another call is still served");
         drop(second_end);
+        assert!(
+            !is_closed(&io),
+            "not before it is quiet: its answer may be unwritten"
+        );
+        quiet().await;
         assert!(is_closed(&io), "only a call given up on was left");
-        drop(second);
     }
 
-    #[test]
-    fn a_connection_with_a_call_still_served_stays_open() {
+    #[tokio::test]
+    async fn a_connection_still_written_to_is_not_closed() {
         let connections = Connections::default();
-        let peer: SocketAddr = "127.0.0.1:4001".parse().unwrap();
-        let io = tracked(&connections, peer);
-        let (first, _first_end) = connections.call_opened(peer).unwrap();
-        let (_second, _second_end) = connections.call_opened(peer).unwrap();
-        first.abandon();
-        assert!(!is_closed(&io));
+        let io = tracked(&connections, key(4001));
+        let (call, _end) = connections.call_opened(key(4001)).unwrap();
+        call.abandon();
+        for _ in 0..3 {
+            tokio::time::sleep(QUIET / 2).await;
+            io.close.wrote(&Poll::Ready(Ok(10)));
+        }
+        assert!(!is_closed(&io), "the client still takes what is written");
+        // Quiet for a whole check, which may have begun before the last write.
+        quiet().await;
+        quiet().await;
+        assert!(is_closed(&io));
     }
 
-    #[test]
-    fn a_connection_whose_calls_ended_stays_open() {
+    #[tokio::test]
+    async fn a_connection_whose_calls_ended_stays_open() {
         let connections = Connections::default();
-        let peer: SocketAddr = "127.0.0.1:4002".parse().unwrap();
-        let io = tracked(&connections, peer);
-        let (_call, end) = connections.call_opened(peer).unwrap();
+        let io = tracked(&connections, key(4002));
+        let (_call, end) = connections.call_opened(key(4002)).unwrap();
         drop(end);
+        quiet().await;
         assert!(!is_closed(&io), "no call was given up on");
     }
 
-    #[test]
-    fn a_stopping_server_closes_connections_as_their_calls_end() {
+    #[tokio::test]
+    async fn a_stopping_server_closes_connections_once_their_calls_end() {
         let connections = Connections::default();
-        let idle_peer: SocketAddr = "127.0.0.1:4004".parse().unwrap();
-        let busy_peer: SocketAddr = "127.0.0.1:4005".parse().unwrap();
-        let idle = tracked(&connections, idle_peer);
-        let busy = tracked(&connections, busy_peer);
-        let (_call, end) = connections.call_opened(busy_peer).unwrap();
+        let idle = tracked(&connections, key(4004));
+        let busy = tracked(&connections, key(4005));
+        let (_call, end) = connections.call_opened(key(4005)).unwrap();
         connections.stopping();
+        quiet().await;
         assert!(is_closed(&idle), "nothing is served on it");
         assert!(!is_closed(&busy), "a call is still served");
         drop(end);
+        quiet().await;
         assert!(is_closed(&busy), "its last call ended");
+    }
+
+    #[test]
+    fn connections_from_one_peer_to_two_local_addresses_are_told_apart() {
+        let connections = Connections::default();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 4006));
+        let first = connections.track((), Some(peer), Some(SocketAddr::from(([127, 0, 0, 1], 1))));
+        let _second =
+            connections.track((), Some(peer), Some(SocketAddr::from(([127, 0, 0, 2], 1))));
+        assert_eq!(connections.open.lock().unwrap().len(), 2);
+        drop(first);
+        assert_eq!(connections.open.lock().unwrap().len(), 1);
     }
 
     #[test]
     fn a_dropped_connection_is_forgotten() {
         let connections = Connections::default();
-        let peer: SocketAddr = "127.0.0.1:4003".parse().unwrap();
-        drop(tracked(&connections, peer));
-        assert!(connections.call_opened(peer).is_none());
+        drop(tracked(&connections, key(4003)));
+        assert!(connections.call_opened(key(4003)).is_none());
     }
 }
