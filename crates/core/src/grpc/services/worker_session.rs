@@ -81,6 +81,7 @@ use orcher_monitoring::metrics::worker_session::{self as session_metrics, Handed
 use orcher_proto::orcher::v1::cancel_requested;
 
 mod cancels;
+use crate::grpc::connections::Call;
 use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
 use crate::worker::liveness::PollPresence;
 use crate::worker::registry::WorkerTransport;
@@ -131,6 +132,12 @@ pub struct SessionSettings {
     pub retry_after: Duration,
     /// Tells every session when the engine is stopping.
     pub stop: EngineStop,
+    /// How long after the engine begins to stop a worker has to leave its
+    /// session. A worker that reads the stream leaves it as soon as it reads
+    /// the drain request; one still on it then is taken to have stopped
+    /// reading (a frozen process, a lost network), and the session is closed,
+    /// with its connection when nothing else is served on it.
+    pub move_timeout: Duration,
 }
 
 /// The engine stopping, as its sessions hear of it.
@@ -184,6 +191,7 @@ impl Default for SessionSettings {
             worker_instances: None,
             actor_heartbeat: Duration::from_secs(10),
             stop: EngineStop::default(),
+            move_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -1655,11 +1663,18 @@ where
                     }
                 }
                 () = sleep_until_or_never(close_by) => {
-                    info!(
+                    warn!(
                         identity = %self.shared.hello.identity,
                         worker_instance_id = %self.shared.hello.worker_instance_id,
-                        "worker session: still open as the engine stops; closing it"
+                        "worker session: the worker has not left it as the engine stops; \
+                         closing it, and its connection if nothing else is served on it"
                     );
+                    // What is queued for a worker that stopped reading holds
+                    // the stream open, and the server with it: given up on,
+                    // the call no longer keeps its connection open.
+                    if let Some(call) = self.shared.caller.extensions.get::<Call>() {
+                        call.abandon();
+                    }
                     break None;
                 }
                 _ = actor_heartbeat.tick() => {
@@ -1686,12 +1701,13 @@ where
                 }
                 Some(token) = self.stopped.recv() => {
                     self.shared.running_tasks.lock().expect("running tasks lock").remove(&token);
-                    self.shared
-                        .send(engine_message::Message::Cancel(CancelRequested {
+                    tokio::select! {
+                        _ = self.shared.send(engine_message::Message::Cancel(CancelRequested {
                             target: Some(cancel_requested::Target::TaskToken(token)),
                             reason: String::new(),
-                        }))
-                        .await;
+                        })) => {}
+                        () = sleep_until_or_never(close_by) => {}
+                    }
                 }
                 () = self.shared.out.closed() => break None,
             }
@@ -1736,7 +1752,8 @@ where
     /// The engine is stopping: take no more work and ask the worker to end
     /// the stream by `close_by`.
     async fn engine_stopping(&mut self, close_by: tokio::time::Instant) {
-        self.close_by = Some(close_by);
+        self.close_by =
+            Some(close_by.min(tokio::time::Instant::now() + self.shared.settings.move_timeout));
         // Requests from now on are answered with no work started for the
         // worker (the engine is stopping), so only these need waiting for.
         self.replies_at_stop = std::mem::take(&mut self.replies);
@@ -1765,12 +1782,15 @@ where
         }
         self.drain_sent = true;
         let deadline = close_by.saturating_duration_since(tokio::time::Instant::now());
-        self.shared
-            .send(engine_message::Message::Drain(DrainRequested {
+        // Not past the session's close time: a worker that stopped reading
+        // leaves no room for it.
+        tokio::select! {
+            _ = self.shared.send(engine_message::Message::Drain(DrainRequested {
                 deadline: prost_types::Duration::try_from(deadline).ok(),
                 reason: "the engine is shutting down".to_string(),
-            }))
-            .await;
+            })) => {}
+            () = tokio::time::sleep_until(close_by) => {}
+        }
         debug!(
             identity = %self.shared.hello.identity,
             deadline_ms = deadline.as_millis() as u64,

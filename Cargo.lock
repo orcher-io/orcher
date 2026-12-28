@@ -2798,6 +2798,7 @@ dependencies = [
  "hex",
  "hmac",
  "http",
+ "http-body",
  "hyper-util",
  "jiff 0.2.16",
  "jsonwebtoken",
