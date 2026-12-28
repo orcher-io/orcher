@@ -22,7 +22,9 @@ FROM (
     FROM database_layouts
 ) n
 WHERE l.databases = n.databases AND l.vshards = n.vshards AND l.epoch IS NULL;
+-- contract: database_layouts is new since v0.7.21 (V127); no released engine reads or writes it.
 ALTER TABLE database_layouts ALTER COLUMN epoch SET NOT NULL;
+-- contract: database_layouts is new since v0.7.21 (V127); no released engine reads or writes it.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_database_layouts_epoch ON database_layouts (epoch);
 
 -- The list new runs are made under.
