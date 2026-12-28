@@ -29,6 +29,7 @@
 //! and nothing is closed.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -130,6 +131,7 @@ impl Connections {
             io,
             close,
             tracked: key.map(|key| (self.clone(), key)),
+            linger: None,
         }
     }
 
@@ -279,7 +281,20 @@ pub struct ClosableIo<T> {
     io: T,
     close: Arc<CloseSignal>,
     tracked: Option<(Connections, Key)>,
+    /// Once the server has shut its side: until when what the client still
+    /// sends is read and dropped, see [`LINGER`].
+    linger: Option<Pin<Box<tokio::time::Sleep>>>,
 }
+
+/// How long a connection the server has finished with is kept open, reading
+/// and dropping what the client still sends, until the client closes it.
+///
+/// Closed with unread data from the client (a window update, a ping), a TCP
+/// connection is reset rather than ended, and the client's system throws away
+/// what it had received and not yet handed to the client: the end of the
+/// last answers, though the server sent them all. Read until the client
+/// closes, the connection ends after everything sent has been delivered.
+pub const LINGER: Duration = Duration::from_secs(2);
 
 impl<T> ClosableIo<T> {
     /// The connection itself.
@@ -316,7 +331,9 @@ impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ClosableIo<T> {
     }
 }
 
-impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ClosableIo<T> {
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
+    for ClosableIo<T>
+{
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -354,8 +371,32 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ClosableIo<T> {
         Pin::new(&mut self.io).poll_flush(cx)
     }
 
+    /// Shut the server's side, then read and drop what the client still
+    /// sends until it closes its own, for at most [`LINGER`]; see there. Not
+    /// for a connection the engine closed: its client is taken to be gone.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        let this = &mut *self;
+        if this.linger.is_none() {
+            std::task::ready!(Pin::new(&mut this.io).poll_shutdown(cx))?;
+            this.linger = Some(Box::pin(tokio::time::sleep(LINGER)));
+        }
+        let mut scratch = [0u8; 8192];
+        loop {
+            if this.close.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buf = tokio::io::ReadBuf::new(&mut scratch);
+            match Pin::new(&mut this.io).poll_read(cx, &mut buf) {
+                // Read and dropped: the client is still sending.
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => continue,
+                // The client closed its side too, or the connection failed.
+                Poll::Ready(_) => return Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    let linger = this.linger.as_mut().expect("set above");
+                    return linger.as_mut().poll(cx).map(Ok);
+                }
+            }
+        }
     }
 }
 
@@ -561,6 +602,41 @@ mod tests {
         assert_eq!(connections.open.lock().unwrap().len(), 2);
         drop(first);
         assert_eq!(connections.open.lock().unwrap().len(), 1);
+    }
+
+    /// A connection the server is done with is not reset while the client
+    /// still sends: the client receives every byte the server wrote.
+    #[tokio::test]
+    async fn a_finished_connection_delivers_everything_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const ANSWER: usize = 4 * 1024 * 1024;
+        for _ in 0..20 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let mut io = Connections::default().track(stream, Some(peer), None);
+                // Wait for the client's frames, left unread, as a server that
+                // has finished leaves a window update.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                io.write_all(&vec![b'a'; ANSWER]).await.unwrap();
+                io.shutdown().await.unwrap();
+            });
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"frames the server never reads")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut answer = Vec::new();
+            client
+                .read_to_end(&mut answer)
+                .await
+                .expect("the connection ended, not reset");
+            assert_eq!(answer.len(), ANSWER);
+            drop(client);
+            server.await.unwrap();
+        }
     }
 
     #[test]
