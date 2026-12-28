@@ -152,7 +152,7 @@ impl ScheduleRepository {
     /// passed to `processing` status. Multiple orchestrator instances can safely
     /// call this concurrently — each will claim a disjoint set of schedules.
     pub async fn claim_ready_schedules(&self, batch_size: usize) -> OrcherResult<Vec<Schedule>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE schedules
             SET status = 'processing', updated_at = NOW()
@@ -168,7 +168,7 @@ impl ScheduleRepository {
             )
             RETURNING {SCHEDULE_COLUMNS}
             "#
-        ))
+        )))
         .bind(batch_size as i64)
         .fetch_all(&self.pool)
         .await
@@ -330,11 +330,11 @@ impl ScheduleRepository {
         namespace: Option<&str>,
         name: &str,
     ) -> OrcherResult<Option<Schedule>> {
-        sqlx::query_as::<_, Schedule>(&format!(
+        sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules \
              WHERE organization_id IS NOT DISTINCT FROM $1 \
                AND namespace IS NOT DISTINCT FROM $2 AND name = $3"
-        ))
+        )))
         .bind(organization_id)
         .bind(namespace)
         .bind(name)
@@ -348,10 +348,10 @@ impl ScheduleRepository {
     /// Rename `schedule` to `name`, if it still has its name and `name` is
     /// free in its namespace; `None` otherwise.
     async fn rename(&self, schedule: &Schedule, name: &str) -> OrcherResult<Option<Schedule>> {
-        let renamed = sqlx::query_as::<_, Schedule>(&format!(
+        let renamed = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "UPDATE schedules SET name = $2, updated_at = NOW() \
              WHERE id = $1 AND name = $3 RETURNING {SCHEDULE_COLUMNS}"
-        ))
+        )))
         .bind(schedule.id.as_uuid())
         .bind(name)
         .bind(&schedule.name)
@@ -369,7 +369,7 @@ impl ScheduleRepository {
     /// Insert `entity` unless a schedule of that name is in its namespace
     /// already; `None` then.
     async fn insert_unless_named(&self, entity: &Schedule) -> OrcherResult<Option<Schedule>> {
-        let schedule = sqlx::query_as::<_, Schedule>(&format!(
+        let schedule = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO schedules (
                 id, organization_id, name, description, cron_expression, timezone, enabled,
@@ -381,7 +381,7 @@ impl ScheduleRepository {
             ON CONFLICT DO NOTHING
             RETURNING {SCHEDULE_COLUMNS}
             "#
-        ))
+        )))
         .bind(entity.id.as_uuid())
         .bind(entity.organization_id)
         .bind(&entity.name)
@@ -585,7 +585,7 @@ impl ScheduleRepository {
         );
         let mut of_fire: HashMap<uuid::Uuid, Vec<Run>> = HashMap::new();
         for pool in self.run_pools() {
-            let found: Vec<Run> = sqlx::query_as(&sql)
+            let found: Vec<Run> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                 .bind(&fire_ids)
                 .bind(&runs)
                 .bind(&workflow_ids)
@@ -756,9 +756,9 @@ impl CrudOperations<Schedule, ScheduleId> for ScheduleRepository {
     async fn find_by_id(&self, id: ScheduleId) -> OrcherResult<Option<Schedule>> {
         debug!("Finding schedule by id: {}", id);
 
-        let schedule = sqlx::query_as::<_, Schedule>(&format!(
+        let schedule = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = $1"
-        ))
+        )))
         .bind(id.as_uuid())
         .fetch_optional(&self.pool)
         .await
@@ -887,9 +887,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     async fn find_all_schedules(&self) -> OrcherResult<Vec<Schedule>> {
         debug!("Finding all schedules");
 
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY created_at DESC"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
@@ -906,9 +906,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     async fn find_by_status(&self, status: ScheduleStatus) -> OrcherResult<Vec<Schedule>> {
         debug!("Finding schedules by status: {:?}", status);
 
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE status = $1"
-        ))
+        )))
         .bind(status)
         .fetch_all(&self.pool)
         .await
@@ -930,7 +930,7 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     async fn find_ready_to_run(&self) -> OrcherResult<Vec<Schedule>> {
         debug!("Finding schedules ready to run");
 
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {SCHEDULE_COLUMNS} FROM schedules
             WHERE enabled = true
@@ -939,7 +939,7 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
               AND next_run_at <= $1
             ORDER BY next_run_at ASC
             "#
-        ))
+        )))
         .bind(Timestamptz::now())
         .fetch_all(&self.pool)
         .await
@@ -957,9 +957,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     async fn find_by_name_pattern(&self, pattern: &str) -> OrcherResult<Vec<Schedule>> {
         debug!("Finding schedules by name pattern: {}", pattern);
 
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE name ILIKE $1"
-        ))
+        )))
         .bind(format!("%{}%", pattern))
         .fetch_all(&self.pool)
         .await
@@ -1206,9 +1206,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     }
 
     async fn find_by_tag(&self, tag: &str) -> OrcherResult<Vec<Schedule>> {
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE $1 = ANY(tags)"
-        ))
+        )))
         .bind(tag)
         .fetch_all(&self.pool)
         .await
@@ -1223,9 +1223,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     }
 
     async fn find_by_cron_expression(&self, cron_expression: &str) -> OrcherResult<Vec<Schedule>> {
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE cron_expression = $1"
-        ))
+        )))
         .bind(cron_expression)
         .fetch_all(&self.pool)
         .await
@@ -1240,9 +1240,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     }
 
     async fn find_by_creator(&self, created_by: &str) -> OrcherResult<Vec<Schedule>> {
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE created_by = $1"
-        ))
+        )))
         .bind(created_by)
         .fetch_all(&self.pool)
         .await
@@ -1257,9 +1257,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     }
 
     async fn find_completed_schedules(&self) -> OrcherResult<Vec<Schedule>> {
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE status = 'completed'"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
@@ -1273,7 +1273,7 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     }
 
     async fn find_schedules_to_complete(&self) -> OrcherResult<Vec<Schedule>> {
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {SCHEDULE_COLUMNS} FROM schedules
             WHERE status = 'active'
@@ -1282,7 +1282,7 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
                 OR (end_date IS NOT NULL AND end_date <= NOW())
               )
             "#
-        ))
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
@@ -1313,9 +1313,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     }
 
     async fn find_by_timezone(&self, timezone: &str) -> OrcherResult<Vec<Schedule>> {
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE timezone = $1"
-        ))
+        )))
         .bind(timezone)
         .fetch_all(&self.pool)
         .await
@@ -1372,9 +1372,9 @@ impl ScheduleRepositoryTrait for ScheduleRepository {
     async fn find_active_schedules(&self) -> OrcherResult<Vec<Schedule>> {
         debug!("Finding active schedules");
 
-        let schedules = sqlx::query_as::<_, Schedule>(&format!(
+        let schedules = sqlx::query_as::<_, Schedule>(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE enabled = true AND status = 'active'"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {

@@ -723,12 +723,12 @@ async fn a_failed_dispatch_check_does_not_fail_the_completion() {
 
     // The outbox refuses this workflow's rows for now.
     let refuse = format!("undispatched_refuse_{}", id.simple());
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {refuse}() RETURNS trigger LANGUAGE plpgsql AS \
          $$ BEGIN RAISE EXCEPTION 'outbox unavailable'; END $$; \
          CREATE TRIGGER {refuse} BEFORE INSERT ON outbox_queue FOR EACH ROW \
          WHEN (NEW.workflow_id = '{id}') EXECUTE FUNCTION {refuse}();"
-    ))
+    )))
     .execute(&pool)
     .await
     .expect("make the outbox refuse the workflow's rows");
@@ -744,9 +744,9 @@ async fn a_failed_dispatch_check_does_not_fail_the_completion() {
     .await;
     assert_eq!(dispatches(&pool, id, "task-refused").await, 0);
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP TRIGGER {refuse} ON outbox_queue; DROP FUNCTION {refuse}();"
-    ))
+    )))
     .execute(&pool)
     .await
     .expect("let the outbox take the rows again");
@@ -784,7 +784,7 @@ async fn shard_database(pool: &PgPool) -> PgPool {
             .await
             .expect("look for the shard database");
     if !exists {
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(pool)
             .await
             .expect("create the shard database");

@@ -344,12 +344,10 @@ impl WorkflowCoordinator {
     ) -> OrcherResult<sqlx::Transaction<'_, sqlx::Postgres>> {
         let pool = self.pool_for(workflow_id);
         let Some(ownership) = self.shard_ownership.get().cloned() else {
-            return orcher_storage::begin(pool)
-                .await
-                .map_err(|e| OrcherError::Internal {
-                    message: format!("Failed to begin transaction: {}", e),
-                    source: None,
-                });
+            return pool.begin().await.map_err(|e| OrcherError::Internal {
+                message: format!("Failed to begin transaction: {}", e),
+                source: None,
+            });
         };
 
         match ownership
@@ -555,12 +553,14 @@ impl WorkflowCoordinator {
         let timer_id = orcher_common::types::identifiers::new_record_id();
 
         // Begin transaction
-        let mut tx = orcher_storage::begin(self.pool_for(workflow_id))
-            .await
-            .map_err(|e| OrcherError::Internal {
-                message: format!("Failed to begin transaction: {}", e),
-                source: None,
-            })?;
+        let mut tx =
+            self.pool_for(workflow_id)
+                .begin()
+                .await
+                .map_err(|e| OrcherError::Internal {
+                    message: format!("Failed to begin transaction: {}", e),
+                    source: None,
+                })?;
 
         if self
             .timers
@@ -643,9 +643,10 @@ impl WorkflowCoordinator {
     /// a timer was cancelled: a replay's cancel of a timer cancelled or fired
     /// already finds nothing to do.
     pub async fn cancel_timer(&self, workflow_id: Uuid, timer_name: &str) -> OrcherResult<bool> {
-        let mut tx = orcher_storage::begin(self.pool_for(workflow_id))
-            .await
-            .map_err(|e| OrcherError::internal(format!("Failed to begin transaction: {}", e)))?;
+        let mut tx =
+            self.pool_for(workflow_id).begin().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to begin transaction: {}", e))
+            })?;
         let cancelled = self
             .timers
             .cancel_fire_timer_in_tx(&mut tx, workflow_id, timer_name)
@@ -846,7 +847,8 @@ impl WorkflowCoordinator {
         &self,
         workflow_id: Uuid,
     ) -> OrcherResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-        orcher_storage::begin(self.pool_for(workflow_id))
+        self.pool_for(workflow_id)
+            .begin()
             .await
             .map_err(|e| OrcherError::Internal {
                 message: format!("Failed to begin transaction: {}", e),

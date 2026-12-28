@@ -87,7 +87,7 @@ async fn prepare() {
                 .await
                 .expect("look for a database");
         if !exists {
-            sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
                 .execute(&first)
                 .await
                 .expect("create a database");

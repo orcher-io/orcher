@@ -35,7 +35,7 @@ async fn three_runners_at_once_each_succeed_and_apply_the_schema_once() {
     let url = url();
     let database = format!("orcher_migrate_{}", uuid::Uuid::new_v4().simple());
     let mut admin = PgConnection::connect(&url).await.expect("connect");
-    sqlx::query(&format!("CREATE DATABASE {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&mut admin)
         .await
         .expect("create a fresh database");
@@ -63,10 +63,12 @@ async fn three_runners_at_once_each_succeed_and_apply_the_schema_once() {
         .await
         .expect("count versions");
     pool.close().await;
-    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
-        .execute(&mut admin)
-        .await
-        .expect("drop the database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {database} WITH (FORCE)"
+    )))
+    .execute(&mut admin)
+    .await
+    .expect("drop the database");
 
     assert!(failures.is_empty(), "every runner succeeds: {failures:?}");
     assert!(applied > 0);

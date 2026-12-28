@@ -1,30 +1,6 @@
-//! Starting a transaction so that it is always ended.
+//! Connections given back to the pool outside any transaction.
 
-use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Postgres, Transaction};
-
-/// Begin a transaction on a connection from `pool`.
-///
-/// The connection is taken in the caller's own wait, then the `BEGIN` runs
-/// in a task of its own, so it always finishes, even when the caller stops
-/// waiting (its request was cancelled, a `select!` took another branch). A
-/// transaction its caller no longer waits for is then dropped and rolled
-/// back.
-///
-/// Every transaction in the engine starts here: `clippy.toml` refuses
-/// sqlx's own `begin`.
-pub async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-    // The wait for a connection stays with the caller: a caller that gives
-    // up there leaves nothing waiting on its behalf.
-    let conn = pool.acquire().await?;
-    let started = tokio::spawn(Transaction::begin(conn, None));
-    started.await.map_err(|e| {
-        sqlx::Error::Io(std::io::Error::other(format!(
-            "the task beginning a transaction ended: {e}"
-        )))
-    })?
-}
 
 /// Whether a connection given back to the pool is outside any transaction,
 /// as it must be to be handed out again. The pool closes one that is not
@@ -59,17 +35,55 @@ pub fn connections_left_in_a_transaction() -> u64 {
     LEFT_IN_A_TRANSACTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `options`, closing a connection that comes back to the pool inside a
-/// transaction instead of handing it out again: a second guard, behind
-/// [`begin`], for any way a transaction is left without an end.
+/// How often a pool checks a connection given back to it, at most: see
+/// [`close_connections_left_in_a_transaction`].
+pub const RELEASE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `options`, checking a connection that comes back to the pool, at most once
+/// each [`RELEASE_CHECK_INTERVAL`], and closing it instead of handing it out
+/// again if it is still inside a transaction.
+///
+/// sqlx ends a transaction whose caller goes away, so this should never
+/// find one. Checking every release costs a round trip each time; a sample
+/// costs nothing measurable and still says, with a warning and
+/// [`connections_left_in_a_transaction`], soon after a change brings such
+/// connections back.
 pub fn close_connections_left_in_a_transaction(options: PgPoolOptions) -> PgPoolOptions {
-    options.after_release(|conn, _meta| {
+    check_released_connections_every(options, RELEASE_CHECK_INTERVAL)
+}
+
+/// [`close_connections_left_in_a_transaction`], checking at most once each
+/// `interval`; every release when it is zero.
+pub fn check_released_connections_every(
+    options: PgPoolOptions,
+    interval: std::time::Duration,
+) -> PgPoolOptions {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    let origin = std::time::Instant::now();
+    // When this pool last checked a connection, in nanoseconds since
+    // `origin`, plus one; zero for never.
+    let last = Arc::new(AtomicU64::new(0));
+    let interval = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+    options.after_release(move |conn, _meta| {
+        let last = Arc::clone(&last);
         Box::pin(async move {
+            let now = u64::try_from(origin.elapsed().as_nanos())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            let previous = last.load(Ordering::Relaxed);
+            let due = previous == 0 || now.saturating_sub(previous) >= interval;
+            if !due
+                || last
+                    .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return Ok(true);
+            }
             if outside_any_transaction(conn).await {
                 return Ok(true);
             }
-            let closed =
-                LEFT_IN_A_TRANSACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let closed = LEFT_IN_A_TRANSACTION.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(
                 closed,
                 "Closed a connection given back to the pool inside a transaction"
@@ -79,60 +93,10 @@ pub fn close_connections_left_in_a_transaction(options: PgPoolOptions) -> PgPool
     })
 }
 
-/// A pooled connection that a transaction can start on, through
-/// [`begin_on`]. One dropped while a `BEGIN` on it was unanswered is closed
-/// instead of going back to the pool.
-pub struct BeginnableConnection {
-    conn: PoolConnection<Postgres>,
-    beginning: bool,
-}
-
-impl BeginnableConnection {
-    /// `conn`, ready for [`begin_on`].
-    pub fn new(conn: PoolConnection<Postgres>) -> Self {
-        Self {
-            conn,
-            beginning: false,
-        }
-    }
-}
-
-impl std::ops::Deref for BeginnableConnection {
-    type Target = sqlx::PgConnection;
-    fn deref(&self) -> &Self::Target {
-        &self.conn
-    }
-}
-
-impl std::ops::DerefMut for BeginnableConnection {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.conn
-    }
-}
-
-impl Drop for BeginnableConnection {
-    fn drop(&mut self) {
-        if self.beginning {
-            self.conn.close_on_drop();
-        }
-    }
-}
-
-/// Begin a transaction on `conn`. A caller that stops waiting before the
-/// `BEGIN` is answered leaves `conn` to be closed when it is dropped.
-pub async fn begin_on(
-    conn: &mut BeginnableConnection,
-) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-    conn.beginning = true;
-    #[allow(clippy::disallowed_methods)]
-    let tx = sqlx::Connection::begin(&mut *conn.conn).await?;
-    conn.beginning = false;
-    Ok(tx)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::PgPool;
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -142,7 +106,7 @@ mod tests {
         let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
         let options = PgPoolOptions::new().max_connections(1);
         let options = if checked {
-            close_connections_left_in_a_transaction(options)
+            check_released_connections_every(options, Duration::ZERO)
         } else {
             options
         };
@@ -158,7 +122,7 @@ mod tests {
     /// the pool closes.
     /// Step `n` polls the begin for `n * 2.5` µs, then drops it unless it
     /// finished.
-    async fn rows_kept_after_begins_given_up<F, Fut>(checked: bool, steps: u32, begin: F) -> u32
+    async fn rows_kept_after_begins_given_up<F, Fut>(steps: u32, begin: F) -> u32
     where
         F: Fn(PgPool) -> Fut,
         Fut: std::future::Future,
@@ -168,12 +132,14 @@ mod tests {
         };
         let reader = PgPool::connect(&url).await.expect("connect a reader");
         let name = format!("begin_given_up_{}", Uuid::new_v4().simple());
-        sqlx::raw_sql(&format!("CREATE TABLE {name} (n int primary key)"))
-            .execute(&reader)
-            .await
-            .expect("create the table");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE {name} (n int primary key)"
+        )))
+        .execute(&reader)
+        .await
+        .expect("create the table");
         for step in 0..steps {
-            let pool = one_connection(checked).await;
+            let pool = one_connection(false).await;
             {
                 let begin = begin(pool.clone());
                 let mut begin = std::pin::pin!(begin);
@@ -187,17 +153,20 @@ mod tests {
                 }
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
-            sqlx::raw_sql(&format!("INSERT INTO {name} VALUES ({step})"))
-                .execute(&pool)
-                .await
-                .expect("insert");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {name} VALUES ({step})"
+            )))
+            .execute(&pool)
+            .await
+            .expect("insert");
             pool.close().await;
         }
-        let (kept,): (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM {name}"))
-            .fetch_one(&reader)
-            .await
-            .expect("count");
-        sqlx::raw_sql(&format!("DROP TABLE {name}"))
+        let (kept,): (i64,) =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {name}")))
+                .fetch_one(&reader)
+                .await
+                .expect("count");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {name}")))
             .execute(&reader)
             .await
             .expect("drop the table");
@@ -210,40 +179,92 @@ mod tests {
     #[ignore] // Requires PostgreSQL
     async fn a_begin_given_up_still_ends() {
         let kept =
-            rows_kept_after_begins_given_up(false, 200, |pool| async move { begin(&pool).await })
-                .await;
+            rows_kept_after_begins_given_up(200, |pool| async move { pool.begin().await }).await;
         assert_eq!(kept, 200);
     }
 
-    /// Without the helper, the release check closes a connection given back
-    /// inside a transaction, and only those.
+    /// A begin on a held connection given up at any point is still ended.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL
+    async fn a_begin_on_a_held_connection_given_up_still_ends() {
+        let kept = rows_kept_after_begins_given_up(200, |pool| async move {
+            let mut conn = pool.acquire().await.expect("acquire");
+            let _ = sqlx::Connection::begin(&mut *conn).await;
+        })
+        .await;
+        assert_eq!(kept, 200);
+    }
+
+    /// A connection given back inside a transaction is closed, so the
+    /// statements after it commit; one given back outside is kept.
     #[tokio::test]
     #[ignore] // Requires PostgreSQL
     async fn a_connection_given_back_inside_a_transaction_is_closed() {
-        let before = connections_left_in_a_transaction();
-        let kept = rows_kept_after_begins_given_up(true, 200, |pool| async move {
-            #[allow(clippy::disallowed_methods)]
-            pool.begin().await
-        })
-        .await;
-        assert_eq!(kept, 200);
-        let closed = connections_left_in_a_transaction() - before;
-        // Only the begins given up mid-flight leave one open; the others
-        // finish or never start, and their connections are kept.
-        assert!(closed > 0 && closed < 150, "closed {closed}");
+        if std::env::var("TEST_DATABASE_URL").is_err() {
+            return;
+        }
+        let pool = one_connection(true).await;
+        let closed = connections_left_in_a_transaction();
+        let backend = |pool: PgPool| async move {
+            let (pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+                .fetch_one(&pool)
+                .await
+                .expect("pid");
+            pid
+        };
+        let first = backend(pool.clone()).await;
+        assert_eq!(backend(pool.clone()).await, first, "kept when outside");
+        {
+            let mut conn = pool.acquire().await.expect("acquire");
+            // raw-begin: allow
+            sqlx::raw_sql("BEGIN")
+                .execute(&mut *conn)
+                .await
+                .expect("begin");
+        }
+        assert_ne!(backend(pool.clone()).await, first, "closed when inside");
+        assert_eq!(connections_left_in_a_transaction(), closed + 1);
     }
 
-    /// A begin on a held connection given up at any point closes that
-    /// connection instead of giving it back inside a transaction.
+    /// A sampling pool checks the first connection given back, then none
+    /// until its interval has passed.
     #[tokio::test]
     #[ignore] // Requires PostgreSQL
-    async fn a_begin_on_a_connection_given_up_closes_it() {
-        let kept = rows_kept_after_begins_given_up(false, 200, |pool| async move {
-            let mut conn = BeginnableConnection::new(pool.acquire().await.expect("acquire"));
-            let _ = begin_on(&mut conn).await;
-        })
-        .await;
-        assert_eq!(kept, 200);
+    async fn a_sampling_pool_checks_once_per_interval() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = check_released_connections_every(
+            PgPoolOptions::new().max_connections(1),
+            Duration::from_secs(3600),
+        )
+        .connect(&url)
+        .await
+        .expect("connect");
+        let backend = |pool: PgPool| async move {
+            let (pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+                .fetch_one(&pool)
+                .await
+                .expect("pid");
+            pid
+        };
+        let leave_open = |pool: PgPool| async move {
+            let mut conn = pool.acquire().await.expect("acquire");
+            // raw-begin: allow
+            sqlx::raw_sql("BEGIN")
+                .execute(&mut *conn)
+                .await
+                .expect("begin");
+        };
+        let first = backend(pool.clone()).await;
+        let second = backend(pool.clone()).await;
+        assert_eq!(first, second, "checked once, and kept");
+        leave_open(pool.clone()).await;
+        assert_eq!(
+            backend(pool.clone()).await,
+            first,
+            "not checked again within the interval"
+        );
     }
 
     /// A connection is outside any transaction until one begins, and inside
@@ -259,6 +280,7 @@ mod tests {
         for _ in 0..100 {
             assert!(outside_any_transaction(&mut conn).await);
         }
+        // raw-begin: allow
         sqlx::raw_sql("BEGIN")
             .execute(&mut *conn)
             .await

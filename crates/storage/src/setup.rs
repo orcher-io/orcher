@@ -101,6 +101,7 @@ use crate::migrations::sql::postgres::{
     V118_ACTOR_NAMESPACES, V119_WORKER_INSTANCE_RELEASES, V120_NAMESPACE_RETENTION_APPLIES,
     V121_SCHEDULE_NAME_PER_NAMESPACE, V122_RUN_READY_AT, V123_EVENT_SENDS,
     V124_JOURNAL_SEND_LOOKUP, V125_JOURNAL_RUN_STATISTICS, V126_ACTOR_KEY_HOLDERS,
+    V127_DATABASE_LAYOUTS, V128_DATABASE_LIST_NUMBERS,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -1006,6 +1007,16 @@ fn get_migrations() -> Vec<MigrationDef> {
             description: "actor_key_holders",
             sql: V126_ACTOR_KEY_HOLDERS,
         },
+        MigrationDef {
+            version: 127,
+            description: "database_layouts",
+            sql: V127_DATABASE_LAYOUTS,
+        },
+        MigrationDef {
+            version: 128,
+            description: "database_list_numbers",
+            sql: V128_DATABASE_LIST_NUMBERS,
+        },
     ]
 }
 
@@ -1291,7 +1302,9 @@ async fn apply_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
                 if is_comment_only {
                     continue;
                 }
-                conn.execute(stmt).await.map_err(failed)?;
+                conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(stmt)))
+                    .await
+                    .map_err(failed)?;
             }
 
             // A CONCURRENTLY build that fails partway leaves an INVALID index
@@ -1318,7 +1331,7 @@ async fn apply_migrations(pool: &sqlx::PgPool) -> OrcherResult<()> {
 
             record_migration(&mut conn, migration).await?;
         } else {
-            let mut tx = crate::begin(pool).await.map_err(|e| {
+            let mut tx = pool.begin().await.map_err(|e| {
                 orcher_common::error::OrcherError::internal(format!(
                     "Failed to start transaction: {}",
                     e
@@ -2043,11 +2056,13 @@ mod tests {
             "{}_behind_shard",
             options.get_database().unwrap_or("orcher_test")
         );
-        sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-            .execute(&primary)
-            .await
-            .expect("drop a leftover shard database");
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(&primary)
+        .await
+        .expect("drop a leftover shard database");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&primary)
             .await
             .expect("create the shard database");
@@ -2085,9 +2100,11 @@ mod tests {
             .expect("a current shard lets the start go ahead");
 
         shard.close().await;
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-            .execute(&primary)
-            .await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(&primary)
+        .await;
     }
 
     /// The test database's URL, or, given `database`, the URL of that
@@ -2117,9 +2134,11 @@ mod tests {
         let admin = sqlx::PgPool::connect(&test_url_for(None))
             .await
             .expect("connect to the test database");
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-            .execute(&admin)
-            .await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await;
         result.expect("set up a development database");
     }
 

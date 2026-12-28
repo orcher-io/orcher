@@ -214,10 +214,10 @@ async fn died_ago(pool: &PgPool, dbs: &[&PgPool], engine: &Engine, secs: i64) {
     .expect("age the heartbeat");
     for db in dbs {
         for table in ["workflow_executions", "matching_partitions"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {table} SET claimed_at = claimed_at - make_interval(secs => $2) \
                  WHERE claimed_on_node = $1"
-            ))
+            )))
             .bind(&engine.node)
             .bind(secs as f64)
             .execute(*db)
@@ -710,7 +710,7 @@ async fn shard_database(pool: &PgPool) -> PgPool {
             .await
             .expect("look for the shard database");
     if !exists {
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(pool)
             .await
             .expect("create the shard database");

@@ -404,7 +404,7 @@ impl OutboxRepository {
             ),
             shard = shard_predicate("oq", 4),
         );
-        let tasks = sqlx::query_as::<_, OutboxTask>(&sql)
+        let tasks = sqlx::query_as::<_, OutboxTask>(sqlx::AssertSqlSafe(&*sql))
             .bind(organization_id)
             .bind(batch_size as i64)
             .bind(&include_types)
@@ -572,7 +572,7 @@ impl OutboxRepository {
             ),
             selected = selected,
         );
-        let tasks = sqlx::query_as::<_, OutboxTask>(&sql)
+        let tasks = sqlx::query_as::<_, OutboxTask>(sqlx::AssertSqlSafe(&*sql))
             .bind(organization_id)
             .bind(batch_size as i64)
             .bind(task_queue)

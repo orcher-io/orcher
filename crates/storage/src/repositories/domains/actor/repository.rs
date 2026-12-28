@@ -529,7 +529,7 @@ impl ActorStateRepository {
         }
 
         // Build and execute query with bindings
-        let mut query_builder = sqlx::query_as::<_, ActorState>(&query);
+        let mut query_builder = sqlx::query_as::<_, ActorState>(sqlx::AssertSqlSafe(&*query));
 
         if let Some(ref pattern) = filter.key_pattern {
             query_builder = query_builder.bind(pattern);

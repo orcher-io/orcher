@@ -21,7 +21,8 @@ uuid = ["dep:uuid"]
 validation = []
 monitoring = ["dep:tracing"]
 test-utils = []
-rand = ["dep:rand"]
+# Kept so builds naming it still work: nothing here uses random numbers.
+rand = []
 postgres = ["dep:sqlx"]
 
 [dependencies]
@@ -41,7 +42,6 @@ uuid = { workspace = true, optional = true, features = ["serde", "v4", "v7", "st
 # Error handling
 
 # Utilities
-rand = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
 # Tokio utilities
