@@ -53,6 +53,29 @@ is missing). The release pull request names that section with its version.
   heartbeats, and its operations are failed only once those heartbeats
   stop. A worker session that ends without a graceful stop still frees its
   keys at once.
+- **Settings the engine could not use now stop it from starting.** Before,
+  an engine started with them and kept its defaults without a word.
+  - A config file key the engine has no setting for (a typo such as
+    `grpc_adr`, or a section such as `[tuning]`) is refused, named in the
+    error. Check your file against `config.example.toml` before you upgrade.
+  - The `[orchestrator]` and `[health]` sections were never read. A file
+    with them still loads, with a warning that names them; delete them.
+  - A number or on/off environment setting that cannot be read, such as
+    `ORCHER_PG_MAX_CONNECTIONS=many` or `ORCHER_CLUSTER_ENABLED=enabled`, is
+    refused, with the setting and what it takes. Every on/off setting now
+    takes `1`, `true`, `on` or `yes`, and `0`, `false`, `off` or `no`, in
+    any case. Before, some read only `true` and `1`, so
+    `ORCHER_CLUSTER_ENABLED=yes` started a single engine; it now starts a
+    clustered one.
+- **`[logging]` in the config file works.** `level` and `format` were
+  ignored. `format` takes `compact`, `json`, `pretty` or `bunyan`; a file
+  with another value (the shipped `development.toml` had `text`) stops the
+  start unless `--log-format` or `LOG_FORMAT` sets one. The command line
+  (`--log-level`, `--log-format`) and the environment (`LOG_LEVEL`,
+  `LOG_FORMAT`) still win over the file.
+- **The `--coordination-mode` flag is removed.** It only logged its value.
+  An engine started with it refuses the unknown flag: drop it. The
+  `COORDINATION_MODE` environment variable is ignored with a warning.
 - An actor call's `timeout_ms` is honoured. Before, the engine ignored it:
   a call waited until a worker answered, or for the engine's completion
   timeout (300 seconds). Now a call is answered with status `TIMEOUT` and
