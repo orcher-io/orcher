@@ -7,7 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## 0.7.23
+## Unreleased
 
 - A worker killed while it runs an exclusive actor operation frees the
   operation's key within about 25 seconds, instead of once its heartbeats
@@ -37,6 +37,9 @@ is missing). The release pull request names that section with its version.
   heartbeats, and its operations are failed only once those heartbeats
   stop. A worker session that ends without a graceful stop still frees its
   keys at once.
+
+## 0.7.23
+
 - **Shard databases can be added.** Before, a run's database was worked
   out from its id and the number of databases, so adding one, with engines
   running or all stopped, sent about half of the open runs' requests to the
