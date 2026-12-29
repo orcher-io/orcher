@@ -126,11 +126,23 @@ impl EventDelivery {
     /// nowhere to deliver it, as a send to a missing workflow always was.
     /// An error leaves it owed, for a sweep to try again; the target saves it
     /// once whatever the number of attempts.
+    ///
+    /// A send waits while an earlier send from the same run to the same
+    /// target is owed, so the target gets them in the order they were sent:
+    /// it is left owed, and the sweep delivers it after the earlier one.
     pub async fn deliver_send(
         &self,
         send: &orcher_storage::repositories::domains::journal::EventSend,
     ) -> OrcherResult<()> {
         use orcher_storage::repositories::domains::workflow_execution::RunRef;
+        if self.journal.earlier_send_owed(send).await? {
+            tracing::debug!(
+                send_id = %send.send_id,
+                target_workflow_id = %send.target_workflow_id,
+                "Sent event waits for an earlier send to the same workflow"
+            );
+            return self.journal.defer_event_send(send, SEND_BACKOFF).await;
+        }
         let target = self
             .executions
             .find_run(RunRef {

@@ -47,14 +47,6 @@ http_addr = "127.0.0.1:8001"
 # High concurrent streams for benchmark load
 max_concurrent_streams = 2000
 
-[orchestrator]
-# Support up to 100 workers for scaling tests
-max_workers = 100
-# High concurrent task limit for benchmark
-max_concurrent_tasks = 5000
-# Extended heartbeat timeout for benchmark stability
-heartbeat_timeout_secs = 300
-
 [storage]
 database_url = "postgresql://localhost:5432/orcher"
 
@@ -63,10 +55,6 @@ database_url = "postgresql://localhost:5432/orcher"
 # Set to "debug" for troubleshooting
 level = "info"
 format = "json"
-
-[health]
-readiness_enabled = true
-liveness_enabled = true
 
 # ============================================================================
 # Polling Configuration - Extended for Benchmark Stability
