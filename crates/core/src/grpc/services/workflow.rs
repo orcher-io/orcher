@@ -113,7 +113,9 @@ impl WorkflowCompletionNotifier {
 use crate::engine::dispatch::PollingManager;
 use crate::engine::queues::ScheduleQueue;
 use crate::grpc::runs::find_named_run;
-use crate::grpc::services::pending_answers::wait_for_answer;
+use crate::grpc::services::pending_answers::{
+    wait_for_answer, ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE,
+};
 use crate::grpc::services::query_dispatch::PendingQueryRegistry;
 use crate::grpc::services::update_dispatch::PendingUpdateRegistry;
 use crate::utils::payload_handler::decode_input_payload;
@@ -134,6 +136,20 @@ const DEFAULT_RESULT_TIMEOUT_SECS: i64 = 60;
 /// How often a question that no activation has carried yet checks whether
 /// its run's owner moved to another engine.
 const OWNER_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What became of the activation that carries a question waiting here; see
+/// [`WorkflowService::carried_elsewhere`].
+enum CarriedElsewhere {
+    /// Out still.
+    Out,
+    /// Completed, with this answer to it, encoded.
+    Answered(Vec<u8>),
+    /// Completed, as the run's last activation, without an answer to it.
+    CompletedUnanswered,
+    /// Handed back unrun, taken from its worker, or passed by a later
+    /// activation, and no answer to it kept.
+    Passed,
+}
 
 /// Default timeout for QueryWorkflow if not specified (10 seconds)
 const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 10;
@@ -443,6 +459,48 @@ impl WorkflowService {
                 }
             });
         })
+    }
+
+    /// What became of activation `carried` of the run `execution_id`, which
+    /// carries the question `id` of `kind` waiting here, once it has waited
+    /// a while unanswered. Its completion may have gone to an engine that
+    /// took itself for the run's owner, which kept the answers it found
+    /// nothing waiting for; or the activation may have been handed back, or
+    /// taken from its worker, there.
+    async fn carried_elsewhere(
+        &self,
+        kind: i16,
+        execution_id: &str,
+        id: &str,
+        carried: i64,
+    ) -> CarriedElsewhere {
+        let repository = &self.workflow_execution_repository;
+        let kept = || async {
+            match repository.take_saved_answer(execution_id, kind, id).await {
+                Ok(kept) => kept.map(|(_, answer)| answer),
+                Err(e) => {
+                    warn!(execution_id = %execution_id, error = %e, "Could not read a kept answer");
+                    None
+                }
+            }
+        };
+        if let Some(answer) = kept().await {
+            return CarriedElsewhere::Answered(answer);
+        }
+        match repository.activation_settled(execution_id, carried).await {
+            Ok(Some(settled)) if settled.over => {
+                // Kept before it counted as completed: what is not kept now,
+                // the worker did not send.
+                if let Some(answer) = kept().await {
+                    CarriedElsewhere::Answered(answer)
+                } else if settled.completed {
+                    CarriedElsewhere::CompletedUnanswered
+                } else {
+                    CarriedElsewhere::Passed
+                }
+            }
+            _ => CarriedElsewhere::Out,
+        }
     }
 
     /// Have the run `execution` handed out again, so that a question waiting
@@ -2494,6 +2552,45 @@ impl WorkflowServiceTrait for WorkflowService {
             let Some(forwarder) = &self.owner_forwarder else {
                 continue;
             };
+            if let Some(carried) = self
+                .pending_queries
+                .carried_in(&execution.execution_id, &query_id)
+            {
+                match self
+                    .carried_elsewhere(
+                        ANSWER_KIND_QUERY,
+                        &execution.execution_id,
+                        &query_id,
+                        carried,
+                    )
+                    .await
+                {
+                    CarriedElsewhere::Out => continue,
+                    CarriedElsewhere::Answered(kept) => {
+                        use prost::Message;
+                        match orcher_proto::orcher::v1::QueryResult::decode(kept.as_slice()) {
+                            Ok(result) => {
+                                if let Some(answering) = self
+                                    .pending_queries
+                                    .answer(&execution.execution_id, &query_id)
+                                {
+                                    answering.deliver(result);
+                                }
+                            }
+                            Err(e) => {
+                                warn!(query_id = %query_id, error = %e, "A kept answer could not be read")
+                            }
+                        }
+                        continue;
+                    }
+                    // A query changes nothing, so it can go out again
+                    // whatever became of the activation.
+                    CarriedElsewhere::CompletedUnanswered | CarriedElsewhere::Passed => {
+                        self.pending_queries
+                            .uncarry(&execution.execution_id, carried);
+                    }
+                }
+            }
             let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
                 // Still the owner, and still not sent out: another engine
                 // that took itself for the owner may have handed out the
@@ -2745,6 +2842,85 @@ impl WorkflowServiceTrait for WorkflowService {
             let Some(forwarder) = &self.owner_forwarder else {
                 continue;
             };
+            if let Some((carried, journal)) = self
+                .pending_updates
+                .carried_in(&execution.execution_id, &update_id)
+                .zip(self.journal_repository.clone())
+            {
+                match self
+                    .carried_elsewhere(
+                        ANSWER_KIND_UPDATE,
+                        &execution.execution_id,
+                        &update_id,
+                        carried,
+                    )
+                    .await
+                {
+                    CarriedElsewhere::Out => continue,
+                    CarriedElsewhere::Answered(kept) => {
+                        use prost::Message;
+                        match orcher_proto::orcher::v1::UpdateResult::decode(kept.as_slice()) {
+                            Ok(result) => {
+                                if let Some(answering) = self
+                                    .pending_updates
+                                    .answer(&execution.execution_id, &update_id)
+                                {
+                                    crate::grpc::services::update_dispatch::journal_and_deliver(
+                                        &crate::workflows::JournalService::new(journal.clone()),
+                                        &self.pending_updates,
+                                        &execution.execution_id,
+                                        answering,
+                                        &result,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(update_id = %update_id, error = %e, "A kept answer could not be read")
+                            }
+                        }
+                        continue;
+                    }
+                    // Its worker had it and answered nothing: it is not
+                    // sent out again, in case it ran.
+                    CarriedElsewhere::CompletedUnanswered => continue,
+                    // Its activation may have completed before a later one
+                    // did. Answered on any engine, the update is in the
+                    // journal; only one not there goes out again.
+                    CarriedElsewhere::Passed => {
+                        match journal
+                            .update_completed(
+                                &execution.id.to_string(),
+                                &execution.execution_id,
+                                &update_id,
+                            )
+                            .await
+                        {
+                            Ok(Some(payload)) => {
+                                let result =
+                                    crate::grpc::services::update_dispatch::result_from_journal(
+                                        &update_id, &payload,
+                                    );
+                                if let Some(answering) = self
+                                    .pending_updates
+                                    .answer(&execution.execution_id, &update_id)
+                                {
+                                    answering.deliver(result);
+                                }
+                                continue;
+                            }
+                            Ok(None) => {
+                                self.pending_updates
+                                    .uncarry(&execution.execution_id, carried);
+                            }
+                            Err(e) => {
+                                warn!(update_id = %update_id, error = %e, "Could not read the journal for an update");
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
                 // Still the owner, and still not sent out: another engine
                 // that took itself for the owner may have handed out the

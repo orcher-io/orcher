@@ -903,29 +903,113 @@ async fn engines_whose_owner_moves(
     (a_engine, b_engine, view)
 }
 
+/// Two engines that each take themselves for the run's owner, as they do for
+/// a moment while engines start, stop and come back: `a` and `b`, neither
+/// seeing the other.
+struct SelfOwner(NodeId);
+impl Membership for SelfOwner {
+    fn this_node(&self) -> &NodeId {
+        &self.0
+    }
+    fn live_nodes(&self) -> Vec<NodeId> {
+        vec![self.0.clone()]
+    }
+}
+impl ShardMap for SelfOwner {
+    fn shard_of(&self, _: &str) -> ShardId {
+        ShardId(0)
+    }
+    fn owner_of(&self, _: ShardId) -> Option<NodeId> {
+        Some(self.0.clone())
+    }
+    fn owns(&self, _: ShardId) -> bool {
+        true
+    }
+}
+impl PeerDirectory for SelfOwner {
+    fn address_of(&self, _: &NodeId) -> Option<String> {
+        None
+    }
+}
+
+/// Engines `a` and `b`, on one database, each the run's owner as it sees it.
+async fn engines_that_disagree(
+    pool: &PgPool,
+) -> (
+    (Arc<ExecutionService>, Arc<WorkflowService>),
+    (Arc<ExecutionService>, Arc<WorkflowService>),
+) {
+    let names = Uuid::new_v4().simple().to_string();
+    let engine_as = |name: &str| {
+        Some(Arc::new(OwnerForwarder::new(
+            Arc::new(SelfOwner(NodeId::new(format!("answers-{names}-{name}")))),
+            ForwardConfig::default(),
+        )))
+    };
+    let (a_executions, a_workflows, _) = engine_relaying(pool, engine_as("a")).await;
+    let (b_executions, b_workflows, _) = engine_relaying(pool, engine_as("b")).await;
+    ((a_executions, a_workflows), (b_executions, b_workflows))
+}
+
+/// The worker's poll for `run`'s next activation, on `engine`.
+async fn poll(
+    engine: &ExecutionService,
+    run: &Run,
+) -> orcher_proto::orcher::v1::PollWorkflowExecutionResponse {
+    engine
+        .poll_workflow_execution(as_org(
+            run.organization,
+            orcher_proto::orcher::v1::PollWorkflowExecutionRequest {
+                task_queue: run.task_queue.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                poll_timeout: Some(prost_types::Duration {
+                    seconds: 4,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("poll")
+        .into_inner()
+}
+
+/// The ids of the updates an activation carries.
+fn carried(activation: &orcher_proto::orcher::v1::PollWorkflowExecutionResponse) -> Vec<String> {
+    activation
+        .updates
+        .iter()
+        .map(|update| update.update_id.clone())
+        .collect()
+}
+
 /// A worker's answer that reaches an engine with no question waiting for it
-/// goes on to the engine where the question waits. While engines disagree on
-/// who owns a run, the engine that handed out the activation carrying the
-/// question and the one the worker's answer is sent to are not the same,
-/// and the answer was dropped there: the update timed out.
-#[tokio::test]
+/// reaches the question where it waits. While engines disagree on who owns
+/// a run, the engine that handed out the activation carrying the question
+/// and the one the worker's answer is sent to are not the same, and the
+/// answer was dropped there: the update timed out.
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires PostgreSQL"]
 async fn an_answer_that_reaches_another_engine_goes_on_to_the_question() {
     let pool = pool().await;
-    let ((a_executions, _, _), (_, b_workflows, b_repo), _) =
-        engines_whose_owner_moves(&pool).await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
     let ours = run(&pool, organization(&pool).await).await;
 
     // Waiting on b, which hands out the activation carrying it.
     let asked = ask(&b_workflows, &ours, "elsewhere");
     updates_waiting(&b_workflows, &ours, 1).await;
-    let token = claim(&b_repo, &ours).await;
+    let activation = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&activation), vec!["elsewhere"]);
 
     // The worker's answer reaches a.
     a_executions
         .respond_update_task(as_org(
             ours.organization,
-            respond(&token, vec![answer("elsewhere", "found")]),
+            respond(
+                activation.stream_entry_id.as_bytes(),
+                vec![answer("elsewhere", "found")],
+            ),
         ))
         .await
         .expect("a takes the answer");
@@ -935,6 +1019,109 @@ async fn an_answer_that_reaches_another_engine_goes_on_to_the_question() {
         1,
         "journaled once, where it waited"
     );
+}
+
+/// An update whose activation completed on another engine is not sent out
+/// again: its worker ran it there. Its answer, whether the completion
+/// carries its activation's token or only its stream entry, reaches the
+/// caller, and the update is journaled once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_completed_on_another_engine_is_not_sent_out_again() {
+    for with_token in [false, true] {
+        let pool = pool().await;
+        let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+        let ours = run(&pool, organization(&pool).await).await;
+
+        let asked = ask(&b_workflows, &ours, "add-10");
+        updates_waiting(&b_workflows, &ours, 1).await;
+        let first = poll(&b_executions, &ours).await;
+        assert_eq!(carried(&first), vec!["add-10"]);
+
+        // The worker runs it, and its completion reaches a.
+        a_executions
+            .complete_workflow_execution(as_org(
+                ours.organization,
+                CompleteWorkflowExecutionRequest {
+                    workflow_id: ours.id.to_string(),
+                    execution_id: ours.execution_id.clone(),
+                    namespace: NAMESPACE.to_string(),
+                    identity: WORKER.to_string(),
+                    stream_entry_id: first.stream_entry_id.clone(),
+                    task_token: if with_token {
+                        first.stream_entry_id.clone().into_bytes()
+                    } else {
+                        Vec::new()
+                    },
+                    update_results: vec![answer("add-10", "ran once")],
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("completion applied on a");
+        // b hears that the activation's permit came back elsewhere.
+        let settled: i64 = sqlx::query_scalar(
+            "SELECT completed_activation FROM workflow_executions WHERE execution_id = $1",
+        )
+        .bind(&ours.execution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        b_executions.return_permits_completed_elsewhere()(&ours.execution_id, settled);
+
+        assert_eq!(returned(asked).await, b"ran once", "token: {with_token}");
+        let next = poll(&b_executions, &ours).await;
+        assert!(
+            carried(&next).is_empty(),
+            "sent out again after it ran (token: {with_token})"
+        );
+        assert_eq!(journaled_answers(&pool, &ours).await.len(), 1);
+    }
+}
+
+/// An update whose activation was handed back unrun on another engine goes
+/// out again, with the run's next activation.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_handed_back_on_another_engine_goes_out_again() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&b_workflows, &ours, "again");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["again"]);
+
+    // The worker hands it back unrun, to a.
+    a_executions
+        .release_workflow_execution(as_org(
+            ours.organization,
+            orcher_proto::orcher::v1::ReleaseWorkflowExecutionRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                task_token: first.stream_entry_id.clone().into_bytes(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("handed back on a");
+
+    let second = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&second), vec!["again"], "goes out again");
+    b_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(
+                second.stream_entry_id.as_bytes(),
+                vec![answer("again", "ran")],
+            ),
+        ))
+        .await
+        .expect("answered");
+    assert_eq!(returned(asked).await, b"ran");
 }
 
 /// An update waiting on the engine that owned its run, and sent out in no

@@ -33,6 +33,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+/// The kind of a query's answer kept for another engine
+/// (`WorkflowExecutionRepository::save_answers`).
+pub const ANSWER_KIND_QUERY: i16 = 1;
+/// The kind of an update's answer kept for another engine.
+pub const ANSWER_KIND_UPDATE: i16 = 2;
+
 /// How long a run's last answered update is remembered here. Every
 /// activation claimed since has that update in its history, and the journal
 /// keeps it for questions asked later.
@@ -290,10 +296,12 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
 
     /// Count the questions of the run `execution_id` that activation
     /// `activation` carried as carried by none, now that the activation was
-    /// settled on another engine: handed back unrun there, or completed there
-    /// with answers that are handed on. Unanswered, they go out with a later
-    /// activation, or move to the run's owner; answered meanwhile, they keep
-    /// their answer. `true` when any was.
+    /// handed back unrun, or taken from its worker: no completion of it is
+    /// applied, so no answer from it counts. Never for an activation that
+    /// completed: its worker may have run an update it carried, which must
+    /// not run again. Unanswered, they go out with a later activation, or
+    /// move to the run's owner; answered meanwhile, they keep their answer.
+    /// `true` when any was.
     pub fn uncarry(&self, execution_id: &str, activation: i64) -> bool {
         let mut any = false;
         for mut entry in self.entries.iter_mut() {
@@ -306,6 +314,15 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             }
         }
         any
+    }
+
+    /// The activation that carries `id` of the run `execution_id`, while it
+    /// waits here unanswered.
+    pub fn carried_in(&self, execution_id: &str, id: &str) -> Option<i64> {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .filter(|pending| !pending.answered)
+            .and_then(|pending| pending.carried_in)
     }
 
     /// Whether `id` of the run `execution_id` waits here, unanswered, with no
