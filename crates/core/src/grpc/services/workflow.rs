@@ -2423,6 +2423,10 @@ impl WorkflowServiceTrait for WorkflowService {
                 query_args: req.query_args.clone(),
             },
         );
+        // Counted out however the wait ends, the caller hanging up included.
+        let leaving = self
+            .pending_queries
+            .leaving(&execution.execution_id, &query_id);
 
         debug!(
             query_id = %query_id,
@@ -2452,9 +2456,7 @@ impl WorkflowServiceTrait for WorkflowService {
         let timeout = tokio::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS);
         let answered = wait_for_answer(&mut answer, timeout).await;
 
-        // Clean up the pending query entry regardless of outcome
-        self.pending_queries
-            .leave(&execution.execution_id, &query_id);
+        drop(leaving);
 
         let Some(query_result) = answered else {
             warn!(
@@ -2614,6 +2616,10 @@ impl WorkflowServiceTrait for WorkflowService {
                 args: req.args.clone(),
             },
         );
+        // Counted out however the wait ends, the caller hanging up included.
+        let leaving = self
+            .pending_updates
+            .leaving(&execution.execution_id, &update_id);
 
         debug!(
             update_id = %update_id,
@@ -2642,9 +2648,7 @@ impl WorkflowServiceTrait for WorkflowService {
         let timeout = tokio::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS);
         let answered = wait_for_answer(&mut answer, timeout).await;
 
-        // Clean up the pending update entry regardless of outcome
-        self.pending_updates
-            .leave(&execution.execution_id, &update_id);
+        drop(leaving);
 
         let Some(update_result) = answered else {
             warn!(

@@ -68,6 +68,19 @@ pub struct PendingAnswers<Q, A> {
     swept: std::sync::Mutex<Instant>,
 }
 
+/// One caller's wait on a question; see [`PendingAnswers::leaving`].
+pub struct Leaving<'r, Q: Clone, A: Clone> {
+    registry: &'r PendingAnswers<Q, A>,
+    execution_id: String,
+    id: String,
+}
+
+impl<Q: Clone, A: Clone> Drop for Leaving<'_, Q, A> {
+    fn drop(&mut self) {
+        self.registry.leave(&self.execution_id, &self.id);
+    }
+}
+
 /// The right to deliver one question's answer, held by the first answer for it.
 pub struct Answering<Q, A> {
     /// The question being answered.
@@ -144,6 +157,19 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             if pending.waiters == 0 {
                 entry.remove();
             }
+        }
+    }
+
+    /// What calls [`leave`](Self::leave) for one [`join`](Self::join) when
+    /// it is dropped: take it right after joining, so the caller is counted
+    /// out however its wait ends, by an answer, a timeout, an error, or its
+    /// caller going away and the handler being dropped mid-wait. A question
+    /// whose every caller has gone is forgotten.
+    pub fn leaving(&self, execution_id: &str, id: &str) -> Leaving<'_, Q, A> {
+        Leaving {
+            registry: self,
+            execution_id: execution_id.to_string(),
+            id: id.to_string(),
         }
     }
 
@@ -337,6 +363,38 @@ mod tests {
         registry.leave("run", "approve");
         assert!(registry.questions_for("run", i64::MAX).0.is_empty());
         assert!(registry.answer("run", "approve").is_none());
+    }
+
+    /// A caller that goes away mid-wait is counted out when its handler is
+    /// dropped; the question is forgotten once every caller has gone.
+    #[tokio::test]
+    async fn a_question_is_forgotten_when_its_callers_hang_up() {
+        let registry = Registry::default();
+        let waiter = |registry: &'static Registry| async move {
+            let mut answer = registry.join("run", "approve", "wf", 0, || "q");
+            let _leaving = registry.leaving("run", "approve");
+            let _ = answer.changed().await;
+        };
+        let registry: &'static Registry = Box::leak(Box::new(registry));
+        let first = tokio::spawn(waiter(registry));
+        let second = tokio::spawn(waiter(registry));
+        tokio::task::yield_now().await;
+        while registry.questions_for("run", i64::MAX).0.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        first.abort();
+        let _ = first.await;
+        assert_eq!(
+            registry.questions_for("run", i64::MAX).0.len(),
+            1,
+            "the other caller still waits"
+        );
+        second.abort();
+        let _ = second.await;
+        assert!(
+            registry.questions_for("run", i64::MAX).0.is_empty(),
+            "nobody waits on it any more"
+        );
     }
 
     #[tokio::test]
