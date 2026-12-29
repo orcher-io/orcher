@@ -7,7 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## 0.7.23
+## Unreleased
 
 - An actor call's `timeout_ms` is honoured. Before, the engine ignored it:
   a call waited until a worker answered, or for the engine's completion
@@ -19,6 +19,9 @@ is missing). The release pull request names that section with its version.
   A call whose caller hangs up is handled the same way, and a call queued
   behind its instance's earlier operations is dropped when its turn comes
   if its caller no longer waits. Before, it ran anyway.
+
+## 0.7.23
+
 - **Shard databases can be added.** Before, a run's database was worked
   out from its id and the number of databases, so adding one, with engines
   running or all stopped, sent about half of the open runs' requests to the
