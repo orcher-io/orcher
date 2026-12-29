@@ -7,7 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## 0.7.23
+## Unreleased
 
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
@@ -25,6 +25,9 @@ is missing). The release pull request names that section with its version.
   starts could each hold one and wait for another until the pool's acquire
   timeout. At most a quarter of the primary's pool now holds ids at once.
   On 0.7.23, add a database at a quiet time.
+
+## 0.7.23
+
 - **Shard databases can be added.** Before, a run's database was worked
   out from its id and the number of databases, so adding one, with engines
   running or all stopped, sent about half of the open runs' requests to the
