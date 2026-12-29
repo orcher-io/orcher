@@ -2509,7 +2509,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 .await
                 {
                     Settle::Waiting | Settle::Settled => continue,
-                    Settle::Again => {
+                    Settle::Again | Settle::HandedBack => {
                         self.pending_queries
                             .uncarry(&execution.execution_id, carried);
                     }
@@ -2794,6 +2794,10 @@ impl WorkflowServiceTrait for WorkflowService {
                         self.pending_updates
                             .uncarry(&execution.execution_id, carried);
                     }
+                    Settle::HandedBack => {
+                        self.pending_updates
+                            .uncarry_unrun(&execution.execution_id, carried);
+                    }
                 }
             } else if let Some(journal) = self.journal_repository.as_ref().filter(|_| {
                 self.pending_updates
@@ -2827,7 +2831,7 @@ impl WorkflowServiceTrait for WorkflowService {
             };
             if !self
                 .pending_updates
-                .take_back(&execution.execution_id, &update_id)
+                .take_back_never_run(&execution.execution_id, &update_id)
             {
                 continue;
             }

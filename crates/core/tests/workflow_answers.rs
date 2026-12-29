@@ -1543,3 +1543,146 @@ async fn many_stray_answers_are_kept_up_to_the_runs_limit_at_once() {
     assert_eq!(kept, 1024, "the most rows a run keeps");
     assert!(took < Duration::from_secs(5), "took {took:?}");
 }
+
+/// An update an activation carried stays where it was asked when the run's
+/// owner moves, once no activation carries it: its worker may still run
+/// it, and moved, it could go out again. Its answer, journaled wherever
+/// the completion lands, reaches its caller there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_carried_once_stays_when_the_owner_moves() {
+    let pool = pool().await;
+    let ((a_executions, a_workflows, _), (b_executions, b_workflows, b_repo), view) =
+        engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&a_workflows, &ours, "stays");
+    updates_waiting(&a_workflows, &ours, 1).await;
+    let first = poll(&a_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["stays"]);
+    // Its handler waits on: the completion does not answer it.
+    complete_answering(&a_executions, &ours, &first, Vec::new()).await;
+    view.b_owns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    updates_waiting(&a_workflows, &ours, 1).await;
+    updates_waiting(&b_workflows, &ours, 0).await;
+
+    // The new owner's worker finishes it.
+    wake(&pool, &ours).await;
+    let token = claim(&b_repo, &ours).await;
+    b_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("stays", "finished")]),
+        ))
+        .await
+        .expect("the new owner's worker answers");
+    assert_eq!(returned(asked).await, b"finished");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["finished"]);
+}
+
+/// Make recording `run`'s carried updates fail, until the returned name is
+/// dropped with [`allow_records`].
+async fn refuse_records(pool: &PgPool, run: &Run) -> String {
+    let name = format!("refuse_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.execution_id = '{}' THEN RAISE EXCEPTION 'refused'; END IF; \
+         RETURN NEW; END $$",
+        run.execution_id
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {name} BEFORE INSERT ON carried_updates \
+         FOR EACH ROW EXECUTE FUNCTION {name}()"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    name
+}
+
+async fn allow_records(pool: &PgPool, name: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON carried_updates"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP FUNCTION {name}()")))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An update that could not be recorded as carried is left out of the
+/// activation, not carried without a record, and goes out with a later one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_not_recorded_does_not_go_out() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let refusing = refuse_records(&pool, &ours).await;
+
+    let asked = ask(&workflows, &ours, "unrecorded");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    allow_records(&pool, &refusing).await;
+    assert!(carried(&first).is_empty(), "carried without a record");
+    assert!(workflows
+        .pending_updates()
+        .waits_uncarried(&ours.execution_id, "unrecorded"));
+    assert_eq!(recorded_carried(&pool, &ours).await, 0);
+
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["unrecorded"], "goes out later");
+    complete_answering(
+        &executions,
+        &ours,
+        &second,
+        vec![answer("unrecorded", "ran")],
+    )
+    .await;
+    assert_eq!(returned(asked).await, b"ran");
+}
+
+/// An update past what a run keeps records of waits for a later activation,
+/// and goes out once the run's other records are gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_past_the_records_a_run_keeps_waits() {
+    use orcher_storage::repositories::domains::workflow_execution::MAX_CARRIED_UPDATES;
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    sqlx::query(
+        "INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args) \
+         SELECT $1, 'other-' || n, 0, 'approve', '' FROM generate_series(1, $2) AS n",
+    )
+    .bind(&ours.execution_id)
+    .bind(MAX_CARRIED_UPDATES)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let asked = ask(&workflows, &ours, "over");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert!(carried(&first).is_empty(), "past the records a run keeps");
+
+    sqlx::query("DELETE FROM carried_updates WHERE execution_id = $1")
+        .bind(&ours.execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["over"]);
+    complete_answering(&executions, &ours, &second, vec![answer("over", "ran")]).await;
+    assert_eq!(returned(asked).await, b"ran");
+}

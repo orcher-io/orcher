@@ -268,6 +268,10 @@ pub enum UpdateCarried {
     /// journal, and none kept, did not answer it; its handler may still be
     /// waiting, and the worker matches the update by its id.
     Again,
+    /// Its activation is over and was handed back unrun, which forgets the
+    /// updates it carried: no worker has the update, and it can go out
+    /// again, from any engine.
+    HandedBack,
 }
 
 /// What became of the update `update_id` of the run `execution_id` (internal
@@ -352,7 +356,9 @@ pub async fn update_carried_elsewhere(
             entry,
         ));
     }
-    Ok(UpdateCarried::Again)
+    // Over, its record gone and nothing journaled: forgotten as its
+    // activation was handed back.
+    Ok(UpdateCarried::HandedBack)
 }
 
 /// The answer to give the callers of an update that ran, but whose answer
@@ -414,6 +420,9 @@ pub enum Settle {
     Settled,
     /// It can go out again.
     Again,
+    /// It can go out again, and no worker has it: its activation was
+    /// handed back unrun.
+    HandedBack,
 }
 
 /// Find out with [`update_carried_elsewhere`] what became of the update
@@ -456,6 +465,7 @@ pub async fn settle_update_carried(
             Settle::Settled
         }
         Ok(UpdateCarried::Again) => Settle::Again,
+        Ok(UpdateCarried::HandedBack) => Settle::HandedBack,
         Err(e) => {
             warn!(update_id = %update_id, error = %e, "Could not tell what became of an update sent out");
             Settle::Waiting
