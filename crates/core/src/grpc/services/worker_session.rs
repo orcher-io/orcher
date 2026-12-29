@@ -1709,6 +1709,7 @@ impl Shared {
             // A place among the requests on that engine is held only while a
             // request is out: credit first, then a place, and the credit goes
             // back while waiting for one.
+            let mut place = None;
             let (state, reserved, permit) = loop {
                 let granted = ledger.granted.notified();
                 if self.settings.stop.close_by().is_some() || *left.borrow() {
@@ -1719,14 +1720,17 @@ impl Shared {
                         ledger: &ledger,
                         waits,
                     };
-                    if let Ok(permit) = Arc::clone(&requests).try_acquire_owned() {
+                    let free = place
+                        .take()
+                        .or_else(|| Arc::clone(&requests).try_acquire_owned().ok());
+                    if let Some(permit) = free {
                         break (state, reserved, permit);
                     }
                     drop(reserved);
                     tokio::select! {
                         // A place is free: try again for credit and a place.
                         free = Arc::clone(&requests).acquire_owned() => match free {
-                            Ok(free) => drop(free),
+                            Ok(free) => place = Some(free),
                             Err(_) => return,
                         },
                         _ = left.wait_for(|left| *left) => return,
@@ -1734,13 +1738,21 @@ impl Shared {
                     }
                     continue;
                 }
+                // No credit: the place goes to another session meanwhile.
+                drop(place.take());
                 tokio::select! {
                     () = granted => {}
                     _ = left.wait_for(|left| *left) => return,
                 }
             };
             let poll = self.activation_poll(&task_queue, wait, state);
-            let answer = over_stream(self.delivery.activation_on(&self.caller, &node, poll)).await;
+            // Not waited out once this engine stops: its sessions drain only
+            // when nothing is asked for them any more. The other engine hands
+            // back what it claimed for a request whose caller left.
+            let answer = tokio::select! {
+                answer = over_stream(self.delivery.activation_on(&self.caller, &node, poll)) => answer,
+                () = engine_stopping(&self.settings.stop) => return,
+            };
             let pushed = match answer {
                 Some(Ok(item)) if !item.execution_id.is_empty() => {
                     busy.send_replace(true);

@@ -86,6 +86,8 @@ struct Fake {
     /// Requests on other engines under way now, and the most there were.
     elsewhere_now: std::sync::atomic::AtomicUsize,
     elsewhere_most: std::sync::atomic::AtomicUsize,
+    /// Requests made on other engines, in all.
+    elsewhere_asked: std::sync::atomic::AtomicUsize,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -125,6 +127,7 @@ impl Default for Fake {
             elsewhere_delay: Mutex::new(Duration::ZERO),
             elsewhere_now: Default::default(),
             elsewhere_most: Default::default(),
+            elsewhere_asked: Default::default(),
         }
     }
 }
@@ -193,6 +196,7 @@ impl Delivery for Fake {
             .unwrap()
             .insert(poll.task_queue);
         use std::sync::atomic::Ordering::SeqCst;
+        self.elsewhere_asked.fetch_add(1, SeqCst);
         let now = self.elsewhere_now.fetch_add(1, SeqCst) + 1;
         self.elsewhere_most.fetch_max(now, SeqCst);
         let delay = *self.elsewhere_delay.lock().unwrap();
@@ -2127,4 +2131,88 @@ async fn sessions_without_credit_leave_the_requests_elsewhere_to_others() {
         let got = tokio::time::timeout(Duration::from_secs(5), free.receive.next()).await;
         assert!(got.is_ok(), "the free worker has run {i} of node-b's 5");
     }
+}
+
+/// With more sessions than places, the places are used: a freed place goes
+/// to a session that makes a request with it, rather than round the waiters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_sessions_than_places_still_use_every_place() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_millis(50);
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".into(), VecDeque::new());
+    let client = serve(Arc::clone(&fake)).await;
+    let mut workers = Vec::new();
+    for i in 0..REQUESTS_PER_ENGINE_AND_QUEUE + 8 {
+        let hello = SessionHello {
+            worker_instance_id: format!("instance-{i}"),
+            ..hello()
+        };
+        let (worker, _) = open_on(client.clone(), hello).await;
+        worker
+            .grant(vec![Credit {
+                kind: WorkKind::WorkflowActivation.into(),
+                task_queue: "orders".into(),
+                grant: 4,
+                ..Default::default()
+            }])
+            .await;
+        workers.push(worker);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = || {
+        fake.elsewhere_asked
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = asked();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let made = asked() - before;
+    // Every place asks about every 50 ms: about 320 in the second.
+    assert!(
+        made >= REQUESTS_PER_ENGINE_AND_QUEUE * 10,
+        "{made} requests"
+    );
+}
+
+/// A request waiting on another engine does not hold up this engine's stop:
+/// it ends as the engine begins to stop, and the worker is asked to drain.
+#[tokio::test]
+async fn requests_on_other_engines_end_when_this_engine_stops() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_secs(20);
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".into(), VecDeque::new());
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 4,
+            ..Default::default()
+        }])
+        .await;
+    until("node-b is asked", || {
+        fake.elsewhere_now.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+
+    let asked_at = tokio::time::Instant::now();
+    stop.stop(asked_at + Duration::from_secs(30));
+    let drain = tokio::time::timeout(Duration::from_secs(2), worker.receive.next()).await;
+    assert!(
+        matches!(
+            drain,
+            Ok(Some(Ok(EngineMessage {
+                message: Some(engine_message::Message::Drain(_)),
+                ..
+            })))
+        ),
+        "asked to drain at once: {drain:?}"
+    );
 }
