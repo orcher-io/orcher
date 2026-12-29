@@ -269,6 +269,57 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         })
     }
 
+    /// Count the questions of the run `execution_id` that activation
+    /// `activation` carried as carried by none, now that the activation was
+    /// settled on another engine: handed back unrun there, or completed there
+    /// with answers that are handed on. Unanswered, they go out with a later
+    /// activation, or move to the run's owner; answered meanwhile, they keep
+    /// their answer. `true` when any was.
+    pub fn uncarry(&self, execution_id: &str, activation: i64) -> bool {
+        let mut any = false;
+        for mut entry in self.entries.iter_mut() {
+            if entry.key().0 == execution_id
+                && !entry.value().answered
+                && entry.value().carried_in == Some(activation)
+            {
+                entry.value_mut().carried_in = None;
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Whether `id` of the run `execution_id` waits here, unanswered, with no
+    /// activation carrying it.
+    pub fn waits_uncarried(&self, execution_id: &str, id: &str) -> bool {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .is_some_and(|pending| !pending.answered && pending.carried_in.is_none())
+    }
+
+    /// Stop waiting on `id` of the run `execution_id` here, so that its one
+    /// caller can ask it on the engine that owns the run now. Only a question
+    /// no activation has carried and none has answered can move: no worker
+    /// has it, so it cannot be answered twice. With other callers joined,
+    /// it stays, and its answer comes back here. `true` when it was taken:
+    /// the caller must not [`leave`](Self::leave) it after that.
+    pub fn take_back(&self, execution_id: &str, id: &str) -> bool {
+        match self
+            .entries
+            .entry((execution_id.to_string(), id.to_string()))
+        {
+            Entry::Occupied(entry)
+                if !entry.get().answered
+                    && entry.get().carried_in.is_none()
+                    && entry.get().waiters == 1 =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Take the right to answer `id` of the run `execution_id`. `None` when
     /// that run has no such question waiting, or it has been answered.
     pub fn answer(&self, execution_id: &str, id: &str) -> Option<Answering<Q, A>> {
@@ -428,6 +479,36 @@ mod tests {
 #[cfg(test)]
 mod carried_tests {
     use super::*;
+
+    /// A question moves to the run's new owner only while no activation has
+    /// carried it, nobody answered it, and no other caller waits on it here.
+    #[test]
+    fn only_an_uncarried_question_with_one_caller_is_taken_back() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _q = pending.join("run", "q", "wf", 0, || "q".to_string());
+        assert!(pending.waits_uncarried("run", "q"));
+        assert!(pending.take_back("run", "q"));
+        assert!(!pending.waits_uncarried("run", "q"));
+        assert!(pending.questions_for("run", i64::MAX).0.is_empty());
+        assert!(!pending.take_back("run", "q"), "gone");
+
+        let _carried = pending.join("run", "c", "wf", 0, || "c".to_string());
+        pending.carry("run", i64::MAX, 1);
+        assert!(!pending.take_back("run", "c"), "a worker has it");
+        // Its activation handed back unrun on another engine: free to move.
+        assert!(!pending.uncarry("run", 2), "another activation");
+        assert!(pending.uncarry("run", 1));
+        assert!(pending.take_back("run", "c"));
+
+        let _first = pending.join("run", "j", "wf", 0, || "j".to_string());
+        let _second = pending.join("run", "j", "wf", 0, || "j".to_string());
+        assert!(!pending.take_back("run", "j"), "another caller waits");
+
+        let _answered = pending.join("other", "a", "wf", 0, || "a".to_string());
+        let answering = pending.answer("other", "a").expect("waits");
+        assert!(!pending.take_back("other", "a"), "answered");
+        answering.deliver("x".to_string());
+    }
 
     /// A question the completed activation did not carry is told apart from
     /// one it did, and from one answered.

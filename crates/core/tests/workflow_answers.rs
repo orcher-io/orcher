@@ -141,8 +141,8 @@ async fn engine_relaying(
         exec_repo.clone(),
     )
     .with_event_support(journal_repo.clone(), polling_manager.clone());
-    let workflows = match forwarder {
-        Some(forwarder) => workflows.with_owner_forwarder(forwarder),
+    let workflows = match &forwarder {
+        Some(forwarder) => workflows.with_owner_forwarder(forwarder.clone()),
         None => workflows,
     };
     let service = ExecutionService::new(
@@ -156,6 +156,10 @@ async fn engine_relaying(
     )
     .with_pending_queries(workflows.pending_queries())
     .with_pending_updates(workflows.pending_updates());
+    let service = match forwarder {
+        Some(forwarder) => service.with_owner_forwarder(forwarder),
+        None => service,
+    };
     (Arc::new(service), Arc::new(workflows), exec_repo)
 }
 
@@ -804,4 +808,174 @@ async fn a_run_is_handed_out_again_for_an_update_its_activation_did_not_carry() 
         .await
         .expect("the worker answers");
     assert_eq!(returned(asked).await, b"seen");
+}
+
+/// Two engines, `a` and `b`, as `a` sees them, where the run's owner is
+/// whichever `b_owns` says: ownership moves while a question waits, as it
+/// does while engines start, stop and come back.
+struct Moving {
+    a: NodeId,
+    b: NodeId,
+    b_address: String,
+    b_owns: std::sync::atomic::AtomicBool,
+}
+
+impl Membership for Moving {
+    fn this_node(&self) -> &NodeId {
+        &self.a
+    }
+    fn live_nodes(&self) -> Vec<NodeId> {
+        vec![self.a.clone(), self.b.clone()]
+    }
+}
+impl ShardMap for Moving {
+    fn shard_of(&self, _: &str) -> ShardId {
+        ShardId(0)
+    }
+    fn owner_of(&self, _: ShardId) -> Option<NodeId> {
+        Some(if self.b_owns.load(std::sync::atomic::Ordering::Relaxed) {
+            self.b.clone()
+        } else {
+            self.a.clone()
+        })
+    }
+    fn owns(&self, shard: ShardId) -> bool {
+        self.owner_of(shard).as_ref() == Some(&self.a)
+    }
+}
+impl PeerDirectory for Moving {
+    fn address_of(&self, node: &NodeId) -> Option<String> {
+        (node == &self.b).then(|| self.b_address.clone())
+    }
+}
+
+/// Engine `b`, serving its workflow and execution services on a local port,
+/// which relays nothing; and engine `a`, relaying to it by `a`'s view of who
+/// owns the run, which starts with `a`.
+async fn engines_whose_owner_moves(
+    pool: &PgPool,
+) -> (
+    (
+        Arc<ExecutionService>,
+        Arc<WorkflowService>,
+        Arc<WorkflowExecutionRepository>,
+    ),
+    (
+        Arc<ExecutionService>,
+        Arc<WorkflowService>,
+        Arc<WorkflowExecutionRepository>,
+    ),
+    Arc<Moving>,
+) {
+    use orcher_proto::orcher::v1::execution_service_server::ExecutionServiceServer;
+    use orcher_proto::orcher::v1::workflow_service_server::WorkflowServiceServer;
+    let names = Uuid::new_v4().simple().to_string();
+    let b_engine = engine(pool).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let b_address = listener.local_addr().unwrap().to_string();
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .expect("incoming");
+    let (executions, workflows) = (b_engine.0.clone(), b_engine.1.clone());
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(WorkflowServiceServer::from_arc(workflows))
+            .add_service(ExecutionServiceServer::from_arc(executions))
+            .serve_with_incoming(incoming)
+            .await
+            .expect("engine b's server");
+    });
+    let view = Arc::new(Moving {
+        a: NodeId::new(format!("answers-{names}-a")),
+        b: NodeId::new(format!("answers-{names}-b")),
+        b_address,
+        b_owns: std::sync::atomic::AtomicBool::new(false),
+    });
+    let a_engine = engine_relaying(
+        pool,
+        Some(Arc::new(OwnerForwarder::new(
+            view.clone(),
+            ForwardConfig::default(),
+        ))),
+    )
+    .await;
+    (a_engine, b_engine, view)
+}
+
+/// A worker's answer that reaches an engine with no question waiting for it
+/// goes on to the engine where the question waits. While engines disagree on
+/// who owns a run, the engine that handed out the activation carrying the
+/// question and the one the worker's answer is sent to are not the same,
+/// and the answer was dropped there: the update timed out.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_answer_that_reaches_another_engine_goes_on_to_the_question() {
+    let pool = pool().await;
+    let ((a_executions, _, _), (_, b_workflows, b_repo), _) =
+        engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    // Waiting on b, which hands out the activation carrying it.
+    let asked = ask(&b_workflows, &ours, "elsewhere");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let token = claim(&b_repo, &ours).await;
+
+    // The worker's answer reaches a.
+    a_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("elsewhere", "found")]),
+        ))
+        .await
+        .expect("a takes the answer");
+    assert_eq!(returned(asked).await, b"found");
+    assert_eq!(
+        journaled_answers(&pool, &ours).await.len(),
+        1,
+        "journaled once, where it waited"
+    );
+}
+
+/// An update waiting on the engine that owned its run, and sent out in no
+/// activation yet, moves to the run's new owner when ownership moves, and is
+/// answered there. Before, it waited where it was asked, where no
+/// activation would carry it, until it timed out.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_not_sent_out_yet_moves_to_the_runs_new_owner() {
+    let pool = pool().await;
+    let ((_, a_workflows, _), (b_executions, b_workflows, b_repo), view) =
+        engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&a_workflows, &ours, "moving");
+    updates_waiting(&a_workflows, &ours, 1).await;
+    view.b_owns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // Within the recheck, it waits on b instead.
+    for _ in 0..300 {
+        if !b_workflows
+            .pending_updates()
+            .questions_for(&ours.execution_id, i64::MAX)
+            .0
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    updates_waiting(&b_workflows, &ours, 1).await;
+    updates_waiting(&a_workflows, &ours, 0).await;
+
+    let token = claim(&b_repo, &ours).await;
+    b_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("moving", "moved")]),
+        ))
+        .await
+        .expect("the new owner's worker answers");
+    assert_eq!(returned(asked).await, b"moved");
 }
