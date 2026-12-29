@@ -18,6 +18,21 @@ is missing). The release pull request names that section with its version.
   numbers the sends owed in `event_sends`;
   run `orcher-migrate` first. Engines from before this version deliver as
   before, so the order holds once every engine runs this one.
+- **Tasks without a retry policy retry like the SDKs' default.** A task
+  that came with no policy (Python and TypeScript send none unless asked)
+  never retried a failure of type `ValidationError`,
+  `AuthenticationError`, `AuthorizationError` or `BadRequestError`, and
+  backed off up to an hour. Rust, Go and Java always send a policy, so the
+  same failure was retried from them. Such a task now gets the SDKs' own
+  default: 3 attempts, 1 second doubling up to 1 minute, every error type
+  retried. To keep an error type from being retried, list it in the task's
+  `non_retryable_errors`.
+- **A task's first retry waits the initial interval.** Every task, with a
+  policy or without, waited twice its initial interval before the first
+  retry and doubled from there (2 and 4 seconds for a 1-second interval).
+  It now waits the initial interval, as a workflow's retry does and as the
+  SDKs document it: 1, then 2 seconds.
+
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
   start a child there, for example) was handed out again at once each time
