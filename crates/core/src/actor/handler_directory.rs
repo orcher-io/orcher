@@ -81,12 +81,17 @@ pub trait HandlerDirectory: Send + Sync {
     /// is shutting down. False when that is not its current registration:
     /// it had already ended, or the service registered again since, and
     /// that later registration is left as it is.
+    ///
+    /// With `draining`, the worker finishes the operations it holds, and
+    /// while it heartbeats they are not taken for lost; without, it holds
+    /// none that will be answered.
     async fn deregister(
         &self,
         organization_id: Option<Uuid>,
         namespace: &str,
         service_id: &str,
         registration_id: &str,
+        draining: bool,
     ) -> OrcherResult<bool>;
 }
 
@@ -167,6 +172,7 @@ impl HandlerDirectory for ServiceRegistry {
         namespace: &str,
         service_id: &str,
         registration_id: &str,
+        _draining: bool,
     ) -> OrcherResult<bool> {
         self.unregister_registration(organization_id, namespace, service_id, registration_id)
             .await
@@ -340,6 +346,7 @@ impl HandlerDirectory for DbHandlerDirectory {
         namespace: &str,
         service_id: &str,
         registration_id: &str,
+        draining: bool,
     ) -> OrcherResult<bool> {
         self.repository
             .deregister(
@@ -347,6 +354,7 @@ impl HandlerDirectory for DbHandlerDirectory {
                 namespace,
                 service_id,
                 registration_id,
+                draining,
             )
             .await
     }

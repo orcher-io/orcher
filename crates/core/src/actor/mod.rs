@@ -1,6 +1,7 @@
 //! Server-side actor coordination (routing, state, service registry).
 
 pub mod handler_directory;
+pub mod poll_connections;
 pub mod ready_operations;
 pub mod router;
 pub mod service_registry;
@@ -9,6 +10,7 @@ pub mod streams;
 
 // Re-export main types
 pub use handler_directory::{DbHandlerDirectory, HandlerDirectory};
+pub use poll_connections::{ActorPollConnections, ActorTaker};
 pub use ready_operations::{DbReadyOperations, InMemoryReadyOperations, Poll, ReadyOperations};
 pub use router::{ActorRouter, StateWriteRefusal};
 pub use service_registry::{ServiceInfo, ServiceRegistry};

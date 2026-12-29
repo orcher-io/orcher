@@ -609,7 +609,9 @@ impl TaskRetryScheduler {
                 .fetch_all(pool)
                 .await
                 .map_err(|e| {
-                    error!("Failed to fetch ready retries: {}", e);
+                    if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                        error!("Failed to fetch ready retries: {}", e);
+                    }
                     OrcherError::internal(format!("Failed to find ready retries: {}", e))
                 })?;
             rows.extend(batch);

@@ -222,12 +222,14 @@ impl Claimer {
                 result
             }
             Ok(Err(e)) => {
-                error!(
-                    task_queue = %task_queue,
-                    namespace = %namespace,
-                    error = %e,
-                    "Claim query failed with error"
-                );
+                if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                    error!(
+                        task_queue = %task_queue,
+                        namespace = %namespace,
+                        error = %e,
+                        "Claim query failed with error"
+                    );
+                }
                 return Err(e);
             }
             Err(_) => {
@@ -605,12 +607,14 @@ impl Claimer {
                 result
             }
             Ok(Err(e)) => {
-                error!(
-                    task_queue = %task_queue,
-                    namespace = %namespace,
-                    error = %e,
-                    "Batch claim query failed with error"
-                );
+                if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                    error!(
+                        task_queue = %task_queue,
+                        namespace = %namespace,
+                        error = %e,
+                        "Batch claim query failed with error"
+                    );
+                }
                 return Err(e);
             }
             Err(_) => {
