@@ -9,6 +9,22 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Shard databases: a long outage no longer stalls the others.** A run on a
+  healthy database whose completion needs the one that does not answer (to
+  start a child there, for example) was handed out again at once each time
+  it failed. Over minutes, enough such runs kept workers busy that runs on
+  the healthy databases stopped too. Such a run now keeps its claim for
+  10 seconds, so its worker's retry goes through once the database answers,
+  and it is handed out again after that otherwise. The stuck-task clean-up
+  and next-timer passes skip a database that does not answer, and claims
+  that fail in the second it is found down are counted in the periodic
+  warning rather than logged one by one.
+- **Shard databases: starts while a database is added.** While engines run
+  with different lists, a start under a workflow id holds the id with a
+  connection of the primary and writes its run with another. A burst of
+  starts could each hold one and wait for another until the pool's acquire
+  timeout. At most a quarter of the primary's pool now holds ids at once.
+  On 0.7.23, add a database at a quiet time.
 - A worker killed while it runs an exclusive actor operation frees the
   operation's key within about 25 seconds, instead of once its heartbeats
   have stopped (about a minute): the engine its polls reached sees its

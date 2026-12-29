@@ -401,7 +401,11 @@ impl OutboxProcessor {
             {
                 Ok(tasks) => tasks,
                 Err(e) => {
-                    error!("Failed to claim tasks: {}", e);
+                    if !orcher_storage::sharding::database_health::failed_because_down(
+                        &e.to_string(),
+                    ) {
+                        error!("Failed to claim tasks: {}", e);
+                    }
                     sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -630,7 +634,12 @@ impl OutboxProcessor {
                     }
                 }
                 Err(e) => {
-                    error!("Failed to cleanup stuck tasks: {}", e);
+                    // Counted where it failed, when a database does not answer.
+                    if !orcher_storage::sharding::database_health::failed_because_down(
+                        &e.to_string(),
+                    ) {
+                        error!("Failed to cleanup stuck tasks: {}", e);
+                    }
                 }
             }
         }
