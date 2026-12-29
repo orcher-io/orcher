@@ -2290,7 +2290,7 @@ async fn a_session_that_ends_with_a_request_out_leaves_no_run_claimed() {
             }]),
         );
         let client = serve(Arc::clone(&fake)).await;
-        let (mut worker, _) = open_on(client, hello()).await;
+        let (worker, _) = open_on(client, hello()).await;
         worker
             .grant(vec![Credit {
                 kind: WorkKind::WorkflowActivation.into(),
