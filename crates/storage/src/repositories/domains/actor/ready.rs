@@ -31,6 +31,8 @@ pub struct TakenBy {
     pub service_id: String,
     /// The engine the poll reached.
     pub node: String,
+    /// The registration the poll was made under; empty when it names none.
+    pub registration_id: String,
 }
 
 /// An operation waiting for a worker.
@@ -237,15 +239,17 @@ impl ActorReadyOperationRepository {
             -- no answer will come.
             , taken AS (
                 INSERT INTO actor_operation_takers
-                    (operation_id, organization_id, namespace, service_id, taker_node, taken_at)
+                    (operation_id, organization_id, namespace, service_id, taker_node, taken_at,
+                     registration_id, gone_at)
                 SELECT operation_id,
                        COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid),
-                       namespace, $7, $8, NOW()
+                       namespace, $7, $8, NOW(), $9, NULL
                 FROM claimed
                 WHERE $7 <> ''
                 ON CONFLICT (operation_id) DO UPDATE
                 SET service_id = EXCLUDED.service_id, taker_node = EXCLUDED.taker_node,
-                    taken_at = EXCLUDED.taken_at
+                    taken_at = EXCLUDED.taken_at, registration_id = EXCLUDED.registration_id,
+                    gone_at = NULL
             )
             SELECT seq, operation_id, owner_node, organization_id, namespace, actor_name,
                    operation, key, payload, mode, execution_id, metadata, priority
@@ -261,6 +265,7 @@ impl ActorReadyOperationRepository {
             .bind(namespace)
             .bind(&taken_by.service_id)
             .bind(&taken_by.node)
+            .bind(&taken_by.registration_id)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
@@ -395,7 +400,8 @@ impl ActorReadyOperationRepository {
     /// Of the operations `owner_node` admitted and waits for, `waiting`, those
     /// whose answer will not come: the engine whose poll took one has left
     /// (`live_nodes` are those in the cluster; empty when not known), or the
-    /// worker it was for has not been heard from for `gone_after_secs`.
+    /// worker it was for has not been heard from for `gone_after_secs`, or
+    /// the engine its poll reached saw it go ([`mark_gone`](Self::mark_gone)).
     /// Records of operations `owner_node` no longer waits for are deleted.
     pub async fn lost(
         &self,
@@ -404,10 +410,13 @@ impl ActorReadyOperationRepository {
         live_nodes: &[String],
         gone_after_secs: f64,
     ) -> OrcherResult<Vec<String>> {
-        let prefix = format!("{owner_node}.%");
+        // An operation id begins with the id of the engine that admitted
+        // it and a dot. Matched as a prefix, not a LIKE pattern, so a `_` or
+        // `%` in a node id matches only itself.
+        let prefix = format!("{owner_node}.");
         sqlx::query(
             "DELETE FROM actor_operation_takers \
-             WHERE operation_id LIKE $1 AND operation_id <> ALL($2)",
+             WHERE starts_with(operation_id, $1) AND operation_id <> ALL($2)",
         )
         .bind(&prefix)
         .bind(waiting)
@@ -419,15 +428,27 @@ impl ActorReadyOperationRepository {
         let lost: Vec<String> = sqlx::query_scalar(
             r#"
             DELETE FROM actor_operation_takers t
-            WHERE t.operation_id LIKE $1
+            WHERE starts_with(t.operation_id, $1)
               AND t.operation_id = ANY($2)
               AND (
-                  (cardinality($3::text[]) > 0 AND t.taker_node <> ALL($3))
-                  OR NOT EXISTS (
-                      SELECT 1 FROM actor_services s
-                      WHERE s.organization_id = t.organization_id
-                        AND s.service_id = t.service_id
-                        AND s.last_heartbeat > NOW() - make_interval(secs => $4)
+                  t.gone_at IS NOT NULL
+                  OR (cardinality($3::text[]) > 0 AND t.taker_node <> ALL($3))
+                  OR (
+                      NOT EXISTS (
+                          SELECT 1 FROM actor_services s
+                          WHERE s.organization_id = t.organization_id
+                            AND s.service_id = t.service_id
+                            AND s.last_heartbeat > NOW() - make_interval(secs => $4)
+                      )
+                      -- A worker that ended its registration to stop, and
+                      -- still heartbeats while it finishes what it holds.
+                      AND NOT EXISTS (
+                          SELECT 1 FROM actor_draining_registrations d
+                          WHERE d.organization_id = t.organization_id
+                            AND d.service_id = t.service_id
+                            AND d.registration_id = t.registration_id
+                            AND d.last_heartbeat > NOW() - make_interval(secs => $4)
+                      )
                   )
               )
             RETURNING t.operation_id
@@ -443,6 +464,72 @@ impl ActorReadyOperationRepository {
             OrcherError::internal(format!("Failed to read who took actor operations: {e}"))
         })?;
         Ok(lost)
+    }
+
+    /// Record as gone the worker of `organization_id` registered as
+    /// `service_id` under `registration_id`, whose every connection to
+    /// `taker_node` closed `disconnected_secs` ago: the operations that
+    /// engine's polls took for it will get no answer. Left alone if the
+    /// worker heartbeated since, or within the last `quiet_secs`, under the
+    /// same registration: a live worker whose connection here closed (a
+    /// load balancer recycling it) and that went on through another engine
+    /// heartbeats there within its heartbeat interval, which `quiet_secs`
+    /// covers. Returns how many operations were marked.
+    pub async fn mark_gone(
+        &self,
+        taker_node: &str,
+        organization_id: Uuid,
+        service_id: &str,
+        registration_id: &str,
+        disconnected_secs: f64,
+        quiet_secs: f64,
+    ) -> OrcherResult<u64> {
+        if registration_id.is_empty() {
+            return Ok(0);
+        }
+        let marked = sqlx::query(
+            r#"
+            UPDATE actor_operation_takers t
+            SET gone_at = NOW()
+            WHERE t.taker_node = $1
+              AND t.organization_id = $2
+              AND t.service_id = $3
+              AND t.registration_id = $4
+              AND t.gone_at IS NULL
+              AND t.taken_at < NOW() - make_interval(secs => $5)
+              AND NOT EXISTS (
+                  SELECT 1 FROM actor_services s
+                  WHERE s.organization_id = t.organization_id
+                    AND s.service_id = t.service_id
+                    AND s.registration_id = t.registration_id
+                    AND s.last_heartbeat
+                        > NOW() - make_interval(secs => GREATEST($5, $6))
+              )
+              -- A worker stopping gracefully closes its polls and finishes
+              -- what it holds: its heartbeats, in lost(), say when it went.
+              AND NOT EXISTS (
+                  SELECT 1 FROM actor_draining_registrations d
+                  WHERE d.organization_id = t.organization_id
+                    AND d.service_id = t.service_id
+                    AND d.registration_id = t.registration_id
+              )
+            "#,
+        )
+        .bind(taker_node)
+        .bind(organization_id)
+        .bind(service_id)
+        .bind(registration_id)
+        .bind(disconnected_secs)
+        .bind(quiet_secs)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!(
+                "Failed to mark a gone worker's actor operations: {e}"
+            ))
+        })?
+        .rows_affected();
+        Ok(marked)
     }
 
     /// Delete every operation `owner_node` offered: no one there waits for

@@ -104,6 +104,13 @@ fn items_per_poll(max_items: u32) -> usize {
 /// says otherwise.
 const DEFAULT_CLAIM_TIMEOUT_SECS: i64 = 300; // 5 minutes
 
+/// How long an activation whose completion failed because a database does
+/// not answer keeps its claim (see `abandon_activation`): the worker's resends
+/// of the completion, every few seconds, get through as soon as the database
+/// answers, and a run whose worker gave up is handed out again after this
+/// (and the reclaimer's next pass), not thousands of times a minute.
+const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Marks a worker's task report — a completion, failure or cancellation —
 /// as already running on a task of its own.
 ///
@@ -1808,15 +1815,36 @@ impl ExecutionService {
     /// times out. See `ActivationFence::abandon`. A completion that could not
     /// be attributed to an activation has nothing to give up: its fence is
     /// dropped, as before.
+    ///
+    /// Except when it failed because a database does not answer (`error`):
+    /// handed out again, it would only fail again, as fast as a worker can
+    /// take it, until the database is back. Its claim is kept a little
+    /// instead, for the worker's own retry of the completion or, after that,
+    /// the reclaimer; see `ActivationFence::hold_for_retry`.
     async fn abandon_activation(
         &self,
         execution_id: &str,
         fence: Option<orcher_storage::repositories::domains::workflow_execution::ActivationFence>,
         activation: Option<i64>,
+        error: &str,
     ) {
         let (Some(fence), Some(activation)) = (fence, activation) else {
             return;
         };
+        if orcher_storage::sharding::database_health::failed_because_down(error) {
+            if let Err(e) = fence
+                .hold_for_retry(activation, HOLD_WHILE_A_DATABASE_IS_DOWN)
+                .await
+            {
+                debug!(
+                    execution_id = %execution_id,
+                    activation,
+                    error = %e,
+                    "Could not keep the activation; its claim times out instead"
+                );
+            }
+            return;
+        }
         match fence.abandon(activation).await {
             Ok(Some(resume)) => {
                 let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
@@ -3057,9 +3085,9 @@ impl ExecutionService {
             Err(e) => {
                 // The activation is given up rather than left holding the
                 // claim; see ActivationFence::abandon.
-                self.abandon_activation(&req.execution_id, fence, activation)
-                    .await;
                 let message = format!("Failed to process commands: {}", e);
+                self.abandon_activation(&req.execution_id, fence, activation, &message)
+                    .await;
                 // A fence refusal: another node owns the workflow now. Sent
                 // again it succeeds, so say so to the caller.
                 if orcher_storage::sharding::is_ownership_lost(&message) {
@@ -4343,7 +4371,7 @@ impl ExecutionServiceTrait for ExecutionService {
                     error = %e,
                     "Failed to update execution status to FAILED"
                 );
-                self.abandon_activation(&req.execution_id, fence, activation)
+                self.abandon_activation(&req.execution_id, fence, activation, &e.to_string())
                     .await;
                 return Err(Status::internal(format!(
                     "Failed to update execution status: {}",
@@ -4408,7 +4436,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 error = %e,
                 "Failed to append WorkflowExecutionFailed journal entry"
             );
-            self.abandon_activation(&req.execution_id, fence, activation)
+            self.abandon_activation(&req.execution_id, fence, activation, &e.to_string())
                 .await;
             return Err(Status::internal(format!(
                 "Failed to append journal entry: {}",
@@ -7983,6 +8011,10 @@ fn may_act_on_task(
 fn poll_failure(context: &str, e: OrcherError) -> Status {
     if matches!(e, OrcherError::Timeout { .. }) {
         warn!(error = %e, "{context}; the worker will poll again");
+        Status::unavailable(format!("{context}: {e}"))
+    } else if orcher_storage::sharding::database_health::failed_because_down(&e.to_string()) {
+        // Counted where it failed; the worker polls again.
+        debug!(error = %e, "{context}: a database does not answer");
         Status::unavailable(format!("{context}: {e}"))
     } else {
         error!(error = %e, "{context}");

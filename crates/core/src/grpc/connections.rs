@@ -17,9 +17,12 @@
 //! never does.
 //!
 //! Either way, the connection is closed only once nothing has been written
-//! to it for [`QUIET`]: a call's answer counts as sent once it is handed to
-//! HTTP/2, before it is written, and a client that reads keeps the writes
-//! going until it has it all, so its connection is not closed on it. A
+//! to it for [`QUIET`], and no call on it has ended for as long: a call's
+//! answer counts as sent once it is handed to HTTP/2, before it is written,
+//! and a client that reads keeps the writes going until it has it all, so
+//! its connection is not closed on it. The quiet time counts from the last
+//! write or call end, not from when the last call was given up on: a session
+//! gives up on a worker that has already gone quiet. A
 //! client that pauses longer than that with an answer still unsent looks
 //! frozen, and can lose that answer.
 //!
@@ -79,13 +82,28 @@ impl Connection {
 }
 
 /// Tells a connection's reads and writes that it is closed.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CloseSignal {
     closed: AtomicBool,
-    /// How many writes have made progress on it.
-    written: AtomicU64,
+    /// When the connection was tracked: what `last_write` counts from.
+    opened: tokio::time::Instant,
+    /// When a write last made progress on it, in nanoseconds since
+    /// `opened`; 0 when none has.
+    last_write: AtomicU64,
     read: AtomicWaker,
     write: AtomicWaker,
+}
+
+impl Default for CloseSignal {
+    fn default() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            opened: tokio::time::Instant::now(),
+            last_write: AtomicU64::new(0),
+            read: AtomicWaker::new(),
+            write: AtomicWaker::new(),
+        }
+    }
 }
 
 impl CloseSignal {
@@ -97,8 +115,21 @@ impl CloseSignal {
 
     fn wrote(&self, written: &Poll<std::io::Result<usize>>) {
         if matches!(written, Poll::Ready(Ok(n)) if *n > 0) {
-            self.written.fetch_add(1, Ordering::Release);
+            self.mark_write();
         }
+    }
+
+    /// Count the connection as written to now.
+    fn mark_write(&self) {
+        let since = u64::try_from(self.opened.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_write.store(since.max(1), Ordering::Release);
+    }
+
+    /// How long nothing has been written to the connection: since its last
+    /// write, or since it opened when nothing has been.
+    fn quiet_for(&self) -> Duration {
+        let last_write = Duration::from_nanos(self.last_write.load(Ordering::Acquire));
+        self.opened.elapsed().saturating_sub(last_write)
     }
 
     fn is_closed(&self, waker: &AtomicWaker, cx: &Context<'_>) -> bool {
@@ -141,6 +172,12 @@ impl Connections {
         self.stopping.store(true, Ordering::Release);
         let mut open = self.open.lock().expect("connections lock");
         for (key, connection) in open.iter_mut() {
+            // A connection with no call may have one on its way as the server
+            // stops: give it a quiet time to be answered or refused by the
+            // server's own close, rather than cut it at once.
+            if connection.calls.is_empty() {
+                connection.close.mark_write();
+            }
             self.close_when_quiet(*key, connection);
         }
     }
@@ -155,12 +192,15 @@ impl Connections {
         let close = Arc::clone(&connection.close);
         let connections = self.clone();
         tokio::spawn(async move {
-            // Looked at a few times a quiet time, so the connection closes
-            // about QUIET after its last write.
-            let mut written = close.written.load(Ordering::Acquire);
-            let mut last_write = tokio::time::Instant::now();
+            // Looked at now and then a few times a quiet time, so the
+            // connection closes about QUIET after its last write: counted
+            // from that write, not from now, so one already quiet that long
+            // closes at once.
+            let mut first = true;
             loop {
-                tokio::time::sleep(QUIET / 4).await;
+                if !std::mem::take(&mut first) {
+                    tokio::time::sleep(QUIET / 4).await;
+                }
                 let mut open = connections.open.lock().expect("connections lock");
                 let Some(connection) = open
                     .get_mut(&key)
@@ -172,11 +212,7 @@ impl Connections {
                     connection.closing = false;
                     return;
                 }
-                let now_written = close.written.load(Ordering::Acquire);
-                if now_written != written {
-                    written = now_written;
-                    last_write = tokio::time::Instant::now();
-                } else if last_write.elapsed() >= QUIET {
+                if close.quiet_for() >= QUIET {
                     let abandoned = connection.calls.len();
                     if abandoned > 0 {
                         tracing::info!(
@@ -198,15 +234,18 @@ impl Connections {
         let connection = open.get_mut(&key)?;
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
         connection.calls.insert(id, false);
+        let abandoned = Arc::new(AtomicBool::new(false));
         let call = Call {
             connections: self.clone(),
             key,
             id,
+            abandoned: Arc::clone(&abandoned),
         };
         let end = CallEnd {
             connections: self.clone(),
             key,
             id,
+            abandoned,
         };
         Some((call, end))
     }
@@ -226,7 +265,11 @@ impl Connections {
                 }
             }
             None => {
-                connection.calls.remove(&id);
+                // Its answer may not be written yet: quiet from now on. Not
+                // for a call given up on, whose answer is not waited for.
+                if connection.calls.remove(&id) == Some(false) {
+                    connection.close.mark_write();
+                }
             }
         }
         self.close_when_quiet(key, connection);
@@ -249,6 +292,7 @@ pub struct Call {
     connections: Connections,
     key: Key,
     id: u64,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Call {
@@ -256,6 +300,7 @@ impl Call {
     /// it: once every call left on its connection has been given up on, the
     /// connection is closed.
     pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
         self.connections.update(self.key, self.id, Some(true));
     }
 }
@@ -266,6 +311,7 @@ struct CallEnd {
     connections: Connections,
     key: Key,
     id: u64,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Drop for CallEnd {
@@ -478,7 +524,7 @@ where
         let answer = self.inner.call(request);
         Box::pin(async move {
             let response = answer.await?;
-            Ok(response.map(|body| CallBody { body, _end: end }))
+            Ok(response.map(|body| CallBody { body, end }))
         })
     }
 }
@@ -487,7 +533,7 @@ where
 #[derive(Debug)]
 pub struct CallBody<B> {
     body: B,
-    _end: Option<CallEnd>,
+    end: Option<CallEnd>,
 }
 
 impl<B: http_body::Body + Unpin> http_body::Body for CallBody<B> {
@@ -498,6 +544,17 @@ impl<B: http_body::Body + Unpin> http_body::Body for CallBody<B> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        // A call given up on sends nothing more, not even its end: its
+        // client reads nothing, and writing its end would count as the
+        // connection being written to, keeping it open a quiet time longer.
+        // Closing the connection ends it.
+        if self
+            .end
+            .as_ref()
+            .is_some_and(|end| end.abandoned.load(Ordering::Acquire))
+        {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.body).poll_frame(cx)
     }
 
@@ -567,6 +624,21 @@ mod tests {
         tokio::time::sleep(QUIET / 2).await;
         quiet().await;
         assert!(is_closed(&io));
+    }
+
+    #[tokio::test]
+    async fn a_connection_already_quiet_closes_soon_after_its_call_is_given_up_on() {
+        let connections = Connections::default();
+        let io = tracked(&connections, key(4007));
+        let (call, _end) = connections.call_opened(key(4007)).unwrap();
+        io.close.wrote(&Poll::Ready(Ok(10)));
+        quiet().await;
+        call.abandon();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            is_closed(&io),
+            "nothing was written for a quiet time before it was given up on"
+        );
     }
 
     #[tokio::test]

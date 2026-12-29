@@ -2,8 +2,8 @@
 //! holding it (V126): the one a worker took last. Requires PostgreSQL.
 
 use orcher_storage::repositories::domains::actor::{
-    is_superseded, ActorReadyOperationRepository, HeldStateWrites, ReadyOperationRow, TakenBy,
-    WriteFor,
+    is_superseded, ActorHandlerRepository, ActorReadyOperationRepository, HeldStateWrites,
+    ReadyOperationRow, TakenBy, WriteFor,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -201,6 +201,7 @@ async fn take_for(
             &TakenBy {
                 service_id: service_id.to_string(),
                 node: node.to_string(),
+                registration_id: "r".to_string(),
             },
         )
         .await
@@ -265,4 +266,193 @@ async fn an_operation_whose_engine_or_worker_is_gone_is_lost() {
     .expect("read");
     assert_eq!(left, vec![running]);
     let _ = finished;
+}
+
+/// A worker the engine its poll reached saw go has its operations lost at
+/// once, though its heartbeat is recent; one that heartbeated after it went
+/// is alive elsewhere and keeps them; and an owner's node id is matched as a
+/// prefix, not a pattern.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("taken-{}", Uuid::new_v4().simple());
+    let owner = format!("own_{}", Uuid::new_v4().simple());
+    // `_` in a LIKE pattern matches any character: this one must not match.
+    let lookalike = owner.replacen('_', "x", 1);
+    let gone = format!("gone-{}", Uuid::new_v4().simple());
+    let moved = format!("moved-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &gone, 30.0).await;
+    heartbeat(&pool, &moved, 0.0).await;
+    let live = vec![owner.clone(), lookalike.clone(), "node-a".to_string()];
+
+    let of_gone = take_for(&repo, &actor, &owner, &gone, "node-a").await;
+    let of_moved = take_for(&repo, &actor, &owner, &moved, "node-a").await;
+    let not_ours = take_for(&repo, &actor, &lookalike, &gone, "node-a").await;
+    sqlx::query("UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' WHERE operation_id = ANY($1)")
+        .bind(vec![of_gone.clone(), of_moved.clone(), not_ours.clone()])
+        .execute(&pool)
+        .await
+        .expect("age the takes");
+
+    let nil = Uuid::nil();
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &gone, "r", 2.0, 25.0)
+            .await
+            .expect("mark"),
+        2
+    );
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &moved, "r", 2.0, 25.0)
+            .await
+            .expect("mark"),
+        0,
+        "it heartbeated after its connection closed"
+    );
+    let recent = format!("recent-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &recent, 5.0).await;
+    take_for(&repo, &actor, &owner, &recent, "node-a").await;
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' \
+         WHERE service_id = $1",
+    )
+    .bind(&recent)
+    .execute(&pool)
+    .await
+    .expect("age the take");
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 25.0)
+            .await
+            .expect("mark"),
+        0,
+        "heard from within the quiet window: it may have moved to another engine"
+    );
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 4.0)
+            .await
+            .expect("mark"),
+        1,
+        "not heard from since the quiet window began"
+    );
+    assert_eq!(
+        repo.mark_gone("node-b", nil, &gone, "r", 2.0, 25.0)
+            .await
+            .expect("mark"),
+        0,
+        "only what this engine's polls took"
+    );
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &gone, "r2", 2.0, 25.0)
+            .await
+            .expect("mark"),
+        0,
+        "only under the registration that went"
+    );
+
+    let waiting = vec![of_gone.clone(), of_moved.clone(), not_ours.clone()];
+    let lost = repo
+        .lost(&owner, &waiting, &live, 60.0)
+        .await
+        .expect("lost");
+    assert_eq!(lost, vec![of_gone]);
+    // The lookalike's own operation is its own to report, and still there.
+    let lost = repo
+        .lost(&lookalike, std::slice::from_ref(&not_ours), &live, 60.0)
+        .await
+        .expect("lost");
+    assert_eq!(lost, vec![not_ours]);
+}
+
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("draining-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let stopping = format!("stopping-{}", Uuid::new_v4().simple());
+    let ended = format!("ended-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    for service in [&stopping, &ended] {
+        handlers
+            .register(nil, NAMESPACE, service, "r", 1, &[])
+            .await
+            .expect("register");
+    }
+    let of_stopping = take_for(&repo, &actor, &owner, &stopping, "node-a").await;
+    let of_ended = take_for(&repo, &actor, &owner, &ended, "node-a").await;
+    let live = vec![owner.clone(), "node-a".to_string()];
+    let waiting = vec![of_stopping.clone(), of_ended.clone()];
+
+    assert!(handlers
+        .deregister(nil, NAMESPACE, &stopping, "r", true)
+        .await
+        .expect("deregister"));
+    assert!(handlers
+        .deregister(nil, NAMESPACE, &ended, "r", false)
+        .await
+        .expect("deregister"));
+    let lost = repo
+        .lost(&owner, &waiting, &live, 60.0)
+        .await
+        .expect("lost");
+    assert_eq!(
+        lost,
+        vec![of_ended],
+        "a worker finishing what it holds is not lost; one whose session ended is"
+    );
+
+    // Its polls closing does not mark it gone: it is finishing its work.
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' \
+         WHERE operation_id = $1",
+    )
+    .bind(&of_stopping)
+    .execute(&pool)
+    .await
+    .expect("age the take");
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &stopping, "r", 2.0, 25.0)
+            .await
+            .expect("mark"),
+        0
+    );
+
+    // Its heartbeats keep it, and are answered as from a registered worker,
+    // so it does not register again while it stops.
+    sqlx::query(
+        "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '50 seconds' \
+         WHERE service_id = $1",
+    )
+    .bind(&stopping)
+    .execute(&pool)
+    .await
+    .expect("age");
+    assert!(handlers
+        .heartbeat(nil, NAMESPACE, &stopping, 1)
+        .await
+        .expect("heartbeat"));
+    let waiting = vec![of_stopping.clone()];
+    assert!(repo
+        .lost(&owner, &waiting, &live, 30.0)
+        .await
+        .expect("lost")
+        .is_empty());
+
+    // Once they stop, what it holds is lost.
+    sqlx::query(
+        "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '120 seconds' \
+         WHERE service_id = $1",
+    )
+    .bind(&stopping)
+    .execute(&pool)
+    .await
+    .expect("age");
+    let lost = repo
+        .lost(&owner, &waiting, &live, 60.0)
+        .await
+        .expect("lost");
+    assert_eq!(lost, vec![of_stopping]);
 }

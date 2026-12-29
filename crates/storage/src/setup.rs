@@ -101,7 +101,7 @@ use crate::migrations::sql::postgres::{
     V118_ACTOR_NAMESPACES, V119_WORKER_INSTANCE_RELEASES, V120_NAMESPACE_RETENTION_APPLIES,
     V121_SCHEDULE_NAME_PER_NAMESPACE, V122_RUN_READY_AT, V123_EVENT_SENDS,
     V124_JOURNAL_SEND_LOOKUP, V125_JOURNAL_RUN_STATISTICS, V126_ACTOR_KEY_HOLDERS,
-    V127_DATABASE_LAYOUTS, V128_DATABASE_LIST_NUMBERS,
+    V127_DATABASE_LAYOUTS, V128_DATABASE_LIST_NUMBERS, V129_ACTOR_TAKERS_GONE,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -1016,6 +1016,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 128,
             description: "database_list_numbers",
             sql: V128_DATABASE_LIST_NUMBERS,
+        },
+        MigrationDef {
+            version: 129,
+            description: "actor_takers_gone",
+            sql: V129_ACTOR_TAKERS_GONE,
         },
     ]
 }
