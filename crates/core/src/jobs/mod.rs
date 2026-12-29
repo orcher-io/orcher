@@ -20,6 +20,9 @@ use tracing::{error, info};
 /// How often answers kept for another engine and never taken are swept.
 const KEPT_ANSWERS_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
+/// The most answers one statement of the sweep deletes.
+const KEPT_ANSWERS_SWEEP_PASS: i64 = 1000;
+
 pub mod data_retention;
 pub mod metrics_aggregation;
 
@@ -158,8 +161,17 @@ pub async fn start_background_jobs(
                     tokio::select! {
                         _ = ticker.tick() => {
                             for (index, db) in retention.databases(&pool).iter().enumerate() {
-                                if let Err(e) = orcher_storage::repositories::domains::workflow_execution::sweep_kept_answers(db, 1000).await {
-                                    error!(database = index, "Kept answer sweep failed: {}", e);
+                                // In passes of a bounded size, until one finds
+                                // fewer: a run can keep more than one pass takes.
+                                loop {
+                                    match orcher_storage::repositories::domains::workflow_execution::sweep_kept_answers(db, KEPT_ANSWERS_SWEEP_PASS).await {
+                                        Ok(swept) if swept >= KEPT_ANSWERS_SWEEP_PASS as u64 => {}
+                                        Ok(_) => break,
+                                        Err(e) => {
+                                            error!(database = index, "Kept answer sweep failed: {}", e);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }

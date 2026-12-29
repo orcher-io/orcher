@@ -2632,6 +2632,12 @@ impl WorkflowServiceTrait for WorkflowService {
         if req.update_type.is_empty() {
             return Err(Status::invalid_argument("update_type is required"));
         }
+        if !crate::grpc::services::pending_answers::question_id_is_usable(&req.update_id) {
+            return Err(Status::invalid_argument(format!(
+                "update_id must be at most {} bytes and hold no NUL character",
+                crate::grpc::services::pending_answers::MAX_QUESTION_ID_BYTES
+            )));
+        }
         check_payload(
             &self.payload_limits,
             &format!("the arguments of update {:?}", req.update_type),

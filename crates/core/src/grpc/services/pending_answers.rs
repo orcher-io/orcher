@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub use orcher_storage::repositories::domains::workflow_execution::{
-    ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE,
+    question_id_is_usable, ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE, MAX_QUESTION_ID_BYTES,
 };
 
 /// How long a run's last answered update is remembered here. Every

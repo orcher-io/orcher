@@ -1349,3 +1349,89 @@ async fn an_update_a_completion_left_unanswered_is_answered_by_a_later_activatio
     assert_eq!(returned(asked).await, b"at last");
     assert_eq!(journaled_answers(&pool, &ours).await.len(), 1);
 }
+
+/// An update id no answer could be kept for is refused before anything is
+/// asked: past 1 KiB it does not fit the kept answers' key, and a NUL is no
+/// database text. Asked, its kept answer failed the completion, and every
+/// retry of it, for good.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_id_no_answer_can_be_kept_for_is_refused() {
+    let pool = pool().await;
+    let (_, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    for id in ["x".repeat(1025), "a\0b".to_string()] {
+        let refused = tokio::time::timeout(Duration::from_secs(5), ask(&workflows, &ours, &id))
+            .await
+            .expect("answered at once")
+            .expect("update task")
+            .expect_err("refused");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    }
+    updates_waiting(&workflows, &ours, 0).await;
+    // 1 KiB is taken.
+    let _asked = ask(&workflows, &ours, &"x".repeat(1024));
+    updates_waiting(&workflows, &ours, 1).await;
+}
+
+/// A completion's answers whose ids no question can have are left out of
+/// those kept: nothing waits for them, and keeping them failed the
+/// completion.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn answers_for_ids_no_question_can_have_do_not_fail_the_completion() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let _asked = ask(&workflows, &ours, "real");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    complete_answering(
+        &executions,
+        &ours,
+        &first,
+        vec![
+            answer(&"y".repeat(6400), "long"),
+            answer("a\0b", "nul"),
+            answer("stray", "kept"),
+        ],
+    )
+    .await;
+    let kept: Vec<String> =
+        sqlx::query_scalar("SELECT question_id FROM question_answers WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, vec!["stray"]);
+}
+
+/// Many answers nobody asked for are kept in one statement, no more than a
+/// run may keep, without holding the completion.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn many_stray_answers_are_kept_up_to_the_runs_limit_at_once() {
+    let pool = pool().await;
+    let (executions, _, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let first = poll(&executions, &ours).await;
+    let started = std::time::Instant::now();
+    complete_answering(
+        &executions,
+        &ours,
+        &first,
+        (0..5000)
+            .map(|i| answer(&format!("stray-{i}"), "a"))
+            .collect(),
+    )
+    .await;
+    let took = started.elapsed();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM question_answers WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1024, "the most rows a run keeps");
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+}

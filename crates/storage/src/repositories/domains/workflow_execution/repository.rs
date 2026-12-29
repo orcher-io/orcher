@@ -837,9 +837,23 @@ pub enum KeptAnswer {
     Ran,
 }
 
+/// The longest question id an engine takes, in bytes. A caller chooses an
+/// update's id; one past this, or with a NUL character, which a database
+/// text cannot hold, is refused before it is asked, so no answer can be for
+/// it.
+pub const MAX_QUESTION_ID_BYTES: usize = 1024;
+
+/// Whether `id` can name a question: at most [`MAX_QUESTION_ID_BYTES`], and
+/// no NUL character.
+pub fn question_id_is_usable(id: &str) -> bool {
+    id.len() <= MAX_QUESTION_ID_BYTES && !id.contains('\0')
+}
+
 /// Keep `answers` of `kind` to questions of the run `execution_id`, from
-/// activation `activation`, through `executor`; see
-/// [`WorkflowExecutionRepository::save_answers`].
+/// activation `activation`, through `executor`, in one statement; see
+/// [`WorkflowExecutionRepository::save_answers`]. An answer whose id no
+/// question can have ([`question_id_is_usable`]) is left out: nothing waits
+/// for it.
 async fn keep_answers_on(
     executor: &mut sqlx::PgConnection,
     execution_id: &str,
@@ -847,31 +861,44 @@ async fn keep_answers_on(
     kind: i16,
     answers: &[(String, Vec<u8>)],
 ) -> OrcherResult<()> {
-    for (question_id, answer) in answers {
-        sqlx::query(
-            "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer) \
-             SELECT $1, $2, $3, $4, \
-                    CASE WHEN kept.n < $6 AND kept.bytes + octet_length($5) <= $7 THEN $5 END \
-             FROM (SELECT COUNT(*) FILTER (WHERE answer IS NOT NULL) AS n, COUNT(*) AS rows, \
-                          COALESCE(SUM(octet_length(answer)), 0) AS bytes \
-                   FROM question_answers WHERE execution_id = $1) kept \
-             WHERE kept.rows < $8 \
-               AND ($2 = $9 OR (kept.n < $6 AND kept.bytes + octet_length($5) <= $7)) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(execution_id)
-        .bind(kind)
-        .bind(question_id)
-        .bind(activation)
-        .bind(answer)
-        .bind(MAX_SAVED_ANSWERS)
-        .bind(MAX_SAVED_ANSWER_BYTES)
-        .bind(MAX_SAVED_ANSWER_ROWS)
-        .bind(ANSWER_KIND_UPDATE)
-        .execute(&mut *executor)
-        .await
-        .map_err(|e| OrcherError::internal(format!("Failed to keep answers: {e}")))?;
+    // No more than a run may keep rows of are looked at.
+    let (ids, encoded): (Vec<&str>, Vec<&[u8]>) = answers
+        .iter()
+        .filter(|(id, _)| question_id_is_usable(id))
+        .take(MAX_SAVED_ANSWER_ROWS as usize)
+        .map(|(id, answer)| (id.as_str(), answer.as_slice()))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(());
     }
+    sqlx::query(
+        "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer) \
+         SELECT $1, $2, given.id, $4, \
+                CASE WHEN kept.n + given.nth <= $6 \
+                      AND kept.bytes + given.bytes_so_far <= $7 THEN given.answer END \
+         FROM (SELECT COUNT(*) FILTER (WHERE answer IS NOT NULL) AS n, COUNT(*) AS rows, \
+                      COALESCE(SUM(octet_length(answer)), 0) AS bytes \
+               FROM question_answers WHERE execution_id = $1) kept, \
+              (SELECT id, answer, nth, \
+                      SUM(octet_length(answer)) OVER (ORDER BY nth) AS bytes_so_far \
+               FROM UNNEST($3::text[], $5::bytea[]) WITH ORDINALITY AS a(id, answer, nth)) given \
+         WHERE kept.rows + given.nth <= $8 \
+           AND ($2 = $9 OR (kept.n + given.nth <= $6 \
+                            AND kept.bytes + given.bytes_so_far <= $7)) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(execution_id)
+    .bind(kind)
+    .bind(&ids)
+    .bind(activation)
+    .bind(&encoded)
+    .bind(MAX_SAVED_ANSWERS)
+    .bind(MAX_SAVED_ANSWER_BYTES)
+    .bind(MAX_SAVED_ANSWER_ROWS)
+    .bind(ANSWER_KIND_UPDATE)
+    .execute(&mut *executor)
+    .await
+    .map_err(|e| OrcherError::internal(format!("Failed to keep answers: {e}")))?;
     Ok(())
 }
 
