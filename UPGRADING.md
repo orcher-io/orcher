@@ -7,7 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## 0.7.23
+## Unreleased
 
 - **Settings the engine could not use now stop it from starting.** Before,
   an engine started with them and kept its defaults without a word.
@@ -32,6 +32,8 @@ is missing). The release pull request names that section with its version.
 - **The `--coordination-mode` flag is removed.** It only logged its value.
   An engine started with it refuses the unknown flag: drop it. The
   `COORDINATION_MODE` environment variable is ignored with a warning.
+
+## 0.7.23
 
 - **Shard databases can be added.** Before, a run's database was worked
   out from its id and the number of databases, so adding one, with engines
