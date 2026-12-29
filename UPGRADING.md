@@ -9,6 +9,16 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Tasks without a retry policy retry like the SDKs' default.** A task
+  that came with no policy (Python and TypeScript send none unless asked)
+  never retried a failure of type `ValidationError`,
+  `AuthenticationError`, `AuthorizationError` or `BadRequestError`, and
+  backed off up to an hour. Rust, Go and Java always send a policy, so the
+  same failure was retried from them. Such a task now gets the SDKs' own
+  default: 3 attempts, 1 second doubling up to 1 minute, every error type
+  retried. To keep an error type from being retried, list it in the task's
+  `non_retryable_errors`.
+
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
   start a child there, for example) was handed out again at once each time
