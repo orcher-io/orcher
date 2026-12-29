@@ -1,0 +1,59 @@
+# The API: gRPC for workers and clients, HTTP for the REST API and the
+# dashboard. The metrics port is not on it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "orcher.fullname" . }}
+  labels:
+    {{- include "orcher.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: grpc
+      port: {{ .Values.service.grpcPort }}
+      targetPort: grpc
+      appProtocol: grpc
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+  selector:
+    {{- include "orcher.selectorLabels" . | nindent 4 }}
+---
+# Every engine by its own address, for TLS names between engines.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "orcher.headless" . }}
+  labels:
+    {{- include "orcher.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: grpc
+      port: {{ .Values.service.grpcPort }}
+      targetPort: grpc
+  selector:
+    {{- include "orcher.selectorLabels" . | nindent 4 }}
+---
+# Metrics, apart from the API: they name every organization's namespaces
+# and workflow types, and ask for no credential.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "orcher.fullname" . }}-metrics
+  labels:
+    {{- include "orcher.labels" . | nindent 4 }}
+    orcher.io/metrics: "true"
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+  selector:
+    {{- include "orcher.selectorLabels" . | nindent 4 }}

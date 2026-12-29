@@ -1,0 +1,26 @@
+Orcher {{ default .Chart.AppVersion .Values.image.tag }} is installed as {{ include "orcher.fullname" . }} in {{ .Release.Namespace }}.
+
+Workers and clients reach the engines at:
+  gRPC  {{ include "orcher.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.grpcPort }}
+  HTTP  http://{{ include "orcher.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.httpPort }}{{ if .Values.ui.enabled }} (REST API and dashboard){{ end }}
+{{- if eq .Values.auth.mode "api-key" }}
+
+Every call names an API key. Issue the first one once the engines are ready:
+
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "orcher.fullname" . }} -- \
+    orchestrator api-key create --name admin --scope '*'
+
+The key is printed once and not stored. Keep it in a Secret, and give
+workers keys of their own (--scope workers:run).
+{{- if not .Values.tls.enabled }}
+Inside the cluster the Service is plain text, so set
+ORCHER_ALLOW_PLAINTEXT_CREDENTIALS=true on workers and clients, or turn on tls.
+{{- end }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+{{- if not .Values.networkPolicy.callers }}
+
+The network policy lets in only the other engines: set
+networkPolicy.callers to the namespaces of your workers and clients.
+{{- end }}
+{{- end }}

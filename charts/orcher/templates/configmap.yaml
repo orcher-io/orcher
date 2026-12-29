@@ -1,0 +1,33 @@
+{{- include "orcher.checks" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "orcher.fullname" . }}
+  labels:
+    {{- include "orcher.labels" . | nindent 4 }}
+  annotations:
+    # Read on the next upgrade, which refuses fewer shard databases.
+    orcher.io/shard-count: {{ .Values.database.shardCount | quote }}
+data:
+  config.toml: |
+    [server]
+    grpc_addr = "0.0.0.0:{{ .Values.service.grpcPort }}"
+    http_addr = "0.0.0.0:{{ .Values.service.httpPort }}"
+    metrics_addr = "0.0.0.0:{{ .Values.metrics.port }}"
+    drain_timeout_secs = {{ .Values.engine.drainSecs }}
+
+    [security]
+    auth_mode = {{ .Values.auth.mode | quote }}
+    {{- if .Values.tls.enabled }}
+
+    [security.tls]
+    cert_path = "/etc/orcher/tls/tls.crt"
+    key_path = "/etc/orcher/tls/tls.key"
+    ca_cert_path = "/etc/orcher/tls/ca.crt"
+    require_client_cert = {{ .Values.tls.requireClientCert }}
+    {{- end }}
+
+    {{- with .Values.engine.extraConfig }}
+
+    {{- . | nindent 4 }}
+    {{- end }}

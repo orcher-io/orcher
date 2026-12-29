@@ -1,0 +1,189 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "orcher.fullname" . }}
+  labels:
+    {{- include "orcher.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- else if lookup "v1" "Namespace" "" .Release.Namespace }}
+  {{- $current := lookup "apps/v1" "Deployment" .Release.Namespace (include "orcher.fullname" .) }}
+  # The autoscaler owns the count. A first install starts at its minimum;
+  # an upgrade writes the count the autoscaler has set, since leaving the
+  # field out would let Kubernetes set it back to one. Rendered without a
+  # cluster (helm template, Argo CD) the field is always left out, and the
+  # autoscaler raises the count from one within a few seconds.
+  replicas: {{ dig "spec" "replicas" .Values.autoscaling.minReplicas $current }}
+  {{- end }}
+  {{- if .Values.upgrade.recreate }}
+  # This upgrade's UPGRADING note says to stop every old engine first.
+  strategy:
+    type: Recreate
+  {{- else }}
+  # One engine at a time, and none added: a rollout never runs more engines
+  # than the connection check counted.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "orcher.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "orcher.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "orcher.serviceAccountName" . }}
+      # The engine does not use the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "orcher.podSecurityContext" . | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.engine.terminationGracePeriodSeconds }}
+      containers:
+        - name: engine
+          image: {{ include "orcher.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "orcher.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.service.grpcPort }}
+            - name: http
+              containerPort: {{ .Values.service.httpPort }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+          env:
+            - name: ORCHER_ORCHESTRATOR_CONFIG
+              value: /etc/orcher/config/config.toml
+            # The migration Job applies the schema; the engine never does.
+            - name: ORCHER_AUTO_MIGRATE
+              value: "false"
+            {{- include "orcher.databaseEnv" . | nindent 12 }}
+            # One cluster, each engine named by its pod and reached at its
+            # pod IP. Set here so they cannot be left out.
+            - name: ORCHER_CLUSTER_ENABLED
+              value: "true"
+            - name: ORCHER_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: ORCHER_ADVERTISE_ADDR
+              value: "$(POD_IP):{{ .Values.service.grpcPort }}"
+            - name: LOG_LEVEL
+              value: {{ .Values.engine.log.level | quote }}
+            - name: LOG_FORMAT
+              value: {{ .Values.engine.log.format | quote }}
+            - name: ORCHER_PG_MAX_CONNECTIONS
+              value: {{ .Values.engine.pool.maxConnections | quote }}
+            - name: ORCHER_PG_MIN_CONNECTIONS
+              value: {{ .Values.engine.pool.minConnections | quote }}
+            - name: ORCHER_UI_ENABLED
+              value: {{ .Values.ui.enabled | quote }}
+            {{- with .Values.ui.dir }}
+            - name: ORCHER_UI_DIR
+              value: {{ . | quote }}
+            {{- end }}
+            - name: ORCHER_WORKER_SESSIONS_ENABLED
+              value: {{ .Values.engine.workerSessions | quote }}
+            {{- if .Values.tls.enabled }}
+            - name: ORCHER_FORWARD_TLS_DOMAIN
+              value: {{ default (printf "%s.%s.svc" (include "orcher.headless" .) .Release.Namespace) .Values.tls.forwardDomain | quote }}
+            {{- end }}
+            {{- if and .Values.auth.insecure (eq .Values.auth.mode "none") }}
+            - name: ORCHER_INSECURE
+              value: "true"
+            {{- end }}
+            {{- with .Values.engine.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/orcher/config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/orcher/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "orcher.fullname" . }}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+        {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else }}
+      # Engines on different nodes where possible.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "orcher.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

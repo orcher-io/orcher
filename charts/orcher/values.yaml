@@ -1,0 +1,163 @@
+# Values for the Orcher engine chart. Every engine setting the chart sets has
+# a value here, with the engine's own default unless a comment says why not.
+# The values are checked against values.schema.json, and the checks in
+# templates/_checks.tpl refuse an install that would not work (see README.md).
+
+image:
+  repository: ghcr.io/orcher-io/orcher
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Engines. At least 3, so that a rollout or a lost node keeps two serving.
+replicaCount: 3
+
+# The database is not part of the chart. Name a Secret you created that
+# holds its URL (postgresql://user:password@host:5432/db).
+database:
+  existingSecret: ""
+  urlKey: database-url
+  # Shard databases, as a comma-separated list of URLs under this key of the
+  # same Secret. Leave the key out of the Secret for none.
+  shardUrlsKey: shard-database-urls
+  # How many shard databases the list holds (0 for none). The chart cannot
+  # read the Secret, so it needs the count to size connections.
+  shardCount: 0
+
+# PostgreSQL's max_connections on the primary (and on each shard database).
+# The install is refused when the engines could open more connections than
+# this at peak.
+postgres:
+  maxConnections: 100
+  # Connections kept for the migration Job, admin sessions and monitoring.
+  reservedConnections: 10
+
+engine:
+  # Connections each engine opens for work. Each engine also opens up to 9
+  # for change listeners, and one more per shard database.
+  pool:
+    maxConnections: 6
+    minConnections: 4
+  # How long a stopping engine lets open calls finish. Kept below
+  # terminationGracePeriodSeconds by a check.
+  drainSecs: 25
+  terminationGracePeriodSeconds: 30
+  log:
+    level: info
+    # compact, json, pretty or bunyan
+    format: json
+  # The worker stream (a session per worker process). Polling stays on.
+  workerSessions: false
+  # Extra environment variables for the engine container.
+  extraEnv: []
+  # More of the engine's config file (TOML), added after the sections the
+  # chart writes ([server], [security] and [security.tls]). For example an
+  # [security.oidc] table, or [polling] tuning.
+  extraConfig: ""
+
+# How callers authenticate. "api-key" (the default), "oidc", "mtls" or
+# "api-key-and-mtls". "none" serves every caller unauthenticated and needs
+# insecure: true as well, because the API can start, cancel and read every
+# workflow.
+auth:
+  mode: api-key
+  insecure: false
+
+# TLS on the engine's gRPC port, used between engines as well. The Secret
+# holds tls.crt, tls.key and ca.crt (cert-manager writes this shape).
+tls:
+  enabled: false
+  existingSecret: ""
+  requireClientCert: false
+  # The name engines check on each other's certificate, since they dial pod
+  # IPs. Defaults to the headless Service's DNS name.
+  forwardDomain: ""
+
+# The dashboard, served by the engine itself on the HTTP port beside the
+# REST API, under the same API keys. On by default, as in the image.
+ui:
+  enabled: true
+  dir: ""
+
+migrations:
+  enabled: true
+  # A pre-install and pre-upgrade hook. Set false for Argo CD, Flux or
+  # Terraform, where the Job is applied as an ordinary resource and the
+  # engines wait for the schema (they refuse to start on a schema they are
+  # ahead of, and are restarted until it is there).
+  useHelmHooks: true
+  backoffLimit: 6
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+
+# Rollouts replace one engine at a time and add none (maxSurge 0), so a
+# rollout never opens more connections than the autoscaler's maximum.
+# Set recreate: true for an upgrade whose UPGRADING note says to stop every
+# old engine first.
+upgrade:
+  recreate: false
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+service:
+  type: ClusterIP
+  grpcPort: 50051
+  httpPort: 8080
+  annotations: {}
+
+metrics:
+  port: 9464
+  # A Prometheus Operator ServiceMonitor. The metrics port is on its own
+  # Service so that it is never exposed with the API: metrics name every
+  # organization's namespaces and workflow types.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+# On by default. Engines reach each other on the gRPC port; DNS; the
+# database; and the callers and Prometheus chosen here.
+networkPolicy:
+  enabled: true
+  # Who may call the engines (workers, clients, the ingress controller for
+  # the dashboard): a list of NetworkPolicy peers.
+  callers: []
+  #  - namespaceSelector:
+  #      matchLabels:
+  #        kubernetes.io/metadata.name: my-workers
+  # Who may scrape metrics.
+  metricsScrapers: []
+  # Where the database is: a list of NetworkPolicy peers, for example an
+  # ipBlock with its address range. Empty allows the database port to any
+  # address.
+  database: []
+  databasePort: 5432
+  # More egress rules, for example to an OIDC issuer.
+  extraEgress: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+resources:
+  requests: { cpu: 500m, memory: 512Mi }
+  limits: { cpu: "2", memory: 2Gi }
