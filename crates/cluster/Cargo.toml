@@ -16,6 +16,8 @@ categories = ["asynchronous", "concurrency"]
 # consumers that just want the ownership math don't drag in sqlx/storage.
 [dependencies]
 async-trait = { workspace = true }
+# One acquisition of a shard at a time (ShardOwnership::acquire_for).
+tokio = { workspace = true, features = ["sync"] }
 orcher-storage = { path = "../storage", optional = true }
 # Only for the routing layer (ShardRouter returns &PgPool). Gated behind `storage`.
 sqlx = { workspace = true, optional = true }
