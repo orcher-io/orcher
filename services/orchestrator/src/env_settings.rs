@@ -43,6 +43,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("ORCHER_JOURNAL_MAX_BYTES", Kind::AtLeast(1)),
     ("ORCHER_MATCHING_ENABLED", Kind::Flag),
     ("ORCHER_MAX_ACTIVATION_SECS", Kind::AtLeast(1)),
+    ("ORCHER_MAX_WAITING_QUESTIONS", Kind::AtLeast(1)),
     ("ORCHER_PAYLOAD_MAX_BYTES", Kind::AtLeast(1)),
     ("ORCHER_PAYLOAD_STORAGE_MAX_PAYLOAD_BYTES", Kind::AtLeast(1)),
     (
