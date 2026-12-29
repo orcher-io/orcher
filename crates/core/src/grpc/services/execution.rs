@@ -2482,7 +2482,8 @@ impl ExecutionService {
     /// minute, and never given up, so its run is not handed out with part
     /// of the completion missing; one that fails because a database does
     /// not answer is tried again soon after, without counting the try.
-    /// Ending the run (cancelling or terminating it) lets it go.
+    /// Terminating the run lets it go. A cancel request waits until it is
+    /// applied, or until the cancel's cleanup timeout ends the run.
     pub async fn finish_unfinished_completions(&self) -> usize {
         let taken = match self
             .workflow_execution_repository

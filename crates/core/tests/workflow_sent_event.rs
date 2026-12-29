@@ -955,7 +955,7 @@ async fn a_completion_applied_whole_leaves_nothing_saved() {
 }
 
 /// A saved completion that keeps failing is never given up: handing its
-/// run out would lose what it has not applied. Ending the run lets it go.
+/// run out would lose what it has not applied. Terminating the run lets it go.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn a_completion_that_keeps_failing_holds_its_run_until_the_run_ends() {
