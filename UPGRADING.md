@@ -9,6 +9,19 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **A workflow completion takes effect whole or not at all.** An engine
+  that stopped while it applied a completion, or a write that failed part
+  way, could leave a recorded value without the event, task or child that
+  came after it in the same completion. The worker then skipped that code
+  on replay, and what it asked for was never done: an event sent from a
+  workflow could be lost for good, in every SDK. A completion of more than
+  one command is now saved before it is applied (V132, a new table,
+  `unfinished_completions`). Until it is applied whole, its run is not handed
+  out, and each engine applies, once a second, the saved completions of
+  the runs it owns, as the worker sent them. A run whose engine stopped part
+  way through a completion goes on within a few seconds. A completion that
+  still fails after 10 tries, about 4 minutes, is given up and its run handed out as before, with an error in the log.
+  Rolling back to 0.7.23 leaves the table in place, unused.
 - Events one workflow sends another arrive in the order they were sent. A
   send whose delivery failed used to be retried after a backoff while a
   later send from the same run to the same workflow went through at once.
