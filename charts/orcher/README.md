@@ -105,6 +105,18 @@ under `shard-database-urls`, and set `database.shardCount` to the number of
 URLs. To add one, run the migration on it, append it to the list, raise the
 count, and upgrade. Never remove one or change the order.
 
+## TLS and secrets
+
+`tls.enabled` covers the gRPC port, which workers, clients and the engines
+themselves use. The HTTP port (the REST API and the dashboard) is plain text:
+end TLS for it at your ingress, and don't expose the engines' Service with
+`service.type: LoadBalancer`. In the mTLS modes (`auth.mode: mtls` or
+`api-key-and-mtls`) the engine serves no REST API.
+
+`engine.extraConfig` goes into a ConfigMap, which anyone who can read the
+namespace's ConfigMaps can see. Put no passwords or keys there; pass them
+with `engine.extraEnv` from a Secret (`valueFrom.secretKeyRef`).
+
 ## The dashboard
 
 The dashboard is served by the engines on the HTTP port, beside the REST API,

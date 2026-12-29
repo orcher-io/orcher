@@ -109,7 +109,7 @@ spec:
             - name: ORCHER_FORWARD_TLS_DOMAIN
               value: {{ default (printf "%s.%s.svc" (include "orcher.headless" .) .Release.Namespace) .Values.tls.forwardDomain | quote }}
             {{- end }}
-            {{- if .Values.auth.insecure }}
+            {{- if and .Values.auth.insecure (eq .Values.auth.mode "none") }}
             - name: ORCHER_INSECURE
               value: "true"
             {{- end }}
