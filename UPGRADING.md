@@ -96,7 +96,8 @@ is missing). The release pull request names that section with its version.
 - **Actor operations are limited per organization.** Each organization may
   have at most 10,000 actor operations, of 256 MiB in all, waiting or running
   on one engine. Set the limits with `ORCHER_ACTOR_MAX_OPERATIONS` and
-  `ORCHER_ACTOR_MAX_OPERATION_BYTES`. A call past either limit is refused
+  `ORCHER_ACTOR_MAX_OPERATION_BYTES` (a whole number above 0; any other
+  value refuses to start). A call past either limit is refused
   with `RESOURCE_EXHAUSTED` and a `retry-after` of 1 second; an engine that is
   stopping still answers `UNAVAILABLE`. A namespace, actor name, key or
   operation name longer than 1 KiB is refused with `INVALID_ARGUMENT`, both

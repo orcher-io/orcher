@@ -2495,16 +2495,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     };
     // How many actor operations, and how many bytes of them, one
     // organization may have waiting or running on this engine.
-    let actor_limit = |name: &str, default: usize| match std::env::var(name) {
-        Ok(v) => match v.trim().parse::<usize>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                warn!(value = %v, "{name} is not a whole number above 0; using {default}");
-                default
-            }
-        },
-        Err(_) => default,
-    };
+    // Checked at start (env_settings): a value that is not a whole number
+    // above 0 refuses to start.
+    let actor_limit =
+        |name: &str, default: usize| env_settings::number::<usize>(name).unwrap_or(default);
     let actor_router = actor_router.with_operation_limits(
         actor_limit(
             "ORCHER_ACTOR_MAX_OPERATIONS",
