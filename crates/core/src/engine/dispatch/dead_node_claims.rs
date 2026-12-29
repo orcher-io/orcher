@@ -149,7 +149,7 @@ impl DeadNodeClaims {
         if dead.is_empty() {
             return Ok(Swept::default());
         }
-        self.release(&dead).await
+        self.release(&dead, false).await
     }
 
     /// Release what an earlier process under this engine's node id left
@@ -166,7 +166,7 @@ impl DeadNodeClaims {
             node_id: self.this_node.clone(),
             last_seen: orcher_common::types::time::Timestamptz::now(),
         }];
-        let swept = self.release(&earlier).await?;
+        let swept = self.release(&earlier, true).await?;
         if swept != Swept::default() {
             info!(
                 workflows = swept.workflows,
@@ -177,7 +177,11 @@ impl DeadNodeClaims {
         Ok(swept)
     }
 
-    async fn release(&self, dead: &[DeadNode]) -> OrcherResult<Swept> {
+    /// Release what `dead` left claimed. `earlier_life` is set when `dead` is
+    /// this engine's own node id from before it started again: then every
+    /// task claim whose lease is still running is a candidate, not only the
+    /// last few before a final heartbeat.
+    async fn release(&self, dead: &[DeadNode], earlier_life: bool) -> OrcherResult<Swept> {
         // Any claim the dead engine made, it made before it stopped
         // heartbeating plus at most the membership's staleness bound.
         let released = self
@@ -210,7 +214,7 @@ impl DeadNodeClaims {
             );
         }
         let tasks = match &self.task_side {
-            Some(side) => self.release_tasks(side, dead).await?,
+            Some(side) => self.release_tasks(side, dead, earlier_life).await?,
             None => 0,
         };
         Ok(Swept {
@@ -219,11 +223,21 @@ impl DeadNodeClaims {
         })
     }
 
-    async fn release_tasks(&self, side: &TaskSide, dead: &[DeadNode]) -> OrcherResult<usize> {
-        let candidates = side
-            .matching
-            .claims_of_dead_nodes(dead, self.stale_after_secs)
-            .await?;
+    async fn release_tasks(
+        &self,
+        side: &TaskSide,
+        dead: &[DeadNode],
+        earlier_life: bool,
+    ) -> OrcherResult<usize> {
+        let candidates = if earlier_life {
+            side.matching
+                .claims_of_earlier_life(&self.this_node)
+                .await?
+        } else {
+            side.matching
+                .claims_of_dead_nodes(dead, self.stale_after_secs)
+                .await?
+        };
         if candidates.is_empty() {
             return Ok(0);
         }

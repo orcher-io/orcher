@@ -963,7 +963,10 @@ async fn a_restarted_engine_hands_out_what_its_earlier_life_claimed() {
         .await
         .expect("start the task");
 
-    // Killed and back within moments, under the same node id.
+    // Claimed a while before it was killed (here, longer than the margin a
+    // dead engine's last claims are read in), and back within moments
+    // under the same node id.
+    tokio::time::sleep(Duration::from_secs(STALE_AFTER_SECS as u64 + 1)).await;
     let restarted = engine_named(&pool, None, earlier.node.clone()).await;
     assert_eq!(
         other.dead_claims.sweep().await.expect("sweep").tasks,
