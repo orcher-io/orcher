@@ -762,3 +762,59 @@ async fn engines_with_skewed_clocks_route_every_run_alike() {
         pool.close().await;
     }
 }
+
+/// Many starts at once while a database is being added all go through.
+///
+/// Each holds its workflow id with a connection of the primary and writes its
+/// run with another. Unbounded, enough of them each held one and waited for
+/// another until the pool timed out: with a pool of 4, 31 of 40 failed.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn many_starts_at_once_while_a_database_is_added() {
+    let pools = prepare("probe_many", 2).await;
+    let (_old, _l, _) = Engine::recording(vec![pools[0].clone()]).await;
+    let new_pools = vec![
+        PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(options().database(&database_name("probe_many", 0)))
+            .await
+            .unwrap(),
+        PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(options().database(&database_name("probe_many", 1)))
+            .await
+            .unwrap(),
+    ];
+    let (new, layouts, _) = Engine::recording(new_pools).await;
+    assert!(layouts.switching(), "a database is being added");
+    let new = Arc::new(new);
+    for n in [2usize, 4, 16, 40] {
+        let at = std::time::Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..n {
+            let new = new.clone();
+            set.spawn(async move {
+                let run = new.holding(&format!("p-{}", Uuid::new_v4()));
+                new.try_create(&run).await.map_err(|e| e.to_string())
+            });
+        }
+        let (mut ok, mut bad, mut text) = (0, 0, String::new());
+        while let Some(r) = set.join_next().await {
+            match r.unwrap() {
+                Ok(()) => ok += 1,
+                Err(e) => {
+                    bad += 1;
+                    text = e
+                }
+            }
+        }
+        assert_eq!(
+            (ok, bad),
+            (n, 0),
+            "{n} starts at once, in {:?}: {text}",
+            at.elapsed()
+        );
+    }
+}

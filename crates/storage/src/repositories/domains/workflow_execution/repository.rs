@@ -831,6 +831,9 @@ pub struct WorkflowExecutionRepository {
     activation_slots: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
     >,
+    /// Bounds how many starts may hold a workflow id across databases at
+    /// once, on the primary. See [`WorkflowExecutionRepository::hold_across_databases`].
+    workflow_id_holds: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>>,
     /// See [`release_claim_to_resume_on`].
     in_flight_bound_secs: std::sync::Arc<std::sync::atomic::AtomicI64>,
     /// How long a run released to resume is held for the worker process
@@ -899,6 +902,22 @@ fn starvation_tier(oldest_tier_only: bool) -> String {
     )
 }
 
+/// Workflow ids held across databases for a start, until it commits; see
+/// [`WorkflowExecutionRepository::hold_across_databases`].
+struct WorkflowIdHold {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    /// One of the holds allowed at once ([`workflow_id_holds_for`]), given
+    /// back with the connection.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl WorkflowIdHold {
+    /// Let the ids go: the runs are written.
+    async fn commit(self) -> Result<(), sqlx::Error> {
+        self.tx.commit().await
+    }
+}
+
 /// How many activation fences a pool of `max_connections` may hold at once.
 ///
 /// Each fence keeps a connection for as long as its completion takes to apply,
@@ -913,6 +932,19 @@ fn starvation_tier(oldest_tier_only: bool) -> String {
 /// fences and listeners together could take every connection.
 fn activation_slots_for(max_connections: u32) -> usize {
     (max_connections as usize / 2).max(1)
+}
+
+/// How many starts may hold a workflow id across databases at once on a
+/// primary pool of `max_connections`.
+///
+/// A hold keeps a connection of the primary for its lock until the run is
+/// written, and the write takes another, from the primary too when the run
+/// lives there. Unbounded, a burst of starts while a database is being added
+/// each held one and waited for another until the pool timed out. A quarter,
+/// beside the half that activation fences may hold, leaves the rest for the
+/// writes they wait on and for everything else.
+fn workflow_id_holds_for(max_connections: u32) -> usize {
+    (max_connections as usize / 4).max(1)
 }
 
 /// How long after its claim an activation counts as in flight, by default.
@@ -2036,6 +2068,7 @@ impl WorkflowExecutionRepository {
     /// Create a new workflow execution repository
     pub fn new(pool: PgPool) -> Self {
         Self {
+            workflow_id_holds: std::sync::Arc::new(std::sync::OnceLock::new()),
             activation_slots: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -2399,7 +2432,7 @@ impl WorkflowExecutionRepository {
     async fn hold_across_databases(
         &self,
         runs: &[&WorkflowExecution],
-    ) -> OrcherResult<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
+    ) -> OrcherResult<Option<WorkflowIdHold>> {
         use crate::sharding::database_layouts::workflow_id_anchor;
         let Some(resolver) = self.shard_resolver.get() else {
             return Ok(None);
@@ -2440,6 +2473,17 @@ impl WorkflowExecutionRepository {
             ))
         };
         let primary = resolver.all_pools()[0];
+        let permit = self
+            .workflow_id_holds
+            .get_or_init(|| {
+                std::sync::Arc::new(tokio::sync::Semaphore::new(workflow_id_holds_for(
+                    primary.options().get_max_connections(),
+                )))
+            })
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to hold a workflow id: {e}")))?;
         let mut tx = primary.begin().await.map_err(failed)?;
         let read = format!(
             "SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE {HOLD_SCOPE} AND {HOLDS_OPEN})"
@@ -2467,7 +2511,10 @@ impl WorkflowExecutionRepository {
                 }
             }
         }
-        Ok(Some(tx))
+        Ok(Some(WorkflowIdHold {
+            tx,
+            _permit: permit,
+        }))
     }
 
     /// Of the runs `execution_ids` names, those that are open ([`OPEN_TO_WORKERS`])
