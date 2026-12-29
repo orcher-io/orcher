@@ -5,6 +5,15 @@ set -euo pipefail
 cd "$(dirname "$0")/../charts/orcher"
 helm=${HELM:-helm}
 
+# The chart installs the engine it is released with: the release PR moves
+# appVersion with the workspace version (release-please-config.json).
+engine=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../Cargo.toml | head -1)
+app=$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' Chart.yaml)
+if [[ "$app" != "$engine" ]]; then
+  echo "Chart.yaml appVersion is $app, but the engine is $engine" >&2
+  exit 1
+fi
+
 for values in ci/*-values.yaml; do
   echo "== $values"
   "$helm" lint --strict . -f "$values"
