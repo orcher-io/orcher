@@ -3334,6 +3334,29 @@ impl ExecutionService {
                 command_count = commands_count,
                 "Workflow suspended, keeping claim until its resume path releases it"
             );
+
+            // A query or update asked here that this activation did not carry:
+            // another engine's sweep handed the activation out, and it does
+            // not hold the questions asked here. Nothing else asks for the
+            // run again, so the question would wait out its timeout.
+            if self.holds_uncarried_questions(&req.execution_id) {
+                debug!(
+                    execution_id = %req.execution_id,
+                    "A question waiting here was not in this activation; handing the run out again"
+                );
+                if let Err(e) = self
+                    .polling_manager
+                    .release_claim_to_resume(&req.execution_id)
+                    .await
+                {
+                    warn!(
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Could not hand the run out again for a question it was not shown; \
+                         it waits for its next wake-up"
+                    );
+                }
+            }
         }
 
         // Only log workflow completion if there was actually a CompleteWorkflow command
@@ -7512,6 +7535,18 @@ impl ExecutionService {
         }
     }
 
+    /// Whether a query or update of the run `execution_id` waits here that no
+    /// activation handed out here carried.
+    fn holds_uncarried_questions(&self, execution_id: &str) -> bool {
+        self.pending_queries
+            .as_ref()
+            .is_some_and(|r| r.has_uncarried(execution_id))
+            || self
+                .pending_updates
+                .as_ref()
+                .is_some_and(|r| r.has_uncarried(execution_id))
+    }
+
     /// Collect pending queries for a given execution_id from the shared registry.
     ///
     /// Returns `QueryRequest` proto messages to attach to the poll response.
@@ -7524,7 +7559,7 @@ impl ExecutionService {
             return vec![];
         };
 
-        let queries = registry.questions_for(execution_id);
+        let queries = registry.carry(execution_id);
 
         if !queries.is_empty() {
             debug!(
@@ -7580,7 +7615,7 @@ impl ExecutionService {
             return vec![];
         };
 
-        let updates = registry.questions_for(execution_id);
+        let updates = registry.carry(execution_id);
 
         if !updates.is_empty() {
             debug!(

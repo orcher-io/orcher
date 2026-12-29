@@ -16,7 +16,10 @@ is missing). The release pull request names that section with its version.
   about half of them failed. The engine that receives one now relays it to
   the owner, with the caller's credentials, as it does completions and actor
   calls. An owner that cannot be reached is asked nothing, and the question
-  is asked where it arrived, as before. Nothing to migrate.
+  is asked where it arrived, as before. An engine's occasional sweep of
+  every shard can hand out a run's activation without the questions waiting
+  on the owner; the owner now hands the run out again when that activation
+  completes. Nothing to migrate.
 
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to

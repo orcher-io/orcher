@@ -28,6 +28,8 @@ struct Pending<Q, A> {
     workflow_id: String,
     /// Taken by the first answer; later ones are ignored.
     answered: bool,
+    /// Attached to an activation this engine handed out.
+    carried: bool,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
@@ -88,6 +90,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     request: ask(),
                     workflow_id: workflow_id.to_string(),
                     answered: false,
+                    carried: false,
                     waiters: 1,
                     answer: Arc::new(answer),
                 });
@@ -117,6 +120,29 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             .filter(|entry| entry.key().0 == execution_id && !entry.value().answered)
             .map(|entry| entry.value().request.clone())
             .collect()
+    }
+
+    /// [`questions_for`](Self::questions_for), for an activation this
+    /// engine hands out: each is counted as carried to a worker.
+    pub fn carry(&self, execution_id: &str) -> Vec<Q> {
+        self.entries
+            .iter_mut()
+            .filter(|entry| entry.key().0 == execution_id && !entry.value().answered)
+            .map(|mut entry| {
+                entry.value_mut().carried = true;
+                entry.value().request.clone()
+            })
+            .collect()
+    }
+
+    /// Whether the run `execution_id` has a question waiting that no
+    /// activation this engine handed out has carried. With clustering on,
+    /// another engine's sweep may hand out the run's activation, without the
+    /// questions waiting here; this one must then ask for another.
+    pub fn has_uncarried(&self, execution_id: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.key().0 == execution_id && !entry.value().answered && !entry.value().carried
+        })
     }
 
     /// Take the right to answer `id` of the run `execution_id`. `None` when
@@ -210,5 +236,31 @@ mod tests {
         registry.leave("run", "approve");
         assert!(registry.questions_for("run").is_empty());
         assert!(registry.answer("run", "approve").is_none());
+    }
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::*;
+
+    /// A question no activation handed out here carried is told apart from
+    /// one that was, and from one answered.
+    #[test]
+    fn a_question_not_yet_carried_is_told_apart() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _waiting = pending.join("run", "q1", "wf", || "q1".to_string());
+        assert!(pending.has_uncarried("run"));
+        assert_eq!(pending.questions_for("run"), vec!["q1".to_string()]);
+        assert!(pending.has_uncarried("run"), "looking is not carrying");
+        assert_eq!(pending.carry("run"), vec!["q1".to_string()]);
+        assert!(!pending.has_uncarried("run"));
+        let _later = pending.join("run", "q2", "wf", || "q2".to_string());
+        assert!(pending.has_uncarried("run"), "asked after the activation");
+        pending
+            .answer("run", "q2")
+            .expect("q2 waits")
+            .deliver("a".to_string());
+        assert!(!pending.has_uncarried("run"), "answered");
+        assert!(!pending.has_uncarried("another run"));
     }
 }

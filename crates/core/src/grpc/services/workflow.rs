@@ -2301,11 +2301,31 @@ impl WorkflowServiceTrait for WorkflowService {
             return Err(Status::invalid_argument("query_type is required"));
         }
 
+        // The target run, if the caller may see it. A query runs a handler
+        // inside a live workflow and perturbs its scheduling (the dispatch path
+        // releases the claim to force a re-poll), so it must never reach
+        // another organisation's run.
+        let execution = find_named_run(
+            &self.workflow_execution_repository,
+            caller,
+            &req.namespace,
+            &req.workflow_id,
+            &req.execution_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            warn!(workflow_id = %req.workflow_id, "Target workflow not found for query");
+            Status::not_found(format!("Workflow not found: {}", req.workflow_id))
+        })?;
+
         // Asked on the engine that owns the run, the only one that hands out
-        // the activation carrying the query to a worker.
+        // the activation carrying the query to a worker. A run's shard comes
+        // from its internal id, which may not be the name the client gave.
         if let Some(forwarder) = &self.owner_forwarder {
             use crate::grpc::forward::{Relayed, Route};
-            if let Route::Owner { node, address } = forwarder.route(&req.workflow_id, &metadata) {
+            if let Route::Owner { node, address } =
+                forwarder.route(&execution.id.to_string(), &metadata)
+            {
                 debug!(
                     workflow_id = %req.workflow_id,
                     owner = %node.as_str(),
@@ -2330,23 +2350,6 @@ impl WorkflowServiceTrait for WorkflowService {
                 }
             }
         }
-
-        // The target run, if the caller may see it. A query runs a handler
-        // inside a live workflow and perturbs its scheduling (the dispatch path
-        // releases the claim to force a re-poll), so it must never reach
-        // another organisation's run.
-        let execution = find_named_run(
-            &self.workflow_execution_repository,
-            caller,
-            &req.namespace,
-            &req.workflow_id,
-            &req.execution_id,
-        )
-        .await?
-        .ok_or_else(|| {
-            warn!(workflow_id = %req.workflow_id, "Target workflow not found for query");
-            Status::not_found(format!("Workflow not found: {}", req.workflow_id))
-        })?;
 
         // Verify workflow is in a queryable state (running, pending, or waiting)
         if execution.status != "running"
@@ -2479,10 +2482,27 @@ impl WorkflowServiceTrait for WorkflowService {
             req.args.len(),
         )?;
 
+        // The target run, if the caller may see it. An update mutates the
+        // target's state through its journal.
+        let execution = find_named_run(
+            &self.workflow_execution_repository,
+            organization_id,
+            &req.namespace,
+            &req.workflow_id,
+            &req.execution_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            warn!(workflow_id = %req.workflow_id, "Target workflow not found for update");
+            Status::not_found(format!("Workflow not found: {}", req.workflow_id))
+        })?;
+
         // Asked on the engine that owns the run, as a query is.
         if let Some(forwarder) = &self.owner_forwarder {
             use crate::grpc::forward::{Relayed, Route};
-            if let Route::Owner { node, address } = forwarder.route(&req.workflow_id, &metadata) {
+            if let Route::Owner { node, address } =
+                forwarder.route(&execution.id.to_string(), &metadata)
+            {
                 debug!(
                     workflow_id = %req.workflow_id,
                     owner = %node.as_str(),
@@ -2505,21 +2525,6 @@ impl WorkflowServiceTrait for WorkflowService {
                 }
             }
         }
-
-        // The target run, if the caller may see it. An update mutates the
-        // target's state through its journal.
-        let execution = find_named_run(
-            &self.workflow_execution_repository,
-            organization_id,
-            &req.namespace,
-            &req.workflow_id,
-            &req.execution_id,
-        )
-        .await?
-        .ok_or_else(|| {
-            warn!(workflow_id = %req.workflow_id, "Target workflow not found for update");
-            Status::not_found(format!("Workflow not found: {}", req.workflow_id))
-        })?;
 
         // Verify workflow is in a mutable state (running, pending, or waiting)
         if execution.status != "running"

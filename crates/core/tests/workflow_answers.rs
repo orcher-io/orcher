@@ -188,17 +188,20 @@ async fn organization(pool: &PgPool) -> Uuid {
 struct Run {
     organization: Uuid,
     id: Uuid,
+    /// The client's name for the workflow.
+    workflow_id: String,
     execution_id: String,
     task_queue: String,
 }
 
 /// A running workflow of `organization`, alone on a task queue of its own.
 async fn run(pool: &PgPool, organization: Uuid) -> Run {
-    run_with_id(pool, organization, Uuid::new_v4()).await
+    let id = Uuid::new_v4();
+    run_with_id(pool, organization, id, &id.to_string()).await
 }
 
-/// [`run`], with workflow id `id`.
-async fn run_with_id(pool: &PgPool, organization: Uuid, id: Uuid) -> Run {
+/// [`run`], with internal id `id`, named `workflow_id` by its client.
+async fn run_with_id(pool: &PgPool, organization: Uuid, id: Uuid, workflow_id: &str) -> Run {
     let execution_id = Uuid::new_v4().to_string();
     let task_queue = format!("answers-{}", Uuid::new_v4().simple());
     sqlx::query(
@@ -208,7 +211,7 @@ async fn run_with_id(pool: &PgPool, organization: Uuid, id: Uuid) -> Run {
             task_queue, status, parameters, context, environment, progress,
             total_steps, completed_steps, failed_steps, retried_steps, organization_id
         )
-        VALUES ($1, $2, $1, 'workflow-answers', '1.0.0', $3, $4, 'running',
+        VALUES ($1, $2, $6, 'workflow-answers', '1.0.0', $3, $4, 'running',
                 '{}', '{}', '{}', '{}', 0, 0, 0, 0, $5)
         "#,
     )
@@ -217,12 +220,14 @@ async fn run_with_id(pool: &PgPool, organization: Uuid, id: Uuid) -> Run {
     .bind(NAMESPACE)
     .bind(&task_queue)
     .bind(organization)
+    .bind(workflow_id)
     .execute(pool)
     .await
     .expect("insert workflow");
     Run {
         organization,
         id,
+        workflow_id: workflow_id.to_string(),
         execution_id,
         task_queue,
     }
@@ -259,7 +264,7 @@ fn ask(
     let request = as_org(
         run.organization,
         UpdateWorkflowRequest {
-            workflow_id: run.id.to_string(),
+            workflow_id: run.workflow_id.clone(),
             execution_id: run.execution_id.clone(),
             namespace: NAMESPACE.to_string(),
             update_type: "approve".to_string(),
@@ -650,7 +655,15 @@ async fn two_engines_and_a_run_owned_by_b(
             break id;
         }
     };
-    let run = run_with_id(pool, organization(pool).await, id).await;
+    // Named by its client with a name of its own, as a client names a run,
+    // one that falls on a's shards: the run's shard comes from its id.
+    let name = loop {
+        let name = format!("answers-{}", Uuid::new_v4().simple());
+        if a_view.owner_of(a_view.shard_of(&name)) == Some(a.clone()) {
+            break name;
+        }
+    };
+    let run = run_with_id(pool, organization(pool).await, id, &name).await;
     (a_workflows, b_engine, run)
 }
 
@@ -697,7 +710,7 @@ async fn a_query_asked_of_another_engine_is_answered_by_the_runs_owner() {
         let request = as_org(
             run.organization,
             QueryWorkflowRequest {
-                workflow_id: run.id.to_string(),
+                workflow_id: run.workflow_id.clone(),
                 execution_id: run.execution_id.clone(),
                 namespace: NAMESPACE.to_string(),
                 query_type: "state".to_string(),
@@ -742,4 +755,47 @@ async fn a_query_asked_of_another_engine_is_answered_by_the_runs_owner() {
         .expect("query answered")
         .into_inner();
     assert_eq!(answered.result, b"state");
+}
+
+/// An update waiting on the run's engine, and an activation of the run that
+/// did not carry it, as another engine's sweep hands one out: once that
+/// activation completes, the run is handed out again, so a worker is shown
+/// the update. Before, the run kept its claim with nothing to wake it, and
+/// the update waited out its timeout.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_run_is_handed_out_again_for_an_update_its_activation_did_not_carry() {
+    let pool = pool().await;
+    let (executions, workflows, repo) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&workflows, &ours, "missed");
+    updates_waiting(&workflows, &ours, 1).await;
+    // Claimed as another engine claims it: without this engine's questions.
+    let token = claim(&repo, &ours).await;
+    executions
+        .complete_workflow_execution(as_org(
+            ours.organization,
+            CompleteWorkflowExecutionRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                stream_entry_id: String::from_utf8(token).unwrap(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("the completion of an activation without the update");
+
+    // Handed out again, and this time the update can go with it.
+    let token = claim(&repo, &ours).await;
+    executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("missed", "seen")]),
+        ))
+        .await
+        .expect("the worker answers");
+    assert_eq!(returned(asked).await, b"seen");
 }
