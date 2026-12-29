@@ -1317,3 +1317,35 @@ async fn kept_answers_nobody_takes_are_swept() {
             .unwrap();
     assert_eq!(left, vec!["new"]);
 }
+
+/// An update whose activation completed without answering it goes out again
+/// with a later activation, which answers it: its handler may wait across
+/// activations, and a worker whose cache was evicted or that restarted has
+/// nothing else to answer it from.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_a_completion_left_unanswered_is_answered_by_a_later_activation() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&b_workflows, &ours, "later");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["later"]);
+    // Completed on a, without an answer to it.
+    complete_answering(&a_executions, &ours, &first, Vec::new()).await;
+
+    wake(&pool, &ours).await;
+    let second = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&second), vec!["later"], "goes out again");
+    complete_answering(
+        &a_executions,
+        &ours,
+        &second,
+        vec![answer("later", "at last")],
+    )
+    .await;
+    assert_eq!(returned(asked).await, b"at last");
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), 1);
+}

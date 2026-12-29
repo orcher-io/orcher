@@ -145,11 +145,11 @@ pub enum UpdateCarried {
     Kept(UpdateResult),
     /// Answered, and journaled where it was answered: deliver it.
     Answered(UpdateResult),
-    /// Its activation completed without an answer to it: it may have run, so
-    /// it goes out with no other activation.
-    Ran,
-    /// Its activation is over without completing, or passed by a later one,
-    /// and the update is nowhere answered: it can go out again.
+    /// Its activation is over, and the update is nowhere answered: it can go
+    /// out again. A completion's answers are kept in the transaction that
+    /// records it completed, so one that left none kept, and none in the
+    /// journal, did not answer it; its handler may still be waiting, and the
+    /// worker matches the update by its id.
     Again,
 }
 
@@ -212,11 +212,7 @@ pub async fn update_carried_elsewhere(
             update_id, &payload,
         )));
     }
-    Ok(if settled.completed {
-        UpdateCarried::Ran
-    } else {
-        UpdateCarried::Again
-    })
+    Ok(UpdateCarried::Again)
 }
 
 /// The answer to give the callers of an update that ran, but whose answer
@@ -239,9 +235,10 @@ fn ran_unanswered(update_id: &str) -> UpdateResult {
 /// [`settle_update_carried`] has acted on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settle {
-    /// Its activation is out still, or it could not be told: it waits.
+    /// Its activation is out still, or what became of it could not be told:
+    /// it waits, and goes out with no other activation until that is known.
     Waiting,
-    /// Answered, or held as having run: it goes out no more.
+    /// Answered: it goes out no more.
     Settled,
     /// It can go out again.
     Again,
@@ -249,8 +246,7 @@ pub enum Settle {
 
 /// Find out with [`update_carried_elsewhere`] what became of the update
 /// `update_id` that activation `carried` carried, and act on it: deliver
-/// its answer, journaling one kept for this engine, or hold it as having
-/// run.
+/// its answer, journaling one kept for this engine.
 pub async fn settle_update_carried(
     registry: &PendingUpdateRegistry,
     runs: &orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository,
@@ -281,10 +277,6 @@ pub async fn settle_update_carried(
             if let Some(answering) = registry.answer(execution_id, update_id) {
                 answering.deliver(result);
             }
-            Settle::Settled
-        }
-        Ok(UpdateCarried::Ran) => {
-            registry.ran(execution_id, update_id);
             Settle::Settled
         }
         Ok(UpdateCarried::Again) => Settle::Again,
