@@ -1225,6 +1225,10 @@ pub struct UnfinishedCompletion {
     pub run_live: bool,
 }
 
+/// A row of `unfinished_completions` as a sweep takes it: run, activation,
+/// organization, request, attempts, and whether the run is still open.
+type UnfinishedCompletionRow = (String, i64, Option<Uuid>, Vec<u8>, i32, bool);
+
 /// What renewing an activation's claim did; see [`ActivationFence::renewed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Renewal {
@@ -3574,19 +3578,18 @@ impl WorkflowExecutionRepository {
         );
         let mut taken = Vec::new();
         for &pool in &pools {
-            let rows: Vec<(String, i64, Option<Uuid>, Vec<u8>, i32, bool)> =
-                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                    .bind(limit)
-                    .bind(settle_secs)
-                    .bind(los.clone())
-                    .bind(his.clone())
-                    .bind(min)
-                    .bind(max)
-                    .fetch_all(pool)
-                    .await
-                    .map_err(|e| {
-                        OrcherError::internal(format!("Failed to take unfinished completions: {e}"))
-                    })?;
+            let rows: Vec<UnfinishedCompletionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                .bind(limit)
+                .bind(settle_secs)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to take unfinished completions: {e}"))
+                })?;
             taken.extend(rows.into_iter().map(
                 |(execution_id, activation, organization_id, request, attempts, run_live)| {
                     UnfinishedCompletion {
