@@ -420,7 +420,9 @@ impl OutboxRepository {
             .fetch_all(self.pool.as_ref())
             .await
             .map_err(|e| {
-                error!("Failed to claim outbox tasks (excluding types): {}", e);
+                if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                    error!("Failed to claim outbox tasks (excluding types): {}", e);
+                }
                 orcher_common::error::OrcherError::Internal {
                     message: format!("Failed to claim outbox tasks: {}", e),
                     source: None,
@@ -916,6 +918,10 @@ impl OutboxRepository {
 
     /// Reset stuck processing tasks back to pending
     pub async fn reset_stuck_tasks(&self, stuck_threshold: SignedDuration) -> OrcherResult<i64> {
+        // Left for when it answers again: nothing on it can be reset now.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(0);
+        }
         let stuck_time = Timestamptz::now() - stuck_threshold;
 
         let rows_affected = sqlx::query(
@@ -934,7 +940,9 @@ impl OutboxRepository {
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| {
-            error!("Failed to reset stuck outbox tasks: {}", e);
+            if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to reset stuck outbox tasks: {}", e);
+            }
             orcher_common::error::OrcherError::Internal {
                 message: format!("Failed to reset stuck tasks: {}", e),
                 source: None,

@@ -256,7 +256,9 @@ impl TimerRepository {
         .fetch_all(self.pool.as_ref())
         .await
         .map_err(|e| {
-            error!("Failed to claim ready timer tasks: {}", e);
+            if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to claim ready timer tasks: {}", e);
+            }
             orcher_common::error::OrcherError::Internal {
                 message: format!("Failed to claim ready timer tasks: {}", e),
                 source: None,
@@ -282,6 +284,11 @@ impl TimerRepository {
         &self,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<Option<Timestamptz>> {
+        // A database that does not answer has no timer to wait for yet; asked
+        // anyway, it failed every pass, with an error line each time.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(None);
+        }
         let result = sqlx::query_scalar::<_, Timestamptz>(
             r#"
             SELECT fire_at
@@ -296,7 +303,9 @@ impl TimerRepository {
         .fetch_optional(self.pool.as_ref())
         .await
         .map_err(|e| {
-            error!("Failed to get next timer fire time: {}", e);
+            if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to get next timer fire time: {}", e);
+            }
             orcher_common::error::OrcherError::Internal {
                 message: format!("Failed to get next timer fire time: {}", e),
                 source: None,
@@ -557,6 +566,10 @@ impl TimerRepository {
 
     /// Reset stuck processing tasks back to pending
     pub async fn reset_stuck_tasks(&self, stuck_threshold: SignedDuration) -> OrcherResult<i64> {
+        // Left for when it answers again: nothing on it can be reset now.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(0);
+        }
         let stuck_time = Timestamptz::now() - stuck_threshold;
 
         let rows_affected = sqlx::query(
@@ -572,7 +585,9 @@ impl TimerRepository {
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| {
-            error!("Failed to reset stuck timer tasks: {}", e);
+            if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to reset stuck timer tasks: {}", e);
+            }
             orcher_common::error::OrcherError::Internal {
                 message: format!("Failed to reset stuck timer tasks: {}", e),
                 source: None,

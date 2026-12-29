@@ -89,6 +89,13 @@ const WORKER_DEGRADED_AFTER_SECS: i64 = 60;
 /// tells the reader about staleness.
 const WORKER_OFFLINE_AFTER_SECS: i64 = 300;
 
+/// A worker whose connections here closed is taken for gone only once it
+/// has not heartbeated for this long either: the SDKs heartbeat every 10 s,
+/// over whichever engine they reach, and the first heartbeat after a closed
+/// connection can be lost, so a live worker whose connection a load
+/// balancer recycled is heard from within two intervals and some room.
+const ACTOR_WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// How long before the drain deadline a stopping engine closes the worker
 /// sessions still open, so the gRPC server has ended every call by then.
 const SESSION_CLOSE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -469,6 +476,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Database health check failed: {}", e))?;
     info!("Database connection verified");
+    // Said while it lasts when the server's connection limit is what
+    // requests wait on: its refusals are otherwise never logged.
+    orcher_storage::backends::postgres::connection_limit::watch(
+        "database".to_string(),
+        (*pool.connect_options()).clone(),
+    );
 
     // Refuse to run against a schema this build does not match. Migrations are
     // applied by `orcher-migrate` (or the k8s migration Job), never by this
@@ -519,6 +532,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .fetch_one(&shard_pool)
             .await
             .map_err(|e| anyhow::anyhow!("Shard database health check failed: {}", e))?;
+        let label = format!("shard database {}", shard_pools.len() + 1);
+        orcher_storage::backends::postgres::connection_limit::watch(
+            label,
+            (*shard_pool.connect_options()).clone(),
+        );
         shard_pools.push(Arc::new(shard_pool));
     }
     if !shard_pools.is_empty() {
@@ -2232,7 +2250,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 task_polling_manager.clone(),
             );
         }
-        let _ = dead_node_claims.set(Arc::new(release));
+        let release = Arc::new(release);
+        // Before this process serves anything: an earlier process under
+        // this node id, restarted in place, left its claims recorded here.
+        if let Err(e) = release.release_earlier_life().await {
+            warn!(
+                error = %e,
+                "cluster: could not release what an earlier process under this node id left \
+                 claimed; its claims wait out the claim timeout"
+            );
+        }
+        let _ = dead_node_claims.set(release);
         info!(
             stale_after_secs,
             grace_secs, "cluster: a dead member's outstanding claims are released"
@@ -2488,19 +2516,40 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // An operation handed to a poll on an engine that has left, or to a
     // worker that stopped heartbeating, gets no answer: failed within
     // seconds, its instance moves on rather than at the completion timeout.
+    // A worker whose every connection to this engine closed, and that did not
+    // poll again within the disconnect grace, is taken for gone at once
+    // rather than once its heartbeats stop: what this engine's polls took
+    // for it is recorded lost, for the engine waiting on each to fail it.
     if actor_ready.is_some() {
         let router = actor_router.clone();
         let worker_gone_after = ServiceRegistry::new()
             .heartbeat_timeout()
             .unsigned_abs()
             .saturating_mul(2);
+        let disconnect_grace = (config.worker_liveness.disconnect_grace_ms > 0)
+            .then(|| Duration::from_millis(config.worker_liveness.disconnect_grace_ms));
+        if disconnect_grace.is_some() {
+            let polls = actor_router.poll_connections();
+            polls.enable();
+            execution_service
+                .worker_liveness()
+                .on_connection_closed(Arc::new(move |peer| polls.connection_closed(peer)));
+        }
         let mut stop = shutdown.subscribe();
         engine_loops.spawn("lost actor operations", async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
             interval.tick().await;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        if let Some(grace) = disconnect_grace {
+                            let marked = router
+                                .mark_gone_workers(grace, ACTOR_WORKER_QUIET)
+                                .await;
+                            if marked > 0 {
+                                info!(marked, "Recorded actor operations whose worker's connections closed");
+                            }
+                        }
                         let failed = router.fail_lost(worker_gone_after).await;
                         if failed > 0 {
                             info!(failed, "Failed actor operations whose engine or worker is gone");

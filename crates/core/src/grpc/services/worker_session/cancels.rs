@@ -99,18 +99,29 @@ impl CancelWatch {
     ) -> Option<Watching> {
         let decoded = crate::grpc::task_token::decode(token).ok()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.watched.lock().expect("watch lock").insert(
-            id,
-            Watched {
-                attempt: (decoded.raw, decoded.workflow_id),
-                token: token.to_vec(),
-                to,
-            },
-        );
+        let first = {
+            let mut watched = self.watched.lock().expect("watch lock");
+            let first = watched.is_empty();
+            watched.insert(
+                id,
+                Watched {
+                    attempt: (decoded.raw, decoded.workflow_id),
+                    token: token.to_vec(),
+                    to,
+                },
+            );
+            first
+        };
         if !self.running.swap(true, Ordering::AcqRel) {
             tokio::spawn(Arc::clone(self).run());
         }
-        self.wake.notify_one();
+        // Only a watch with nothing to look at is woken: one already looking
+        // takes the new task in at its next look, within `interval`. Woken
+        // for every task, it read the whole watch once for each task pushed,
+        // dozens of times a second under load, instead of once a second.
+        if first {
+            self.wake.notify_one();
+        }
         Some(Watching {
             watch: Arc::downgrade(self),
             id,
@@ -151,11 +162,12 @@ mod tests {
     use uuid::Uuid;
 
     #[derive(Default)]
-    struct Stopped(Mutex<Vec<String>>);
+    struct Stopped(Mutex<Vec<String>>, AtomicU64);
 
     #[async_trait::async_trait]
     impl StoppedTasks for Stopped {
         async fn stopped(&self, attempts: &[(String, String)]) -> Vec<usize> {
+            self.1.fetch_add(1, Ordering::Relaxed);
             let stopped = self.0.lock().unwrap();
             attempts
                 .iter()
@@ -211,5 +223,32 @@ mod tests {
         stopped.0.lock().unwrap().push("charge".into());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Tasks pushed one after another while the watch looks are taken in at
+    /// its next look: the watch looks about once an interval, not once for
+    /// each task.
+    #[tokio::test]
+    async fn tasks_pushed_meanwhile_wait_for_the_next_look() {
+        let stopped = Arc::new(Stopped::default());
+        let watch = CancelWatch::with(stopped.clone(), Duration::from_millis(200));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tokens: Vec<Vec<u8>> = (0..50).map(|i| token(&format!("task-{i}"))).collect();
+        let mut watching = Vec::new();
+        for token in &tokens {
+            watching.push(watch.watch(token, tx.clone()).expect("watched"));
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let looks = stopped.1.load(Ordering::Relaxed);
+        assert!(
+            looks <= 2,
+            "looked {looks} times for 50 tasks within one interval"
+        );
+        // The last of them is still seen, at the next look.
+        stopped.0.lock().unwrap().push("task-49".into());
+        let sent = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("in time");
+        assert_eq!(sent.as_ref(), tokens.last());
     }
 }

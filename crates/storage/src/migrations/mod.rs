@@ -605,6 +605,9 @@ pub mod sql {
         /// V128 — a number for each list of databases, carried in new runs' ids.
         pub const V128_DATABASE_LIST_NUMBERS: &str =
             include_str!("sql/postgres/V128__database_list_numbers.sql");
+        /// V129 — the actor operations a worker that has died took.
+        pub const V129_ACTOR_TAKERS_GONE: &str =
+            include_str!("sql/postgres/V129__actor_takers_gone.sql");
     }
 }
 
