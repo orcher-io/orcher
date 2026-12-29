@@ -134,6 +134,15 @@ const RPC_UPDATE_WORKFLOW: &str = "UpdateWorkflow";
 /// owner to answer at its end.
 const QUESTION_RELAY_MARGIN: Duration = Duration::from_secs(5);
 
+/// Which connection to a peer a relayed call goes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Answered at once.
+    Prompt,
+    /// Waits for its answer: a poll, a query or update, an actor call.
+    Waits,
+}
+
 /// Beyond a relayed poll's own wait, for the owner to answer at its end.
 const POLL_RELAY_MARGIN: Duration = Duration::from_secs(5);
 
@@ -325,7 +334,15 @@ pub struct OwnerForwarder {
     config: ForwardConfig,
     /// One channel per peer address, opened on first use and reused; a channel
     /// multiplexes every concurrent relay to that peer over one connection.
+    /// For the calls that are answered at once: completions, releases,
+    /// checkpoints, state writes.
     channels: DashMap<String, Slot>,
+    /// The same, for the calls that wait for their answer (polls, queries,
+    /// updates, actor calls, stream reads), each holding a stream of the
+    /// connection while it waits. On a connection of their own, a peer's
+    /// limit on concurrent streams filled by them cannot hold up the calls
+    /// that are answered at once.
+    waiting_channels: DashMap<String, Slot>,
     /// When cached channels were last checked against the live membership.
     last_prune: std::sync::Mutex<Instant>,
 }
@@ -348,6 +365,7 @@ impl OwnerForwarder {
             ownership: None,
             config,
             channels: DashMap::new(),
+            waiting_channels: DashMap::new(),
             last_prune: std::sync::Mutex::new(Instant::now()),
         }
     }
@@ -474,6 +492,7 @@ impl OwnerForwarder {
     ) -> Relayed<CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse> {
         self.relay(
             RPC_COMPLETE_WORKFLOW_EXECUTION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -508,6 +527,7 @@ impl OwnerForwarder {
             .unwrap_or_default();
         self.relay(
             RPC_POLL_WORKFLOW_EXECUTION,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -538,6 +558,7 @@ impl OwnerForwarder {
     ) -> Relayed<QueryWorkflowRequest, QueryWorkflowResponse> {
         self.relay(
             RPC_QUERY_WORKFLOW,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -566,6 +587,7 @@ impl OwnerForwarder {
     ) -> Relayed<UpdateWorkflowRequest, UpdateWorkflowResponse> {
         self.relay(
             RPC_UPDATE_WORKFLOW,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -595,6 +617,7 @@ impl OwnerForwarder {
     ) -> Relayed<ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse> {
         self.relay(
             RPC_RELEASE_WORKFLOW_EXECUTION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -623,6 +646,7 @@ impl OwnerForwarder {
     ) -> Relayed<CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse> {
         self.relay(
             RPC_CHECKPOINT_WORKFLOW_EXECUTION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -657,6 +681,7 @@ impl OwnerForwarder {
     ) -> Relayed<InvokeOperationRequest, InvokeOperationResponse> {
         self.relay(
             RPC_INVOKE_OPERATION,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -682,6 +707,7 @@ impl OwnerForwarder {
     ) -> Relayed<SetStateRequest, SetStateResponse> {
         self.relay(
             RPC_SET_STATE,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -707,6 +733,7 @@ impl OwnerForwarder {
     ) -> Relayed<DeleteStateRequest, DeleteStateResponse> {
         self.relay(
             RPC_DELETE_STATE,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -732,6 +759,7 @@ impl OwnerForwarder {
     ) -> Relayed<CompleteActorOperationRequest, CompleteActorOperationResponse> {
         self.relay(
             RPC_COMPLETE_ACTOR_OPERATION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -760,6 +788,7 @@ impl OwnerForwarder {
     ) -> Relayed<AppendRunStreamRequest, AppendRunStreamResponse> {
         self.relay(
             RPC_APPEND_ACTOR_STREAM,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -789,6 +818,7 @@ impl OwnerForwarder {
     ) -> Relayed<ReadActorStreamRequest, ReadActorStreamResponse> {
         self.relay(
             RPC_READ_ACTOR_STREAM,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -812,6 +842,7 @@ impl OwnerForwarder {
     async fn relay<Req, Resp, Call, Answer>(
         &self,
         rpc: &'static str,
+        lane: Lane,
         owner: &NodeId,
         address: &str,
         metadata: &MetadataMap,
@@ -826,7 +857,7 @@ impl OwnerForwarder {
         Answer: std::future::Future<Output = Result<tonic::Response<Resp>, Status>>,
     {
         use orcher_monitoring::metrics::sharding::record_forwarded_request as record;
-        let channel = match self.channel(address).await {
+        let channel = match self.channel(address, lane).await {
             Ok(channel) => channel,
             Err(failure) if failure.refused => {
                 self.peers.mark_unreachable(owner);
@@ -879,7 +910,7 @@ impl OwnerForwarder {
             Err(_) => {
                 // A hung owner: drop the channel so the next relay reconnects
                 // rather than queueing on the same connection.
-                self.channels.remove(address);
+                self.channels_for(lane).remove(address);
                 record(rpc, "timeout");
                 warn!(peer = %address, ?timeout, "the owner did not answer in time");
                 return Relayed::Answered(Err(Status::unavailable(format!(
@@ -894,7 +925,7 @@ impl OwnerForwarder {
                 Relayed::Answered(Ok(response))
             }
             Err(status) if is_connection_refused(&status) => {
-                self.channels.remove(address);
+                self.channels_for(lane).remove(address);
                 self.peers.mark_unreachable(owner);
                 record(rpc, "unreachable");
                 warn!(
@@ -906,7 +937,7 @@ impl OwnerForwarder {
             Err(status) if is_transport_failure(&status) => {
                 // The connection broke under the call. Whether the owner applied
                 // it is unknown, so it is not repeated here; the caller retries.
-                self.channels.remove(address);
+                self.channels_for(lane).remove(address);
                 record(rpc, "failed");
                 warn!(peer = %address, error = %status, "relay to the owner failed");
                 Relayed::Answered(Err(Status::unavailable(format!(
@@ -935,12 +966,21 @@ impl OwnerForwarder {
 
     /// The channel to `address`, opening one if there is none, or joining the
     /// attempt already under way.
-    async fn channel(&self, address: &str) -> Result<Channel, ConnectFailure> {
+    /// The channels of `lane`.
+    fn channels_for(&self, lane: Lane) -> &DashMap<String, Slot> {
+        match lane {
+            Lane::Prompt => &self.channels,
+            Lane::Waits => &self.waiting_channels,
+        }
+    }
+
+    async fn channel(&self, address: &str, lane: Lane) -> Result<Channel, ConnectFailure> {
         self.prune_if_due();
+        let channels = self.channels_for(lane);
         // The map guard is released before any await: a DashMap shard lock held
         // across one blocks every other relay hashing to that shard.
         let connecting = {
-            let slot = self.channels.get(address).map(|slot| slot.clone());
+            let slot = channels.get(address).map(|slot| slot.clone());
             match slot {
                 Some(Slot::Ready(channel)) => return Ok(channel),
                 Some(Slot::Connecting(connecting)) => connecting,
@@ -954,8 +994,7 @@ impl OwnerForwarder {
                         .shared();
                     // Another relay may have started one in the meantime; join
                     // whichever is in the map.
-                    let slot = self
-                        .channels
+                    let slot = channels
                         .entry(address.to_string())
                         .or_insert(Slot::Connecting(connecting))
                         .clone();
@@ -969,17 +1008,16 @@ impl OwnerForwarder {
 
         let result = connecting.clone().await;
         // Settle the slot, unless a later attempt already replaced this one.
-        let current = self.channels.get(address).map(|slot| slot.clone());
+        let current = channels.get(address).map(|slot| slot.clone());
         if let Some(Slot::Connecting(in_map)) = current {
             if in_map.ptr_eq(&connecting) {
                 match &result {
                     Ok(channel) => {
                         debug!(peer = %address, "connected to peer for owner forwarding");
-                        self.channels
-                            .insert(address.to_string(), Slot::Ready(channel.clone()));
+                        channels.insert(address.to_string(), Slot::Ready(channel.clone()));
                     }
                     Err(_) => {
-                        self.channels.remove(address);
+                        channels.remove(address);
                     }
                 }
             }
@@ -1009,6 +1047,8 @@ impl OwnerForwarder {
             .filter_map(|node| self.directory.address_of(node))
             .collect();
         self.channels.retain(|address, _| live.contains(address));
+        self.waiting_channels
+            .retain(|address, _| live.contains(address));
     }
 
     fn endpoint(&self, address: &str) -> Result<Endpoint, tonic::transport::Error> {
@@ -1616,13 +1656,34 @@ mod tests {
             .map(|_| {
                 let f = f.clone();
                 let address = address.clone();
-                tokio::spawn(async move { f.channel(&address).await.is_ok() })
+                tokio::spawn(async move { f.channel(&address, Lane::Prompt).await.is_ok() })
             })
             .collect();
         for attempt in attempts {
             let _ = attempt.await;
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1, "one attempt, shared");
+    }
+
+    /// Calls that wait for their answer go over a connection of their own,
+    /// apart from those answered at once, so streams held by the first
+    /// cannot keep the second from the peer.
+    #[tokio::test]
+    async fn waiting_calls_and_prompt_calls_use_separate_connections() {
+        use std::sync::atomic::Ordering;
+        let (address, accepted) = peer(None).await;
+        let f = forwarder_with(ForwardConfig {
+            connect_timeout: Duration::from_millis(500),
+            tls: Some(ClientTlsConfig::new().domain_name("peer.test")),
+            ..ForwardConfig::default()
+        });
+        let _ = f.channel(&address, Lane::Waits).await;
+        let _ = f.channel(&address, Lane::Prompt).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "one connection per lane"
+        );
     }
 
     #[test]

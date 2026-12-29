@@ -197,6 +197,9 @@ pub struct WorkflowService {
     /// its run: only that engine hands out the activations that carry it to
     /// a worker.
     owner_forwarder: Option<Arc<crate::grpc::forward::OwnerForwarder>>,
+
+    /// How many queries and updates each organization may have waiting here.
+    waiting_questions: Arc<crate::grpc::services::waiting_questions::WaitingQuestions>,
 }
 
 /// A stored chunk as a reader receives it.
@@ -254,6 +257,7 @@ impl WorkflowService {
             payload_limits: PayloadLimits::default(),
             run_stream_waiters: RunStreamWaiters::default(),
             owner_forwarder: None,
+            waiting_questions: Default::default(),
         }
     }
 
@@ -264,6 +268,14 @@ impl WorkflowService {
         forwarder: Arc<crate::grpc::forward::OwnerForwarder>,
     ) -> Self {
         self.owner_forwarder = Some(forwarder);
+        self
+    }
+
+    /// Let each organization have at most `max` queries and updates waiting
+    /// on this engine at once.
+    pub fn with_waiting_question_limit(mut self, max: usize) -> Self {
+        self.waiting_questions =
+            Arc::new(crate::grpc::services::waiting_questions::WaitingQuestions::new(max));
         self
     }
 
@@ -2325,6 +2337,10 @@ impl WorkflowServiceTrait for WorkflowService {
         if req.query_type.is_empty() {
             return Err(Status::invalid_argument("query_type is required"));
         }
+        // Held while the query waits, here or relayed to the run's owner.
+        let _seat = self.waiting_questions.take(caller).map_err(|e| {
+            over_quota(&e).unwrap_or_else(|| Status::resource_exhausted(e.to_string()))
+        })?;
 
         // The target run, if the caller may see it. A query runs a handler
         // inside a live workflow and perturbs its scheduling (the dispatch path
@@ -2512,6 +2528,10 @@ impl WorkflowServiceTrait for WorkflowService {
             &format!("the arguments of update {:?}", req.update_type),
             req.args.len(),
         )?;
+        // Held while the update waits, here or relayed to the run's owner.
+        let _seat = self.waiting_questions.take(organization_id).map_err(|e| {
+            over_quota(&e).unwrap_or_else(|| Status::resource_exhausted(e.to_string()))
+        })?;
 
         // The target run, if the caller may see it. An update mutates the
         // target's state through its journal.

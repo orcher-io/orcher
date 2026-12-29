@@ -25,6 +25,10 @@ is missing). The release pull request names that section with its version.
   every shard can hand out a run's activation without the questions waiting
   on the owner; the owner now hands the run out again when that activation
   completes. Nothing to migrate.
+- **Waiting queries and updates are limited per organization.** Each
+  organization may have at most 256 queries and updates waiting on one
+  engine at once (`ORCHER_MAX_WAITING_QUESTIONS`). One more is refused at
+  once with `RESOURCE_EXHAUSTED` and a `retry-after` of 1 second.
 
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
