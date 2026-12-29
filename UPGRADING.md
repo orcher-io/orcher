@@ -33,6 +33,11 @@ version.
   retry and doubled from there (2 and 4 seconds for a 1-second interval).
   It now waits the initial interval, as a workflow's retry does and as the
   SDKs document it: 1, then 2 seconds.
+- A query or update asked right after an update was answered waits, if it
+  must, for an activation whose history has that update. Before, it could
+  run without it. Migration V130 adds a small index for this (built
+  without blocking writes); run `orcher-migrate` first. An engine without
+  it still works, but each query and update reads its run's whole journal.
 
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
