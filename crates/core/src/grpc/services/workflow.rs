@@ -2316,10 +2316,13 @@ impl WorkflowServiceTrait for WorkflowService {
         let query_id = uuid::Uuid::new_v4().to_string();
 
         // Put the query to the run; only an answer for this run reaches it.
+        // Asked after its run's last answered update, which the activation
+        // that answers it must carry.
         let mut answer = self.pending_queries.join(
             &execution.execution_id,
             &query_id,
             &execution.id.to_string(),
+            self.pending_updates.last_answered(&execution.execution_id),
             || QueryRequest {
                 query_id: query_id.clone(),
                 query_type: req.query_type.clone(),
@@ -2467,10 +2470,13 @@ impl WorkflowServiceTrait for WorkflowService {
         // Put the update to the run; only an answer for this run reaches it.
         // The same id asked again while it waits joins it: the id is the
         // client's idempotency key.
+        // Asked after its run's last answered update, which the activation
+        // that runs it must carry.
         let mut answer = self.pending_updates.join(
             &execution.execution_id,
             &update_id,
             &execution.id.to_string(),
+            self.pending_updates.last_answered(&execution.execution_id),
             || orcher_proto::orcher::v1::UpdateRequest {
                 update_id: update_id.clone(),
                 update_type: req.update_type.clone(),
