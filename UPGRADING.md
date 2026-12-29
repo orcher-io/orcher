@@ -93,6 +93,16 @@ is missing). The release pull request names that section with its version.
 - **The `--coordination-mode` flag is removed.** It only logged its value.
   An engine started with it refuses the unknown flag: drop it. The
   `COORDINATION_MODE` environment variable is ignored with a warning.
+- An actor call's `timeout_ms` is honoured. Before, the engine ignored it:
+  a call waited until a worker answered, or for the engine's completion
+  timeout (300 seconds). Now a call is answered with status `TIMEOUT` and
+  error code `TIMEOUT` once `timeout_ms` passes (0 keeps waiting as
+  before). If no worker has taken the operation by then, it does not run.
+  If a worker is running it, it runs to its end and keeps its instance
+  until then, so the instance's next operation never starts beside it.
+  A call whose caller hangs up is handled the same way, and a call queued
+  behind its instance's earlier operations is dropped when its turn comes
+  if its caller no longer waits. Before, it ran anyway.
 
 ## 0.7.23
 
