@@ -950,6 +950,17 @@ impl OwnerForwarder {
                 );
                 Relayed::NotSent(fallback)
             }
+            Err(status) if is_never_sent(&status) => {
+                // The connection closed before the request left: the owner is
+                // stopping, and nothing was sent, so it is handled here.
+                self.channels_for(lane).remove(address);
+                record(rpc, "not_sent");
+                warn!(
+                    peer = %address,
+                    "the connection to the owner closed before the request was sent; handling it here"
+                );
+                Relayed::NotSent(fallback)
+            }
             Err(status) if is_transport_failure(&status) => {
                 // The connection broke under the call. Whether the owner applied
                 // it is unknown, so it is not repeated here; the caller retries.
@@ -1218,6 +1229,25 @@ fn is_transport_failure(status: &Status) -> bool {
     false
 }
 
+/// Whether the request was never sent: the HTTP/2 client gave it up while it
+/// waited for the connection, which closed first, as an owner's does when it
+/// starts to stop. hyper says so as "canceled", and only for a request it had
+/// not handed to the connection; one cut off after it went out is a transport
+/// failure, which the owner may have applied.
+fn is_never_sent(status: &Status) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_canceled)
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// Whether the transport failure was a connection refused: the owner's process
 /// is gone, and nothing was sent.
 fn is_connection_refused(status: &Status) -> bool {
@@ -1254,6 +1284,86 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 mod tests {
     use super::*;
     use orcher_cluster::{ShardId, StaticCluster};
+
+    /// A client connection to an HTTP/2 server over an in-memory pipe, and
+    /// the server's end, for the server to run or drop.
+    async fn http2_client() -> (
+        hyper::client::conn::http2::SendRequest<String>,
+        hyper::client::conn::http2::Connection<
+            hyper_util::rt::TokioIo<tokio::io::DuplexStream>,
+            String,
+            hyper_util::rt::TokioExecutor,
+        >,
+        tokio::io::DuplexStream,
+    ) {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let handshake = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(client),
+        );
+        // The server's preface must come back for the handshake to finish.
+        let serve = tokio::spawn(async move {
+            let mut server = server;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Empty SETTINGS frame.
+            server
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut buf = [0u8; 24];
+            let _ = server.read_exact(&mut buf).await;
+            server
+        });
+        let (sender, connection) = handshake.await.expect("handshake");
+        (sender, connection, serve.await.unwrap())
+    }
+
+    fn request() -> http::Request<String> {
+        http::Request::builder()
+            .uri("http://owner/orcher.v1.WorkflowService/UpdateWorkflow")
+            .body(String::new())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_the_closing_connection_never_sent_counts_as_not_sent() {
+        let (mut sender, connection, _server) = http2_client().await;
+        // The connection ends before it takes the request.
+        drop(connection);
+        let error = sender
+            .send_request(request())
+            .await
+            .expect_err("the connection is gone");
+        assert!(error.is_canceled(), "{error}");
+        let status = Status::from_error(Box::new(error));
+        assert!(is_never_sent(&status), "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_off_after_it_was_sent_is_not_counted_as_not_sent() {
+        let (mut sender, connection, server) = http2_client().await;
+        tokio::spawn(connection);
+        let mut server = server;
+        let call = tokio::spawn(async move { sender.send_request(request()).await });
+        // Read frames until the request's HEADERS frame arrives, then cut
+        // the connection.
+        use tokio::io::AsyncReadExt;
+        loop {
+            let mut header = [0u8; 9];
+            server.read_exact(&mut header).await.expect("a frame");
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut payload = vec![0u8; length];
+            server.read_exact(&mut payload).await.expect("its payload");
+            if header[3] == 1 {
+                break;
+            }
+        }
+        drop(server);
+        let error = call.await.unwrap().expect_err("the connection was cut");
+        assert!(!error.is_canceled(), "{error}");
+        let status = Status::from_error(Box::new(error));
+        assert!(!is_never_sent(&status), "{status:?}");
+    }
 
     /// A fixed cluster whose peers answer at `<name>:50051`, except those
     /// listed as having registered a bind address.
