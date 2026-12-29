@@ -148,6 +148,16 @@ pub struct SessionSettings {
     /// reading (a frozen process, a lost network), and the session is closed,
     /// with its connection when nothing else is served on it.
     pub move_timeout: Duration,
+    /// How long, once the session has asked its worker to drain, the worker
+    /// has to end the stream. A worker that reads the stream ends it as soon
+    /// as it reads the request, a round trip later; one that has not by then
+    /// is taken to have stopped reading, and the session is closed without
+    /// waiting out the rest of `move_timeout`. Counted from when the session
+    /// began to send the request, so a worker whose stream is too full to
+    /// take it counts as not reading too. As long as the connections' quiet
+    /// time, so that the connection of a worker that has read nothing since
+    /// the request is closed as soon as the session is.
+    pub drain_answer_timeout: Duration,
 }
 
 /// The engine stopping, as its sessions hear of it.
@@ -202,6 +212,7 @@ impl Default for SessionSettings {
             actor_heartbeat: Duration::from_secs(10),
             stop: EngineStop::default(),
             move_timeout: Duration::from_secs(10),
+            drain_answer_timeout: crate::grpc::connections::QUIET,
         }
     }
 }
@@ -1871,9 +1882,13 @@ where
             return;
         }
         self.drain_sent = true;
-        let deadline = close_by.saturating_duration_since(tokio::time::Instant::now());
-        // Not past the session's close time: a worker that stopped reading
-        // leaves no room for it.
+        // A worker that reads the stream ends it a round trip after reading
+        // the request: one still on it after the drain answer time has
+        // stopped reading, as has one whose stream cannot take the request.
+        let asked_at = tokio::time::Instant::now();
+        let close_by = close_by.min(asked_at + self.shared.settings.drain_answer_timeout);
+        self.close_by = Some(close_by);
+        let deadline = close_by.saturating_duration_since(asked_at);
         tokio::select! {
             _ = self.shared.send(engine_message::Message::Drain(DrainRequested {
                 deadline: prost_types::Duration::try_from(deadline).ok(),
