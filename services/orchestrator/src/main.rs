@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 mod admin;
 mod config;
 mod database_down;
+mod env_settings;
 mod health;
 mod server;
 mod shutdown;
@@ -43,13 +44,9 @@ struct Cli {
     #[arg(long, env = "DATABASE_URL")]
     database_url: Option<String>,
 
-    /// Workflow coordination mode (local or distributed)
-    #[arg(long, env = "COORDINATION_MODE")]
-    coordination_mode: Option<String>,
-
-    /// Log level
-    #[arg(long, default_value = "info", env = "LOG_LEVEL")]
-    log_level: String,
+    /// Log level, over `logging.level` in the config file (default info)
+    #[arg(long, env = "LOG_LEVEL")]
+    log_level: Option<String>,
 
     /// Serve the gRPC API without authentication on an address other machines
     /// can reach. Refused without this, because anyone who can connect can
@@ -64,9 +61,10 @@ struct Cli {
     #[arg(long)]
     no_ui: bool,
 
-    /// Log format (compact, json, or pretty)
-    #[arg(long, default_value = "compact", env = "LOG_FORMAT")]
-    log_format: String,
+    /// Log format (compact, json, pretty or bunyan), over `logging.format`
+    /// in the config file (default compact)
+    #[arg(long, env = "LOG_FORMAT")]
+    log_format: Option<String>,
 
     /// Serve the engine when omitted.
     #[command(subcommand)]
@@ -119,14 +117,42 @@ async fn main() -> Result<()> {
 
     // An administrative command says what it did itself; the log carries only
     // what went wrong.
+    // The file is read before the log starts, so that its [logging]
+    // section takes effect; what is wrong with it is reported once the log
+    // has started.
+    let file = cli
+        .config
+        .as_ref()
+        .map(config::OrchestratorConfig::load_from_file)
+        .transpose();
+    let logging = file
+        .as_ref()
+        .ok()
+        .and_then(|file| file.as_ref())
+        .map(|file| file.logging.clone())
+        .unwrap_or_default();
+    let log_format = cli
+        .log_format
+        .clone()
+        .or(logging.format)
+        .unwrap_or_else(|| "compact".to_string());
+    let log_level = cli
+        .log_level
+        .clone()
+        .or(logging.level)
+        .unwrap_or_else(|| "info".to_string());
+
     if let Some(Command::ApiKey(command)) = cli.command.take() {
-        initialize_logging("orchestrator", "warn", &cli.log_format)?;
-        let config = load_configuration(&cli)?;
+        initialize_logging("orchestrator", "warn", &log_format)?;
+        env_settings::check()?;
+        let config = load_configuration(&cli, file?)?;
         return admin::run(&config, command).await;
     }
 
     // Initialize logging using centralized orcher-monitoring
-    initialize_logging("orchestrator", &cli.log_level, &cli.log_format)?;
+    initialize_logging("orchestrator", &log_level, &log_format)?;
+    let file = file?;
+    env_settings::check()?;
 
     if !env_loaded {
         debug!("No .env file found (checked .env, ../.env, ../../.env)");
@@ -143,7 +169,7 @@ async fn main() -> Result<()> {
     );
 
     // Load configuration
-    let config = load_configuration(&cli)?;
+    let config = load_configuration(&cli, file)?;
 
     // The worker affinity settings, which the journal holder replaced. A file
     // that still sets them loads; say they do nothing rather than stay silent.
@@ -156,6 +182,14 @@ async fn main() -> Result<()> {
             "These [polling] settings are ignored and can be removed; a later release will \
              refuse them. Worker affinity was replaced by holding a resumed run for the worker \
              process that keeps its journal"
+        );
+    }
+
+    if !config.retired_sections.is_empty() {
+        warn!(
+            sections = ?config.retired_sections,
+            "These config file sections do nothing and can be removed; a later release will \
+             refuse them"
         );
     }
 
@@ -175,9 +209,7 @@ async fn main() -> Result<()> {
 /// set, `timeout_watcher.default_heartbeat_timeout_secs` otherwise. Zero, or a
 /// timeout watcher that is off, gives none: nothing would enforce it.
 fn default_heartbeat_timeout(config: &config::OrchestratorConfig) -> Option<std::time::Duration> {
-    let secs = std::env::var("ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    let secs = env_settings::number::<u64>("ORCHER_DEFAULT_HEARTBEAT_TIMEOUT_SECS")
         .unwrap_or(config.timeout_watcher.default_heartbeat_timeout_secs);
     let enforced = config.timeout_watcher.enabled && config.timeout_watcher.enable_heartbeat;
     (enforced && secs > 0).then(|| std::time::Duration::from_secs(secs))
@@ -211,12 +243,11 @@ fn refuse_unauthenticated_exposure(
     Ok(())
 }
 
-fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
-    let mut config = if let Some(config_path) = &cli.config {
-        config::OrchestratorConfig::load_from_file(config_path)?
-    } else {
-        config::OrchestratorConfig::default()
-    };
+fn load_configuration(
+    cli: &Cli,
+    file: Option<config::OrchestratorConfig>,
+) -> Result<config::OrchestratorConfig> {
+    let mut config = file.unwrap_or_default();
 
     // Override with environment variables (highest priority after CLI)
     if let Ok(database_url) = std::env::var("DATABASE_URL") {
@@ -229,11 +260,7 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
 
     // The timeout watcher's pace, for an engine that must time a silent task
     // out within seconds — the contract suite's, say — without a config file.
-    let env_number = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.trim().parse::<i64>().ok())
-    };
+    let env_number = env_settings::number::<i64>;
     if let Some(secs) = env_number("ORCHER_TIMEOUT_WATCHER_POLL_INTERVAL_SECS").filter(|s| *s > 0) {
         config.timeout_watcher.poll_interval_secs = secs as u64;
     }
@@ -246,11 +273,8 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
         config.workflow_retry.poll_interval_secs = secs as u64;
     }
     // How soon a worker process that stops polling has its claims released.
-    if let Ok(on) = std::env::var("ORCHER_WORKER_LIVENESS_ENABLED") {
-        config.worker_liveness.enabled = !matches!(
-            on.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        );
+    if let Some(on) = env_settings::flag("ORCHER_WORKER_LIVENESS_ENABLED") {
+        config.worker_liveness.enabled = on;
     }
     if let Some(secs) = env_number("ORCHER_WORKER_LIVENESS_REFRESH_SECS").filter(|s| *s > 0) {
         config.worker_liveness.refresh_interval_secs = secs as u64;
@@ -259,9 +283,8 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
         config.worker_liveness.missed_refreshes = missed as u32;
     }
     // Serve the worker stream transport beside polling.
-    if let Ok(on) = std::env::var("ORCHER_WORKER_SESSIONS_ENABLED") {
-        config.worker_sessions.enabled =
-            matches!(on.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on");
+    if let Some(on) = env_settings::flag("ORCHER_WORKER_SESSIONS_ENABLED") {
+        config.worker_sessions.enabled = on;
     }
     // How soon a worker process that drops its connections has its claims
     // released; 0 turns it off.
@@ -315,11 +338,8 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     }
 
     // The dashboard
-    if let Ok(on) = std::env::var("ORCHER_UI_ENABLED") {
-        config.ui.enabled = !matches!(
-            on.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        );
+    if let Some(on) = env_settings::flag("ORCHER_UI_ENABLED") {
+        config.ui.enabled = on;
     }
     if let Ok(dir) = std::env::var("ORCHER_UI_DIR") {
         if !dir.trim().is_empty() {
@@ -340,28 +360,16 @@ fn load_configuration(cli: &Cli) -> Result<config::OrchestratorConfig> {
     if let Some(metrics_addr) = &cli.metrics_addr {
         config.server.metrics_addr = metrics_addr.clone();
     }
-    if let Ok(secs) = std::env::var("ORCHER_SHUTDOWN_DRAIN_SECS") {
-        match secs.trim().parse::<u64>() {
-            Ok(secs) => config.server.drain_timeout_secs = secs,
-            Err(_) => {
-                warn!(value = %secs, "ORCHER_SHUTDOWN_DRAIN_SECS is not a number of seconds; ignored")
-            }
-        }
+    if let Some(secs) = env_settings::number::<u64>("ORCHER_SHUTDOWN_DRAIN_SECS") {
+        config.server.drain_timeout_secs = secs;
     }
     if let Some(database_url) = &cli.database_url {
         config.storage.database_url = database_url.clone();
     }
 
-    // Override coordination mode if provided
-    if let Some(coordination_mode) = &cli.coordination_mode {
-        // This would update the workflow coordination config
-        // For now, just log it
-        info!(coordination_mode = %coordination_mode, "Workflow coordination mode override");
-    }
-
     // Settings that used to choose a Redis dispatch path. Task delivery is
     // PostgreSQL-only, so nothing reads them; say so rather than ignore them.
-    for retired in ["REDIS_URL", "ORCHER_USE_STREAMS"] {
+    for retired in ["REDIS_URL", "ORCHER_USE_STREAMS", "COORDINATION_MODE"] {
         if std::env::var_os(retired).is_some() {
             warn!(
                 setting = retired,
@@ -422,10 +430,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // PostgreSQL (each instance holds `max_connections`; N instances must fit under
     // the server's `max_connections`, default 100). Defaults preserve prior behavior
     // (80/20). For higher concurrency, enable PgBouncer (see docker/docker-compose.yml).
-    let pg_max_connections = std::env::var("ORCHER_PG_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(80);
+    let pg_max_connections = env_settings::number::<u32>("ORCHER_PG_MAX_CONNECTIONS").unwrap_or(80);
     // Half the pool is room for activations holding a connection while their
     // completion runs, and half for the work they wait on. Below this there is
     // too little of either to complete a workflow under load, and the engine
@@ -436,10 +441,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         "ORCHER_PG_MAX_CONNECTIONS is {pg_max_connections}; it must be at least \
          {MIN_PG_CONNECTIONS}"
     );
-    let pg_min_connections = std::env::var("ORCHER_PG_MIN_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(20);
+    let pg_min_connections = env_settings::number::<u32>("ORCHER_PG_MIN_CONNECTIONS").unwrap_or(20);
     //
     // Statement cache capacity optimization:
     // Each connection caches prepared statements to avoid repeated query planning.
@@ -592,6 +594,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Restricts claim queries to this node's shards. Set only when clustering is
     // on; `None` leaves every claim unfiltered, which is the single-node default.
     let mut claim_scope: Option<Arc<dyn orcher_storage::sharding::ClaimScope>> = None;
+    // How many databases ownership aligns to: this engine's own list's until
+    // the lists of databases are read, then the list new runs are made under,
+    // which every engine agrees on while they are restarted with a new list.
+    let databases_in_use = Arc::new(std::sync::atomic::AtomicUsize::new(shard_pools.len() + 1));
     // Who this engine is in the cluster, how stale a member has to be to be
     // out of it, and the heartbeat interval. Set only when clustering is on.
     let mut cluster_node: Option<(String, i64, i64)> = None;
@@ -616,10 +622,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     let mut cluster_view: Option<Arc<dyn orcher_cluster::Membership>> = None;
     // Who owns each shard, as this node sees it. Set only with clustering on.
     let mut shard_map: Option<Arc<dyn orcher_cluster::ShardMap>> = None;
-    if std::env::var("ORCHER_CLUSTER_ENABLED")
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false)
-    {
+    if env_settings::flag("ORCHER_CLUSTER_ENABLED").unwrap_or(false) {
         use orcher_cluster::{ClusterStore, DbCluster, NodeId, ShardOwnership};
         use orcher_storage::repositories::domains::cluster::ClusterMembershipRepository;
 
@@ -640,9 +643,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // Relaying to the owner, and the range-strict shard acquisition that
         // depends on it, are on by default with clustering. Off, ownership is
         // first-touch and every request is handled where it lands, as before.
-        let forwarding_requested = std::env::var("ORCHER_CLUSTER_FORWARDING")
-            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
-            .unwrap_or(true);
+        let forwarding_requested = env_settings::flag("ORCHER_CLUSTER_FORWARDING").unwrap_or(true);
         let forwarding = forwarding_requested && advertised.is_some();
         if forwarding_requested && advertised.is_none() {
             warn!(
@@ -651,10 +652,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                  dial. Set ORCHER_ADVERTISE_ADDR (e.g. the pod IP and gRPC port) to turn it on"
             );
         }
-        let heartbeat_secs: u64 = std::env::var("ORCHER_CLUSTER_HEARTBEAT_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(5);
+        let heartbeat_secs: u64 =
+            env_settings::number("ORCHER_CLUSTER_HEARTBEAT_SECS").unwrap_or(5);
         // A node is live if seen within ~3 heartbeat intervals (tolerates a missed tick).
         let stale_after_secs = (heartbeat_secs * 3) as i64;
 
@@ -679,10 +678,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             Arc::new(ClusterMembershipRepository::new(liveness_pool));
         // Align ownership to the shard databases, so a node's range stays inside
         // one of them rather than straddling two. The primary is pool 0, so the
-        // count is the extra databases plus one.
+        // count is the extra databases plus one. It follows the list in use,
+        // not this engine's own, so that every engine splits the shards alike.
         let cluster = Arc::new(
             DbCluster::with_defaults(NodeId::new(node_id.clone()), liveness, stale_after_secs)
-                .with_pools(shard_pools.len() + 1),
+                .with_pool_count(databases_in_use.clone()),
         );
         // The relay to workflow owners. Built before ownership, which must
         // decide range-strictness by the same view of which peers are reachable.
@@ -693,10 +693,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 max_message_bytes: config.limits.grpc_max_message_bytes,
                 ..ForwardConfig::default()
             };
-            if let Some(ms) = std::env::var("ORCHER_FORWARD_TIMEOUT_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-            {
+            if let Some(ms) = env_settings::number::<u64>("ORCHER_FORWARD_TIMEOUT_MS") {
                 forward_config.default_timeout = Duration::from_millis(ms);
             }
             // Dial peers the way this node serves: TLS if it serves TLS, and
@@ -978,13 +975,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // has gone stale. Its row is marked `solo`, which is never in a cluster's
     // live set. ORCHER_SOLO_CLAIM_RELEASE=false turns it off.
     let solo_node: Option<(String, i64, i64)> = if cluster_node.is_none()
-        && std::env::var("ORCHER_SOLO_CLAIM_RELEASE")
-            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
-            .unwrap_or(true)
+        && env_settings::flag("ORCHER_SOLO_CLAIM_RELEASE").unwrap_or(true)
     {
-        let heartbeat_secs: i64 = std::env::var("ORCHER_SOLO_HEARTBEAT_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
+        let heartbeat_secs: i64 = env_settings::number("ORCHER_SOLO_HEARTBEAT_SECS")
             .filter(|n: &i64| *n > 0)
             .unwrap_or(1);
         Some((
@@ -1034,9 +1027,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // that coalesces them into multi-row inserts, keeping ~7 per-workflow log INSERTTs
     // off the synchronous transition path. Opt out with ORCHER_ASYNC_LOGS=0 to fall
     // back to synchronous logging.
-    let async_logs_enabled = std::env::var("ORCHER_ASYNC_LOGS")
-        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
-        .unwrap_or(true);
+    let async_logs_enabled = env_settings::flag("ORCHER_ASYNC_LOGS").unwrap_or(true);
     if async_logs_enabled {
         orcher_storage::repositories::domains::workflow_execution::init_async_log_writer(
             pool.clone(),
@@ -1046,9 +1037,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Completed tasks' execution log rows, for runs that replay from their
     // journal, go in multi-row writes rather than a commit each on the way
     // to waking the workflow. Opt out with ORCHER_BATCHED_STEP_LOG=0.
-    let batched_step_log = std::env::var("ORCHER_BATCHED_STEP_LOG")
-        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
-        .unwrap_or(true);
+    let batched_step_log = env_settings::flag("ORCHER_BATCHED_STEP_LOG").unwrap_or(true);
     if batched_step_log {
         orcher_storage::repositories::init_step_log_writer(pool.clone());
     }
@@ -1127,6 +1116,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             if let Err(e) = layouts.refresh(&pool).await {
                 warn!(error = %e, "could not read the lists of databases");
             }
+            // Shard ownership aligns to the list in use from now on, before
+            // any claim is made.
+            layouts.follow_databases_in_use(databases_in_use.clone());
             // Kept with one database too: it says which list it runs with,
             // so a list grown while it runs is not used before it stops.
             layouts.clone().keep(pool.clone(), databases.clone());
@@ -1482,9 +1474,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // there is nothing to release. Throughput is unchanged (6 benchmark runs per
     // mode: 8.98 vs 8.99 wf/s), and the store is Postgres-backed, so this adds no
     // external dependency.
-    let matching_opt_out = std::env::var("ORCHER_MATCHING_ENABLED")
-        .map(|v| v.eq_ignore_ascii_case("false") || v == "0")
-        .unwrap_or(false);
+    let matching_opt_out = env_settings::flag("ORCHER_MATCHING_ENABLED") == Some(false);
 
     // Partitioned persistence REQUIRES the matching layer: with extra shard databases a
     // task's `dispatch_task` outbox row is co-located on its shard, and only the matching
@@ -1857,6 +1847,20 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         ),
     )))
     .with_payload_limits(config.limits.payload_limits());
+    // Each organization may have at most this many queries and updates
+    // waiting on this engine at once.
+    let workflow_service = workflow_service.with_waiting_question_limit(
+        // Checked at start (env_settings): a value that is not a whole
+        // number above 0 refuses to start.
+        env_settings::number::<usize>("ORCHER_MAX_WAITING_QUESTIONS").unwrap_or(
+            orcher_core::grpc::services::waiting_questions::DEFAULT_MAX_WAITING_QUESTIONS,
+        ),
+    );
+    // A query or update is answered by the engine that owns its run.
+    let workflow_service = match owner_forwarder.clone() {
+        Some(forwarder) => workflow_service.with_owner_forwarder(forwarder),
+        None => workflow_service,
+    };
 
     // A client waiting on a run's result here hears of its end on another
     // engine when that engine says so, not at its next look (#280).
@@ -1886,9 +1890,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // the token, or a failure report, which SDKs send with a token of their
     // own making — and it stays accepted until they all send the real one.
     .with_activation_token_required(
-        std::env::var("ORCHER_REQUIRE_ACTIVATION_TOKEN")
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-            .unwrap_or(false),
+        env_settings::flag("ORCHER_REQUIRE_ACTIVATION_TOKEN").unwrap_or(false),
     )
     .with_default_heartbeat_timeout(default_heartbeat_timeout(&config))
     .with_payload_limits(config.limits.payload_limits())
@@ -2091,13 +2093,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         // These MUST match the worker configuration or performance will degrade!
 
         // Log sharding configuration prominently at startup
-        let sharding_enabled = std::env::var("ORCHER_SHARDING_ENABLED")
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(false);
-        let shard_count: u32 = std::env::var("ORCHER_SHARD_COUNT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+        let sharding_enabled = env_settings::flag("ORCHER_SHARDING_ENABLED").unwrap_or(false);
+        let shard_count: u32 = env_settings::number("ORCHER_SHARD_COUNT").unwrap_or(1);
 
         if sharding_enabled {
             info!(
@@ -3301,9 +3298,7 @@ fn server_exit_error(
 /// its claim's term (see `release_claim_to_resume_on`).
 fn activation_in_flight_bound(claim_timeout_secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(
-        std::env::var("ORCHER_ACTIVATION_IN_FLIGHT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        env_settings::number::<u64>("ORCHER_ACTIVATION_IN_FLIGHT_SECS")
             .filter(|secs| *secs > 0)
             .unwrap_or((claim_timeout_secs / 2).max(1)),
     )
@@ -3496,8 +3491,7 @@ mod tests {
     #[test]
     fn test_cli_parsing() {
         let cli = Cli::parse_from(["orchestrator", "--log-level", "debug"]);
-        assert_eq!(cli.log_level, "debug");
-        assert_eq!(cli.log_format, "compact");
+        assert_eq!(cli.log_level.as_deref(), Some("debug"));
     }
 
     #[test]

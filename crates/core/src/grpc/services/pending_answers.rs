@@ -15,11 +15,31 @@
 //! Callers that ask the same run with the same id share one entry and one
 //! answer: an update id is the client's idempotency key, so asking again while
 //! the first is waiting joins it instead of replacing it.
+//!
+//! A question is answered from the history its activation carries, so it must
+//! not go out with a history older than the updates answered before it was
+//! asked. Each run's last answered update is kept by its journal entry
+//! ([`record_answered`]), each question keeps that entry as it was when the
+//! question was asked, and an activation is given only the questions whose
+//! entry its history reaches ([`questions_for`]). The others wait for the
+//! run's next activation.
+//!
+//! [`record_answered`]: PendingAnswers::record_answered
+//! [`questions_for`]: PendingAnswers::questions_for
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// How long a run's last answered update is remembered here. Every
+/// activation claimed since has that update in its history, and the journal
+/// keeps it for questions asked later.
+const ANSWERED_KEPT_FOR: Duration = Duration::from_secs(600);
+
+/// How often old entries are swept from the runs' last answered updates.
+const ANSWERED_SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 /// A question waiting for its answer.
 struct Pending<Q, A> {
@@ -28,14 +48,24 @@ struct Pending<Q, A> {
     workflow_id: String,
     /// Taken by the first answer; later ones are ignored.
     answered: bool,
+    /// The activation of the run this engine last handed out with it, by
+    /// number.
+    carried_in: Option<i64>,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
+    /// The journal entry of the run's last answered update when this was
+    /// asked: the activation that carries it must reach that entry.
+    asked_after: i64,
 }
 
 /// The questions of every run waiting on this engine.
 pub struct PendingAnswers<Q, A> {
     entries: DashMap<(String, String), Pending<Q, A>>,
+    /// Each run's last answered update: its journal entry, and when.
+    answered: DashMap<String, (i64, Instant)>,
+    /// When `answered` was last swept.
+    swept: std::sync::Mutex<Instant>,
 }
 
 /// The right to deliver one question's answer, held by the first answer for it.
@@ -58,6 +88,8 @@ impl<Q: Clone, A: Clone> Default for PendingAnswers<Q, A> {
     fn default() -> Self {
         Self {
             entries: DashMap::new(),
+            answered: DashMap::new(),
+            swept: std::sync::Mutex::new(Instant::now()),
         }
     }
 }
@@ -65,12 +97,15 @@ impl<Q: Clone, A: Clone> Default for PendingAnswers<Q, A> {
 impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
     /// Wait on `id` of the run `execution_id`, asking it unless a caller
     /// already has: `ask` makes the question and is called only then. Every
-    /// call must be matched by a [`leave`](Self::leave).
+    /// call must be matched by a [`leave`](Self::leave). `asked_after` is
+    /// the run's [`last_answered`](Self::last_answered) update, as the
+    /// registry that holds its updates gives it.
     pub fn join(
         &self,
         execution_id: &str,
         id: &str,
         workflow_id: &str,
+        asked_after: i64,
         ask: impl FnOnce() -> Q,
     ) -> watch::Receiver<Option<A>> {
         match self
@@ -88,8 +123,10 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     request: ask(),
                     workflow_id: workflow_id.to_string(),
                     answered: false,
+                    carried_in: None,
                     waiters: 1,
                     answer: Arc::new(answer),
+                    asked_after,
                 });
                 receiver
             }
@@ -110,13 +147,100 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         }
     }
 
-    /// The unanswered questions of the run `execution_id`, for its activation.
-    pub fn questions_for(&self, execution_id: &str) -> Vec<Q> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.key().0 == execution_id && !entry.value().answered)
-            .map(|entry| entry.value().request.clone())
-            .collect()
+    /// The journal entry of the run's last answered update, 0 for none.
+    pub fn last_answered(&self, execution_id: &str) -> i64 {
+        self.answered
+            .get(execution_id)
+            .map_or(0, |answered| answered.0)
+    }
+
+    /// Keep `entry`, the journal entry that records an update of the run
+    /// `execution_id` as answered. Call it once that entry is written and
+    /// before the answer is delivered, so that a question asked after the
+    /// answer is never given a history without the update.
+    pub fn record_answered(&self, execution_id: &str, entry: i64) {
+        self.answered
+            .entry(execution_id.to_string())
+            .and_modify(|answered| *answered = (answered.0.max(entry), Instant::now()))
+            .or_insert((entry, Instant::now()));
+        // At most one sweep every so often, however many runs are kept.
+        let due = match self.swept.try_lock() {
+            Ok(mut swept) if swept.elapsed() >= ANSWERED_SWEEP_EVERY => {
+                *swept = Instant::now();
+                true
+            }
+            _ => false,
+        };
+        if due {
+            self.answered
+                .retain(|_, (_, at)| at.elapsed() < ANSWERED_KEPT_FOR);
+        }
+    }
+
+    /// The unanswered questions of the run `execution_id` for an activation
+    /// whose history reaches journal entry `history_reaches`, and whether
+    /// any was left for a later activation because it was asked after an
+    /// update that history does not have.
+    pub fn questions_for(&self, execution_id: &str, history_reaches: i64) -> (Vec<Q>, bool) {
+        let mut questions = Vec::new();
+        let mut held_back = false;
+        for entry in self.entries.iter() {
+            if entry.key().0 != execution_id || entry.value().answered {
+                continue;
+            }
+            if entry.value().asked_after > history_reaches {
+                held_back = true;
+            } else {
+                questions.push(entry.value().request.clone());
+            }
+        }
+        (questions, held_back)
+    }
+
+    /// [`questions_for`](Self::questions_for), for activation `activation`
+    /// of the run, which this engine hands out: each question it carries is
+    /// recorded as carried in it. One held back is not, so the activation's
+    /// completion asks for another that can carry it.
+    pub fn carry(
+        &self,
+        execution_id: &str,
+        history_reaches: i64,
+        activation: i64,
+    ) -> (Vec<Q>, bool) {
+        let mut questions = Vec::new();
+        let mut held_back = false;
+        for mut entry in self.entries.iter_mut() {
+            if entry.key().0 != execution_id || entry.value().answered {
+                continue;
+            }
+            if entry.value().asked_after > history_reaches {
+                held_back = true;
+            } else {
+                entry.value_mut().carried_in = Some(activation);
+                questions.push(entry.value().request.clone());
+            }
+        }
+        (questions, held_back)
+    }
+
+    /// Whether the run `execution_id` has a question waiting that its
+    /// activation `activation`, just completed, did not carry: none carried
+    /// it, or another did. With clustering on, another engine's sweep may
+    /// hand out the run's activation without the questions waiting here, and
+    /// an activation that carried one may be handed back unrun or lost; this
+    /// engine must then ask for another. `None`, for a completion that names
+    /// no activation, counts only a question none carried.
+    pub fn has_uncarried(&self, execution_id: &str, activation: Option<i64>) -> bool {
+        self.entries.iter().any(|entry| {
+            let pending = entry.value();
+            entry.key().0 == execution_id
+                && !pending.answered
+                && match (pending.carried_in, activation) {
+                    (None, _) => true,
+                    (Some(carried), Some(completed)) => carried != completed,
+                    (Some(_), None) => false,
+                }
+        })
     }
 
     /// Take the right to answer `id` of the run `execution_id`. `None` when
@@ -158,8 +282,8 @@ mod tests {
     #[tokio::test]
     async fn an_answer_reaches_only_the_run_it_is_for() {
         let registry = Registry::default();
-        let mut a = registry.join("run-a", "approve", "wf-a", || "a's question");
-        let mut b = registry.join("run-b", "approve", "wf-b", || "b's question");
+        let mut a = registry.join("run-a", "approve", "wf-a", 0, || "a's question");
+        let mut b = registry.join("run-b", "approve", "wf-b", 0, || "b's question");
 
         assert!(registry.answer("run-c", "approve").is_none());
         registry
@@ -175,16 +299,19 @@ mod tests {
             wait_for_answer(&mut a, Duration::from_millis(50)).await,
             None
         );
-        assert_eq!(registry.questions_for("run-a"), vec!["a's question"]);
-        assert!(registry.questions_for("run-b").is_empty());
+        assert_eq!(
+            registry.questions_for("run-a", i64::MAX).0,
+            vec!["a's question"]
+        );
+        assert!(registry.questions_for("run-b", i64::MAX).0.is_empty());
     }
 
     #[tokio::test]
     async fn asking_again_with_the_same_id_joins_the_first() {
         let registry = Registry::default();
-        let mut first = registry.join("run", "approve", "wf", || "first");
-        let mut second = registry.join("run", "approve", "wf", || "second");
-        assert_eq!(registry.questions_for("run"), vec!["first"]);
+        let mut first = registry.join("run", "approve", "wf", 0, || "first");
+        let mut second = registry.join("run", "approve", "wf", 0, || "second");
+        assert_eq!(registry.questions_for("run", i64::MAX).0, vec!["first"]);
 
         let answering = registry.answer("run", "approve").expect("waiting");
         assert!(registry.answer("run", "approve").is_none(), "answered once");
@@ -203,12 +330,102 @@ mod tests {
     #[tokio::test]
     async fn the_question_goes_when_its_last_caller_leaves() {
         let registry = Registry::default();
-        let _first = registry.join("run", "approve", "wf", || "q");
-        let _second = registry.join("run", "approve", "wf", || "q");
+        let _first = registry.join("run", "approve", "wf", 0, || "q");
+        let _second = registry.join("run", "approve", "wf", 0, || "q");
         registry.leave("run", "approve");
-        assert_eq!(registry.questions_for("run"), vec!["q"]);
+        assert_eq!(registry.questions_for("run", i64::MAX).0, vec!["q"]);
         registry.leave("run", "approve");
-        assert!(registry.questions_for("run").is_empty());
+        assert!(registry.questions_for("run", i64::MAX).0.is_empty());
         assert!(registry.answer("run", "approve").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_question_asked_after_an_answered_update_waits_for_a_history_with_it() {
+        let registry = Registry::default();
+        // An update is answered, recorded at entry 7 of the run's journal.
+        registry.record_answered("run", 7);
+        // Asked after that answer, the question must see the update.
+        let _later = registry.join("run", "count", "wf", registry.last_answered("run"), || {
+            "count"
+        });
+        // A history read before entry 7 was written does not get it.
+        assert_eq!(registry.questions_for("run", 6), (vec![], true));
+        // One that reaches entry 7 does.
+        assert_eq!(registry.questions_for("run", 7), (vec!["count"], false));
+        // An older answer recorded late does not move the run back.
+        registry.record_answered("run", 5);
+        assert_eq!(registry.last_answered("run"), 7);
+        // Another run's answers hold nothing back here.
+        let _mine = registry.join(
+            "mine",
+            "count",
+            "wf",
+            registry.last_answered("mine"),
+            || "mine",
+        );
+        assert_eq!(registry.questions_for("mine", 0), (vec!["mine"], false));
+    }
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::*;
+
+    /// A question the completed activation did not carry is told apart from
+    /// one it did, and from one answered.
+    #[test]
+    fn a_question_the_completed_activation_did_not_carry_is_told_apart() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _waiting = pending.join("run", "q1", "wf", 0, || "q1".to_string());
+        assert!(pending.has_uncarried("run", Some(1)));
+        assert!(pending.has_uncarried("run", None));
+        assert_eq!(
+            pending.questions_for("run", i64::MAX).0,
+            vec!["q1".to_string()]
+        );
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "looking is not carrying"
+        );
+        assert_eq!(
+            pending.carry("run", i64::MAX, 1),
+            (vec!["q1".to_string()], false)
+        );
+        assert!(!pending.has_uncarried("run", Some(1)));
+        assert!(!pending.has_uncarried("run", None));
+        // Activation 1 handed back unrun, and 2 handed out elsewhere.
+        assert!(
+            pending.has_uncarried("run", Some(2)),
+            "carried by another activation"
+        );
+        let _later = pending.join("run", "q2", "wf", 0, || "q2".to_string());
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "asked after the activation"
+        );
+        pending
+            .answer("run", "q2")
+            .expect("q2 waits")
+            .deliver("a".to_string());
+        assert!(!pending.has_uncarried("run", Some(1)), "answered");
+        assert!(!pending.has_uncarried("another run", Some(1)));
+    }
+
+    /// A question held back for a history that has the update before it is
+    /// not carried, so the activation's completion asks for another.
+    #[test]
+    fn a_held_back_question_is_not_carried() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        pending.record_answered("run", 7);
+        let _waiting = pending.join("run", "q", "wf", pending.last_answered("run"), || {
+            "q".to_string()
+        });
+        assert_eq!(pending.carry("run", 6, 1), (vec![], true));
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "held back, not carried"
+        );
+        assert_eq!(pending.carry("run", 7, 2), (vec!["q".to_string()], false));
+        assert!(!pending.has_uncarried("run", Some(2)));
     }
 }

@@ -13,11 +13,6 @@ data:
     http_addr = "0.0.0.0:8080"
     max_concurrent_streams = 1000
 
-    [orchestrator]
-    max_workers = 100
-    max_concurrent_tasks = 1000
-    heartbeat_timeout_secs = 90
-
     [storage]
     database_url = "${DATABASE_URL}"
 
@@ -29,7 +24,3 @@ data:
     [logging]
     level = "info"
     format = "json"
-
-    [health]
-    readiness_enabled = true
-    liveness_enabled = true

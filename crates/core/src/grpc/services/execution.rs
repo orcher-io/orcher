@@ -3375,6 +3375,29 @@ impl ExecutionService {
                 command_count = commands_count,
                 "Workflow suspended, keeping claim until its resume path releases it"
             );
+
+            // A query or update asked here that this activation did not carry:
+            // another engine's sweep handed the activation out, and it does
+            // not hold the questions asked here. Nothing else asks for the
+            // run again, so the question would wait out its timeout.
+            if self.holds_uncarried_questions(&req.execution_id, activation) {
+                debug!(
+                    execution_id = %req.execution_id,
+                    "A question waiting here was not in this activation; handing the run out again"
+                );
+                if let Err(e) = self
+                    .polling_manager
+                    .release_claim_to_resume(&req.execution_id)
+                    .await
+                {
+                    warn!(
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Could not hand the run out again for a question it was not shown; \
+                         it waits for its next wake-up"
+                    );
+                }
+            }
         }
 
         // Only log workflow completion if there was actually a CompleteWorkflow command
@@ -4054,6 +4077,49 @@ impl ExecutionServiceTrait for ExecutionService {
             poll_response.claim_timeout_at,
         );
 
+        // How far into the run's journal this activation's history reaches:
+        // the entries it carries, or those the worker was sent before. A
+        // question asked after an update answered beyond that waits for the
+        // run's next activation, whose history has the update.
+        let history_reaches = poll_response
+            .journal
+            .iter()
+            .map(|entry| entry.event_id)
+            .max()
+            .unwrap_or(0)
+            .max(poll_response.history_after_entry_id);
+        let (queries, queries_held) = self.collect_pending_queries(
+            &poll_response.execution_id,
+            history_reaches,
+            poll_response.activation_seq,
+        );
+        let (updates, updates_held) = self.collect_pending_updates(
+            &poll_response.execution_id,
+            history_reaches,
+            poll_response.activation_seq,
+        );
+        if queries_held || updates_held {
+            // Asked after an update this history may not have: they go with
+            // the run's next activation, which this asks for once this one
+            // completes.
+            debug!(
+                execution_id = %poll_response.execution_id,
+                history_reaches,
+                "Questions asked after an answered update wait for the next activation"
+            );
+            if let Err(e) = self
+                .workflow_execution_repository
+                .release_claim_to_resume(&poll_response.execution_id)
+                .await
+            {
+                warn!(
+                    error = %e,
+                    execution_id = %poll_response.execution_id,
+                    "Failed to ask for the next activation of a run with questions waiting"
+                );
+            }
+        }
+
         let response = PollWorkflowExecutionResponse {
             verify_token: String::new(),
             candidate_from: poll_response.candidate_from.clone().unwrap_or_default(),
@@ -4070,8 +4136,8 @@ impl ExecutionServiceTrait for ExecutionService {
             journal: proto_journal,
             previous_started_event_id: poll_response.previous_started_event_id.unwrap_or(0),
             started_event_id: poll_response.started_event_id,
-            queries: self.collect_pending_queries(&poll_response.execution_id),
-            updates: self.collect_pending_updates(&poll_response.execution_id),
+            queries,
+            updates,
             workflow_start_time,
             execution_start_time,
             input: serde_json::to_vec(&poll_response.input).map_err(|e| {
@@ -7553,19 +7619,35 @@ impl ExecutionService {
         }
     }
 
+    /// Whether a query or update of the run `execution_id` waits here that
+    /// its activation `activation`, just completed, did not carry.
+    fn holds_uncarried_questions(&self, execution_id: &str, activation: Option<i64>) -> bool {
+        self.pending_queries
+            .as_ref()
+            .is_some_and(|r| r.has_uncarried(execution_id, activation))
+            || self
+                .pending_updates
+                .as_ref()
+                .is_some_and(|r| r.has_uncarried(execution_id, activation))
+    }
+
     /// Collect pending queries for a given execution_id from the shared registry.
     ///
-    /// Returns `QueryRequest` proto messages to attach to the poll response.
+    /// Returns `QueryRequest` proto messages to attach to the poll response,
+    /// for a history that reaches journal entry `history_reaches`, and
+    /// whether any was held back for a later one.
     /// Does not remove queries from the registry — they stay until resolved.
     fn collect_pending_queries(
         &self,
         execution_id: &str,
-    ) -> Vec<orcher_proto::orcher::v1::QueryRequest> {
+        history_reaches: i64,
+        activation: i64,
+    ) -> (Vec<orcher_proto::orcher::v1::QueryRequest>, bool) {
         let Some(ref registry) = self.pending_queries else {
-            return vec![];
+            return (vec![], false);
         };
 
-        let queries = registry.questions_for(execution_id);
+        let (queries, held_back) = registry.carry(execution_id, history_reaches, activation);
 
         if !queries.is_empty() {
             debug!(
@@ -7575,7 +7657,7 @@ impl ExecutionService {
             );
         }
 
-        queries
+        (queries, held_back)
     }
 
     /// Resolve pending queries of the run `execution_id` with a worker's results.
@@ -7611,17 +7693,21 @@ impl ExecutionService {
 
     /// Collect pending updates for a given execution_id from the shared registry.
     ///
-    /// Returns `UpdateRequest` proto messages to attach to the poll response.
+    /// Returns `UpdateRequest` proto messages to attach to the poll response,
+    /// for a history that reaches journal entry `history_reaches`, and
+    /// whether any was held back for a later one.
     /// Does not remove updates from the registry — they stay until resolved.
     fn collect_pending_updates(
         &self,
         execution_id: &str,
-    ) -> Vec<orcher_proto::orcher::v1::UpdateRequest> {
+        history_reaches: i64,
+        activation: i64,
+    ) -> (Vec<orcher_proto::orcher::v1::UpdateRequest>, bool) {
         let Some(ref registry) = self.pending_updates else {
-            return vec![];
+            return (vec![], false);
         };
 
-        let updates = registry.questions_for(execution_id);
+        let (updates, held_back) = registry.carry(execution_id, history_reaches, activation);
 
         if !updates.is_empty() {
             debug!(
@@ -7631,7 +7717,7 @@ impl ExecutionService {
             );
         }
 
-        updates
+        (updates, held_back)
     }
 
     /// Resolve pending updates of the run `execution_id` with a worker's results.
@@ -7700,7 +7786,7 @@ impl ExecutionService {
                         })
                     }
                 };
-                if let Err(e) = journal_service
+                match journal_service
                     .append_entry(
                         &pending.workflow_id,
                         execution_id,
@@ -7709,13 +7795,15 @@ impl ExecutionService {
                     )
                     .await
                 {
-                    warn!(
+                    // Kept now it is in the history, before anyone learns
+                    // the answer and asks again.
+                    Ok(entry) => registry.record_answered(execution_id, entry),
+                    Err(e) => warn!(
                         error = %e,
                         update_id = %ur.update_id,
                         "Failed to journal UpdateCompleted"
-                    );
+                    ),
                 }
-
                 // Hand the result to the waiting clients
                 pending.deliver(ur.clone());
 
