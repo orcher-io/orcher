@@ -991,8 +991,6 @@ impl OwnerForwarder {
         }
     }
 
-    /// The channel to `address`, opening one if there is none, or joining the
-    /// attempt already under way.
     /// The channels of `lane`.
     fn channels_for(&self, lane: Lane) -> &DashMap<String, Slot> {
         match lane {
@@ -1001,6 +999,8 @@ impl OwnerForwarder {
         }
     }
 
+    /// The channel to `address`, opening one if there is none, or joining the
+    /// attempt already under way.
     async fn channel(&self, address: &str, lane: Lane) -> Result<Channel, ConnectFailure> {
         self.prune_if_due();
         let channels = self.channels_for(lane);
