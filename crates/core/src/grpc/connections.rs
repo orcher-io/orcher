@@ -234,15 +234,18 @@ impl Connections {
         let connection = open.get_mut(&key)?;
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
         connection.calls.insert(id, false);
+        let abandoned = Arc::new(AtomicBool::new(false));
         let call = Call {
             connections: self.clone(),
             key,
             id,
+            abandoned: Arc::clone(&abandoned),
         };
         let end = CallEnd {
             connections: self.clone(),
             key,
             id,
+            abandoned,
         };
         Some((call, end))
     }
@@ -289,6 +292,7 @@ pub struct Call {
     connections: Connections,
     key: Key,
     id: u64,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Call {
@@ -296,6 +300,7 @@ impl Call {
     /// it: once every call left on its connection has been given up on, the
     /// connection is closed.
     pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
         self.connections.update(self.key, self.id, Some(true));
     }
 }
@@ -306,6 +311,7 @@ struct CallEnd {
     connections: Connections,
     key: Key,
     id: u64,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Drop for CallEnd {
@@ -518,7 +524,7 @@ where
         let answer = self.inner.call(request);
         Box::pin(async move {
             let response = answer.await?;
-            Ok(response.map(|body| CallBody { body, _end: end }))
+            Ok(response.map(|body| CallBody { body, end }))
         })
     }
 }
@@ -527,7 +533,7 @@ where
 #[derive(Debug)]
 pub struct CallBody<B> {
     body: B,
-    _end: Option<CallEnd>,
+    end: Option<CallEnd>,
 }
 
 impl<B: http_body::Body + Unpin> http_body::Body for CallBody<B> {
@@ -538,6 +544,17 @@ impl<B: http_body::Body + Unpin> http_body::Body for CallBody<B> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        // A call given up on sends nothing more, not even its end: its
+        // client reads nothing, and writing its end would count as the
+        // connection being written to, keeping it open a quiet time longer.
+        // Closing the connection ends it.
+        if self
+            .end
+            .as_ref()
+            .is_some_and(|end| end.abandoned.load(Ordering::Acquire))
+        {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.body).poll_frame(cx)
     }
 
