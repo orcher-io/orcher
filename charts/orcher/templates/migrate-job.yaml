@@ -16,7 +16,7 @@ metadata:
   name: {{ include "orcher.fullname" . }}-migrate-{{ default .Chart.AppVersion .Values.image.tag | replace "." "-" | trunc 20 | trimSuffix "-" }}
   {{- end }}
   labels:
-    {{- include "orcher.labels" . | nindent 4 }}
+    {{- include "orcher.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: migration
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
