@@ -26,6 +26,8 @@ use orcher_storage::repositories::domains::actor::{
 use sqlx::PgPool;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, warn};
+
+use crate::actor::poll_connections::ActorTaker;
 use uuid::Uuid;
 
 /// The `(actor_name, operation)` pairs a worker handles.
@@ -76,11 +78,26 @@ pub trait ReadyOperations: Send + Sync {
     /// when a worker took it, or it is not known.
     async fn withdraw(&self, operation_id: &str) -> bool;
 
+    /// Record that `taker`, whose every connection to this engine closed
+    /// `disconnected` ago, and that has not heartbeated for `quiet` either,
+    /// has gone: the operations this engine's polls took for it will get no
+    /// answer. Returns how many were recorded. Operations kept in this
+    /// engine's memory are answered here or not at all.
+    async fn mark_gone(
+        &self,
+        _taker: &ActorTaker,
+        _disconnected: Duration,
+        _quiet: Duration,
+    ) -> u64 {
+        0
+    }
+
     /// Of the operations admitted here and still waited for, `waiting`,
     /// those whose answer will not come: the engine whose poll took one has
-    /// left the cluster, or the worker it was for has not been heard from
-    /// for `worker_gone_after`. Each is reported once. Operations kept in
-    /// this engine's memory are never lost so.
+    /// left the cluster, the worker it was for has not been heard from
+    /// for `worker_gone_after`, or that engine saw the worker go
+    /// ([`mark_gone`](Self::mark_gone)). Each is reported once. Operations
+    /// kept in this engine's memory are never lost so.
     async fn lost(&self, _waiting: &[String], _worker_gone_after: Duration) -> Vec<String> {
         Vec::new()
     }
@@ -98,6 +115,11 @@ pub trait Poll: Send + Sync {
 
     /// The worker the poll is for; empty when not known.
     fn service_id(&self) -> &str {
+        ""
+    }
+
+    /// The registration the poll was made under; empty when not known.
+    fn registration_id(&self) -> &str {
         ""
     }
 }
@@ -463,6 +485,7 @@ impl ReadyOperations for DbReadyOperations {
                         &TakenBy {
                             service_id: poll.service_id().to_string(),
                             node: self.membership.this_node().as_str().to_string(),
+                            registration_id: poll.registration_id().to_string(),
                         },
                     )
                     .await?
@@ -529,6 +552,31 @@ impl ReadyOperations for DbReadyOperations {
         if let Err(e) = self.repository.wake_polls().await {
             warn!(error = %e, "Could not wake other engines' actor polls");
             self.offered.notify_waiters();
+        }
+    }
+
+    async fn mark_gone(&self, taker: &ActorTaker, disconnected: Duration, quiet: Duration) -> u64 {
+        match self
+            .repository
+            .mark_gone(
+                self.membership.this_node().as_str(),
+                taker.organization_id,
+                &taker.service_id,
+                &taker.registration_id,
+                disconnected.as_secs_f64(),
+                quiet.as_secs_f64(),
+            )
+            .await
+        {
+            Ok(marked) => marked,
+            Err(e) => {
+                warn!(
+                    service_id = %taker.service_id,
+                    error = %e,
+                    "Could not record a gone worker's actor operations; its heartbeats will"
+                );
+                0
+            }
         }
     }
 

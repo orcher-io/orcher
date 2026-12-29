@@ -992,11 +992,15 @@ impl PollingManager {
                     // No work available — fall through to wait
                 }
                 Ok(Err(e)) => {
-                    error!(
-                        task_queue = %request.task_queue,
-                        error = %e,
-                        "poll_with_postgres: claim failed"
-                    );
+                    if !orcher_storage::sharding::database_health::failed_because_down(
+                        &e.to_string(),
+                    ) {
+                        error!(
+                            task_queue = %request.task_queue,
+                            error = %e,
+                            "poll_with_postgres: claim failed"
+                        );
+                    }
                     return Err(e);
                 }
                 Err(_elapsed) => {

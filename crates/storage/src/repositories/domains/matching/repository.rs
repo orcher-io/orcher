@@ -359,6 +359,42 @@ impl PgMatchingStore {
             .collect())
     }
 
+    /// The tasks an earlier process under `node` claimed whose lease has not
+    /// run out, as `(matching task id, task execution id)`: the candidates
+    /// for [`release_to_ready`](Self::release_to_ready) when an engine starts
+    /// again under the node id it had. Its earlier life never looked dead to
+    /// the others, so none of its claims were released, and it may have died
+    /// any time after making them. A row whose lease ran out is returned by
+    /// the lease sweep. Call before this process claims anything.
+    pub async fn claims_of_earlier_life(&self, node: &str) -> OrcherResult<Vec<(Uuid, Uuid)>> {
+        let mut rows = Vec::new();
+        for pool in self.pools() {
+            rows.extend(
+                sqlx::query_as::<_, (Uuid, Option<String>)>(
+                    r#"
+            SELECT task_id, payload->>'task_execution_id'
+            FROM matching_partitions
+            WHERE status = 'claimed'
+              AND claimed_on_node = $1
+              AND lease_expires_at > NOW()
+            "#,
+                )
+                .bind(node)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("matching earlier-life read failed: {e}"))
+                })?,
+            );
+        }
+        Ok(rows
+            .into_iter()
+            .filter_map(|(task_id, execution)| {
+                Some((task_id, Uuid::parse_str(execution.as_deref()?).ok()?))
+            })
+            .collect())
+    }
+
     /// Return to `ready` the rows among `task_ids` that are still claimed by
     /// one of `dead`, and say which were returned, with their partition.
     ///

@@ -67,6 +67,59 @@ pub struct ActorServiceImpl {
 }
 
 impl ActorServiceImpl {
+    /// End the actor handler registration of a worker session whose stream
+    /// has ended: the operations it held will not be answered.
+    pub(crate) async fn deregister_handlers_of_ended_session(
+        &self,
+        request: Request<DeregisterHandlersRequest>,
+    ) -> Result<Response<DeregisterHandlersResponse>, Status> {
+        self.end_registration(request, false).await
+    }
+
+    /// End the registration `request` names; see
+    /// [`HandlerDirectory::deregister`] for `draining`.
+    async fn end_registration(
+        &self,
+        request: Request<DeregisterHandlersRequest>,
+        draining: bool,
+    ) -> Result<Response<DeregisterHandlersResponse>, Status> {
+        authorize(&request, ServiceOperation::PollActivityTasks)?;
+        // Before `into_inner()`: the registration is the organization's.
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
+        let req = request.into_inner();
+        if req.service_id.is_empty() || req.registration_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "service_id and registration_id are required",
+            ));
+        }
+
+        let ended = self
+            .registry
+            .deregister(
+                caller,
+                &namespace,
+                &req.service_id,
+                &req.registration_id,
+                draining,
+            )
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!("Failed to end the actor registration: {e}"))
+            })?;
+        info!(
+            service_id = %req.service_id,
+            registration_id = %req.registration_id,
+            ended,
+            "DeregisterHandlers"
+        );
+        if ended {
+            // Its open polls, on every engine, find it ended and return.
+            self.router.wake_polls().await;
+        }
+        Ok(Response::new(DeregisterHandlersResponse { ended }))
+    }
+
     /// Hand back the actor operation `request` names, that its worker was
     /// handed and will not run, for another worker to be handed at once.
     /// Refused with FAILED_PRECONDITION once the worker has begun on it (it
@@ -306,8 +359,8 @@ impl ActorService for ActorServiceImpl {
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
+        let connection = request.remote_addr();
         let req = request.into_inner();
-
         debug!(
             "PollActorOperation: service_id={}, max_operations={}, timeout_ms={}",
             req.service_id, req.max_operations, req.timeout_ms
@@ -353,6 +406,20 @@ impl ActorService for ActorServiceImpl {
                     "Poll under a registration that is no longer current; handed nothing"
                 );
                 return Ok(Response::new(PollActorOperationResponse::default()));
+            }
+            // Which connection the worker polls over, so that once it closes
+            // and the worker does not come back, the operations taken for it
+            // here are known to get no answer. Only under a current
+            // registration, so made-up service ids are not kept.
+            if let Some(peer) = connection {
+                self.router.poll_connections().seen(
+                    peer,
+                    &crate::actor::ActorTaker {
+                        organization_id: caller.unwrap_or_else(Uuid::nil),
+                        service_id: req.service_id.clone(),
+                        registration_id: req.registration_id.clone(),
+                    },
+                );
             }
             Some(registration as Arc<dyn PollRegistration>)
         };
@@ -1290,35 +1357,9 @@ impl ActorService for ActorServiceImpl {
         &self,
         request: Request<DeregisterHandlersRequest>,
     ) -> Result<Response<DeregisterHandlersResponse>, Status> {
-        authorize(&request, ServiceOperation::PollActivityTasks)?;
-        // Before `into_inner()`: the registration is the organization's.
-        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let namespace = namespace_of(&request, &request.get_ref().namespace)?;
-        let req = request.into_inner();
-        if req.service_id.is_empty() || req.registration_id.is_empty() {
-            return Err(Status::invalid_argument(
-                "service_id and registration_id are required",
-            ));
-        }
-
-        let ended = self
-            .registry
-            .deregister(caller, &namespace, &req.service_id, &req.registration_id)
-            .await
-            .map_err(|e| {
-                Status::unavailable(format!("Failed to end the actor registration: {e}"))
-            })?;
-        info!(
-            service_id = %req.service_id,
-            registration_id = %req.registration_id,
-            ended,
-            "DeregisterHandlers"
-        );
-        if ended {
-            // Its open polls, on every engine, find it ended and return.
-            self.router.wake_polls().await;
-        }
-        Ok(Response::new(DeregisterHandlersResponse { ended }))
+        // A worker that ends its registration itself is stopping, and
+        // finishes the operations it holds.
+        self.end_registration(request, true).await
     }
 
     /// Read an actor instance's stream (client → server)
@@ -1375,6 +1416,10 @@ impl PollRegistration for CurrentRegistration {
                 true
             }
         }
+    }
+
+    fn id(&self) -> &str {
+        &self.registration_id
     }
 }
 
