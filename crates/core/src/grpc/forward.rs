@@ -1031,8 +1031,12 @@ impl OwnerForwarder {
             Ok(answer) => answer,
             Err(_) => {
                 // A hung connection: dropped, so the next relay opens another
-                // rather than queueing on this one.
-                self.drop_connection(lane, address, &in_flight);
+                // rather than queueing on this one. Only when the whole relay
+                // timeout ran out: a caller's own short deadline says nothing
+                // about the connection.
+                if timeout >= relay_timeout {
+                    self.drop_connection(lane, address, &in_flight);
+                }
                 record(rpc, "timeout");
                 warn!(peer = %address, ?timeout, "the owner did not answer in time");
                 return Relayed::Answered(Err(Status::unavailable(format!(
