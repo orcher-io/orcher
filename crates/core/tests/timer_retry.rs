@@ -103,7 +103,11 @@ async fn a_failed_fire_is_retried_after_a_growing_backoff() {
             .expect("claim");
         assert_eq!(claimed.len(), 1, "attempt {attempt}");
         assert!(timers
-            .fail(task_id, "the database blinked".to_string())
+            .fail(
+                task_id,
+                claimed[0].attempt_count,
+                "the database blinked".to_string()
+            )
             .await
             .expect("fail the fire"));
 
@@ -129,12 +133,12 @@ async fn a_failed_fire_is_retried_after_a_growing_backoff() {
         .execute(&pool)
         .await
         .expect("age the timer");
-    timers
+    let claimed = timers
         .claim_ready_tasks(Some(organization), 10)
         .await
         .expect("claim");
     timers
-        .fail(task_id, "still down".to_string())
+        .fail(task_id, claimed[0].attempt_count, "still down".to_string())
         .await
         .expect("fail the fire");
     let (status, _, due_in) = timer_state(&pool, task_id).await;
@@ -152,26 +156,79 @@ async fn a_fire_that_lost_its_claim_leaves_the_timer_alone() {
     let pool = pool().await;
     let timers = TimerRepository::new(Arc::new(pool.clone()));
     let (organization, task_id) = due_timer(&timers).await;
-    timers
+    let ours = timers
         .claim_ready_tasks(Some(organization), 10)
         .await
-        .expect("claim");
-    sqlx::query(
-        "UPDATE timer_queue SET status = 'pending', processing_started_at = NULL \
-         WHERE task_id = $1",
-    )
-    .bind(task_id)
-    .execute(&pool)
-    .await
-    .expect("release the claim");
+        .expect("claim")[0]
+        .attempt_count;
+    release_claim(&pool, task_id).await;
 
     assert!(!timers
-        .fail(task_id, "late".to_string())
+        .fail(task_id, ours, "late".to_string())
         .await
         .expect("fail the fire"));
     let (status, _, due_in) = timer_state(&pool, task_id).await;
     assert_eq!(status, "pending");
     assert!(due_in <= 0.0, "the timer was pushed back: due in {due_in}s");
+
+    forget(&pool, task_id).await;
+}
+
+/// The stuck-timer sweep's release, as a test can do it at once.
+async fn release_claim(pool: &PgPool, task_id: Uuid) {
+    sqlx::query(
+        "UPDATE timer_queue SET status = 'pending', processing_started_at = NULL \
+         WHERE task_id = $1",
+    )
+    .bind(task_id)
+    .execute(pool)
+    .await
+    .expect("release the claim");
+}
+
+/// A fire or a stop whose claim the stuck-timer sweep took back, and that
+/// another processor has claimed again since, leaves the new claim alone.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_claim_taken_again_is_not_released_by_the_old_one() {
+    let pool = pool().await;
+    let timers = TimerRepository::new(Arc::new(pool.clone()));
+    let (organization, task_id) = due_timer(&timers).await;
+    let old = timers
+        .claim_ready_tasks(Some(organization), 10)
+        .await
+        .expect("claim")[0]
+        .attempt_count;
+    release_claim(&pool, task_id).await;
+    let new = timers
+        .claim_ready_tasks(Some(organization), 10)
+        .await
+        .expect("claim again");
+    assert_eq!(new.len(), 1);
+
+    assert_eq!(
+        timers.put_back(&[(task_id, old)]).await.expect("put back"),
+        0,
+        "the old claim put nothing back"
+    );
+    assert!(!timers
+        .fail(task_id, old, "late".to_string())
+        .await
+        .expect("fail the fire"));
+    let (status, attempts, _) = timer_state(&pool, task_id).await;
+    assert_eq!(status, "processing", "still the new claim's");
+    assert_eq!(attempts, new[0].attempt_count);
+
+    assert_eq!(
+        timers
+            .put_back(&[(task_id, new[0].attempt_count)])
+            .await
+            .expect("put back"),
+        1,
+        "the new claim puts it back"
+    );
+    let (status, _, _) = timer_state(&pool, task_id).await;
+    assert_eq!(status, "pending");
 
     forget(&pool, task_id).await;
 }

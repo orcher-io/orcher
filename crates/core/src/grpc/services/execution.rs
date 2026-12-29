@@ -2894,6 +2894,15 @@ impl ExecutionService {
         // back only when its claim expired: under a balancer spreading calls
         // over engines, every worker's permits ran out and no run was handed
         // out until they did.
+        //
+        // A stopping engine asks for no tasks to come back with the answer,
+        // here or from the owner it relays to: the worker may be moving to
+        // another engine as the answer comes back, and a task started for it
+        // in an answer it never reads would wait out its timeout. Scheduled
+        // on the queue instead, the task goes to whichever worker asks next.
+        if self.worker_shutdowns.is_stopping() {
+            req.eager_task_slots = 0;
+        }
         let forwarding = self.owner_forwarder.as_ref().zip(metadata.as_ref());
         if let Some((forwarder, metadata)) = forwarding {
             use crate::grpc::forward::{Relayed, Route};
@@ -3015,20 +3024,11 @@ impl ExecutionService {
         // learn from polls this replica may never have seen. They are chosen
         // and started in the transactions that schedule them, so no poller is
         // woken for, or handed, one of them (orcher-io/orcher#214).
-        //
-        // A stopping engine hands none: the worker may be moving to another
-        // engine as this answer is sent, and a task started for it in an
-        // answer it never reads would wait out its timeout. Scheduled on the
-        // queue instead, the task goes to whichever worker asks next.
-        let eager_slots = if self.worker_shutdowns.is_stopping() {
-            0
-        } else {
-            req.eager_task_slots
-        };
-        let eager = (eager_slots > 0).then(|| {
+        // A stopping engine asks for none (see above).
+        let eager = (req.eager_task_slots > 0).then(|| {
             let eager = crate::workflows::commands::EagerReturn::new(
                 req.identity.clone(),
-                eager_slots as usize,
+                req.eager_task_slots as usize,
                 receive_limit,
                 std::time::Duration::from_secs(10),
                 self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
@@ -3068,6 +3068,17 @@ impl ExecutionService {
                         execution_id = %req.execution_id,
                         error = %e,
                         "Workflow completion refused: this node does not own the workflow"
+                    );
+                    return Err(Status::unavailable(message));
+                }
+                // Counted and logged every few seconds instead, as the
+                // command's own failure was (see database_health).
+                if orcher_storage::sharding::database_health::failed_because_down(&message) {
+                    debug!(
+                        workflow_id = %req.workflow_id,
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Commands failed: the workflow's database does not answer"
                     );
                     return Err(Status::unavailable(message));
                 }
@@ -4952,11 +4963,13 @@ impl ExecutionServiceTrait for ExecutionService {
                 return Err(Status::not_found("Task execution not found"));
             }
             Err(e) => {
-                error!(
-                    error = %e,
-                    task_token = %token.raw,
-                    "Failed to lookup task execution by task_token"
-                );
+                if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                    error!(
+                        error = %e,
+                        task_token = %token.raw,
+                        "Failed to lookup task execution by task_token"
+                    );
+                }
                 return Err(Status::unavailable(format!(
                     "Could not load the task: {}",
                     e

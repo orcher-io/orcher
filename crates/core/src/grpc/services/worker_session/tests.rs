@@ -72,6 +72,9 @@ struct Fake {
     /// The `claimed_before` and held runs of every hand-back of activations.
     activations_released: Mutex<Vec<(i64, Vec<String>)>>,
     released_any: Notify,
+    /// While set, workflow completions wait for its permits before they are
+    /// answered.
+    completion_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -104,6 +107,7 @@ impl Default for Fake {
             released: Default::default(),
             released_any: Default::default(),
             activations_released: Default::default(),
+            completion_gate: Default::default(),
         }
     }
 }
@@ -192,6 +196,10 @@ impl Delivery for Fake {
         message: worker_message::Message,
     ) -> Result<Option<session_reply::Answer>, Status> {
         if let worker_message::Message::CompleteWorkflow(_) = &message {
+            let gate = self.completion_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.expect("gate open");
+            }
             self.handled.lock().unwrap().push(message);
             return Ok(Some(session_reply::Answer::CompleteWorkflow(
                 orcher_proto::orcher::v1::CompleteWorkflowExecutionResponse {
@@ -888,6 +896,58 @@ async fn work_claimed_as_the_engine_stops_is_pushed_before_the_drain() {
     ));
 }
 
+/// An answer under way when the engine stops reaches the worker before the
+/// drain does: it may carry tasks started for the worker, which the worker
+/// would never read once it has left the stream.
+#[tokio::test]
+async fn an_answer_under_way_as_the_engine_stops_comes_before_the_drain() {
+    let fake = Arc::new(Fake::default());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.completion_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .send(
+            9,
+            worker_message::Message::CompleteWorkflow(CompleteWorkflowExecutionRequest::default()),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(5));
+    worker.quiet().await;
+    gate.add_permits(1);
+
+    let engine_message::Message::Reply(reply) = worker.next().await else {
+        panic!("expected the completion's answer before the drain");
+    };
+    assert_eq!(reply.request_id, 9);
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Drain(_)
+    ));
+}
+
+/// A stream that has not said hello when the engine stops is ended then,
+/// rather than holding the server open to its drain deadline.
+#[tokio::test]
+async fn a_stream_without_its_hello_ends_when_the_engine_stops() {
+    let fake = Arc::new(Fake::default());
+    let stop = EngineStop::default();
+    let mut client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (_send, rx) = mpsc::channel::<WorkerMessage>(1);
+    let opening = tokio::spawn(async move { client.open(receiver_stream(rx)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(5));
+    let refused = tokio::time::timeout(Duration::from_secs(2), opening)
+        .await
+        .expect("ended in time")
+        .unwrap()
+        .expect_err("refused");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+}
+
 /// A stopping engine opens no session: the worker is told to try another
 /// engine.
 #[tokio::test]
@@ -1421,4 +1481,190 @@ async fn activations_a_resuming_worker_does_not_hold_are_handed_out_again() {
         *fake.activations_released.lock().unwrap(),
         vec![(OPENED_AT, vec!["working".to_string()])]
     );
+}
+
+/// A gRPC server, stopped by `stop` with the drain deadline `drain`, that
+/// serves sessions with `settings` and tracks its connections as the engine
+/// does. Resolves to whether every call had ended by the drain deadline.
+async fn serve_tracked(
+    fake: Arc<Fake>,
+    settings: SessionSettings,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+    drain: Duration,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<Option<Duration>>,
+) {
+    use crate::grpc::connections::{Connections, ConnectionsLayer};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().unwrap();
+    let connections = Connections::default();
+    let tracking = connections.clone();
+    let incoming = futures::stream::unfold(listener, move |listener| {
+        let tracking = tracking.clone();
+        async move {
+            let accepted = listener.accept().await.map(|(stream, peer)| {
+                stream.set_nodelay(true).ok();
+                {
+                    let local = stream.local_addr().ok();
+                    tracking.track(stream, Some(peer), local)
+                }
+            });
+            Some((accepted, listener))
+        }
+    });
+    let (stopping, stop_serving) = tokio::sync::oneshot::channel::<()>();
+    let server = tonic::transport::Server::builder()
+        .layer(ConnectionsLayer::new(connections))
+        .add_service(WorkerSessionService::with_delivery(fake, settings).into_server())
+        .serve_with_incoming_shutdown(incoming, async {
+            let _ = stop_serving.await;
+        });
+    let served = tokio::spawn(async move {
+        tokio::pin!(server);
+        tokio::select! {
+            _ = &mut server => return Some(Duration::ZERO),
+            _ = stopped => {}
+        }
+        let _ = stopping.send(());
+        let at = Instant::now();
+        tokio::time::timeout(drain, server)
+            .await
+            .ok()
+            .map(|_| at.elapsed())
+    });
+    (address, served)
+}
+
+/// A client on `address` whose windows hold one 64 KiB message at most.
+async fn narrow_client(address: std::net::SocketAddr) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535)
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// Queue `n` tasks of 64 KiB each.
+fn add_large_tasks(fake: &Fake, n: usize) {
+    let mut queued = fake.tasks.lock().unwrap();
+    for i in 0..n {
+        let mut token = task_token(&format!("large-{i}"));
+        token.extend(vec![b'x'; 64 * 1024]);
+        queued.push_back(PollTaskExecutionResponse {
+            task_token: token,
+            ..Default::default()
+        });
+    }
+}
+
+/// A worker that stops reading (a frozen process) with work queued for it
+/// holds its stream open under HTTP/2 flow control. It is let go once the
+/// time to move has passed, and its connection, which serves nothing else,
+/// is closed: the server stops then, not at its drain deadline.
+#[tokio::test]
+async fn a_worker_that_stops_reading_does_not_hold_the_engine_stop() {
+    let fake = Arc::new(Fake::default());
+    add_large_tasks(&fake, 20);
+    let stop = EngineStop::default();
+    let settings = SessionSettings {
+        poll_wait: Duration::from_millis(200),
+        stop: stop.clone(),
+        move_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let (stopped, stop_server) = tokio::sync::oneshot::channel();
+    let (address, served) = serve_tracked(
+        Arc::clone(&fake),
+        settings,
+        stop_server,
+        Duration::from_secs(10),
+    )
+    .await;
+    let channel = narrow_client(address).await;
+    let (worker, _) = open_on(WorkerSessionClient::new(channel), hello()).await;
+    // Credit for every task, none of which the worker reads.
+    worker.grant(vec![tasks("q", 28)]).await;
+    until("the tasks are taken", || {
+        fake.tasks.lock().unwrap().is_empty()
+    })
+    .await;
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(30));
+    let _ = stopped.send(());
+    let took = served
+        .await
+        .unwrap()
+        .expect("the server stopped before its drain deadline");
+    assert!(
+        took < Duration::from_secs(2) + crate::grpc::connections::QUIET,
+        "the server took {took:?}"
+    );
+    drop(worker);
+}
+
+/// A worker that reads its stream and leaves when asked, on the same
+/// connection as one that stopped reading (as behind a proxy that carries
+/// many clients on one connection), ends its session cleanly, before the
+/// connection is closed for the stalled one.
+#[tokio::test]
+async fn a_worker_that_moves_beside_a_stalled_one_leaves_cleanly() {
+    let fake = Arc::new(Fake::default());
+    add_large_tasks(&fake, 20);
+    let stop = EngineStop::default();
+    let settings = SessionSettings {
+        poll_wait: Duration::from_millis(200),
+        stop: stop.clone(),
+        move_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let (stopped, stop_server) = tokio::sync::oneshot::channel();
+    let (address, served) = serve_tracked(
+        Arc::clone(&fake),
+        settings,
+        stop_server,
+        Duration::from_secs(10),
+    )
+    .await;
+    let channel = narrow_client(address).await;
+    let (stalled, _) = open_on(WorkerSessionClient::new(channel.clone()), hello()).await;
+    stalled.grant(vec![tasks("q", 28)]).await;
+    until("the tasks are taken", || {
+        fake.tasks.lock().unwrap().is_empty()
+    })
+    .await;
+    let (mut moving, _) = open_on(WorkerSessionClient::new(channel), hello()).await;
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(30));
+    let _ = stopped.send(());
+    let engine_message::Message::Drain(_) = moving.next().await else {
+        panic!("expected a drain request");
+    };
+    // The worker leaves, as sdk-core does, by ending its side of the stream.
+    let Worker { send, mut receive } = moving;
+    drop(send);
+    let ended = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match receive.next().await {
+                Some(Ok(_)) => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the session ended at once");
+    assert!(ended.is_none(), "ended without an error: {ended:?}");
+    let took = served
+        .await
+        .unwrap()
+        .expect("the server stopped before its drain deadline");
+    assert!(
+        took < Duration::from_secs(2) + crate::grpc::connections::QUIET,
+        "the server took {took:?}"
+    );
+    drop(stalled);
 }
