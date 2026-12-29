@@ -1607,6 +1607,53 @@ async fn a_worker_that_stops_reading_does_not_hold_the_engine_stop() {
     drop(worker);
 }
 
+/// A worker that does not end its stream soon after it was asked to drain is
+/// taken to have stopped reading: the engine stops without waiting out the
+/// whole time to move.
+#[tokio::test]
+async fn a_worker_that_does_not_answer_the_drain_is_let_go_early() {
+    let fake = Arc::new(Fake::default());
+    add_large_tasks(&fake, 20);
+    let stop = EngineStop::default();
+    let settings = SessionSettings {
+        poll_wait: Duration::from_millis(200),
+        stop: stop.clone(),
+        move_timeout: Duration::from_secs(30),
+        drain_answer_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let (stopped, stop_server) = tokio::sync::oneshot::channel();
+    let (address, served) = serve_tracked(
+        Arc::clone(&fake),
+        settings,
+        stop_server,
+        Duration::from_secs(60),
+    )
+    .await;
+    let channel = narrow_client(address).await;
+    let (worker, _) = open_on(WorkerSessionClient::new(channel), hello()).await;
+    worker.grant(vec![tasks("q", 28)]).await;
+    until("the tasks are taken", || {
+        fake.tasks.lock().unwrap().is_empty()
+    })
+    .await;
+    // Nothing read for a while, as a frozen worker reads nothing.
+    tokio::time::sleep(crate::grpc::connections::QUIET).await;
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(60));
+    let _ = stopped.send(());
+    let took = served
+        .await
+        .unwrap()
+        .expect("the server stopped before its drain deadline");
+    assert!(
+        took < Duration::from_secs(1) + crate::grpc::connections::QUIET,
+        "the server took {took:?}: the session waited for its time to move, \
+         or its connection for a quiet time after being given up on"
+    );
+    drop(worker);
+}
+
 /// A worker that reads its stream and leaves when asked, on the same
 /// connection as one that stopped reading (as behind a proxy that carries
 /// many clients on one connection), ends its session cleanly, before the
