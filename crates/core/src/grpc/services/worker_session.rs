@@ -100,9 +100,8 @@ const MAX_ITEMS_PER_REQUEST: u32 = 16;
 const CLAIMS_PER_LEDGER: usize = 4;
 
 /// The most workflow queues of one session that it also asks the other
-/// engines for. Each keeps a request waiting on every other engine, and the
-/// requests that wait between two engines share a connection: past this, a
-/// session's further queues are served by this engine and by relays as
+/// engines for, which bounds the requests a session keeps on each of them.
+/// A session's further queues are served by this engine and by relays, as
 /// before.
 const QUEUES_ASKED_ELSEWHERE: usize = 64;
 

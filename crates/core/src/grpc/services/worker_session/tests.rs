@@ -1985,9 +1985,8 @@ async fn credit_comes_back_when_another_engine_leaves() {
     }
 }
 
-/// Each queue asked elsewhere keeps requests waiting on every other engine,
-/// over connections those engines share: a session asks them for no more
-/// than [`QUEUES_ASKED_ELSEWHERE`] of its queues.
+/// A session asks the other engines for no more than
+/// [`QUEUES_ASKED_ELSEWHERE`] of its queues.
 #[tokio::test]
 async fn a_session_asks_other_engines_for_a_bounded_number_of_queues() {
     let fake = Arc::new(Fake::default());
