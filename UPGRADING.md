@@ -24,8 +24,11 @@ is missing). The release pull request names that section with its version.
     `ORCHER_CLUSTER_ENABLED=yes` started a single engine; it now starts a
     clustered one.
 - **`[logging]` in the config file works.** `level` and `format` were
-  ignored. The command line (`--log-level`, `--log-format`) and the
-  environment (`LOG_LEVEL`, `LOG_FORMAT`) still win over the file.
+  ignored. `format` takes `compact`, `json`, `pretty` or `bunyan`; a file
+  with another value (the shipped `development.toml` had `text`) stops the
+  start unless `--log-format` or `LOG_FORMAT` sets one. The command line
+  (`--log-level`, `--log-format`) and the environment (`LOG_LEVEL`,
+  `LOG_FORMAT`) still win over the file.
 - **The `--coordination-mode` flag is removed.** It only logged its value.
   An engine started with it refuses the unknown flag: drop it. The
   `COORDINATION_MODE` environment variable is ignored with a warning.

@@ -15,8 +15,11 @@ use std::str::FromStr;
 enum Kind {
     /// On or off: `1`, `true`, `on`, `yes` or `0`, `false`, `off`, `no`.
     Flag,
-    /// A whole number of at least this.
-    AtLeast(u64),
+    /// A whole number of at least this, up to `i64::MAX` (some readers
+    /// take it signed).
+    AtLeast(i64),
+    /// A whole number of at least this that fits in 32 bits.
+    AtLeast32(u32),
 }
 
 /// Every environment setting the engine reads that takes a flag or a
@@ -50,12 +53,12 @@ const SETTINGS: &[(&str, Kind)] = &[
         "ORCHER_PAYLOAD_STORAGE_UNREFERENCED_GRACE_SECS",
         Kind::AtLeast(1),
     ),
-    ("ORCHER_PG_MAX_CONNECTIONS", Kind::AtLeast(1)),
-    ("ORCHER_PG_MIN_CONNECTIONS", Kind::AtLeast(0)),
+    ("ORCHER_PG_MAX_CONNECTIONS", Kind::AtLeast32(1)),
+    ("ORCHER_PG_MIN_CONNECTIONS", Kind::AtLeast32(0)),
     ("ORCHER_RENEWING_CLAIM_TIMEOUT_SECS", Kind::AtLeast(1)),
     ("ORCHER_REQUIRE_ACTIVATION_TOKEN", Kind::Flag),
     ("ORCHER_SHARDING_ENABLED", Kind::Flag),
-    ("ORCHER_SHARD_COUNT", Kind::AtLeast(1)),
+    ("ORCHER_SHARD_COUNT", Kind::AtLeast32(1)),
     ("ORCHER_SHUTDOWN_DRAIN_SECS", Kind::AtLeast(0)),
     ("ORCHER_SOLO_CLAIM_RELEASE", Kind::Flag),
     ("ORCHER_SOLO_HEARTBEAT_SECS", Kind::AtLeast(1)),
@@ -89,10 +92,14 @@ fn problem(kind: Kind, value: &str) -> Option<String> {
         Kind::Flag => parse_flag(value)
             .is_none()
             .then(|| "takes 1, true, on or yes, or 0, false, off or no".to_string()),
-        Kind::AtLeast(min) => match value.trim().parse::<u64>() {
+        Kind::AtLeast(min) => match value.trim().parse::<i64>() {
             Ok(n) if n >= min => None,
             _ if min == 0 => Some("takes a whole number".to_string()),
             _ => Some(format!("takes a whole number of at least {min}")),
+        },
+        Kind::AtLeast32(min) => match value.trim().parse::<u32>() {
+            Ok(n) if n >= min => None,
+            _ => Some(format!("takes a whole number from {min} to {}", u32::MAX)),
         },
     }
 }
@@ -169,16 +176,21 @@ mod tests {
     #[test]
     fn an_unreadable_setting_is_named_with_what_it_takes() {
         let vars = [
-            ("ORCHER_PG_MAX_CONNECTIONS", "many"),
+            ("ORCHER_FORWARD_TIMEOUT_MS", "many"),
             ("ORCHER_CLUSTER_ENABLED", "enabled"),
             ("ORCHER_CLUSTER_HEARTBEAT_SECS", "0"),
             ("ORCHER_SHUTDOWN_DRAIN_SECS", "-1"),
+            ("ORCHER_SHARD_COUNT", "4294967296"),
         ];
         let found = problems(lookup(&vars));
-        assert_eq!(found.len(), 4, "{found:?}");
+        assert_eq!(found.len(), 5, "{found:?}");
         assert!(found
             .iter()
-            .any(|p| p == "ORCHER_PG_MAX_CONNECTIONS=\"many\" takes a whole number of at least 1"));
+            .any(|p| p
+                .starts_with("ORCHER_SHARD_COUNT=\"4294967296\" takes a whole number from 1 to")));
+        assert!(found
+            .iter()
+            .any(|p| p == "ORCHER_FORWARD_TIMEOUT_MS=\"many\" takes a whole number of at least 1"));
         assert!(found
             .iter()
             .any(|p| p.starts_with("ORCHER_CLUSTER_ENABLED=\"enabled\" takes 1, true")));

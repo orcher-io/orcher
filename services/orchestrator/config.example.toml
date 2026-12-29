@@ -22,7 +22,7 @@ database_url = "postgresql://postgres:postgres@localhost:5432/orcher"
 [logging]
 # Log level: trace, debug, info, warn, error
 level = "info"
-# Log format: json, compact, pretty
+# Log format: compact, json, pretty, bunyan
 format = "json"
 
 # Service Execution Polling Configuration

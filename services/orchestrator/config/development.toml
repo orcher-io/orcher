@@ -18,9 +18,9 @@ database_url = "postgresql://localhost:5432/orcher_dev"
 
 [logging]
 # Logging configuration
-# Use 'debug' for verbose output, 'text' for human-readable format
+# Use 'debug' for verbose output, 'pretty' or 'compact' for human-readable output
 level = "debug"
-format = "text"
+format = "pretty"
 
 [polling]
 # Service execution polling configuration

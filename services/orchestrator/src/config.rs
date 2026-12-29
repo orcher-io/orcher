@@ -1882,6 +1882,13 @@ mod section_defaults {
                 path.display(),
                 config.retired_sections
             );
+            // [logging] is read now, so a format logging refuses would
+            // stop the start.
+            if let Some(format) = &config.logging.format {
+                format
+                    .parse::<orcher_monitoring::logging::LogFormat>()
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            }
         }
     }
 
