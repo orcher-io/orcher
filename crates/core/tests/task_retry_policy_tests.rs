@@ -236,7 +236,7 @@ async fn test_evaluator_retry_decision() {
             ..
         } => {
             assert_eq!(next_attempt, 2);
-            assert_eq!(backoff_duration, Duration::from_secs(2));
+            assert_eq!(backoff_duration, Duration::from_secs(1));
         }
         _ => panic!("Expected Retry decision"),
     }
@@ -253,7 +253,7 @@ async fn test_evaluator_retry_decision() {
             ..
         } => {
             assert_eq!(next_attempt, 3);
-            assert_eq!(backoff_duration, Duration::from_secs(4));
+            assert_eq!(backoff_duration, Duration::from_secs(2));
         }
         _ => panic!("Expected Retry decision"),
     }
@@ -351,7 +351,7 @@ async fn test_evaluator_timeout_retry() {
             ..
         } => {
             assert_eq!(next_attempt, 2);
-            assert_eq!(backoff_duration, Duration::from_secs(2));
+            assert_eq!(backoff_duration, Duration::from_secs(1));
         }
         _ => panic!("Expected Retry decision for timeout"),
     }

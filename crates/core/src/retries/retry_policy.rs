@@ -140,19 +140,23 @@ impl RetryPolicy {
     }
 }
 
+/// The policy of a task that came with none, or with one that cannot be
+/// read: the SDKs' default policy, so a task retries alike whichever SDK
+/// started it, and whether or not that SDK sends its default.
+///
+/// It names no error type as non-retryable. It named four, which a task with
+/// a policy of its own retried, and Rust, Go and Java always send one, so
+/// the same failure was retried from those SDKs and not from Python or
+/// TypeScript; and a library's error of the same name (pydantic's
+/// `ValidationError`, say) was never retried.
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             max_attempts: 3,
             initial_interval_seconds: 1.0,
-            max_interval_seconds: 3600.0, // 1 hour max
+            max_interval_seconds: 60.0,
             backoff_coefficient: 2.0,
-            non_retryable_error_types: vec![
-                "ValidationError".to_string(),
-                "AuthenticationError".to_string(),
-                "AuthorizationError".to_string(),
-                "BadRequestError".to_string(),
-            ],
+            non_retryable_error_types: Vec::new(),
         }
     }
 }
@@ -423,9 +427,11 @@ impl RetryPolicyEvaluator {
             });
         }
 
-        // Calculate backoff and schedule retry
+        // The wait before retry number `current_attempt`: the first retry,
+        // after attempt 1 failed, waits the initial interval, as a workflow's
+        // does and as the SDKs document it.
         let next_attempt = current_attempt + 1;
-        let backoff_duration = retry_policy.calculate_backoff(next_attempt);
+        let backoff_duration = retry_policy.calculate_backoff(current_attempt);
         let scheduled_at = Timestamptz::now()
             + SignedDuration::try_from(backoff_duration).map_err(|e| {
                 OrcherError::internal(format!("Failed to calculate scheduled time: {}", e))
@@ -546,9 +552,31 @@ mod tests {
         let policy = RetryPolicy::default();
         assert_eq!(policy.max_attempts, 3);
         assert_eq!(policy.initial_interval_seconds, 1.0);
-        assert_eq!(policy.max_interval_seconds, 3600.0);
+        assert_eq!(policy.max_interval_seconds, 60.0);
         assert_eq!(policy.backoff_coefficient, 2.0);
-        assert!(!policy.non_retryable_error_types.is_empty());
+        assert!(policy.non_retryable_error_types.is_empty());
+    }
+
+    /// A task that came with no policy retries a failure of any type, as
+    /// the same task does with the SDKs' default policy.
+    #[test]
+    fn a_task_without_a_policy_retries_every_error_type() {
+        let evaluator = RetryPolicyEvaluator::new();
+        for error_type in [
+            "ValidationError",
+            "AuthenticationError",
+            "AuthorizationError",
+            "BadRequestError",
+            "TransientError",
+        ] {
+            assert!(
+                matches!(
+                    evaluator.evaluate_retry(1, None, Some(error_type)),
+                    Ok(RetryDecision::Retry { .. })
+                ),
+                "{error_type} was not retried"
+            );
+        }
     }
 
     #[test]
@@ -676,7 +704,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(next_attempt, 2);
-                assert_eq!(backoff_duration, Duration::from_secs(2));
+                assert_eq!(backoff_duration, Duration::from_secs(1));
             }
             _ => panic!("Expected Retry decision"),
         }
@@ -692,7 +720,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(next_attempt, 3);
-                assert_eq!(backoff_duration, Duration::from_secs(4));
+                assert_eq!(backoff_duration, Duration::from_secs(2));
             }
             _ => panic!("Expected Retry decision"),
         }
@@ -788,7 +816,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(next_attempt, 2);
-                assert_eq!(backoff_duration, Duration::from_secs(2));
+                assert_eq!(backoff_duration, Duration::from_secs(1));
             }
             _ => panic!("Expected Retry decision for timeout"),
         }

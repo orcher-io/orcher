@@ -75,8 +75,9 @@ pub trait ReadyOperations: Send + Sync {
     async fn wake_polls(&self);
 
     /// Take back an operation no worker has taken: its invoker has stopped
-    /// waiting.
-    async fn withdraw(&self, operation_id: &str);
+    /// waiting. True when it was taken back so, and will not run; false
+    /// when a worker took it, or it is not known.
+    async fn withdraw(&self, operation_id: &str) -> bool;
 
     /// Record that `taker`, whose every connection to this engine closed
     /// `disconnected` ago, and that has not heartbeated for `quiet` either,
@@ -374,11 +375,11 @@ impl ReadyOperations for InMemoryReadyOperations {
         self.offered.notify_waiters();
     }
 
-    async fn withdraw(&self, operation_id: &str) {
-        self.queue
-            .lock()
-            .await
-            .retain(|(_, _, operation)| operation.operation_id != operation_id);
+    async fn withdraw(&self, operation_id: &str) -> bool {
+        let mut queue = self.queue.lock().await;
+        let before = queue.len();
+        queue.retain(|(_, _, operation)| operation.operation_id != operation_id);
+        queue.len() < before
     }
 
     async fn mark_gone(&self, taker: &ActorTaker, disconnected: Duration, quiet: Duration) -> u64 {
@@ -737,11 +738,15 @@ impl ReadyOperations for DbReadyOperations {
         }
     }
 
-    async fn withdraw(&self, operation_id: &str) {
-        if let Err(e) = self.repository.withdraw(operation_id).await {
-            // Its owner is this node, so the next restart deletes it; until
-            // then a worker that claims it is answered "not found".
-            warn!(operation_id, error = %e, "Could not withdraw an actor operation");
+    async fn withdraw(&self, operation_id: &str) -> bool {
+        match self.repository.withdraw(operation_id).await {
+            Ok(withdrawn) => withdrawn,
+            Err(e) => {
+                // Its owner is this node, so the next restart deletes it;
+                // until then a worker that claims it is answered "not found".
+                warn!(operation_id, error = %e, "Could not withdraw an actor operation");
+                false
+            }
         }
     }
 }
