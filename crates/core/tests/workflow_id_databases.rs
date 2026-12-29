@@ -763,11 +763,10 @@ async fn engines_with_skewed_clocks_route_every_run_alike() {
     }
 }
 
-/// Many starts at once while a database is being added all go through.
+/// Many starts at once all go through while a database is added.
 ///
 /// Each holds its workflow id with a connection of the primary and writes its
-/// run with another. Unbounded, enough of them each held one and waited for
-/// another until the pool timed out: with a pool of 4, 31 of 40 failed.
+/// run with another, so the holds must leave room in the pool for the writes.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn many_starts_at_once_while_a_database_is_added() {
