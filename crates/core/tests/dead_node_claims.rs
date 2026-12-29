@@ -111,7 +111,12 @@ impl Engine {
 }
 
 async fn engine(pool: &PgPool, shards: Option<Vec<PgPool>>) -> Engine {
-    let node = format!("engine-{}", Uuid::new_v4().simple());
+    engine_named(pool, shards, format!("engine-{}", Uuid::new_v4().simple())).await
+}
+
+/// An engine under the node id `node`: the same one as an earlier process
+/// restarted in place, when given its id.
+async fn engine_named(pool: &PgPool, shards: Option<Vec<PgPool>>, node: String) -> Engine {
     let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
     let journal_service = Arc::new(JournalService::new(journal_repo.clone()));
     let child_repo = Arc::new(ChildWorkflowRepository::new(pool.clone()));
@@ -900,6 +905,89 @@ async fn a_task_a_dead_engine_claimed_and_never_started_is_offered_again() {
         .execute(&pool)
         .await;
     cleanup(&pool, &task_queue, &[&dead, &survivor]).await;
+}
+
+/// An engine restarted in place under the same node id is back before
+/// anyone takes it for dead, so no sweep releases what the earlier process
+/// claimed. The new process releases it at start: a task whose matching row
+/// the earlier one claimed and never started is offered again at once; one
+/// it started is left for its timeouts.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_restarted_engine_hands_out_what_its_earlier_life_claimed() {
+    let pool = pool().await;
+    let earlier = engine(&pool, None).await;
+    let other = engine(&pool, None).await;
+    let task_queue = queue();
+    let id = Uuid::new_v4();
+    let execution_id = workflow(&pool, id, &task_queue).await;
+    let never_started = scheduled_task(&earlier, id, &execution_id, "never-started").await;
+    let started = scheduled_task(&earlier, id, &execution_id, "started").await;
+
+    let mut matching_ids = Vec::new();
+    for task_execution in [never_started, started] {
+        let task_id = Uuid::new_v4();
+        earlier
+            .matching
+            .enqueue(&MatchTask {
+                task_id,
+                namespace: NAMESPACE.to_string(),
+                task_queue: task_queue.clone(),
+                workflow_id: id,
+                payload: serde_json::json!({ "task_execution_id": task_execution.to_string() }),
+                organization_id: None,
+            })
+            .await
+            .expect("enqueue");
+        earlier
+            .matching
+            .claim(
+                NAMESPACE,
+                &task_queue,
+                WORKER,
+                Duration::from_secs(300),
+                None,
+            )
+            .await
+            .expect("claim")
+            .expect("claimable");
+        matching_ids.push(task_id);
+    }
+    earlier
+        .tasks
+        .mark_started(
+            orcher_common::types::identifiers::TaskExecutionId::from_uuid(started),
+            WORKER.to_string(),
+            "token".to_string(),
+        )
+        .await
+        .expect("start the task");
+
+    // Killed and back within moments, under the same node id.
+    let restarted = engine_named(&pool, None, earlier.node.clone()).await;
+    assert_eq!(
+        other.dead_claims.sweep().await.expect("sweep").tasks,
+        0,
+        "it never looked dead"
+    );
+    let released = restarted
+        .dead_claims
+        .release_earlier_life()
+        .await
+        .expect("release");
+    assert_eq!(released.tasks, 1);
+    assert_eq!(matching_status(&pool, matching_ids[0]).await, "ready");
+    assert_eq!(matching_status(&pool, matching_ids[1]).await, "claimed");
+
+    let _ = sqlx::query("DELETE FROM matching_partitions WHERE task_queue = $1")
+        .bind(&task_queue)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM task_executions WHERE execution_id = $1::uuid")
+        .bind(&execution_id)
+        .execute(&pool)
+        .await;
+    cleanup(&pool, &task_queue, &[&earlier, &other]).await;
 }
 
 /// A completion being applied when the sweep runs holds the activation's

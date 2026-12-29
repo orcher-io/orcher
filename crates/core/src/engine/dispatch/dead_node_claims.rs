@@ -149,12 +149,40 @@ impl DeadNodeClaims {
         if dead.is_empty() {
             return Ok(Swept::default());
         }
+        self.release(&dead).await
+    }
 
+    /// Release what an earlier process under this engine's node id left
+    /// claimed. Call once at start, before this process serves a poll: it
+    /// claims nothing until then, so every claim recorded under its node id
+    /// is the earlier process's, which no one will answer.
+    ///
+    /// An engine restarted in place under a fixed node id is back before
+    /// the others take it for dead, so [`sweep`](Self::sweep) never
+    /// released its claims: a task whose matching row it had claimed and
+    /// not yet started waited out the claim timeout.
+    pub async fn release_earlier_life(&self) -> OrcherResult<Swept> {
+        let earlier = [DeadNode {
+            node_id: self.this_node.clone(),
+            last_seen: orcher_common::types::time::Timestamptz::now(),
+        }];
+        let swept = self.release(&earlier).await?;
+        if swept != Swept::default() {
+            info!(
+                workflows = swept.workflows,
+                tasks = swept.tasks,
+                "Released what an earlier process under this node id left claimed"
+            );
+        }
+        Ok(swept)
+    }
+
+    async fn release(&self, dead: &[DeadNode]) -> OrcherResult<Swept> {
         // Any claim the dead engine made, it made before it stopped
         // heartbeating plus at most the membership's staleness bound.
         let released = self
             .executions
-            .release_claims_of_dead_nodes(&dead, self.stale_after_secs, self.claim_timeout_secs)
+            .release_claims_of_dead_nodes(dead, self.stale_after_secs, self.claim_timeout_secs)
             .await?;
 
         for claim in &released {
@@ -182,7 +210,7 @@ impl DeadNodeClaims {
             );
         }
         let tasks = match &self.task_side {
-            Some(side) => self.release_tasks(side, &dead).await?,
+            Some(side) => self.release_tasks(side, dead).await?,
             None => 0,
         };
         Ok(Swept {

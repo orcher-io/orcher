@@ -2232,7 +2232,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 task_polling_manager.clone(),
             );
         }
-        let _ = dead_node_claims.set(Arc::new(release));
+        let release = Arc::new(release);
+        // Before this process serves anything: an earlier process under
+        // this node id, restarted in place, left its claims recorded here.
+        if let Err(e) = release.release_earlier_life().await {
+            warn!(
+                error = %e,
+                "cluster: could not release what an earlier process under this node id left \
+                 claimed; its claims wait out the claim timeout"
+            );
+        }
+        let _ = dead_node_claims.set(release);
         info!(
             stale_after_secs,
             grace_secs, "cluster: a dead member's outstanding claims are released"
