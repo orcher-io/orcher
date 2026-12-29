@@ -282,6 +282,19 @@ struct KeyQueue {
 /// ([`ActorRouter::drain`]).
 const STOPPING_ENGINE: &str = "stopping engine";
 
+/// What became of an operation its caller gave up: see
+/// [`ActorRouter::give_up`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GivenUp {
+    /// It never runs.
+    NotRun,
+    /// A worker has it and runs it to its end.
+    Running,
+    /// It had already ended, or was never here; its answer, if it has one,
+    /// is on its way to the caller.
+    Ended,
+}
+
 /// The error of an operation its engine stopped before it finished.
 fn engine_stopped(operation_id: &str) -> orcher_common::error::OrcherError {
     orcher_common::error::OrcherError::ResourceExhausted {
@@ -314,6 +327,11 @@ pub struct ActorRouter {
 
     /// Dispatched-but-not-completed operations (operation_id -> entry)
     pending_results: Arc<DashMap<String, PendingEntry>>,
+    /// Operations in a key's queue that its dispatcher has not reached yet.
+    /// A dispatcher takes an operation out of here, under the entry's lock,
+    /// only once it is in `pending_results` or will never run, so that
+    /// [`give_up`](ActorRouter::give_up) always finds it in one of the two.
+    undispatched: Arc<DashMap<String, ()>>,
 
     /// Count of shared operations currently in flight per actor key.
     /// Non-zero means the key is in a shared (read-only) window and state
@@ -346,6 +364,7 @@ impl ActorRouter {
             key_queues: Arc::new(DashMap::new()),
             ready: Arc::new(InMemoryReadyOperations::new()),
             pending_results: Arc::new(DashMap::new()),
+            undispatched: Arc::new(DashMap::new()),
             shared_in_flight: Arc::new(DashMap::new()),
             queue_seq: Arc::new(AtomicU64::new(0)),
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
@@ -505,7 +524,11 @@ impl ActorRouter {
             response_tx,
         };
 
-        self.enqueue(pending_op).await?;
+        self.undispatched.insert(operation_id.clone(), ());
+        if let Err(e) = self.enqueue(pending_op).await {
+            self.undispatched.remove(&operation_id);
+            return Err(e);
+        }
 
         Ok((operation_id, response_rx))
     }
@@ -1172,9 +1195,39 @@ impl ActorRouter {
             response_tx,
         } = op;
 
+        // Held until the operation is in `pending_results` or dropped, so
+        // that `give_up` finds it in one place or the other. No await
+        // happens while it is held.
+        let Entry::Occupied(undispatched) = self.undispatched.entry(operation_id.clone()) else {
+            // Given up while it waited behind the instance's earlier
+            // operations: it does not run.
+            debug!(
+                operation_id,
+                actor = %actor_name,
+                key = %key,
+                "Actor operation dropped before it ran: its caller gave it up"
+            );
+            return futures::future::Either::Left(std::future::ready(()));
+        };
+
+        // Queued behind the instance's earlier operations, and its caller
+        // stopped waiting meanwhile (it hung up, or its timeout passed): no
+        // one would read its answer, so it does not run.
+        if response_tx.is_closed() {
+            undispatched.remove();
+            debug!(
+                operation_id,
+                actor = %actor_name,
+                key = %key,
+                "Actor operation dropped before it ran: its caller no longer waits"
+            );
+            return futures::future::Either::Left(std::future::ready(()));
+        }
+
         // Queued behind the instance's earlier operations when the engine
         // began to stop: it never ran, and its caller may call again.
         if self.is_stopping() {
+            undispatched.remove();
             let _ = response_tx.send(Err(engine_stopped(&operation_id)));
             return futures::future::Either::Left(std::future::ready(()));
         }
@@ -1213,6 +1266,7 @@ impl ActorRouter {
                 handout: Arc::new(AtomicU8::new(Handout::HANDED)),
             },
         );
+        undispatched.remove();
 
         if is_shared {
             *self
@@ -1294,6 +1348,41 @@ impl ActorRouter {
                 shared_in_flight.remove_if(&actor_key, |_, count| *count == 0);
             }
         })
+    }
+
+    /// The caller of `operation_id` no longer waits for it: it hung up, or
+    /// the time it asked to wait passed. One still queued behind its
+    /// instance's earlier operations is dropped when its turn comes, and
+    /// one no worker has taken yet does not run, its instance moving on at
+    /// once: [`GivenUp::NotRun`] for both. One a worker has taken runs to
+    /// its end, holding its instance as before, since failing it early
+    /// would start the instance's next operation beside it; its answer goes
+    /// to no one: [`GivenUp::Running`].
+    pub async fn give_up(&self, operation_id: &str) -> GivenUp {
+        if self.undispatched.remove(operation_id).is_some() {
+            return GivenUp::NotRun;
+        }
+        if !self.pending_results.contains_key(operation_id) {
+            return GivenUp::Ended;
+        }
+        if !self.ready.withdraw(operation_id).await {
+            return GivenUp::Running;
+        }
+        let gate = self
+            .pending_results
+            .get(operation_id)
+            .map(|entry| entry.gate.clone());
+        if let Some(gate) = gate {
+            gate.end().await;
+        }
+        if self.pending_results.remove(operation_id).is_none() {
+            return GivenUp::Ended;
+        }
+        debug!(
+            operation_id,
+            "Actor operation withdrawn before a worker took it: its caller no longer waits"
+        );
+        GivenUp::NotRun
     }
 
     /// Fail each operation admitted here whose answer will not come: the
@@ -1859,8 +1948,9 @@ mod tests {
     #[tokio::test]
     async fn shared_operations_dispatch_concurrently() {
         let router = ActorRouter::new();
+        let mut waiting = Vec::new();
         for i in 0..3 {
-            invoke(&router, &format!("read{}", i), OperationMode::Shared).await;
+            waiting.push(invoke(&router, &format!("read{}", i), OperationMode::Shared).await);
         }
 
         // All three shared ops are dispatchable before ANY completion.
@@ -1874,13 +1964,13 @@ mod tests {
     #[tokio::test]
     async fn exclusive_is_a_barrier_for_shared_batches() {
         let router = ActorRouter::new();
-        invoke(&router, "read1", OperationMode::Shared).await;
-        invoke(&router, "read2", OperationMode::Shared).await;
+        let _waiting1 = invoke(&router, "read1", OperationMode::Shared).await;
+        let _waiting2 = invoke(&router, "read2", OperationMode::Shared).await;
         // Let the batch open before the barrier arrives.
         let shared = poll_n(&router, 2).await;
 
-        invoke(&router, "write", OperationMode::Exclusive).await;
-        invoke(&router, "read3", OperationMode::Shared).await;
+        let _waiting3 = invoke(&router, "write", OperationMode::Exclusive).await;
+        let _waiting4 = invoke(&router, "read3", OperationMode::Shared).await;
 
         // The exclusive op is NOT dispatchable while the batch is in flight,
         // and read3 queues behind the exclusive (no starvation).
@@ -1937,7 +2027,7 @@ mod tests {
     #[tokio::test]
     async fn an_operation_begun_on_is_not_handed_back() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting5 = invoke(&router, "op", OperationMode::Exclusive).await;
         let op = poll_n(&router, 1).await.remove(0);
 
         assert_eq!(
@@ -1966,7 +2056,7 @@ mod tests {
     #[tokio::test]
     async fn only_its_own_state_calls_begin_an_operation() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting6 = invoke(&router, "op", OperationMode::Exclusive).await;
         let op = poll_n(&router, 1).await.remove(0);
         router.begun(None, ACTOR, KEY, "another-execution");
         router.begun(None, "OtherActor", KEY, &op.execution_id);
@@ -2068,7 +2158,7 @@ mod tests {
     #[tokio::test]
     async fn a_stopping_engine_hands_out_nothing() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting7 = invoke(&router, "op", OperationMode::Exclusive).await;
         router.stopping.store(true, Ordering::Release);
         let ops = router
             .poll_operations(
@@ -2085,7 +2175,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_completion_is_rejected() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting8 = invoke(&router, "op", OperationMode::Exclusive).await;
         let ops = poll_n(&router, 1).await;
 
         complete_ok(&router, &ops[0].operation_id).await;
@@ -2103,7 +2193,7 @@ mod tests {
         let router = ActorRouter::new();
         assert!(!router.state_writes_blocked(ACTOR, KEY));
 
-        invoke(&router, "read", OperationMode::Shared).await;
+        let _waiting9 = invoke(&router, "read", OperationMode::Shared).await;
         let ops = poll_n(&router, 1).await;
         assert!(router.state_writes_blocked(ACTOR, KEY));
 
@@ -2122,7 +2212,7 @@ mod tests {
     #[tokio::test]
     async fn exclusive_operations_do_not_block_state_writes() {
         let router = ActorRouter::new();
-        invoke(&router, "write", OperationMode::Exclusive).await;
+        let _waiting10 = invoke(&router, "write", OperationMode::Exclusive).await;
         poll_n(&router, 1).await;
         assert!(!router.state_writes_blocked(ACTOR, KEY));
     }
@@ -2227,7 +2317,7 @@ mod tests {
     #[tokio::test]
     async fn different_keys_are_independent() {
         let router = ActorRouter::new();
-        router
+        let _waiting_a = router
             .invoke_operation(
                 ACTOR.to_string(),
                 "key-a".to_string(),
@@ -2239,7 +2329,7 @@ mod tests {
             )
             .await
             .unwrap();
-        router
+        let _waiting_b = router
             .invoke_operation(
                 ACTOR.to_string(),
                 "key-b".to_string(),
@@ -2263,7 +2353,7 @@ mod tests {
 
         // Two operations on two different actors, on independent keys so both
         // are dispatchable at once.
-        router
+        let _waiting_cart = router
             .invoke_operation(
                 "CartActor".to_string(),
                 "cart-1".to_string(),
@@ -2275,7 +2365,7 @@ mod tests {
             )
             .await
             .unwrap();
-        router
+        let _waiting_order = router
             .invoke_operation(
                 "OrderActor".to_string(),
                 "order-1".to_string(),
