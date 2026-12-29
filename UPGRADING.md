@@ -13,7 +13,9 @@ is missing). The release pull request names that section with its version.
   send whose delivery failed used to be retried after a backoff while a
   later send from the same run to the same workflow went through at once.
   Now a send waits while an earlier one from the same run to the same
-  target is owed. Migration V131 numbers the sends owed in `event_sends`;
+  target is owed, so a send that keeps failing holds back every later send
+  from that run to that target until it is delivered. Migration V131
+  numbers the sends owed in `event_sends`;
   run `orcher-migrate` first. Engines from before this version deliver as
   before, so the order holds once every engine runs this one.
 - **Shard databases: a long outage no longer stalls the others.** A run on a
