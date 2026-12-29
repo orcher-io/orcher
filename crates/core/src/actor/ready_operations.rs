@@ -966,6 +966,27 @@ mod tests {
         );
     }
 
+    /// One engine alone: a taker missing from what the router waits for, and
+    /// old enough to have been in that list, is forgotten.
+    #[tokio::test]
+    async fn one_engine_forgets_an_old_taker_no_longer_waited_for() {
+        let (ready, _registry, _taker) = one_operation_taken("w1").await;
+        tokio::time::sleep(2 * QUIET).await;
+        for taken in ready
+            .takers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            taken.taken_at = std::time::Instant::now() - 2 * FORGET_AFTER;
+        }
+        assert!(ready.lost(&[], QUIET).await.is_empty());
+        assert!(
+            ready.lost(&["op-1".to_string()], QUIET).await.is_empty(),
+            "forgotten"
+        );
+    }
+
     /// Operations kept in memory are taken highest priority first, oldest
     /// first within one, and one take in N takes the oldest whatever its
     /// priority.
