@@ -41,15 +41,7 @@ const SHARD_MESSAGE: &str = "a shard database does not answer; retry";
 /// a down database does (its pool points at a socket that does not exist),
 /// or waited out the pool.
 fn failed_on_a_down_shard(status: &tonic::Status) -> bool {
-    const CONNECTION_FAILED: [&str; 3] = [
-        "No such file or directory",
-        "pool timed out while waiting for an open connection",
-        "error communicating with database",
-    ];
-    orcher_storage::sharding::database_health::any_down()
-        && CONNECTION_FAILED
-            .iter()
-            .any(|text| status.message().contains(text))
+    orcher_storage::sharding::database_health::failed_because_down(status.message())
 }
 
 /// Whether the database answers, as last asked.

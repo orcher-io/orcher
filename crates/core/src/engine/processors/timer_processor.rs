@@ -228,7 +228,11 @@ impl TimerProcessor {
             {
                 Ok(timers) => timers,
                 Err(e) => {
-                    error!("Failed to claim expired timers: {}", e);
+                    if !orcher_storage::sharding::database_health::failed_because_down(
+                        &e.to_string(),
+                    ) {
+                        error!("Failed to claim expired timers: {}", e);
+                    }
                     sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -254,7 +258,7 @@ impl TimerProcessor {
                                 unfired_ref
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .push(timer.task_id);
+                                    .push((timer.task_id, timer.attempt_count));
                                 return;
                             }
                             if let Err(e) = this.execute_timer(&timer, executor).await {
@@ -287,7 +291,12 @@ impl TimerProcessor {
             let sleep_duration = match self.calculate_sleep_duration().await {
                 Ok(duration) => duration,
                 Err(e) => {
-                    error!("Failed to calculate sleep duration: {}", e);
+                    // Counted where it failed, when a database does not answer.
+                    if !orcher_storage::sharding::database_health::failed_because_down(
+                        &e.to_string(),
+                    ) {
+                        error!("Failed to calculate sleep duration: {}", e);
+                    }
                     self.config.max_sleep_duration
                 }
             };
@@ -398,7 +407,7 @@ impl TimerProcessor {
                 // given up on: its workflow is parked on it.
                 if let Err(mark_err) = self
                     .timer_queue
-                    .mark_failed(timer.task_id, e.to_string())
+                    .mark_failed(timer.task_id, timer.attempt_count, e.to_string())
                     .await
                 {
                     error!(
@@ -446,7 +455,12 @@ impl TimerProcessor {
                     }
                 }
                 Err(e) => {
-                    error!("Failed to cleanup stuck timers: {}", e);
+                    // Counted where it failed, when a database does not answer.
+                    if !orcher_storage::sharding::database_health::failed_because_down(
+                        &e.to_string(),
+                    ) {
+                        error!("Failed to cleanup stuck timers: {}", e);
+                    }
                 }
             }
         }

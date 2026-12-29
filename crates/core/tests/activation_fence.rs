@@ -1457,3 +1457,55 @@ async fn a_wake_up_for_a_waiting_poll_claims_the_run_for_it() {
 
     cleanup(&pool, id, &execution_id).await;
 }
+
+/// A completion that failed because a database did not answer keeps its
+/// activation, for a short while only: handed out again at once it only
+/// failed again, as fast as a worker could take it, for as long as the
+/// database stayed down. Its worker's resend is applied, and if the worker
+/// gives up, the claim runs out soon after, not at the full claim timeout.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_activation_failed_on_a_database_that_does_not_answer_is_kept_briefly() {
+    let pool = pool().await;
+    let (service, repo) = engine(&pool).await;
+    let (id, execution_id, task_queue) = workflow(&pool).await;
+
+    let seq = claim(&repo, &task_queue, WORKER).await;
+    let fence = repo
+        .enter_activation(&id.to_string(), &execution_id)
+        .await
+        .expect("enter")
+        .expect("a fence for the claimed run");
+    fence
+        .hold_for_retry(seq, std::time::Duration::from_secs(10))
+        .await
+        .expect("kept");
+
+    let (claimed_by, left): (Option<String>, f64) = sqlx::query_as(
+        "SELECT claimed_by, EXTRACT(EPOCH FROM claim_timeout_at - NOW())::float8 \
+         FROM workflow_executions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(claimed_by.as_deref(), Some(WORKER), "the claim is kept");
+    assert!(
+        (5.0..=10.5).contains(&left),
+        "for about 10 s, not the 300 s it was claimed for: {left}"
+    );
+
+    // The worker's resend of the same completion is applied.
+    service
+        .complete_workflow_execution(Request::new(completion(
+            id,
+            &execution_id,
+            Some(token(&execution_id, seq)),
+            vec![complete()],
+        )))
+        .await
+        .expect("the resend is applied");
+    assert_eq!(status_of(&pool, id).await, "completed");
+
+    cleanup(&pool, id, &execution_id).await;
+}

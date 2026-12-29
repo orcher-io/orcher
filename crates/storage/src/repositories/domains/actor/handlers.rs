@@ -128,7 +128,9 @@ impl ActorHandlerRepository {
     }
 
     /// Count the worker as heard from now, with `status`. False when it is
-    /// not registered, or was forgotten.
+    /// not registered, or was forgotten. A worker whose registration ended
+    /// while it finishes what it holds is counted as heard from too, and
+    /// answered true, so it does not register again while it stops.
     pub async fn heartbeat(
         &self,
         organization_id: Uuid,
@@ -150,7 +152,25 @@ impl ActorHandlerRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record an actor heartbeat: {e}")))?;
-        Ok(updated.rows_affected() > 0)
+        if updated.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let draining = sqlx::query(
+            r#"
+            UPDATE actor_draining_registrations
+            SET last_heartbeat = NOW()
+            WHERE organization_id = $1 AND service_id = $2 AND namespace = $3
+            "#,
+        )
+        .bind(organization_id)
+        .bind(service_id)
+        .bind(namespace)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to record a draining actor heartbeat: {e}"))
+        })?;
+        Ok(draining.rows_affected() > 0)
     }
 
     /// The worker's current registration, if it was heard from within
@@ -186,30 +206,51 @@ impl ActorHandlerRepository {
     /// End the worker's registration `registration_id`, with the operations
     /// it handles. False when that is not its current registration: it had
     /// already ended, or the worker registered again since.
+    ///
+    /// With `draining`, the worker is still there, finishing the operations
+    /// it was handed: the ended registration is kept, heartbeated, in
+    /// `actor_draining_registrations` (V129), so those operations are not
+    /// taken for lost while it does. Without, nothing it holds will be
+    /// answered.
     pub async fn deregister(
         &self,
         organization_id: Uuid,
         namespace: &str,
         service_id: &str,
         registration_id: &str,
+        draining: bool,
     ) -> OrcherResult<bool> {
-        let ended = sqlx::query(
+        let ended = sqlx::query_as::<_, (i64,)>(
             r#"
-            DELETE FROM actor_services
-            WHERE organization_id = $1 AND service_id = $2 AND registration_id = $3
-              AND namespace = $4
+            WITH ended AS (
+                DELETE FROM actor_services
+                WHERE organization_id = $1 AND service_id = $2 AND registration_id = $3
+                  AND namespace = $4
+                RETURNING organization_id, namespace, service_id, registration_id
+            ), kept AS (
+                INSERT INTO actor_draining_registrations
+                    (organization_id, namespace, service_id, registration_id, last_heartbeat)
+                SELECT organization_id, namespace, service_id, registration_id, NOW()
+                FROM ended
+                WHERE $5
+                ON CONFLICT (organization_id, service_id, registration_id) DO UPDATE
+                SET last_heartbeat = NOW()
+            )
+            SELECT COUNT(*) FROM ended
             "#,
         )
         .bind(organization_id)
         .bind(service_id)
         .bind(registration_id)
         .bind(namespace)
-        .execute(&self.pool)
+        .bind(draining)
+        .fetch_one(&self.pool)
         .await
+        .map(|(count,): (i64,)| count)
         .map_err(|e| {
             OrcherError::internal(format!("Failed to end a worker's actor registration: {e}"))
         })?;
-        Ok(ended.rows_affected() > 0)
+        Ok(ended > 0)
     }
 
     /// The operations the worker handles, if it was heard from within
@@ -302,6 +343,16 @@ impl ActorHandlerRepository {
     /// Forget the workers not heard from for more than `secs`, with their
     /// handlers.
     pub async fn forget_older_than(&self, secs: f64) -> OrcherResult<u64> {
+        sqlx::query(
+            "DELETE FROM actor_draining_registrations \
+             WHERE last_heartbeat < NOW() - make_interval(secs => $1)",
+        )
+        .bind(secs)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to forget draining actor workers: {e}"))
+        })?;
         let forgotten = sqlx::query(
             "DELETE FROM actor_services WHERE last_heartbeat < NOW() - make_interval(secs => $1)",
         )

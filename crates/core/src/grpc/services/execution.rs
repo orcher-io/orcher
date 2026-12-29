@@ -104,6 +104,13 @@ fn items_per_poll(max_items: u32) -> usize {
 /// says otherwise.
 const DEFAULT_CLAIM_TIMEOUT_SECS: i64 = 300; // 5 minutes
 
+/// How long an activation whose completion failed because a database does
+/// not answer keeps its claim (see `abandon_activation`): the worker's resends
+/// of the completion, every few seconds, get through as soon as the database
+/// answers, and a run whose worker gave up is handed out again after this
+/// (and the reclaimer's next pass), not thousands of times a minute.
+const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Marks a worker's task report — a completion, failure or cancellation —
 /// as already running on a task of its own.
 ///
@@ -1808,15 +1815,36 @@ impl ExecutionService {
     /// times out. See `ActivationFence::abandon`. A completion that could not
     /// be attributed to an activation has nothing to give up: its fence is
     /// dropped, as before.
+    ///
+    /// Except when it failed because a database does not answer (`error`):
+    /// handed out again, it would only fail again, as fast as a worker can
+    /// take it, until the database is back. Its claim is kept a little
+    /// instead, for the worker's own retry of the completion or, after that,
+    /// the reclaimer; see `ActivationFence::hold_for_retry`.
     async fn abandon_activation(
         &self,
         execution_id: &str,
         fence: Option<orcher_storage::repositories::domains::workflow_execution::ActivationFence>,
         activation: Option<i64>,
+        error: &str,
     ) {
         let (Some(fence), Some(activation)) = (fence, activation) else {
             return;
         };
+        if orcher_storage::sharding::database_health::failed_because_down(error) {
+            if let Err(e) = fence
+                .hold_for_retry(activation, HOLD_WHILE_A_DATABASE_IS_DOWN)
+                .await
+            {
+                debug!(
+                    execution_id = %execution_id,
+                    activation,
+                    error = %e,
+                    "Could not keep the activation; its claim times out instead"
+                );
+            }
+            return;
+        }
         match fence.abandon(activation).await {
             Ok(Some(resume)) => {
                 let preferred_worker = self.polling_manager.journal_holder(execution_id).await;
@@ -2894,6 +2922,15 @@ impl ExecutionService {
         // back only when its claim expired: under a balancer spreading calls
         // over engines, every worker's permits ran out and no run was handed
         // out until they did.
+        //
+        // A stopping engine asks for no tasks to come back with the answer,
+        // here or from the owner it relays to: the worker may be moving to
+        // another engine as the answer comes back, and a task started for it
+        // in an answer it never reads would wait out its timeout. Scheduled
+        // on the queue instead, the task goes to whichever worker asks next.
+        if self.worker_shutdowns.is_stopping() {
+            req.eager_task_slots = 0;
+        }
         let forwarding = self.owner_forwarder.as_ref().zip(metadata.as_ref());
         if let Some((forwarder, metadata)) = forwarding {
             use crate::grpc::forward::{Relayed, Route};
@@ -3015,20 +3052,11 @@ impl ExecutionService {
         // learn from polls this replica may never have seen. They are chosen
         // and started in the transactions that schedule them, so no poller is
         // woken for, or handed, one of them (orcher-io/orcher#214).
-        //
-        // A stopping engine hands none: the worker may be moving to another
-        // engine as this answer is sent, and a task started for it in an
-        // answer it never reads would wait out its timeout. Scheduled on the
-        // queue instead, the task goes to whichever worker asks next.
-        let eager_slots = if self.worker_shutdowns.is_stopping() {
-            0
-        } else {
-            req.eager_task_slots
-        };
-        let eager = (eager_slots > 0).then(|| {
+        // A stopping engine asks for none (see above).
+        let eager = (req.eager_task_slots > 0).then(|| {
             let eager = crate::workflows::commands::EagerReturn::new(
                 req.identity.clone(),
-                eager_slots as usize,
+                req.eager_task_slots as usize,
                 receive_limit,
                 std::time::Duration::from_secs(10),
                 self.auto_heartbeat_timeout(req.eager_task_capabilities.as_ref()),
@@ -3057,9 +3085,9 @@ impl ExecutionService {
             Err(e) => {
                 // The activation is given up rather than left holding the
                 // claim; see ActivationFence::abandon.
-                self.abandon_activation(&req.execution_id, fence, activation)
-                    .await;
                 let message = format!("Failed to process commands: {}", e);
+                self.abandon_activation(&req.execution_id, fence, activation, &message)
+                    .await;
                 // A fence refusal: another node owns the workflow now. Sent
                 // again it succeeds, so say so to the caller.
                 if orcher_storage::sharding::is_ownership_lost(&message) {
@@ -3068,6 +3096,17 @@ impl ExecutionService {
                         execution_id = %req.execution_id,
                         error = %e,
                         "Workflow completion refused: this node does not own the workflow"
+                    );
+                    return Err(Status::unavailable(message));
+                }
+                // Counted and logged every few seconds instead, as the
+                // command's own failure was (see database_health).
+                if orcher_storage::sharding::database_health::failed_because_down(&message) {
+                    debug!(
+                        workflow_id = %req.workflow_id,
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Commands failed: the workflow's database does not answer"
                     );
                     return Err(Status::unavailable(message));
                 }
@@ -4332,7 +4371,7 @@ impl ExecutionServiceTrait for ExecutionService {
                     error = %e,
                     "Failed to update execution status to FAILED"
                 );
-                self.abandon_activation(&req.execution_id, fence, activation)
+                self.abandon_activation(&req.execution_id, fence, activation, &e.to_string())
                     .await;
                 return Err(Status::internal(format!(
                     "Failed to update execution status: {}",
@@ -4397,7 +4436,7 @@ impl ExecutionServiceTrait for ExecutionService {
                 error = %e,
                 "Failed to append WorkflowExecutionFailed journal entry"
             );
-            self.abandon_activation(&req.execution_id, fence, activation)
+            self.abandon_activation(&req.execution_id, fence, activation, &e.to_string())
                 .await;
             return Err(Status::internal(format!(
                 "Failed to append journal entry: {}",
@@ -4952,11 +4991,13 @@ impl ExecutionServiceTrait for ExecutionService {
                 return Err(Status::not_found("Task execution not found"));
             }
             Err(e) => {
-                error!(
-                    error = %e,
-                    task_token = %token.raw,
-                    "Failed to lookup task execution by task_token"
-                );
+                if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                    error!(
+                        error = %e,
+                        task_token = %token.raw,
+                        "Failed to lookup task execution by task_token"
+                    );
+                }
                 return Err(Status::unavailable(format!(
                     "Could not load the task: {}",
                     e
@@ -7970,6 +8011,10 @@ fn may_act_on_task(
 fn poll_failure(context: &str, e: OrcherError) -> Status {
     if matches!(e, OrcherError::Timeout { .. }) {
         warn!(error = %e, "{context}; the worker will poll again");
+        Status::unavailable(format!("{context}: {e}"))
+    } else if orcher_storage::sharding::database_health::failed_because_down(&e.to_string()) {
+        // Counted where it failed; the worker polls again.
+        debug!(error = %e, "{context}: a database does not answer");
         Status::unavailable(format!("{context}: {e}"))
     } else {
         error!(error = %e, "{context}");

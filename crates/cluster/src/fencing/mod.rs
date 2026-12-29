@@ -13,7 +13,7 @@
 //! that does is a separate, independently-gated step.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::store::{ClusterStore, StoreResult};
 use crate::traits::{PeerDirectory, ShardMap};
@@ -35,6 +35,19 @@ pub struct ShardOwnership {
     /// [`ShardOwnership::with_range_strict`].
     range_strict: Option<Arc<dyn PeerDirectory>>,
     held: RwLock<HashMap<ShardId, Generation>>,
+    /// Taken while a shard is acquired, one lock for each shard. The store's
+    /// acquire raises the generation even for this node's own shard, so two
+    /// writes that found it uncached at once each took a generation: the
+    /// first one's write was refused, and when its answer reached the cache
+    /// last, every write after it was refused too, until maintenance dropped
+    /// the shard and the next pair raced again.
+    ///
+    /// One for each shard, not one for a group of them: an acquisition
+    /// publishes the generation to the shard's database, and one that waits
+    /// on a database that does not answer held up every shard in its group,
+    /// on healthy databases too. A lock is kept once made; there are as many
+    /// as shards this node has acquired, a fixed number.
+    acquiring: Mutex<HashMap<ShardId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for ShardOwnership {
@@ -60,6 +73,7 @@ impl ShardOwnership {
             stale_after_secs,
             range_strict: None,
             held: RwLock::new(HashMap::new()),
+            acquiring: Mutex::new(HashMap::new()),
         }
     }
 
@@ -129,6 +143,18 @@ impl ShardOwnership {
         if !self.may_take(shard) {
             return Ok(None);
         }
+        if let Some(gen) = self.held_generation(shard) {
+            return Ok(Some((shard, gen)));
+        }
+        let lock = self
+            .acquiring
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(shard)
+            .or_default()
+            .clone();
+        let _acquiring = lock.lock().await;
+        // Another write may have acquired it while this one waited.
         if let Some(gen) = self.held_generation(shard) {
             return Ok(Some((shard, gen)));
         }
@@ -275,13 +301,23 @@ mod tests {
         shards: Mutex<HashMap<ShardId, (NodeId, Generation)>>,
         // which nodes are "live" for the stale check
         live: Mutex<Vec<NodeId>>,
+        // let other tasks run inside acquire, as a store round trip does
+        yield_on_acquire: std::sync::atomic::AtomicBool,
+        // an acquire of this shard never answers, as on a frozen database
+        hang: Mutex<Option<ShardId>>,
     }
     impl FakeFencing {
         fn new(live: &[&str]) -> Arc<Self> {
             Arc::new(FakeFencing {
                 shards: Mutex::new(HashMap::new()),
                 live: Mutex::new(live.iter().map(|s| NodeId::new(*s)).collect()),
+                yield_on_acquire: Default::default(),
+                hang: Mutex::new(None),
             })
+        }
+        fn yield_on_acquire(&self) {
+            self.yield_on_acquire
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         fn kill(&self, node: &str) {
             self.live.lock().unwrap().retain(|n| n.as_str() != node);
@@ -317,6 +353,15 @@ mod tests {
             node: &NodeId,
             _stale: i64,
         ) -> StoreResult<Option<Generation>> {
+            if self
+                .yield_on_acquire
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                tokio::task::yield_now().await;
+            }
+            if *self.hang.lock().unwrap() == Some(shard) {
+                std::future::pending::<()>().await;
+            }
             let live = self.live.lock().unwrap().clone();
             let mut shards = self.shards.lock().unwrap();
             match shards.get(&shard) {
@@ -367,6 +412,57 @@ mod tests {
             crate::DEFAULT_VSHARDS,
         ));
         ShardOwnership::new(NodeId::new(this), store, map, 30)
+    }
+
+    #[tokio::test]
+    async fn writes_that_find_a_shard_uncached_at_once_acquire_it_once() {
+        let store = FakeFencing::new(&["a"]);
+        store.yield_on_acquire();
+        let own = ownership("a", &["a"], store.clone());
+
+        let (first, second) = tokio::join!(own.acquire_for("wf-1"), own.acquire_for("wf-1"));
+        let (shard, gen) = first.unwrap().unwrap();
+        assert_eq!(second.unwrap().unwrap(), (shard, gen));
+        assert_eq!(gen, 1, "one acquisition, so one generation");
+        assert_eq!(own.held_generation(shard), Some(1));
+    }
+
+    /// An acquisition that never answers (its shard's database is frozen)
+    /// holds up only writes to that shard, not to the others, wherever they
+    /// live.
+    #[tokio::test]
+    async fn a_hung_acquisition_holds_up_only_its_own_shard() {
+        let store = FakeFencing::new(&["a"]);
+        let own = Arc::new(ownership("a", &["a"], store.clone()));
+        let frozen = own.shards.shard_of("wf-0");
+        *store.hang.lock().unwrap() = Some(frozen);
+        let hung = tokio::spawn({
+            let own = own.clone();
+            async move { own.acquire_for("wf-0").await }
+        });
+        tokio::task::yield_now().await;
+
+        // Shards beside it in every way a lock could group them: the next
+        // one, and every one at a multiple of 2..=256 away.
+        let mut others = std::collections::BTreeMap::new();
+        for i in 1..100_000 {
+            let id = format!("wf-{i}");
+            let shard = own.shards.shard_of(&id);
+            if shard != frozen {
+                others.entry(shard).or_insert(id);
+            }
+        }
+        for (shard, id) in others {
+            let acquired =
+                tokio::time::timeout(std::time::Duration::from_secs(1), own.acquire_for(&id))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("shard {shard:?} waited on the hung shard {frozen:?}")
+                    });
+            assert!(acquired.unwrap().is_some());
+        }
+        assert!(!hung.is_finished(), "the hung one is still waiting");
+        hung.abort();
     }
 
     #[tokio::test]

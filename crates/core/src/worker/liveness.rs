@@ -144,6 +144,18 @@ pub struct WorkerLiveness {
     disconnects: Notify,
     /// Woken when a process is seen on a connection new to it.
     reconnects: Notify,
+    /// Also told of each connection that closes.
+    also_closed: CloseListeners,
+}
+
+/// Told of each connection that closes.
+#[derive(Default)]
+struct CloseListeners(std::sync::RwLock<Vec<Arc<dyn Fn(SocketAddr) + Send + Sync>>>);
+
+impl std::fmt::Debug for CloseListeners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CloseListeners")
+    }
 }
 
 /// A poll being counted. The process counts as seen for as long as this
@@ -296,6 +308,15 @@ impl WorkerLiveness {
     /// has no other connection open here, and no poll open, is disconnected
     /// from now.
     pub fn connection_closed(&self, peer: SocketAddr) {
+        for tell in self
+            .also_closed
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            tell(peer);
+        }
         let Some((_, keys)) = self.connections.remove(&peer) else {
             return;
         };
@@ -315,6 +336,17 @@ impl WorkerLiveness {
         if any {
             self.disconnects.notify_one();
         }
+    }
+
+    /// Also tell `listener` of each connection that closes, whether or not
+    /// connections are watched here: what else tracks connections (actor
+    /// polls) hears of them through the server's one report.
+    pub fn on_connection_closed(&self, listener: Arc<dyn Fn(SocketAddr) + Send + Sync>) {
+        self.also_closed
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(listener);
     }
 
     /// Resolves once a process's last connection has closed since the last

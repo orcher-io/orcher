@@ -155,6 +155,74 @@ pub fn watch(databases: Vec<(String, PgPool)>) {
             Watched::new(label, &pool).run().await;
         });
     }
+    tokio::spawn(report_failures());
+}
+
+/// How often the requests that failed because a database does not answer
+/// are logged, as one counted line.
+pub const REPORT_EVERY: Duration = Duration::from_secs(10);
+
+/// Requests failed because a database does not answer, since last logged.
+static FAILED_WHILE_DOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `message`, a request's error, says it failed because a database
+/// does not answer: one is down, and the request failed on a connection, as
+/// one to a down database does (its pool points at a socket that does not
+/// exist), or waited out the pool.
+pub fn failed_because_down(message: &str) -> bool {
+    const CONNECTION_FAILED: [&str; 3] = [
+        "No such file or directory",
+        "pool timed out while waiting for an open connection",
+        "error communicating with database",
+    ];
+    any_down() && CONNECTION_FAILED.iter().any(|text| message.contains(text))
+}
+
+/// Count a request failed with `message` if it failed because a database
+/// does not answer, and say whether it did. Such a request is logged in a
+/// counted line every [`REPORT_EVERY`] instead of one line of its own: a
+/// client retries it within moments, so an outage of a few seconds would
+/// otherwise write thousands of lines that say the same, and bury the rest.
+pub fn count_if_down(message: &str) -> bool {
+    let down = failed_because_down(message);
+    if down {
+        FAILED_WHILE_DOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    down
+}
+
+async fn report_failures() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let mut every = tokio::time::interval(REPORT_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let failed = FAILED_WHILE_DOWN.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if failed > 0 {
+            warn!(
+                failed,
+                down = %down_list(),
+                "requests failed because a database does not answer, in the last {} s; each \
+                 was answered UNAVAILABLE, which clients retry",
+                REPORT_EVERY.as_secs()
+            );
+        }
+    }
+}
+
+/// The databases found down, for a log line.
+fn down_list() -> String {
+    let mut places: Vec<String> = down()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    places.sort();
+    places.join(", ")
 }
 
 /// Where a pool connects while its database is down: a socket that does not
@@ -390,5 +458,24 @@ mod tests {
             .execute(&pool)
             .await
             .expect("answers again");
+    }
+
+    #[test]
+    fn only_a_connection_failure_while_a_database_is_down_is_counted() {
+        let message = "Failed to find workflow execution: error communicating with database: \
+                       No such file or directory (os error 2)";
+        let before = FAILED_WHILE_DOWN.load(std::sync::atomic::Ordering::Relaxed);
+        set("127.0.0.1:9/counted_down", false);
+        assert!(count_if_down(message));
+        assert!(
+            !count_if_down("Failed to decode the input"),
+            "another failure"
+        );
+        set("127.0.0.1:9/counted_down", true);
+        let counted = FAILED_WHILE_DOWN.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(counted >= 1);
+        if !any_down() {
+            assert!(!count_if_down(message), "no database is down");
+        }
     }
 }

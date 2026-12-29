@@ -1065,6 +1065,10 @@ impl WorkflowServiceTrait for WorkflowService {
                 if let Some(status) = over_quota(&e) {
                     return status;
                 }
+                if orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                    debug!(error = %e, "Start failed: a database does not answer");
+                    return Status::unavailable(format!("Failed to start workflow: {e}"));
+                }
                 error!(error = %e, "Failed to start workflow");
                 Status::internal(format!("Failed to start workflow: {}", e))
             })?;

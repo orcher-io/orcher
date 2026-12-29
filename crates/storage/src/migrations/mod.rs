@@ -605,9 +605,12 @@ pub mod sql {
         /// V128 — a number for each list of databases, carried in new runs' ids.
         pub const V128_DATABASE_LIST_NUMBERS: &str =
             include_str!("sql/postgres/V128__database_list_numbers.sql");
-        /// V130 — events one workflow sends another arrive in the order sent.
-        pub const V130_EVENT_SEND_ORDER: &str =
-            include_str!("sql/postgres/V130__event_send_order.sql");
+        /// V129 — the actor operations a worker that has died took.
+        pub const V129_ACTOR_TAKERS_GONE: &str =
+            include_str!("sql/postgres/V129__actor_takers_gone.sql");
+        /// V131 — events one workflow sends another arrive in the order sent.
+        pub const V131_EVENT_SEND_ORDER: &str =
+            include_str!("sql/postgres/V131__event_send_order.sql");
     }
 }
 

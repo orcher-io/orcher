@@ -81,6 +81,7 @@ use orcher_monitoring::metrics::worker_session::{self as session_metrics, Handed
 use orcher_proto::orcher::v1::cancel_requested;
 
 mod cancels;
+use crate::grpc::connections::Call;
 use crate::grpc::service_auth::{ServiceIdentity, ServiceOperation};
 use crate::worker::liveness::PollPresence;
 use crate::worker::registry::WorkerTransport;
@@ -101,8 +102,21 @@ const CLAIMS_PER_LEDGER: usize = 4;
 /// The most held runs passed on to the poll path, as `HeldRuns` reads them.
 const MAX_HELD_RUNS: usize = 1000;
 
+/// Past this many remembered activation queues, a session forgets those
+/// older than [`ACTIVATION_QUEUE_AGE`]: activations the worker never answered
+/// on it, whose claims ran out. Forgetting one only means its completion,
+/// should one still come, gets no extra task slots.
+const MAX_ACTIVATION_QUEUES: usize = 1024;
+
+/// How long a session remembers the queue of an activation it pushed and
+/// the worker has not answered; long past any claim's life.
+const ACTIVATION_QUEUE_AGE: Duration = Duration::from_secs(600);
+
 /// Messages queued for the worker before the session stops reading more.
 const OUTBOUND_BUFFER: usize = 256;
+
+/// How long a stream may stay open before it says hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How a session is served.
 #[derive(Debug, Clone)]
@@ -128,6 +142,22 @@ pub struct SessionSettings {
     pub retry_after: Duration,
     /// Tells every session when the engine is stopping.
     pub stop: EngineStop,
+    /// How long after the engine begins to stop a worker has to leave its
+    /// session. A worker that reads the stream leaves it as soon as it reads
+    /// the drain request; one still on it then is taken to have stopped
+    /// reading (a frozen process, a lost network), and the session is closed,
+    /// with its connection when nothing else is served on it.
+    pub move_timeout: Duration,
+    /// How long, once the session has asked its worker to drain, the worker
+    /// has to end the stream. A worker that reads the stream ends it as soon
+    /// as it reads the request, a round trip later; one that has not by then
+    /// is taken to have stopped reading, and the session is closed without
+    /// waiting out the rest of `move_timeout`. Counted from when the session
+    /// began to send the request, so a worker whose stream is too full to
+    /// take it counts as not reading too. As long as the connections' quiet
+    /// time, so that the connection of a worker that has read nothing since
+    /// the request is closed as soon as the session is.
+    pub drain_answer_timeout: Duration,
 }
 
 /// The engine stopping, as its sessions hear of it.
@@ -181,6 +211,8 @@ impl Default for SessionSettings {
             worker_instances: None,
             actor_heartbeat: Duration::from_secs(10),
             stop: EngineStop::default(),
+            move_timeout: Duration::from_secs(10),
+            drain_answer_timeout: crate::grpc::connections::QUIET,
         }
     }
 }
@@ -610,7 +642,7 @@ impl Delivery for Engine {
             return;
         };
         if let Err(e) = actors
-            .deregister_handlers(caller.request(DeregisterHandlersRequest {
+            .deregister_handlers_of_ended_session(caller.request(DeregisterHandlersRequest {
                 service_id: hello.worker_instance_id.clone(),
                 registration_id: registration_id.to_string(),
                 namespace: hello.namespace.clone(),
@@ -897,6 +929,28 @@ impl WorkerSession for WorkerSessionService {
     }
 }
 
+/// Resolves once the engine is stopping.
+async fn engine_stopping(stop: &EngineStop) {
+    let mut stopping = stop.subscribe();
+    if stopping.wait_for(Option::is_some).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves once the engine is stopping and the time its sessions are to end
+/// by has come.
+async fn engine_closed(stop: &EngineStop) {
+    let mut stopping = stop.subscribe();
+    let close_by = match stopping.wait_for(Option::is_some).await {
+        Ok(close_by) => *close_by,
+        Err(_) => None,
+    };
+    match close_by {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Sleep until `at`, or forever when there is none.
 async fn sleep_until_or_never(at: Option<tokio::time::Instant>) {
     match at {
@@ -1055,6 +1109,17 @@ impl Ledger {
         Some((max, *state))
     }
 
+    /// Set aside up to `wanted` of the credit no request has asked for, for
+    /// the tasks a workflow completion on this session schedules (see
+    /// [`Shared::hand_scheduled_tasks`]). Given back with
+    /// [`answered`](Self::answered), as a request's share is.
+    fn reserve_up_to(&self, wanted: u32) -> u32 {
+        let mut state = self.state.lock().expect("ledger lock");
+        let free = state.credit.saturating_sub(state.claiming).min(wanted);
+        state.claiming += free;
+        free
+    }
+
     /// A request that asked for `max` has been answered (what it was handed
     /// is already taken from the credit). What it did not use is free again,
     /// for whichever request asks next.
@@ -1078,6 +1143,22 @@ impl Ledger {
     }
 }
 
+/// Remember the queue of each activation pushed, by run, at `now`; first
+/// forgetting, once the map would pass [`MAX_ACTIVATION_QUEUES`], those older
+/// than [`ACTIVATION_QUEUE_AGE`].
+fn remember_activation_queues(
+    queues: &mut HashMap<String, (String, tokio::time::Instant)>,
+    pushed: impl ExactSizeIterator<Item = (String, String)>,
+    now: tokio::time::Instant,
+) {
+    if queues.len() + pushed.len() > MAX_ACTIVATION_QUEUES {
+        queues.retain(|_, (_, at)| now.duration_since(*at) < ACTIVATION_QUEUE_AGE);
+    }
+    for (execution_id, queue) in pushed {
+        queues.insert(execution_id, (queue, now));
+    }
+}
+
 /// What a session shares with the tasks that serve its credits.
 struct Shared {
     delivery: Arc<dyn Delivery>,
@@ -1086,6 +1167,11 @@ struct Shared {
     settings: SessionSettings,
     out: mpsc::Sender<Result<EngineMessage, Status>>,
     held_runs: Mutex<HashSet<String>>,
+    /// The queue each activation pushed and not yet answered came from, by
+    /// run: the queue whose tasks its completion schedules are handed out
+    /// with the answer.
+    /// Bounded by [`MAX_ACTIVATION_QUEUES`] and [`ACTIVATION_QUEUE_AGE`].
+    activation_queues: Mutex<HashMap<String, (String, tokio::time::Instant)>>,
     /// The actor handler registration the session made from its hello, if
     /// it declared handlers: polled under, kept alive while the stream is
     /// open, made again should it lapse, and ended with the session.
@@ -1176,12 +1262,17 @@ impl Shared {
 
     /// Send to the worker. False once the stream has ended.
     async fn send(&self, message: engine_message::Message) -> bool {
-        self.out
-            .send(Ok(EngineMessage {
+        // A worker that stops reading fills the buffer, and the send waits
+        // for room: not past the close-by time of a stopping engine, so the
+        // session itself ends then. (What is already queued for the worker
+        // can still hold its HTTP/2 stream open, under flow control, until
+        // the gRPC server's own drain deadline.)
+        tokio::select! {
+            sent = self.out.send(Ok(EngineMessage {
                 message: Some(message),
-            }))
-            .await
-            .is_ok()
+            })) => sent.is_ok(),
+            () = engine_closed(&self.settings.stop) => false,
+        }
     }
 
     fn held_runs(&self, or_journal_up_to: u32) -> HeldRuns {
@@ -1305,7 +1396,10 @@ impl Shared {
                     // Refused for good (a queue the credential may not poll,
                     // a malformed setting): end the session with it, as the
                     // poll would have answered.
-                    let _ = self.out.send(Err(status)).await;
+                    tokio::select! {
+                        _ = self.out.send(Err(status)) => {}
+                        () = engine_closed(&self.settings.stop) => {}
+                    }
                     return;
                 }
             }
@@ -1348,6 +1442,19 @@ impl Shared {
                     };
                     match over_stream(self.delivery.activations(&self.caller, poll, max)).await {
                         Ok(items) => {
+                            {
+                                let mut queues = self
+                                    .activation_queues
+                                    .lock()
+                                    .expect("activation queues lock");
+                                remember_activation_queues(
+                                    &mut queues,
+                                    items
+                                        .iter()
+                                        .map(|i| (i.execution_id.clone(), i.task_queue.clone())),
+                                    tokio::time::Instant::now(),
+                                );
+                            }
                             self.push(ledger, items, engine_message::Message::Activation)
                                 .await
                         }
@@ -1415,6 +1522,40 @@ impl Shared {
             };
             pushed
         }
+    }
+
+    /// Hand out, on this session, the tasks a workflow completion scheduled
+    /// past the slots the worker offered with it (`offered`): started for
+    /// this worker in the completion, as eager tasks are, against the
+    /// `reserved` credit of `ledger` that was added to the slots, and pushed
+    /// as the ledger's claims are. The worker reserves its slots for eager
+    /// tasks from the credits it has not granted, and on a session it grants
+    /// all it has free, so without this nearly every task a completion
+    /// schedules waits for a claim of its own; when polling, the same slots
+    /// are offered with the completion. The answer keeps the tasks the
+    /// worker offered slots for.
+    async fn hand_scheduled_tasks(
+        &self,
+        mut answer: Result<Option<session_reply::Answer>, Status>,
+        ledger: &Ledger,
+        reserved: u32,
+        offered: u32,
+    ) -> Result<Option<session_reply::Answer>, Status> {
+        if let Ok(Some(session_reply::Answer::CompleteWorkflow(done))) = &mut answer {
+            let offered = usize::try_from(offered).unwrap_or(usize::MAX);
+            if done.eager_tasks.len() > offered {
+                let pushed = done.eager_tasks.split_off(offered);
+                self.watch_tasks(&pushed);
+                // A stream that ended meanwhile: the tasks were started for
+                // this worker process, and a resumed session hands back the
+                // ones it no longer holds, as it does pushed ones.
+                let _ = self
+                    .push(ledger, pushed, engine_message::Message::Task)
+                    .await;
+            }
+        }
+        ledger.answered(reserved);
+        answer
     }
 
     /// Watch the tasks about to be pushed for cancellation, until the worker
@@ -1487,6 +1628,11 @@ struct Session<S> {
     /// Whether the worker has been asked to drain (once the requests for
     /// work under way when the engine stopped have ended).
     drain_sent: bool,
+    /// The worker's requests being answered when the engine stopped. An
+    /// answer may carry work started for the worker (tasks returned with a
+    /// completion), so the drain waits for them: once asked to drain, the
+    /// worker leaves the stream and would never read it.
+    replies_at_stop: JoinSet<()>,
     /// Tokens of the session's tasks a cancellation stopped.
     stopped: mpsc::UnboundedReceiver<Vec<u8>>,
 }
@@ -1504,10 +1650,23 @@ where
         mut inbound: S,
         out: mpsc::Sender<Result<EngineMessage, Status>>,
     ) -> Result<Self, Status> {
-        let first = inbound
-            .next()
-            .await
-            .ok_or_else(|| Status::invalid_argument("the stream ended before its hello"))??;
+        // A stream that never says hello holds a call open: not past
+        // HELLO_TIMEOUT, nor once the engine is stopping, whose server would
+        // otherwise wait for it to its drain deadline.
+        let first = tokio::select! {
+            first = inbound.next() => first,
+            () = tokio::time::sleep(HELLO_TIMEOUT) => {
+                return Err(Status::deadline_exceeded(format!(
+                    "no hello within {HELLO_TIMEOUT:?} of opening the stream"
+                )));
+            }
+            () = engine_stopping(&settings.stop) => {
+                return Err(Status::unavailable(
+                    "this engine is shutting down: open the session through another",
+                ));
+            }
+        }
+        .ok_or_else(|| Status::invalid_argument("the stream ended before its hello"))??;
         let Some(worker_message::Message::Hello(hello)) = first.message else {
             return Err(Status::invalid_argument(
                 "the first message of a session must be its hello",
@@ -1540,6 +1699,7 @@ where
             settings,
             out,
             held_runs: Mutex::new(HashSet::new()),
+            activation_queues: Mutex::new(HashMap::new()),
             actor_registration: Mutex::new(actor_registration),
             running_tasks: Mutex::new(HashMap::new()),
             opened_at: session_id::opened_at(&accepted.session_id),
@@ -1566,6 +1726,7 @@ where
             engine_stop,
             close_by: None,
             drain_sent: false,
+            replies_at_stop: JoinSet::new(),
             stopped,
         })
     }
@@ -1603,11 +1764,18 @@ where
                     }
                 }
                 () = sleep_until_or_never(close_by) => {
-                    info!(
+                    warn!(
                         identity = %self.shared.hello.identity,
                         worker_instance_id = %self.shared.hello.worker_instance_id,
-                        "worker session: still open as the engine stops; closing it"
+                        "worker session: the worker has not left it as the engine stops; \
+                         closing it, and its connection if nothing else is served on it"
                     );
+                    // What is queued for a worker that stopped reading holds
+                    // the stream open, and the server with it: given up on,
+                    // the call no longer keeps its connection open.
+                    if let Some(call) = self.shared.caller.extensions.get::<Call>() {
+                        call.abandon();
+                    }
                     break None;
                 }
                 _ = actor_heartbeat.tick() => {
@@ -1629,14 +1797,18 @@ where
                     self.drain_when_served().await;
                 }
                 Some(_) = self.replies.join_next(), if !self.replies.is_empty() => {}
+                Some(_) = self.replies_at_stop.join_next(), if !self.replies_at_stop.is_empty() => {
+                    self.drain_when_served().await;
+                }
                 Some(token) = self.stopped.recv() => {
                     self.shared.running_tasks.lock().expect("running tasks lock").remove(&token);
-                    self.shared
-                        .send(engine_message::Message::Cancel(CancelRequested {
+                    tokio::select! {
+                        _ = self.shared.send(engine_message::Message::Cancel(CancelRequested {
                             target: Some(cancel_requested::Target::TaskToken(token)),
                             reason: String::new(),
-                        }))
-                        .await;
+                        })) => {}
+                        () = sleep_until_or_never(close_by) => {}
+                    }
                 }
                 () = self.shared.out.closed() => break None,
             }
@@ -1647,7 +1819,10 @@ where
             (None, false) => SessionEnd::Disconnected,
         });
         if let Some(status) = ended {
-            let _ = self.shared.out.send(Err(status)).await;
+            tokio::select! {
+                _ = self.shared.out.send(Err(status)) => {}
+                () = engine_closed(&self.shared.settings.stop) => {}
+            }
         }
         self.serving.abort_all();
         self.presences.clear();
@@ -1678,7 +1853,11 @@ where
     /// The engine is stopping: take no more work and ask the worker to end
     /// the stream by `close_by`.
     async fn engine_stopping(&mut self, close_by: tokio::time::Instant) {
-        self.close_by = Some(close_by);
+        self.close_by =
+            Some(close_by.min(tokio::time::Instant::now() + self.shared.settings.move_timeout));
+        // Requests from now on are answered with no work started for the
+        // worker (the engine is stopping), so only these need waiting for.
+        self.replies_at_stop = std::mem::take(&mut self.replies);
         // With no credit, each request on the poll path ends with what it was
         // handed, which is pushed, and none is made again. Not aborted: one
         // that had claimed work would leave it claimed and never pushed.
@@ -1699,17 +1878,24 @@ where
         let Some(close_by) = self.close_by else {
             return;
         };
-        if self.drain_sent || !self.serving.is_empty() {
+        if self.drain_sent || !self.serving.is_empty() || !self.replies_at_stop.is_empty() {
             return;
         }
         self.drain_sent = true;
-        let deadline = close_by.saturating_duration_since(tokio::time::Instant::now());
-        self.shared
-            .send(engine_message::Message::Drain(DrainRequested {
+        // A worker that reads the stream ends it a round trip after reading
+        // the request: one still on it after the drain answer time has
+        // stopped reading, as has one whose stream cannot take the request.
+        let asked_at = tokio::time::Instant::now();
+        let close_by = close_by.min(asked_at + self.shared.settings.drain_answer_timeout);
+        self.close_by = Some(close_by);
+        let deadline = close_by.saturating_duration_since(asked_at);
+        tokio::select! {
+            _ = self.shared.send(engine_message::Message::Drain(DrainRequested {
                 deadline: prost_types::Duration::try_from(deadline).ok(),
                 reason: "the engine is shutting down".to_string(),
-            }))
-            .await;
+            })) => {}
+            () = tokio::time::sleep_until(close_by) => {}
+        }
         debug!(
             identity = %self.shared.hello.identity,
             deadline_ms = deadline.as_millis() as u64,
@@ -1815,17 +2001,80 @@ where
                         .expect("running tasks lock")
                         .remove(token);
                 }
+                let scheduled = self.credit_for_scheduled_tasks(&mut message);
                 let shared = Arc::clone(&self.shared);
                 self.replies.spawn(async move {
                     let answer = match fill_from_session(&shared.hello, &mut message) {
                         Ok(()) => shared.delivery.handle(&shared.caller, message).await,
                         Err(status) => Err(status),
                     };
+                    let answer = match scheduled {
+                        Some((ledger, reserved, offered)) => {
+                            shared
+                                .hand_scheduled_tasks(answer, &ledger, reserved, offered)
+                                .await
+                        }
+                        None => answer,
+                    };
                     reply_to(&shared, request_id, answer).await;
                 });
                 Ok(())
             }
         }
+    }
+
+    /// For a workflow completion, set aside the credit of the task ledger of
+    /// the queue its activation came from for the tasks it schedules past the
+    /// slots the worker offered with it, and offer that credit as slots too:
+    /// the ledger, the credit set aside and the slots the worker offered. See
+    /// [`Shared::hand_scheduled_tasks`]. None for any other message, or
+    /// when there is no such credit to give.
+    fn credit_for_scheduled_tasks(
+        &self,
+        message: &mut worker_message::Message,
+    ) -> Option<(Arc<Ledger>, u32, u32)> {
+        use worker_message::Message as M;
+        let execution_id = match message {
+            M::CompleteWorkflow(m) => m.execution_id.clone(),
+            M::FailWorkflow(m) => m.execution_id.clone(),
+            M::ReleaseWorkflow(m) => m.execution_id.clone(),
+            _ => return None,
+        };
+        let queue = self
+            .shared
+            .activation_queues
+            .lock()
+            .expect("activation queues lock")
+            .remove(&execution_id)?
+            .0;
+        let M::CompleteWorkflow(m) = message else {
+            return None;
+        };
+        if self.draining || self.close_by.is_some() {
+            return None;
+        }
+        let scheduled = m
+            .commands
+            .iter()
+            .filter(|c| {
+                orcher_proto::orcher::v1::CommandType::try_from(c.command_type)
+                    == Ok(orcher_proto::orcher::v1::CommandType::ScheduleTask)
+            })
+            .count();
+        let offered = m.eager_task_slots;
+        let wanted = u32::try_from(scheduled)
+            .unwrap_or(u32::MAX)
+            .saturating_sub(offered);
+        if wanted == 0 {
+            return None;
+        }
+        let ledger = Arc::clone(self.ledgers.get(&(WorkKind::Task, queue))?);
+        let reserved = ledger.reserve_up_to(wanted);
+        if reserved == 0 {
+            return None;
+        }
+        m.eager_task_slots = offered.saturating_add(reserved);
+        Some((ledger, reserved, offered))
     }
 
     /// Apply one credit change, starting the request that serves its ledger

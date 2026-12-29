@@ -125,7 +125,7 @@ impl JournalRepository {
 
     /// Whether a send from the same run to the same target as `send`, made
     /// before it, is still owed: `send` waits for it, so that the target
-    /// gets them in the order they were sent (V130).
+    /// gets them in the order they were sent (V131).
     pub async fn earlier_send_owed(&self, send: &EventSend) -> OrcherResult<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS ( \

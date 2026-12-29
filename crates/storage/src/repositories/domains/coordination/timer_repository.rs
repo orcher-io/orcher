@@ -225,6 +225,11 @@ impl TimerRepository {
         organization_id: Option<Uuid>,
         batch_size: usize,
     ) -> OrcherResult<Vec<TimerTask>> {
+        // A database that does not answer has nothing to hand out: passed
+        // over until it does, as every claim passes over it.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(Vec::new());
+        }
         let tasks = sqlx::query_as::<_, TimerTask>(concat!(
             r#"
             UPDATE timer_queue
@@ -251,7 +256,9 @@ impl TimerRepository {
         .fetch_all(self.pool.as_ref())
         .await
         .map_err(|e| {
-            error!("Failed to claim ready timer tasks: {}", e);
+            if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to claim ready timer tasks: {}", e);
+            }
             orcher_common::error::OrcherError::Internal {
                 message: format!("Failed to claim ready timer tasks: {}", e),
                 source: None,
@@ -277,6 +284,11 @@ impl TimerRepository {
         &self,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<Option<Timestamptz>> {
+        // A database that does not answer has no timer to wait for yet; asked
+        // anyway, it failed every pass, with an error line each time.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(None);
+        }
         let result = sqlx::query_scalar::<_, Timestamptz>(
             r#"
             SELECT fire_at
@@ -291,7 +303,9 @@ impl TimerRepository {
         .fetch_optional(self.pool.as_ref())
         .await
         .map_err(|e| {
-            error!("Failed to get next timer fire time: {}", e);
+            if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to get next timer fire time: {}", e);
+            }
             orcher_common::error::OrcherError::Internal {
                 message: format!("Failed to get next timer fire time: {}", e),
                 source: None,
@@ -389,8 +403,15 @@ impl TimerRepository {
     ///
     /// Only a timer this attempt still holds is put back: one the stuck-timer
     /// sweep has released, and another processor may since have claimed, is
-    /// left to that processor. Returns whether it was put back.
-    pub async fn fail(&self, task_id: Uuid, error_message: String) -> OrcherResult<bool> {
+    /// left to that processor. `attempt` is the timer's `attempt_count` as
+    /// its claim returned it: each claim raises it, so it names the claim.
+    /// Returns whether it was put back.
+    pub async fn fail(
+        &self,
+        task_id: Uuid,
+        attempt: i32,
+        error_message: String,
+    ) -> OrcherResult<bool> {
         let retry_at = sqlx::query_scalar::<_, Timestamptz>(
             r#"
             UPDATE timer_queue
@@ -403,11 +424,13 @@ impl TimerRepository {
                       * INTERVAL '1 millisecond'
             WHERE task_id = $1
               AND status = 'processing'
+              AND attempt_count = $3
             RETURNING fire_at
             "#,
         )
         .bind(task_id)
         .bind(&error_message)
+        .bind(attempt)
         .fetch_optional(self.pool.as_ref())
         .await
         .map_err(|e| {
@@ -503,23 +526,31 @@ impl TimerRepository {
 
     /// Put back timers claimed and not fired, due as they were, and not
     /// counted as an attempt: an engine that stops hands them to the others
-    /// at once instead of leaving them to the stuck-timer sweep. Only timers
-    /// still being processed are put back. Returns how many were.
-    pub async fn put_back(&self, task_ids: &[Uuid]) -> OrcherResult<u64> {
-        if task_ids.is_empty() {
+    /// at once instead of leaving them to the stuck-timer sweep.
+    ///
+    /// Each timer comes with its `attempt_count` as the claim returned it.
+    /// Only a timer that claim still holds is put back: one the stuck-timer
+    /// sweep released, and another processor has claimed again since, stays
+    /// that processor's. Returns how many were put back.
+    pub async fn put_back(&self, claims: &[(Uuid, i32)]) -> OrcherResult<u64> {
+        if claims.is_empty() {
             return Ok(0);
         }
+        let (task_ids, attempts): (Vec<Uuid>, Vec<i32>) = claims.iter().copied().unzip();
         let rows_affected = sqlx::query(
             r#"
             UPDATE timer_queue
             SET status = 'pending',
                 processing_started_at = NULL,
                 attempt_count = GREATEST(attempt_count - 1, 0)
-            WHERE task_id = ANY($1)
-              AND status = 'processing'
+            FROM unnest($1::uuid[], $2::int4[]) AS claim(task_id, attempt)
+            WHERE timer_queue.task_id = claim.task_id
+              AND timer_queue.attempt_count = claim.attempt
+              AND timer_queue.status = 'processing'
             "#,
         )
-        .bind(task_ids)
+        .bind(&task_ids)
+        .bind(&attempts)
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| {
@@ -535,6 +566,10 @@ impl TimerRepository {
 
     /// Reset stuck processing tasks back to pending
     pub async fn reset_stuck_tasks(&self, stuck_threshold: SignedDuration) -> OrcherResult<i64> {
+        // Left for when it answers again: nothing on it can be reset now.
+        if !crate::sharding::database_health::answers(self.pool.as_ref()) {
+            return Ok(0);
+        }
         let stuck_time = Timestamptz::now() - stuck_threshold;
 
         let rows_affected = sqlx::query(
@@ -550,7 +585,9 @@ impl TimerRepository {
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| {
-            error!("Failed to reset stuck timer tasks: {}", e);
+            if !crate::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to reset stuck timer tasks: {}", e);
+            }
             orcher_common::error::OrcherError::Internal {
                 message: format!("Failed to reset stuck timer tasks: {}", e),
                 source: None,

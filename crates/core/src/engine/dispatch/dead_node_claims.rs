@@ -149,12 +149,44 @@ impl DeadNodeClaims {
         if dead.is_empty() {
             return Ok(Swept::default());
         }
+        self.release(&dead, false).await
+    }
 
+    /// Release what an earlier process under this engine's node id left
+    /// claimed. Call once at start, before this process serves a poll: it
+    /// claims nothing until then, so every claim recorded under its node id
+    /// is the earlier process's, which no one will answer.
+    ///
+    /// An engine restarted in place under a fixed node id is back before
+    /// the others take it for dead, so [`sweep`](Self::sweep) never
+    /// released its claims: a task whose matching row it had claimed and
+    /// not yet started waited out the claim timeout.
+    pub async fn release_earlier_life(&self) -> OrcherResult<Swept> {
+        let earlier = [DeadNode {
+            node_id: self.this_node.clone(),
+            last_seen: orcher_common::types::time::Timestamptz::now(),
+        }];
+        let swept = self.release(&earlier, true).await?;
+        if swept != Swept::default() {
+            info!(
+                workflows = swept.workflows,
+                tasks = swept.tasks,
+                "Released what an earlier process under this node id left claimed"
+            );
+        }
+        Ok(swept)
+    }
+
+    /// Release what `dead` left claimed. `earlier_life` is set when `dead` is
+    /// this engine's own node id from before it started again: then every
+    /// task claim whose lease is still running is a candidate, not only the
+    /// last few before a final heartbeat.
+    async fn release(&self, dead: &[DeadNode], earlier_life: bool) -> OrcherResult<Swept> {
         // Any claim the dead engine made, it made before it stopped
         // heartbeating plus at most the membership's staleness bound.
         let released = self
             .executions
-            .release_claims_of_dead_nodes(&dead, self.stale_after_secs, self.claim_timeout_secs)
+            .release_claims_of_dead_nodes(dead, self.stale_after_secs, self.claim_timeout_secs)
             .await?;
 
         for claim in &released {
@@ -182,7 +214,7 @@ impl DeadNodeClaims {
             );
         }
         let tasks = match &self.task_side {
-            Some(side) => self.release_tasks(side, &dead).await?,
+            Some(side) => self.release_tasks(side, dead, earlier_life).await?,
             None => 0,
         };
         Ok(Swept {
@@ -191,11 +223,21 @@ impl DeadNodeClaims {
         })
     }
 
-    async fn release_tasks(&self, side: &TaskSide, dead: &[DeadNode]) -> OrcherResult<usize> {
-        let candidates = side
-            .matching
-            .claims_of_dead_nodes(dead, self.stale_after_secs)
-            .await?;
+    async fn release_tasks(
+        &self,
+        side: &TaskSide,
+        dead: &[DeadNode],
+        earlier_life: bool,
+    ) -> OrcherResult<usize> {
+        let candidates = if earlier_life {
+            side.matching
+                .claims_of_earlier_life(&self.this_node)
+                .await?
+        } else {
+            side.matching
+                .claims_of_dead_nodes(dead, self.stale_after_secs)
+                .await?
+        };
         if candidates.is_empty() {
             return Ok(0);
         }

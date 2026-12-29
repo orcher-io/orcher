@@ -25,6 +25,9 @@
 /// Connection management and pooling
 pub mod connection;
 
+/// Whether the engine's pools fit the server's connection limit.
+pub mod connection_limit;
+
 /// Health monitoring and checks
 pub mod health;
 

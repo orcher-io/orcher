@@ -11,7 +11,7 @@ use orcher_storage::repositories::domains::workflow_execution::{
 };
 use orcher_storage::schema::types::execution::WorkflowExecution;
 use tonic::Status;
-use tracing::error;
+use tracing::{debug, error};
 use uuid::Uuid;
 
 /// The namespace a request means when it names none.
@@ -53,6 +53,10 @@ pub async fn find_named_run(
         })
         .await
         .map_err(|e| {
+            if orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                debug!(error = %e, workflow_id, execution_id, "Run lookup failed: a database does not answer");
+                return Status::unavailable(format!("Failed to query workflow: {e}"));
+            }
             error!(error = %e, workflow_id, execution_id, "Failed to find the named run");
             Status::internal(format!("Failed to query workflow: {}", e))
         })

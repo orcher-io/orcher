@@ -194,7 +194,16 @@ impl GrpcServerManager {
                 .layer(self.auth_layer.clone());
             (builder, incoming)
         });
-        let mut builder = builder.layer(database_down).layer(self.auth_layer);
+        // Every call is counted on its connection, so a connection left
+        // holding only calls given up on (a worker session whose worker
+        // stopped reading) can be closed: see `orcher_core::grpc::connections`.
+        let connections = orcher_core::grpc::connections::Connections::default();
+        let mut builder = builder
+            .layer(orcher_core::grpc::connections::ConnectionsLayer::new(
+                connections.clone(),
+            ))
+            .layer(database_down)
+            .layer(self.auth_layer);
 
         // Build routes dynamically via RoutesBuilder — avoids combinatorial
         // match explosion as more services are added.
@@ -307,6 +316,7 @@ impl GrpcServerManager {
         // own setting applies only to listeners it opens itself.
         let listener = ClosingListener::new(listener);
         let close_listener = listener.closer();
+        let tracking = connections.clone();
         let incoming = tokio_stream::StreamExt::map(listener, move |accepted| {
             accepted
                     .inspect(|stream| {
@@ -314,7 +324,7 @@ impl GrpcServerManager {
                             warn!(error = %e, "Could not turn off Nagle's algorithm on a gRPC connection");
                         }
                     })
-                    .map(|stream| TrackedStream::new(stream, liveness.clone()))
+                    .map(|stream| TrackedStream::new(stream, liveness.clone(), &tracking))
         });
 
         // Told to stop, both servers take no new connection and let the calls
@@ -364,6 +374,11 @@ impl GrpcServerManager {
             // has closed, it was accepted by the system and then waited,
             // unserved, until this engine exited.
             close_listener.close();
+            // A connection on which nothing is served any more is closed
+            // once nothing is written to it: the server's own graceful close
+            // waits for the client to acknowledge it, which a frozen process
+            // never does, while one that reads finishes it first.
+            connections.stopping();
             let drain = match drain_deadline.get() {
                 Some(deadline) => deadline
                     .saturating_duration_since(tokio::time::Instant::now())
@@ -583,12 +598,6 @@ impl HttpServerManager {
     }
 }
 
-/// A gRPC connection that tells the engine's worker liveness when it closes,
-/// so a worker process killed with its connections open is noticed at once
-/// rather than once it has gone unseen for a lapse; see
-/// `orcher_core::worker::liveness`. Handlers see the same connect info as on
-/// a plain TCP connection, so `Request::remote_addr` names the peer, which is
-/// what the liveness keys the connection by.
 /// The gRPC listener, which can be closed while tonic still holds it.
 struct ClosingListener {
     listener: Arc<std::sync::Mutex<Option<tokio::net::TcpListener>>>,
@@ -646,8 +655,17 @@ impl tokio_stream::Stream for ClosingListener {
     }
 }
 
+/// A gRPC connection that tells the engine's worker liveness when it closes,
+/// so a worker process killed with its connections open is noticed at once
+/// rather than once it has gone unseen for a lapse; see
+/// `orcher_core::worker::liveness`. Handlers see the same connect info as on
+/// a plain TCP connection, so `Request::remote_addr` names the peer, which is
+/// what the liveness keys the connection by.
+///
+/// The engine can also close it, once every call left on it has been given
+/// up on; see `orcher_core::grpc::connections`.
 struct TrackedStream {
-    inner: tokio::net::TcpStream,
+    inner: orcher_core::grpc::connections::ClosableIo<tokio::net::TcpStream>,
     peer: Option<SocketAddr>,
     liveness: Option<std::sync::Arc<orcher_core::worker::WorkerLiveness>>,
 }
@@ -656,10 +674,12 @@ impl TrackedStream {
     fn new(
         inner: tokio::net::TcpStream,
         liveness: Option<std::sync::Arc<orcher_core::worker::WorkerLiveness>>,
+        connections: &orcher_core::grpc::connections::Connections,
     ) -> Self {
         let peer = inner.peer_addr().ok();
+        let local = inner.local_addr().ok();
         Self {
-            inner,
+            inner: connections.track(inner, peer, local),
             peer,
             liveness,
         }
@@ -678,7 +698,7 @@ impl tonic::transport::server::Connected for TrackedStream {
     type ConnectInfo = tonic::transport::server::TcpConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.inner.connect_info()
+        self.inner.get_ref().connect_info()
     }
 }
 
@@ -710,7 +730,7 @@ impl tokio::io::AsyncWrite for TrackedStream {
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        tokio::io::AsyncWrite::is_write_vectored(&self.inner)
     }
 
     fn poll_flush(
