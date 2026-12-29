@@ -11,12 +11,6 @@ grpc_addr = "127.0.0.1:50051"
 http_addr = "127.0.0.1:8080"
 max_concurrent_streams = 100
 
-[orchestrator]
-# Core orchestrator configuration
-max_workers = 10
-max_concurrent_tasks = 50
-heartbeat_timeout_secs = 60
-
 [storage]
 # Storage configuration
 # For development, use a local PostgreSQL
@@ -27,11 +21,6 @@ database_url = "postgresql://localhost:5432/orcher_dev"
 # Use 'debug' for verbose output, 'text' for human-readable format
 level = "debug"
 format = "text"
-
-[health]
-# Health check configuration
-readiness_enabled = true
-liveness_enabled = true
 
 [polling]
 # Service execution polling configuration

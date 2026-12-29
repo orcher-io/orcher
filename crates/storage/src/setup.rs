@@ -1608,8 +1608,15 @@ pub async fn ensure_schemas_current(databases: &[(&str, &sqlx::PgPool)]) -> Orch
         behind.join("; "),
     );
 
+    // Read as the engine reads every flag (it refuses to start on a value
+    // that is none of these).
     let allow_drift = std::env::var("ORCHER_ALLOW_SCHEMA_DRIFT")
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
         .unwrap_or(false);
 
     if allow_drift {

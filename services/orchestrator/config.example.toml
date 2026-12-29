@@ -15,14 +15,6 @@ metrics_addr = "127.0.0.1:9464"
 # Maximum concurrent gRPC streams
 max_concurrent_streams = 1000
 
-[orchestrator]
-# Maximum number of workers
-max_workers = 100
-# Maximum concurrent tasks
-max_concurrent_tasks = 1000
-# Worker heartbeat timeout in seconds
-heartbeat_timeout_secs = 90
-
 [storage]
 # PostgreSQL database URL
 database_url = "postgresql://postgres:postgres@localhost:5432/orcher"
@@ -32,12 +24,6 @@ database_url = "postgresql://postgres:postgres@localhost:5432/orcher"
 level = "info"
 # Log format: json, compact, pretty
 format = "json"
-
-[health]
-# Enable readiness checks
-readiness_enabled = true
-# Enable liveness checks
-liveness_enabled = true
 
 # Service Execution Polling Configuration
 # These settings control how SDK Services poll for and execute workflow/task work

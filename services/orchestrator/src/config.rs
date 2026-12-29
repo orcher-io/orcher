@@ -11,13 +11,11 @@ pub struct OrchestratorConfig {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
-    pub orchestrator: OrchestratorCoreConfig,
-    #[serde(default)]
     pub storage: StorageConfig,
+    /// The log's level and format. `--log-level`/`LOG_LEVEL` and
+    /// `--log-format`/`LOG_FORMAT` take precedence.
     #[serde(default)]
     pub logging: LoggingConfig,
-    #[serde(default)]
-    pub health: HealthConfig,
     // Every section has a default, so a file that leaves sections out means
     // "the defaults", the same as an empty one, and need not name a section
     // merely to say nothing about it.
@@ -49,7 +47,16 @@ pub struct OrchestratorConfig {
     pub payload_storage: orcher_core::payloads::PayloadStorageSettings,
     #[serde(default)]
     pub actor_streams: ActorStreamsConfig,
+    /// Sections of the file that earlier versions accepted and nothing ever
+    /// read: loaded with a warning, so such a file still starts.
+    #[serde(skip)]
+    pub retired_sections: Vec<String>,
 }
+
+/// Sections earlier files carried that the engine never read. `[orchestrator]`
+/// sized nothing and `[health]` switched nothing: the health endpoints are
+/// always served.
+const RETIRED_SECTIONS: &[&str] = &["orchestrator", "health"];
 
 /// How long actor stream chunks are kept. An actor instance never ends, so
 /// its streams are trimmed instead: a chunk older than `keep_for_secs`
@@ -338,38 +345,6 @@ impl Default for ServerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrchestratorCoreConfig {
-    #[serde(default = "default_max_workers")]
-    pub max_workers: usize,
-    #[serde(default = "default_max_concurrent_tasks")]
-    pub max_concurrent_tasks: usize,
-    #[serde(default = "default_orchestrator_heartbeat_timeout_secs")]
-    pub heartbeat_timeout_secs: u64,
-}
-
-fn default_max_workers() -> usize {
-    100
-}
-
-fn default_max_concurrent_tasks() -> usize {
-    1000
-}
-
-fn default_orchestrator_heartbeat_timeout_secs() -> u64 {
-    90
-}
-
-impl Default for OrchestratorCoreConfig {
-    fn default() -> Self {
-        Self {
-            max_workers: default_max_workers(),
-            max_concurrent_tasks: default_max_concurrent_tasks(),
-            heartbeat_timeout_secs: default_orchestrator_heartbeat_timeout_secs(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_database_url")]
     pub database_url: String,
@@ -387,46 +362,15 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LoggingConfig {
-    #[serde(default = "default_logging_level")]
-    pub level: String,
-    #[serde(default = "default_logging_format")]
-    pub format: String,
-}
-
-fn default_logging_level() -> String {
-    "info".to_string()
-}
-
-fn default_logging_format() -> String {
-    "json".to_string()
-}
-
-impl Default for LoggingConfig {
-    fn default() -> Self {
-        Self {
-            level: default_logging_level(),
-            format: default_logging_format(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthConfig {
-    #[serde(default = "default_enabled")]
-    pub readiness_enabled: bool,
-    #[serde(default = "default_enabled")]
-    pub liveness_enabled: bool,
-}
-
-impl Default for HealthConfig {
-    fn default() -> Self {
-        Self {
-            readiness_enabled: default_enabled(),
-            liveness_enabled: default_enabled(),
-        }
-    }
+    /// `error`, `warn`, `info`, `debug` or `trace`, or a filter such as
+    /// `info,orcher_core=debug`. `info` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    /// `compact`, `json`, `pretty` or `bunyan`. `compact` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,9 +538,7 @@ fn default_enable_notifications() -> bool {
 
 fn default_use_sync_match() -> bool {
     // Check environment variable for sync-match opt-in
-    std::env::var("ORCHER_USE_SYNC_MATCH")
-        .map(|v| v.to_lowercase() == "true" || v == "1")
-        .unwrap_or(false)
+    crate::env_settings::flag("ORCHER_USE_SYNC_MATCH").unwrap_or(false)
 }
 
 fn default_max_waiters_per_queue() -> usize {
@@ -604,29 +546,22 @@ fn default_max_waiters_per_queue() -> usize {
 }
 
 fn default_renewing_claim_timeout_secs() -> u64 {
-    std::env::var("ORCHER_RENEWING_CLAIM_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
+    crate::env_settings::number::<u64>("ORCHER_RENEWING_CLAIM_TIMEOUT_SECS")
         .filter(|secs| *secs > 0)
         .unwrap_or(30)
 }
 
 fn default_max_activation_secs() -> u64 {
-    std::env::var("ORCHER_MAX_ACTIVATION_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
+    crate::env_settings::number::<u64>("ORCHER_MAX_ACTIVATION_SECS")
         .filter(|secs| *secs > 0)
         .unwrap_or(24 * 60 * 60)
 }
 
 fn default_journal_holder_hold_ms() -> u64 {
-    std::env::var("ORCHER_JOURNAL_HOLDER_HOLD_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(
-            orcher_storage::repositories::domains::workflow_execution::DEFAULT_JOURNAL_HOLD
-                .as_millis() as u64,
-        )
+    crate::env_settings::number::<u64>("ORCHER_JOURNAL_HOLDER_HOLD_MS").unwrap_or(
+        orcher_storage::repositories::domains::workflow_execution::DEFAULT_JOURNAL_HOLD.as_millis()
+            as u64,
+    )
 }
 
 fn default_routing_cleanup_interval_secs() -> u64 {
@@ -1088,7 +1023,42 @@ impl OrchestratorConfig {
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents =
             std::fs::read_to_string(path.as_ref()).context("Failed to read config file")?;
-        let config: Self = toml::from_str(&contents).context("Failed to parse config file")?;
+        Self::from_toml(&contents)
+            .with_context(|| format!("Failed to load config file {}", path.as_ref().display()))
+    }
+
+    /// The configuration `contents` give. A setting the engine does not
+    /// know is refused, rather than ignored: a misspelt or misplaced one
+    /// would otherwise leave its default in force without a word.
+    pub fn from_toml(contents: &str) -> Result<Self> {
+        let mut unknown = Vec::new();
+        let mut config: Self =
+            serde_ignored::deserialize(toml::Deserializer::new(contents), |path| {
+                unknown.push(path.to_string())
+            })
+            .context("Failed to parse config file")?;
+        unknown.retain(|path| {
+            let section = path.split('.').next().unwrap_or_default();
+            if !RETIRED_SECTIONS.contains(&section) {
+                return true;
+            }
+            if !config.retired_sections.iter().any(|s| s == section) {
+                config.retired_sections.push(section.to_string());
+            }
+            false
+        });
+        if !unknown.is_empty() {
+            anyhow::bail!(
+                "unknown setting{} {}: the engine has no such setting (see \
+                 config.example.toml for the settings it reads)",
+                if unknown.len() == 1 { "" } else { "s" },
+                unknown
+                    .iter()
+                    .map(|path| format!("`{path}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         Ok(config)
     }
 
@@ -1367,8 +1337,7 @@ mod tests {
         let config = OrchestratorConfig::default();
         assert_eq!(config.server.grpc_addr, "127.0.0.1:50051");
         assert_eq!(config.server.http_addr, "127.0.0.1:8080");
-        assert_eq!(config.orchestrator.max_workers, 100);
-        assert_eq!(config.orchestrator.heartbeat_timeout_secs, 90);
+        assert!(config.retired_sections.is_empty());
     }
 
     #[test]
@@ -1722,23 +1691,16 @@ mod section_defaults {
             http_addr = "0.0.0.0:8080"
             max_concurrent_streams = 1000
 
-            [orchestrator]
-            max_workers = 100
-            max_concurrent_tasks = 1000
-            heartbeat_timeout_secs = 90
-
             [storage]
             database_url = "postgresql://example"
 
             [logging]
             level = "info"
             format = "json"
-
-            [health]
-            readiness_enabled = true
-            liveness_enabled = true
         "#;
-        let config: OrchestratorConfig = toml::from_str(toml).expect("shipped shape parses");
+        let config = OrchestratorConfig::from_toml(toml).expect("shipped shape parses");
+        assert_eq!(config.logging.level.as_deref(), Some("info"));
+        assert_eq!(config.logging.format.as_deref(), Some("json"));
         assert_eq!(
             config.polling.claim_timeout_secs,
             super::PollingConfig::default().claim_timeout_secs
@@ -1767,11 +1729,10 @@ mod section_defaults {
         assert_eq!(config.security.auth_mode, super::AuthMode::None);
         assert_eq!(config.server.grpc_addr, "127.0.0.1:50051");
         assert_eq!(config.server.http_addr, "127.0.0.1:8080");
-        assert_eq!(config.orchestrator.max_workers, 100);
-        assert_eq!(config.orchestrator.heartbeat_timeout_secs, 90);
         assert_eq!(config.storage.database_url, "postgresql://localhost/orcher");
-        assert_eq!(config.logging.level, "info");
-        assert!(config.health.readiness_enabled);
+        // An unset [logging] leaves the level to the command line, the
+        // environment, or the engine's own default.
+        assert_eq!(config.logging.level, None);
         assert!(config.validate().is_ok());
     }
 
@@ -1801,10 +1762,6 @@ mod section_defaults {
         assert_eq!(
             config.server.max_concurrent_streams,
             default_config.server.max_concurrent_streams
-        );
-        assert_eq!(
-            config.orchestrator.heartbeat_timeout_secs,
-            default_config.orchestrator.heartbeat_timeout_secs
         );
         assert_eq!(
             config.storage.database_url,
@@ -1839,6 +1796,93 @@ mod section_defaults {
             ]
         );
         assert!(config.validate().is_ok(), "{:?}", config.validate());
+    }
+
+    /// The `[orchestrator]` and `[health]` sections were never read. A file
+    /// written with them still loads, and the engine names them in a
+    /// warning.
+    #[test]
+    fn the_retired_sections_load_and_are_named() {
+        let toml = r#"
+            [orchestrator]
+            max_workers = 100
+            heartbeat_timeout_secs = 90
+
+            [health]
+            readiness_enabled = true
+
+            [server]
+            grpc_addr = "0.0.0.0:50051"
+        "#;
+        let config = OrchestratorConfig::from_toml(toml).expect("retired sections load");
+        assert_eq!(config.retired_sections, ["orchestrator", "health"]);
+        assert_eq!(config.server.grpc_addr, "0.0.0.0:50051");
+    }
+
+    /// A key the engine does not read used to be dropped without a word, so
+    /// a mistyped setting left its default in force. It now stops the start,
+    /// naming the key.
+    #[test]
+    fn an_unknown_setting_is_refused_by_name() {
+        let toml = r#"
+            [server]
+            grpc_adr = "0.0.0.0:50051"
+
+            [storage]
+            database_url = "postgresql://example"
+
+            [polling]
+            batch_size = 10
+
+            [tuning]
+            fast = true
+        "#;
+        let err = OrchestratorConfig::from_toml(toml)
+            .expect_err("unknown settings are refused")
+            .to_string();
+        assert!(err.contains("`server.grpc_adr`"), "{err}");
+        assert!(err.contains("`tuning`"), "{err}");
+        assert!(!err.contains("database_url"), "{err}");
+    }
+
+    /// Every config file the repository ships loads with no unknown keys and
+    /// no retired sections.
+    #[test]
+    fn the_shipped_config_files_load() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![dir.join("config.example.toml")];
+        for entry in std::fs::read_dir(dir.join("config")).expect("config folder") {
+            let path = entry.expect("config entry").path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                files.push(path);
+            }
+        }
+        // The Kubernetes bundle's config map carries a file too, indented
+        // under `config.toml: |`.
+        files.push(dir.join("../../infra/k8s/deploy/configmap.yaml"));
+        assert!(files.len() > 2);
+        for path in files {
+            let mut contents = std::fs::read_to_string(&path).expect("read");
+            if path.extension().is_some_and(|e| e == "yaml") {
+                contents = contents
+                    .split_once("config.toml: |\n")
+                    .expect("config map holds config.toml")
+                    .1
+                    .lines()
+                    .take_while(|line| line.is_empty() || line.starts_with("    "))
+                    .map(|line| line.strip_prefix("    ").unwrap_or(line))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            let config = OrchestratorConfig::from_toml(&contents)
+                .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            assert!(
+                config.retired_sections.is_empty(),
+                "{}: {:?}",
+                path.display(),
+                config.retired_sections
+            );
+        }
     }
 
     #[test]
