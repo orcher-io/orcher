@@ -7904,7 +7904,7 @@ impl ExecutionService {
             for wait in PASS_ON_ANSWERS_AGAIN_AFTER {
                 tokio::time::sleep(wait).await;
                 let received_at = std::time::Instant::now();
-                for (node, address) in forwarder.other_nodes() {
+                for (node, address) in forwarder.other_nodes_to_dial() {
                     if reached.contains(&node) {
                         continue;
                     }
