@@ -592,6 +592,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // Restricts claim queries to this node's shards. Set only when clustering is
     // on; `None` leaves every claim unfiltered, which is the single-node default.
     let mut claim_scope: Option<Arc<dyn orcher_storage::sharding::ClaimScope>> = None;
+    // How many databases ownership aligns to: this engine's own list's until
+    // the lists of databases are read, then the list new runs are made under,
+    // which every engine agrees on while they are restarted with a new list.
+    let databases_in_use = Arc::new(std::sync::atomic::AtomicUsize::new(shard_pools.len() + 1));
     // Who this engine is in the cluster, how stale a member has to be to be
     // out of it, and the heartbeat interval. Set only when clustering is on.
     let mut cluster_node: Option<(String, i64, i64)> = None;
@@ -679,10 +683,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             Arc::new(ClusterMembershipRepository::new(liveness_pool));
         // Align ownership to the shard databases, so a node's range stays inside
         // one of them rather than straddling two. The primary is pool 0, so the
-        // count is the extra databases plus one.
+        // count is the extra databases plus one. It follows the list in use,
+        // not this engine's own, so that every engine splits the shards alike.
         let cluster = Arc::new(
             DbCluster::with_defaults(NodeId::new(node_id.clone()), liveness, stale_after_secs)
-                .with_pools(shard_pools.len() + 1),
+                .with_pool_count(databases_in_use.clone()),
         );
         // The relay to workflow owners. Built before ownership, which must
         // decide range-strictness by the same view of which peers are reachable.
@@ -1127,6 +1132,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             if let Err(e) = layouts.refresh(&pool).await {
                 warn!(error = %e, "could not read the lists of databases");
             }
+            // Shard ownership aligns to the list in use from now on, before
+            // any claim is made.
+            layouts.follow_databases_in_use(databases_in_use.clone());
             // Kept with one database too: it says which list it runs with,
             // so a list grown while it runs is not used before it stops.
             layouts.clone().keep(pool.clone(), databases.clone());
