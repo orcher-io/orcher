@@ -99,6 +99,10 @@ const MAX_ITEMS_PER_REQUEST: u32 = 16;
 /// credit granted while that one request waited could not widen it.
 const CLAIMS_PER_LEDGER: usize = 4;
 
+/// How often a session looks again at which other engines there are, to ask
+/// each of them for activations too.
+const OTHER_ENGINES_EVERY: Duration = Duration::from_secs(5);
+
 /// The most held runs passed on to the poll path, as `HeldRuns` reads them.
 const MAX_HELD_RUNS: usize = 1000;
 
@@ -247,6 +251,24 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         poll: PollWorkflowExecutionRequest,
         max: u32,
     ) -> Result<Vec<PollWorkflowExecutionResponse>, Status>;
+
+    /// The other engines of the cluster, by node id, which claim the runs
+    /// on their own shards.
+    fn other_engines(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// One workflow activation claimed by the engine `node` from its own
+    /// shards, as `PollWorkflowExecution` sent there. `None` when it cannot
+    /// be asked now.
+    async fn activation_on(
+        &self,
+        _caller: &Caller,
+        _node: &str,
+        _poll: PollWorkflowExecutionRequest,
+    ) -> Option<Result<PollWorkflowExecutionResponse, Status>> {
+        None
+    }
 
     /// Up to `max` tasks, as `PollTaskExecutions`.
     async fn tasks(
@@ -429,6 +451,22 @@ impl Delivery for Engine {
             .await?
             .into_inner()
             .executions)
+    }
+
+    fn other_engines(&self) -> Vec<String> {
+        self.execution.other_engines()
+    }
+
+    async fn activation_on(
+        &self,
+        caller: &Caller,
+        node: &str,
+        poll: PollWorkflowExecutionRequest,
+    ) -> Option<Result<PollWorkflowExecutionResponse, Status>> {
+        self.execution
+            .poll_workflow_execution_on(node, caller.request(poll))
+            .await
+            .map(|answer| answer.map(Response::into_inner))
     }
 
     async fn tasks(
@@ -1083,6 +1121,9 @@ struct Ledger {
     state: Mutex<LedgerState>,
     /// Woken when credit is granted.
     granted: Notify,
+    /// How many of the requests now open on other engines are the waiting
+    /// one each keeps.
+    waiting_elsewhere: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -1090,23 +1131,103 @@ struct LedgerState {
     credit: u32,
     /// Of the credit, how much the requests now open asked for.
     claiming: u32,
+    /// Of `claiming`, how much the requests now open on this engine asked
+    /// for.
+    claiming_here: u32,
+    /// The engines of the cluster the ledger's requests go to, this one
+    /// included; 0 until known, counted as 1.
+    engines: u32,
     held_runs_only: bool,
     or_journal_up_to: u32,
+}
+
+impl LedgerState {
+    /// Of `free` credit, how much this engine's requests leave for the
+    /// waiting request each other engine keeps that has none open: one
+    /// each, as long as one is left for this engine when it has none open.
+    fn kept_for_others(&self, free: u32, waiting_elsewhere: u32) -> u32 {
+        let others = self.engines.saturating_sub(1);
+        let here = if self.claiming_here == 0 {
+            free.saturating_sub(1)
+        } else {
+            free
+        };
+        others.saturating_sub(waiting_elsewhere).min(here)
+    }
 }
 
 impl Ledger {
     /// Set aside for one more request as much of the credit no request has
     /// asked for as one may ask for, if any is left; with the state it is
     /// made under.
+    ///
+    /// With other engines to ask, one of the credit is left for each of
+    /// their waiting requests: a request waiting here for runs that are not
+    /// here would otherwise hold all the credit, while runs waited on
+    /// another engine.
     fn reserve(&self) -> Option<(u32, LedgerState)> {
         let mut state = self.state.lock().expect("ledger lock");
+        let waiting_elsewhere = self
+            .waiting_elsewhere
+            .load(std::sync::atomic::Ordering::Relaxed);
         let free = state.credit.saturating_sub(state.claiming);
-        if free == 0 {
+        let max = free
+            .saturating_sub(state.kept_for_others(free, waiting_elsewhere))
+            .min(MAX_ITEMS_PER_REQUEST);
+        if max == 0 {
             return None;
         }
-        let max = free.min(MAX_ITEMS_PER_REQUEST);
         state.claiming += max;
+        state.claiming_here += max;
         Some((max, *state))
+    }
+
+    /// A request on this engine that asked for `max` has been answered, as
+    /// [`answered`](Self::answered).
+    fn answered_here(&self, max: u32) {
+        {
+            let mut state = self.state.lock().expect("ledger lock");
+            state.claiming_here = state.claiming_here.saturating_sub(max);
+        }
+        self.answered(max);
+    }
+
+    /// Set aside one of the credit no request has asked for, for a request
+    /// on another engine, if any is left; with the state it is made under.
+    /// `waiting` for the one request each other engine keeps waiting, which
+    /// [`reserve`](Self::reserve) leaves credit for.
+    fn reserve_elsewhere(&self, waiting: bool) -> Option<LedgerState> {
+        let mut state = self.state.lock().expect("ledger lock");
+        if state.credit <= state.claiming {
+            return None;
+        }
+        state.claiming += 1;
+        if waiting {
+            self.waiting_elsewhere
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(*state)
+    }
+
+    /// A request on another engine has been answered, as
+    /// [`answered`](Self::answered).
+    fn answered_elsewhere(&self, waiting: bool) {
+        if waiting {
+            self.waiting_elsewhere
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.answered(1);
+    }
+
+    /// The engines the ledger's requests go to are now `engines`, this one
+    /// included.
+    fn set_engines(&self, engines: u32) {
+        let mut state = self.state.lock().expect("ledger lock");
+        if state.engines != engines {
+            state.engines = engines;
+            drop(state);
+            self.granted.notify_waiters();
+        }
     }
 
     /// Set aside up to `wanted` of the credit no request has asked for, for
@@ -1374,7 +1495,7 @@ impl Shared {
             let pushed = self
                 .claim(kind, &task_queue, &ledger, wait, max, state)
                 .await;
-            ledger.answered(max);
+            ledger.answered_here(max);
             if self.settings.stop.close_by().is_some() {
                 // The engine is stopping: what this request was handed is
                 // pushed, and none is made again (the poll path would answer
@@ -1406,6 +1527,193 @@ impl Shared {
         }
     }
 
+    /// Ask every other engine of the cluster for activations of
+    /// `task_queue` too, against the same credit, for as long as the session
+    /// lasts.
+    ///
+    /// An engine claims only the runs on its own shards, and a session is one
+    /// stream to one engine. Polls spread over every engine through a
+    /// balancer; a session did not, so with fewer workers than engines an
+    /// engine no session reached was served only when another engine's
+    /// request found nothing of its own and was relayed there (#283). Under
+    /// a backlog none ever did, and the runs on that engine, those its
+    /// workers already held among them, waited until the rest were done.
+    async fn serve_other_engines(self: Arc<Self>, task_queue: String, ledger: Arc<Ledger>) {
+        let mut serving: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+        let mut engines = tokio::task::JoinSet::new();
+        loop {
+            if self.settings.stop.close_by().is_some() {
+                return;
+            }
+            let now: Vec<String> = self.delivery.other_engines();
+            ledger.set_engines(1 + now.len() as u32);
+            serving.retain(|node, handle| {
+                let stays = now.contains(node) && !handle.is_finished();
+                if !stays {
+                    handle.abort();
+                }
+                stays
+            });
+            for node in now {
+                if let std::collections::hash_map::Entry::Vacant(entry) = serving.entry(node) {
+                    let handle = engines.spawn(Arc::clone(&self).serve_engine(
+                        entry.key().clone(),
+                        task_queue.clone(),
+                        Arc::clone(&ledger),
+                    ));
+                    entry.insert(handle);
+                }
+            }
+            while engines.try_join_next().is_some() {}
+            tokio::time::sleep(OTHER_ENGINES_EVERY).await;
+        }
+    }
+
+    /// Ask the engine `node` for activations of `task_queue`: one request
+    /// always waiting there, as a poll waits, and while it has runs ready,
+    /// more that ask without waiting, as many as this engine keeps
+    /// ([`CLAIMS_PER_LEDGER`]). A waiting request holds one of the credit,
+    /// which [`Ledger::reserve`] leaves it; the others ask only while that
+    /// engine has had runs to hand out, so an engine with none holds no more.
+    async fn serve_engine(self: Arc<Self>, node: String, task_queue: String, ledger: Arc<Ledger>) {
+        let busy = Arc::new(tokio::sync::watch::channel(false).0);
+        let mut requests = tokio::task::JoinSet::new();
+        for waits in std::iter::once(true).chain(std::iter::repeat_n(false, CLAIMS_PER_LEDGER - 1))
+        {
+            requests.spawn(Arc::clone(&self).serve_on(
+                node.clone(),
+                task_queue.clone(),
+                Arc::clone(&ledger),
+                waits,
+                Arc::clone(&busy),
+            ));
+        }
+        while requests.join_next().await.is_some() {}
+    }
+
+    /// One request for an activation of `task_queue` on the engine `node`
+    /// at a time, while the ledger has credit, pushing what it claims: one
+    /// that `waits` there as a poll waits, or, while `busy` says that engine
+    /// has runs to hand out, one that asks without waiting.
+    async fn serve_on(
+        self: Arc<Self>,
+        node: String,
+        task_queue: String,
+        ledger: Arc<Ledger>,
+        waits: bool,
+        busy: Arc<tokio::sync::watch::Sender<bool>>,
+    ) {
+        let wait = if waits {
+            prost_types::Duration::try_from(self.settings.poll_wait).unwrap_or_default()
+        } else {
+            prost_types::Duration::default()
+        };
+        let mut is_busy = busy.subscribe();
+        loop {
+            if !waits {
+                tokio::select! {
+                    found = is_busy.wait_for(|busy| *busy) => if found.is_err() { return },
+                    () = engine_closed(&self.settings.stop) => return,
+                }
+            }
+            let state = loop {
+                let granted = ledger.granted.notified();
+                if self.settings.stop.close_by().is_some() {
+                    return;
+                }
+                if let Some(state) = ledger.reserve_elsewhere(waits) {
+                    break state;
+                }
+                granted.await;
+            };
+            let poll = self.activation_poll(&task_queue, wait, state);
+            let answer = over_stream(self.delivery.activation_on(&self.caller, &node, poll)).await;
+            let pushed = match answer {
+                Some(Ok(item)) if !item.execution_id.is_empty() => {
+                    busy.send_replace(true);
+                    self.push_activations(&ledger, vec![item]).await
+                }
+                Some(Ok(_)) => {
+                    busy.send_replace(false);
+                    Ok(true)
+                }
+                Some(Err(status)) => Err(status),
+                // It cannot be asked now (stopping, or not reachable): asked
+                // again in a while, as the membership may say otherwise.
+                None => Err(Status::unavailable("the engine cannot be asked now")),
+            };
+            ledger.answered_elsewhere(waits);
+            if self.settings.stop.close_by().is_some() {
+                return;
+            }
+            match pushed {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(status) => {
+                    busy.send_replace(false);
+                    debug!(
+                        error = %status,
+                        node = %node,
+                        task_queue = %task_queue,
+                        "worker session: could not ask another engine for activations; asking again"
+                    );
+                    tokio::time::sleep(self.settings.retry_after.max(Duration::from_secs(1))).await;
+                }
+            }
+        }
+    }
+
+    /// The poll for activations of `task_queue` this session's requests
+    /// make, waiting up to `wait`, under the ledger state `state`.
+    fn activation_poll(
+        &self,
+        task_queue: &str,
+        wait: prost_types::Duration,
+        state: LedgerState,
+    ) -> PollWorkflowExecutionRequest {
+        let hello = &self.hello;
+        PollWorkflowExecutionRequest {
+            task_queue: task_queue.to_string(),
+            namespace: hello.namespace.clone(),
+            identity: hello.identity.clone(),
+            poll_timeout: Some(wait),
+            version_id: hello.version_id.clone(),
+            worker_instance_id: hello.worker_instance_id.clone(),
+            supported_step_ids: hello.supported_step_ids.clone(),
+            history_cached: hello.history_cached,
+            verify_activations: hello.verify_activations,
+            only_held_runs: state
+                .held_runs_only
+                .then(|| self.held_runs(state.or_journal_up_to)),
+            renews_claims: hello.renews_claims,
+            candidate_activations: hello.candidate_activations,
+            reads_journal_parts: hello.reads_journal_parts,
+        }
+    }
+
+    /// Push the activations a request was handed, remembering their queues.
+    async fn push_activations(
+        &self,
+        ledger: &Ledger,
+        items: Vec<PollWorkflowExecutionResponse>,
+    ) -> Result<bool, Status> {
+        {
+            let mut queues = self
+                .activation_queues
+                .lock()
+                .expect("activation queues lock");
+            remember_activation_queues(
+                &mut queues,
+                items
+                    .iter()
+                    .map(|i| (i.execution_id.clone(), i.task_queue.clone())),
+                tokio::time::Instant::now(),
+            );
+        }
+        self.push(ledger, items, engine_message::Message::Activation)
+            .await
+    }
+
     /// One request on the poll path for up to `max` items of `kind` on
     /// `task_queue`, and the push of what it was handed. False once the
     /// stream has ended.
@@ -1423,41 +1731,9 @@ impl Shared {
             let hello = &self.hello;
             let pushed = match kind {
                 WorkKind::WorkflowActivation => {
-                    let poll = PollWorkflowExecutionRequest {
-                        task_queue: task_queue.clone(),
-                        namespace: hello.namespace.clone(),
-                        identity: hello.identity.clone(),
-                        poll_timeout: Some(wait),
-                        version_id: hello.version_id.clone(),
-                        worker_instance_id: hello.worker_instance_id.clone(),
-                        supported_step_ids: hello.supported_step_ids.clone(),
-                        history_cached: hello.history_cached,
-                        verify_activations: hello.verify_activations,
-                        only_held_runs: state
-                            .held_runs_only
-                            .then(|| self.held_runs(state.or_journal_up_to)),
-                        renews_claims: hello.renews_claims,
-                        candidate_activations: hello.candidate_activations,
-                        reads_journal_parts: hello.reads_journal_parts,
-                    };
+                    let poll = self.activation_poll(&task_queue, wait, state);
                     match over_stream(self.delivery.activations(&self.caller, poll, max)).await {
-                        Ok(items) => {
-                            {
-                                let mut queues = self
-                                    .activation_queues
-                                    .lock()
-                                    .expect("activation queues lock");
-                                remember_activation_queues(
-                                    &mut queues,
-                                    items
-                                        .iter()
-                                        .map(|i| (i.execution_id.clone(), i.task_queue.clone())),
-                                    tokio::time::Instant::now(),
-                                );
-                            }
-                            self.push(ledger, items, engine_message::Message::Activation)
-                                .await
-                        }
+                        Ok(items) => self.push_activations(ledger, items).await,
                         Err(e) => Err(e),
                     }
                 }
@@ -2114,6 +2390,9 @@ where
             Some(ledger) => Arc::clone(ledger),
             None => {
                 let ledger = Arc::new(Ledger::default());
+                if kind == WorkKind::WorkflowActivation {
+                    ledger.set_engines(1 + self.shared.delivery.other_engines().len() as u32);
+                }
                 self.ledgers.insert(key.clone(), Arc::clone(&ledger));
                 let poll_kind = match kind {
                     WorkKind::WorkflowActivation => Some(PollKind::Workflow),
@@ -2136,6 +2415,12 @@ where
                         key.1.clone(),
                         Arc::clone(&ledger),
                     ));
+                }
+                if kind == WorkKind::WorkflowActivation {
+                    self.serving.spawn(
+                        Arc::clone(&self.shared)
+                            .serve_other_engines(key.1.clone(), Arc::clone(&ledger)),
+                    );
                 }
                 ledger
             }

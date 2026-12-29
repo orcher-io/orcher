@@ -352,6 +352,17 @@ impl OwnerForwarder {
         self.peers.clone()
     }
 
+    /// The other nodes in the live set, which a worker session on this node
+    /// also asks for activations (see `worker_session`).
+    pub fn other_nodes(&self) -> Vec<NodeId> {
+        let this = self.directory.this_node();
+        self.directory
+            .live_nodes()
+            .into_iter()
+            .filter(|node| node != this)
+            .collect()
+    }
+
     /// Check ownership before handling a request here (see
     /// [`ensure_owned_here`](Self::ensure_owned_here)).
     pub fn with_ownership(mut self, ownership: Arc<ShardOwnership>) -> Self {

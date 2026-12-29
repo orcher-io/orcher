@@ -75,6 +75,8 @@ struct Fake {
     /// While set, workflow completions wait for its permits before they are
     /// answered.
     completion_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// The activations other engines of the cluster claim, by node id.
+    elsewhere: Mutex<std::collections::BTreeMap<String, VecDeque<PollWorkflowExecutionResponse>>>,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -108,6 +110,7 @@ impl Default for Fake {
             released_any: Default::default(),
             activations_released: Default::default(),
             completion_gate: Default::default(),
+            elsewhere: Default::default(),
         }
     }
 }
@@ -159,6 +162,28 @@ impl Delivery for Fake {
             self.held_polls.lock().unwrap().push(held);
         }
         Ok(self.take(&self.activations, max).await)
+    }
+
+    fn other_engines(&self) -> Vec<String> {
+        self.elsewhere.lock().unwrap().keys().cloned().collect()
+    }
+
+    async fn activation_on(
+        &self,
+        _caller: &Caller,
+        node: &str,
+        _poll: PollWorkflowExecutionRequest,
+    ) -> Option<Result<PollWorkflowExecutionResponse, Status>> {
+        let found = self
+            .elsewhere
+            .lock()
+            .unwrap()
+            .get_mut(node)
+            .and_then(VecDeque::pop_front);
+        if found.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Some(Ok(found.unwrap_or_default()))
     }
 
     async fn tasks(
@@ -1834,4 +1859,74 @@ fn activations_never_answered_are_forgotten_once_old() {
     left.sort();
     assert_eq!(left, ["new", "young"]);
     assert_eq!(queues["new"].0, "q2");
+}
+
+/// A session is one stream to one engine, which claims only from its own
+/// shards: it also asks every other engine of the cluster, against the same
+/// credit, so the runs on an engine no worker's stream reaches are served
+/// too, and not only once the rest are done (#283).
+#[tokio::test]
+async fn activations_on_an_engine_the_session_is_not_on_reach_it() {
+    let fake = Arc::new(Fake::default());
+    let on_c = (0..4)
+        .map(|i| PollWorkflowExecutionResponse {
+            execution_id: format!("node-c-run-{i}"),
+            task_queue: "orders".into(),
+            ..Default::default()
+        })
+        .collect();
+    {
+        let mut elsewhere = fake.elsewhere.lock().unwrap();
+        elsewhere.insert("node-b".to_string(), VecDeque::new());
+        elsewhere.insert("node-c".to_string(), on_c);
+    }
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 6,
+            ..Default::default()
+        }])
+        .await;
+    let mut pushed = Vec::new();
+    for _ in 0..4 {
+        match worker.next().await {
+            engine_message::Message::Activation(activation) => pushed.push(activation.execution_id),
+            other => panic!("expected an activation, got {other:?}"),
+        }
+    }
+    worker.quiet().await;
+    pushed.sort();
+    assert_eq!(
+        pushed,
+        (0..4)
+            .map(|i| format!("node-c-run-{i}"))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A request waiting here leaves one of the credit for the request each
+/// other engine keeps waiting, but takes the last one when it has none open.
+#[test]
+fn requests_here_leave_credit_for_each_other_engine() {
+    let ledger = Ledger::default();
+    ledger.set_engines(3);
+    ledger.state.lock().unwrap().credit = 10;
+    assert_eq!(ledger.reserve().map(|(max, _)| max), Some(8));
+    assert!(ledger.reserve_elsewhere(true).is_some());
+    assert!(ledger.reserve_elsewhere(true).is_some());
+    assert!(
+        ledger.reserve_elsewhere(true).is_none(),
+        "the credit is all asked for"
+    );
+    ledger.answered_here(8);
+    ledger.answered_elsewhere(true);
+    // One other engine's waiting request is open: one is kept for the other.
+    assert_eq!(ledger.reserve().map(|(max, _)| max), Some(8));
+
+    let scarce = Ledger::default();
+    scarce.set_engines(3);
+    scarce.state.lock().unwrap().credit = 1;
+    assert_eq!(scarce.reserve().map(|(max, _)| max), Some(1));
 }
