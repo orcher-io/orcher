@@ -415,8 +415,11 @@ impl ActorReadyOperationRepository {
         // `%` in a node id matches only itself.
         let prefix = format!("{owner_node}.");
         sqlx::query(
+            // One taken after the engine listed what it waits for is not in
+            // the list yet: kept until it is old enough to have been.
             "DELETE FROM actor_operation_takers \
-             WHERE starts_with(operation_id, $1) AND operation_id <> ALL($2)",
+             WHERE starts_with(operation_id, $1) AND operation_id <> ALL($2) \
+               AND taken_at < NOW() - INTERVAL '5 seconds'",
         )
         .bind(&prefix)
         .bind(waiting)

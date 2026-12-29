@@ -243,6 +243,10 @@ impl InMemoryReadyOperations {
     }
 }
 
+/// How long a taker missing from the operations waited for is kept: one
+/// taken just after the router listed them is not among them yet.
+const FORGET_AFTER: Duration = Duration::from_secs(5);
+
 /// The organization an [`ActorTaker`] is of, as the registry keys it.
 fn organization_of(taker: &ActorTaker) -> Option<Uuid> {
     (!taker.organization_id.is_nil()).then_some(taker.organization_id)
@@ -418,12 +422,16 @@ impl ReadyOperations for InMemoryReadyOperations {
         let waiting: HashSet<&str> = waiting.iter().map(String::as_str).collect();
         let within = signed(worker_gone_after);
         let mut takers = self.takers.lock().unwrap_or_else(|e| e.into_inner());
-        // Forget the takers of operations no longer waited for.
-        takers.retain(|operation_id, _| waiting.contains(operation_id.as_str()));
+        // Forget the takers of operations no longer waited for. One taken
+        // after `waiting` was read is not in it yet, and is kept.
+        takers.retain(|operation_id, taken| {
+            waiting.contains(operation_id.as_str()) || taken.taken_at.elapsed() < FORGET_AFTER
+        });
         // Asked once per worker, however many operations it holds.
         let mut heard: HashMap<ActorTaker, bool> = HashMap::new();
         let lost: Vec<String> = takers
             .iter()
+            .filter(|(operation_id, _)| waiting.contains(operation_id.as_str()))
             .filter(|(_, taken)| {
                 taken.gone
                     || !*heard.entry(taken.taker.clone()).or_insert_with(|| {
@@ -943,15 +951,18 @@ mod tests {
         assert_eq!(ready.lost(&waiting, QUIET).await, waiting);
     }
 
-    /// One engine alone: an operation answered, or put back, is forgotten.
+    /// One engine alone: who took an operation missing from what the router
+    /// waits for is kept for a while, since it may have been taken after the
+    /// router listed them.
     #[tokio::test]
-    async fn one_engine_forgets_who_took_what_is_no_longer_waited_for() {
+    async fn one_engine_keeps_a_just_taken_operation_missing_from_the_list() {
         let (ready, _registry, _taker) = one_operation_taken("w1").await;
         tokio::time::sleep(2 * QUIET).await;
-        assert!(ready.lost(&[], QUIET).await.is_empty());
-        assert!(
-            ready.lost(&["op-1".to_string()], QUIET).await.is_empty(),
-            "forgotten"
+        assert!(ready.lost(&[], QUIET).await.is_empty(), "not waited for");
+        assert_eq!(
+            ready.lost(&["op-1".to_string()], QUIET).await,
+            vec!["op-1".to_string()],
+            "kept, and lost once its worker went quiet"
         );
     }
 
