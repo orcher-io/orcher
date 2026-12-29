@@ -1182,6 +1182,20 @@ impl OwnerForwarder {
         let limit = self.config.streams_per_connection.max(1);
         // The map guard is released before any await: a DashMap shard lock held
         // across one blocks every other relay hashing to that shard.
+        // Most calls find a ready connection with room, under a read lock.
+        if let Some(pool) = channels.get(address) {
+            let ready = pool
+                .iter()
+                .find(|c| matches!(c.slot, Slot::Ready(_)) && c.load() < limit);
+            if let Some(connection) = ready {
+                if let Slot::Ready(channel) = &connection.slot {
+                    // Counted at once, so the place it found is held; a few
+                    // calls racing here may take a connection a little past
+                    // `limit`, which stays well below the peer's own.
+                    return Ok((channel.clone(), InFlight::on(connection)));
+                }
+            }
+        }
         let (connecting, in_flight) = {
             let mut pool = channels.entry(address.to_string()).or_default();
             let spare = pool.iter().find(|c| c.load() < limit).cloned();

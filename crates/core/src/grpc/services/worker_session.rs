@@ -184,23 +184,34 @@ pub struct SessionSettings {
 const REQUESTS_PER_ENGINE_AND_QUEUE: usize = 16;
 
 /// Which queue of which engine a request elsewhere asks: the engine, the
-/// tenant, the namespace and the queue.
-type AskedQueue = (String, Option<Uuid>, String, String);
+/// tenant, the namespace, the queue and the workers' version.
+type AskedQueue = (String, Option<Uuid>, String, String, String);
 
 /// The requests this engine's sessions keep on other engines, by the queue
 /// they ask.
 #[derive(Debug, Clone, Default)]
-pub struct AskedElsewhere(Arc<std::sync::Mutex<HashMap<AskedQueue, Arc<tokio::sync::Semaphore>>>>);
+pub struct AskedElsewhere(Arc<std::sync::Mutex<Asked>>);
+
+#[derive(Debug, Default)]
+struct Asked {
+    queues: HashMap<AskedQueue, Arc<tokio::sync::Semaphore>>,
+    /// How many queues there were after the last sweep.
+    swept_at: usize,
+}
 
 impl AskedElsewhere {
     /// The requests that may ask `queue` at once.
     fn requests(&self, queue: AskedQueue) -> Arc<tokio::sync::Semaphore> {
         let mut asked = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // Queues nothing asks any more are forgotten, now and then.
-        if asked.len() >= 1024 {
-            asked.retain(|_, requests| Arc::strong_count(requests) > 1);
+        // Queues nothing asks any more are forgotten once there are twice as
+        // many as after the last sweep.
+        if asked.queues.len() >= (2 * asked.swept_at).max(1024) {
+            asked
+                .queues
+                .retain(|_, requests| Arc::strong_count(requests) > 1);
+            asked.swept_at = asked.queues.len();
         }
-        Arc::clone(asked.entry(queue).or_insert_with(|| {
+        Arc::clone(asked.queues.entry(queue).or_insert_with(|| {
             Arc::new(tokio::sync::Semaphore::new(REQUESTS_PER_ENGINE_AND_QUEUE))
         }))
     }
@@ -1685,6 +1696,7 @@ impl Shared {
             self.caller.organization_id(),
             self.hello.namespace.clone(),
             task_queue.clone(),
+            self.hello.version_id.clone(),
         ));
         loop {
             if !waits {
@@ -1694,28 +1706,33 @@ impl Shared {
                     () = engine_closed(&self.settings.stop) => return,
                 }
             }
-            // Taken before the credit, which serves this engine meanwhile.
-            let permit = tokio::select! {
-                permit = Arc::clone(&requests).acquire_owned() => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => return,
-                },
-                _ = left.wait_for(|left| *left) => return,
-                () = engine_closed(&self.settings.stop) => return,
-            };
-            let (state, reserved) = loop {
+            // A place among the requests on that engine is held only while a
+            // request is out: credit first, then a place, and the credit goes
+            // back while waiting for one.
+            let (state, reserved, permit) = loop {
                 let granted = ledger.granted.notified();
                 if self.settings.stop.close_by().is_some() || *left.borrow() {
                     return;
                 }
                 if let Some(state) = ledger.reserve_elsewhere(waits) {
-                    break (
-                        state,
-                        ReservedElsewhere {
-                            ledger: &ledger,
-                            waits,
+                    let reserved = ReservedElsewhere {
+                        ledger: &ledger,
+                        waits,
+                    };
+                    if let Ok(permit) = Arc::clone(&requests).try_acquire_owned() {
+                        break (state, reserved, permit);
+                    }
+                    drop(reserved);
+                    tokio::select! {
+                        // A place is free: try again for credit and a place.
+                        free = Arc::clone(&requests).acquire_owned() => match free {
+                            Ok(free) => drop(free),
+                            Err(_) => return,
                         },
-                    );
+                        _ = left.wait_for(|left| *left) => return,
+                        () = engine_closed(&self.settings.stop) => return,
+                    }
+                    continue;
                 }
                 tokio::select! {
                     () = granted => {}

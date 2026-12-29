@@ -2066,3 +2066,65 @@ async fn sessions_together_ask_another_engine_a_bounded_number_of_times() {
     assert!(most > CLAIMS_PER_LEDGER, "the sessions ask it: {most}");
     assert!(most <= REQUESTS_PER_ENGINE_AND_QUEUE, "{most}");
 }
+
+/// Sessions whose workers have no credit hold none of the requests an
+/// engine's sessions keep on another engine: a worker with credit still
+/// gets the runs there, however many such sessions there are.
+#[tokio::test]
+async fn sessions_without_credit_leave_the_requests_elsewhere_to_others() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_millis(50);
+    let grant = |n| {
+        vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: n,
+            ..Default::default()
+        }]
+    };
+    let run = |i: usize| PollWorkflowExecutionResponse {
+        execution_id: format!("r-{i}"),
+        task_queue: "orders".into(),
+        ..Default::default()
+    };
+    let client = serve(Arc::clone(&fake)).await;
+    let mut busy = Vec::new();
+    for i in 0..REQUESTS_PER_ENGINE_AND_QUEUE + 4 {
+        let hello = SessionHello {
+            worker_instance_id: format!("busy-{i}"),
+            ..hello()
+        };
+        let (mut worker, _) = open_on(client.clone(), hello).await;
+        worker.grant(grant(1)).await;
+        fake.activations.lock().unwrap().push_back(run(i));
+        fake.ready.notify_waiters();
+        let got = tokio::time::timeout(Duration::from_secs(3), worker.receive.next()).await;
+        assert!(got.is_ok(), "busy worker {i} has its run");
+        busy.push(worker);
+    }
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".into(), VecDeque::new());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let hello = SessionHello {
+        worker_instance_id: "free".into(),
+        ..hello()
+    };
+    let (mut free, _) = open_on(client.clone(), hello).await;
+    // One more than node-b has: a session's last credit serves this engine.
+    free.grant(grant(6)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..5 {
+        fake.elsewhere
+            .lock()
+            .unwrap()
+            .get_mut("node-b")
+            .unwrap()
+            .push_back(run(100 + i));
+    }
+    for i in 0..5 {
+        let got = tokio::time::timeout(Duration::from_secs(5), free.receive.next()).await;
+        assert!(got.is_ok(), "the free worker has run {i} of node-b's 5");
+    }
+}
