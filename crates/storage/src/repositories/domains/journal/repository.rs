@@ -1175,6 +1175,35 @@ impl JournalRepository {
         })
     }
 
+    /// The id of the run's last journal entry of type `event_type`, `None`
+    /// when it has none.
+    pub async fn last_entry_of_type(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        event_type: &str,
+    ) -> OrcherResult<Option<i64>> {
+        let mut conn = self.acquire_for(workflow_id).await?;
+        let last: Option<i64> = retry_on_stale_plan!("journal read", conn => {
+            sqlx::query_scalar(
+                r#"
+                SELECT MAX(event_id) FROM workflow_execution_journal
+                WHERE workflow_id = $1 AND execution_id = $2 AND event_type = $3
+                "#,
+            )
+            .bind(workflow_id)
+            .bind(execution_id)
+            .bind(event_type)
+            .fetch_one(&mut *conn)
+            .await
+        })
+        .map_err(|e| {
+            warn!(error = %e, "Failed to read a run's last journal entry of a type");
+            OrcherError::internal(format!("Failed to read the journal: {}", e))
+        })?;
+        Ok(last)
+    }
+
     /// Get journal entries after a specific event ID (for incremental loading)
     ///
     /// This method is optimized for incremental cache updates. It returns only

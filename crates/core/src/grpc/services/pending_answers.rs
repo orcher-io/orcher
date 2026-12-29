@@ -33,13 +33,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// How long a run's last answered update is remembered once there are many.
-/// Every activation claimed since has that update in its history.
+/// How long a run's last answered update is remembered here. Every
+/// activation claimed since has that update in its history, and the journal
+/// keeps it for questions asked later.
 const ANSWERED_KEPT_FOR: Duration = Duration::from_secs(600);
 
-/// How many runs' last answered updates are kept before old ones are
-/// forgotten.
-const ANSWERED_KEPT_RUNS: usize = 10_000;
+/// How often old entries are swept from the runs' last answered updates.
+const ANSWERED_SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 /// A question waiting for its answer.
 struct Pending<Q, A> {
@@ -61,6 +61,8 @@ pub struct PendingAnswers<Q, A> {
     entries: DashMap<(String, String), Pending<Q, A>>,
     /// Each run's last answered update: its journal entry, and when.
     answered: DashMap<String, (i64, Instant)>,
+    /// When `answered` was last swept.
+    swept: std::sync::Mutex<Instant>,
 }
 
 /// The right to deliver one question's answer, held by the first answer for it.
@@ -84,6 +86,7 @@ impl<Q: Clone, A: Clone> Default for PendingAnswers<Q, A> {
         Self {
             entries: DashMap::new(),
             answered: DashMap::new(),
+            swept: std::sync::Mutex::new(Instant::now()),
         }
     }
 }
@@ -156,7 +159,15 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             .entry(execution_id.to_string())
             .and_modify(|answered| *answered = (answered.0.max(entry), Instant::now()))
             .or_insert((entry, Instant::now()));
-        if self.answered.len() > ANSWERED_KEPT_RUNS {
+        // At most one sweep every so often, however many runs are kept.
+        let due = match self.swept.try_lock() {
+            Ok(mut swept) if swept.elapsed() >= ANSWERED_SWEEP_EVERY => {
+                *swept = Instant::now();
+                true
+            }
+            _ => false,
+        };
+        if due {
             self.answered
                 .retain(|_, (_, at)| at.elapsed() < ANSWERED_KEPT_FOR);
         }
