@@ -73,11 +73,29 @@ pub struct Leaving<'r, Q: Clone, A: Clone> {
     registry: &'r PendingAnswers<Q, A>,
     execution_id: String,
     id: String,
+    /// Whether the caller is counted in, so leaving counts it out.
+    joined: bool,
+}
+
+impl<Q: Clone, A: Clone> Leaving<'_, Q, A> {
+    /// The caller's question was taken back
+    /// ([`PendingAnswers::take_back`]): it no longer counts here, and a
+    /// question of the same id asked here since is another caller's.
+    pub fn taken_back(&mut self) {
+        self.joined = false;
+    }
+
+    /// The caller has joined the question again.
+    pub fn joined_again(&mut self) {
+        self.joined = true;
+    }
 }
 
 impl<Q: Clone, A: Clone> Drop for Leaving<'_, Q, A> {
     fn drop(&mut self) {
-        self.registry.leave(&self.execution_id, &self.id);
+        if self.joined {
+            self.registry.leave(&self.execution_id, &self.id);
+        }
     }
 }
 
@@ -170,6 +188,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             registry: self,
             execution_id: execution_id.to_string(),
             id: id.to_string(),
+            joined: true,
         }
     }
 

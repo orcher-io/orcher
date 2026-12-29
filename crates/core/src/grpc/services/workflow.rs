@@ -2450,7 +2450,7 @@ impl WorkflowServiceTrait for WorkflowService {
             },
         );
         // Counted out however the wait ends, the caller hanging up included.
-        let leaving = self
+        let mut leaving = self
             .pending_queries
             .leaving(&execution.execution_id, &query_id);
 
@@ -2512,6 +2512,7 @@ impl WorkflowServiceTrait for WorkflowService {
             {
                 continue;
             }
+            leaving.taken_back();
             debug!(
                 query_id = %query_id,
                 owner = %node.as_str(),
@@ -2536,6 +2537,7 @@ impl WorkflowServiceTrait for WorkflowService {
                             query_args: req.query_args.clone(),
                         },
                     );
+                    leaving.joined_again();
                 }
             }
         };
@@ -2701,7 +2703,7 @@ impl WorkflowServiceTrait for WorkflowService {
             },
         );
         // Counted out however the wait ends, the caller hanging up included.
-        let leaving = self
+        let mut leaving = self
             .pending_updates
             .leaving(&execution.execution_id, &update_id);
 
@@ -2761,6 +2763,7 @@ impl WorkflowServiceTrait for WorkflowService {
             {
                 continue;
             }
+            leaving.taken_back();
             debug!(
                 update_id = %update_id,
                 owner = %node.as_str(),
@@ -2789,6 +2792,7 @@ impl WorkflowServiceTrait for WorkflowService {
                             args: req.args.clone(),
                         },
                     );
+                    leaving.joined_again();
                 }
             }
         };
