@@ -29,10 +29,13 @@ kubectl -n orcher create secret generic orcher-db \
   --from-literal=database-url='postgresql://orcher:PASSWORD@db.example.internal:5432/orcher'
 ```
 
-The migration creates the `pg_stat_statements` extension, which needs a
-superuser the first time. Create it yourself first
-(`CREATE EXTENSION pg_stat_statements;` as a superuser) to run the migration
-as the database owner.
+The first migration creates the `pg_stat_statements` extension if it is not
+there, which plain PostgreSQL allows only a superuser. To run the migration
+as an ordinary database owner, create the extension once yourself first, as
+a superuser: `CREATE EXTENSION IF NOT EXISTS pg_stat_statements;`. The
+migration then finds it and goes on. Managed databases usually let their
+admin role create it (`rds_superuser` on Amazon RDS, `cloudsqlsuperuser` on
+Cloud SQL).
 
 Then install, naming the Secret and who may call the engines:
 
@@ -64,7 +67,8 @@ An install is refused, with a message that names the value to change, when:
   installed. A shard database can be added, but never removed. This check
   reads the installed release from the cluster, so it runs only under
   `helm install` and `helm upgrade`, not where the chart is rendered with
-  `helm template` (Argo CD, Flux's templating, or a dry run). There the
+  `helm template` (Argo CD, or a `--dry-run` without a cluster). Flux's Helm
+  controller installs and upgrades as Helm does, so the check runs there. There the
   engines still refuse to start with a database removed.
 - **Values.** A value does not match `values.schema.json`, for example a log
   format the engine does not take.
