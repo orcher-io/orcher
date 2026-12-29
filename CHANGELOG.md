@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.23](https://github.com/orcher-io/orcher/compare/v0.7.22...v0.7.23) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cluster:** acquire a shard once when two writes find it uncached ([#376](https://github.com/orcher-io/orcher/issues/376)) ([3bd9276](https://github.com/orcher-io/orcher/commit/3bd9276bd8dfd09e0a25eb13d84a9e6e2da85687))
+* **grpc:** deliver every answer before a finished connection closes ([#373](https://github.com/orcher-io/orcher/issues/373)) ([d6ce2f7](https://github.com/orcher-io/orcher/commit/d6ce2f776933e543e7358d91bebd8f7afa6c614a))
+* keep each run on its database when a shard database is added ([#367](https://github.com/orcher-io/orcher/issues/367)) ([d9db1ac](https://github.com/orcher-io/orcher/commit/d9db1acbfa19ed550347142e06e58de3afb9a308))
+* keep working when one shard database is down ([#363](https://github.com/orcher-io/orcher/issues/363)) ([d9db1ac](https://github.com/orcher-io/orcher/commit/d9db1acbfa19ed550347142e06e58de3afb9a308))
+* **logging:** count requests failed by a down shard database in one line ([#374](https://github.com/orcher-io/orcher/issues/374)) ([8d1e042](https://github.com/orcher-io/orcher/commit/8d1e042e58f5ace53804ee71b3c3ed319ef41118))
+* **timers:** release a timer only under the claim that took it ([#371](https://github.com/orcher-io/orcher/issues/371)) ([c4d9034](https://github.com/orcher-io/orcher/commit/c4d90345a3ed2075f87cb98db9fee6c53da77619))
+* **worker-sessions:** deliver the answers under way before a stopping engine moves its workers ([#368](https://github.com/orcher-io/orcher/issues/368)) ([23f548c](https://github.com/orcher-io/orcher/commit/23f548c2154b5c3d77f30e70ed8e8809e2596e0c))
+* **worker-sessions:** stop an engine in time when a worker stops reading its stream ([#372](https://github.com/orcher-io/orcher/issues/372)) ([94b3d70](https://github.com/orcher-io/orcher/commit/94b3d707f51b78ba88ceb06db503c07cc4e463e5))
+
+
+### Performance
+
+* **storage:** check a connection given back to the pool at most once a second ([d9db1ac](https://github.com/orcher-io/orcher/commit/d9db1acbfa19ed550347142e06e58de3afb9a308))
+
 ## [0.7.22](https://github.com/orcher-io/orcher/compare/v0.7.21...v0.7.22) (2026-12-28)
 
 
