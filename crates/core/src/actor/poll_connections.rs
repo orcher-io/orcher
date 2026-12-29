@@ -27,6 +27,7 @@
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -57,6 +58,8 @@ pub struct ActorPollConnections {
     takers: DashMap<ActorTaker, Sighting>,
     connections: DashMap<SocketAddr, HashSet<ActorTaker>>,
     disconnects: Notify,
+    /// Off until [`enable`](Self::enable)d: polls are noted only then.
+    enabled: AtomicBool,
 }
 
 impl ActorPollConnections {
@@ -67,6 +70,9 @@ impl ActorPollConnections {
 
     /// Note a poll by `taker` over the connection from `peer`.
     pub fn seen(&self, peer: SocketAddr, taker: &ActorTaker) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
         let new_connection = {
             let mut sighting = self
                 .takers
@@ -114,10 +120,11 @@ impl ActorPollConnections {
         self.disconnects.notified().await;
     }
 
-    /// The workers disconnected at least `grace` ago and not seen since, each
-    /// with how long ago it was disconnected. Each is returned once: it is
-    /// forgotten here.
-    pub fn gone(&self, grace: Duration) -> Vec<(ActorTaker, Duration)> {
+    /// The workers disconnected at least `grace` ago and not seen since,
+    /// each with how long ago it was disconnected. Each is listed again at
+    /// every call until it has been disconnected for `listed_for`, then
+    /// forgotten here: by then its heartbeats tell whether it is alive.
+    pub fn gone(&self, grace: Duration, listed_for: Duration) -> Vec<(ActorTaker, Duration)> {
         let gone: Vec<(ActorTaker, Duration)> = self
             .takers
             .iter()
@@ -127,13 +134,22 @@ impl ActorPollConnections {
                     .then(|| (entry.key().clone(), since))
             })
             .collect();
-        for (taker, _) in &gone {
+        for (taker, since) in &gone {
+            if *since < listed_for {
+                continue;
+            }
             // Seen again since it was listed: kept.
             self.takers.remove_if(taker, |_, sighting| {
                 sighting.connections.is_empty() && sighting.disconnected_at.is_some()
             });
         }
         gone
+    }
+
+    /// Start noting polls: only once something asks which workers are
+    /// gone, so that nothing is kept that would never be forgotten.
+    pub fn enable(&self) {
+        self.enabled.store(true, Ordering::Release);
     }
 }
 
@@ -153,47 +169,83 @@ mod tests {
         SocketAddr::from(([127, 0, 0, 1], port))
     }
 
+    fn tracker() -> ActorPollConnections {
+        let polls = ActorPollConnections::new();
+        polls.enable();
+        polls
+    }
+
+    #[test]
+    fn nothing_is_noted_until_enabled() {
+        let polls = ActorPollConnections::new();
+        polls.seen(peer(1), &taker("a"));
+        polls.connection_closed(peer(1));
+        assert!(polls.gone(Duration::ZERO, Duration::ZERO).is_empty());
+        assert!(polls.takers.is_empty() && polls.connections.is_empty());
+    }
+
+    #[test]
+    fn a_gone_worker_is_listed_until_it_has_been_gone_long_enough() {
+        let polls = tracker();
+        let a = taker("a");
+        polls.seen(peer(1), &a);
+        polls.connection_closed(peer(1));
+        let long = Duration::from_secs(60);
+        assert_eq!(polls.gone(Duration::ZERO, long).len(), 1);
+        assert_eq!(polls.gone(Duration::ZERO, long).len(), 1, "listed again");
+        assert_eq!(polls.gone(Duration::ZERO, Duration::ZERO).len(), 1);
+        assert!(
+            polls.gone(Duration::ZERO, long).is_empty(),
+            "forgotten once listed for long enough"
+        );
+    }
+
     #[test]
     fn a_worker_is_gone_once_its_last_connection_closed_a_grace_ago() {
-        let polls = ActorPollConnections::new();
+        let polls = tracker();
         let a = taker("a");
         polls.seen(peer(1), &a);
         polls.seen(peer(2), &a);
         polls.connection_closed(peer(1));
         assert!(
-            polls.gone(Duration::ZERO).is_empty(),
+            polls.gone(Duration::ZERO, Duration::ZERO).is_empty(),
             "one connection is open"
         );
         polls.connection_closed(peer(2));
         assert!(
-            polls.gone(Duration::from_secs(60)).is_empty(),
+            polls
+                .gone(Duration::from_secs(60), Duration::ZERO)
+                .is_empty(),
             "not before the grace"
         );
-        let gone = polls.gone(Duration::ZERO);
+        let gone = polls.gone(Duration::ZERO, Duration::ZERO);
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].0, a);
-        assert!(polls.gone(Duration::ZERO).is_empty(), "listed once");
+        assert!(
+            polls.gone(Duration::ZERO, Duration::ZERO).is_empty(),
+            "listed once"
+        );
     }
 
     #[test]
     fn a_worker_that_polls_again_is_not_gone() {
-        let polls = ActorPollConnections::new();
+        let polls = tracker();
         let a = taker("a");
         polls.seen(peer(1), &a);
         polls.connection_closed(peer(1));
         polls.seen(peer(3), &a);
-        assert!(polls.gone(Duration::ZERO).is_empty());
+        assert!(polls.gone(Duration::ZERO, Duration::ZERO).is_empty());
     }
 
     #[test]
     fn only_the_workers_of_a_closed_connection_are_disconnected() {
-        let polls = ActorPollConnections::new();
+        let polls = tracker();
         let (a, b) = (taker("a"), taker("b"));
         polls.seen(peer(1), &a);
         polls.seen(peer(2), &b);
         polls.connection_closed(peer(1));
         let gone: Vec<ActorTaker> = polls
-            .gone(Duration::ZERO)
+            .gone(Duration::ZERO, Duration::ZERO)
             .into_iter()
             .map(|(t, _)| t)
             .collect();

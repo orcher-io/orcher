@@ -366,10 +366,15 @@ impl ActorRouter {
     /// engine's polls took for it will get no answer, and the engine waiting
     /// for each fails it at its next [`fail_lost`](Self::fail_lost). Returns
     /// how many operations were so recorded.
-    pub async fn mark_gone_workers(&self, grace: Duration) -> u64 {
+    ///
+    /// A worker heard from within `quiet` is not recorded: a live worker
+    /// whose connection here closed and that went on through another engine
+    /// heartbeats there within that time. One is asked about again at every
+    /// call until it has been disconnected for `quiet`.
+    pub async fn mark_gone_workers(&self, grace: Duration, quiet: Duration) -> u64 {
         let mut marked = 0;
-        for (taker, since) in self.poll_connections.gone(grace) {
-            marked += self.ready.mark_gone(&taker, since).await;
+        for (taker, since) in self.poll_connections.gone(grace, quiet + grace) {
+            marked += self.ready.mark_gone(&taker, since, quiet).await;
         }
         marked
     }

@@ -78,10 +78,16 @@ pub trait ReadyOperations: Send + Sync {
     async fn withdraw(&self, operation_id: &str);
 
     /// Record that `taker`, whose every connection to this engine closed
-    /// `disconnected` ago, has gone: the operations this engine's polls took
-    /// for it will get no answer. Returns how many were recorded. Operations
-    /// kept in this engine's memory are answered here or not at all.
-    async fn mark_gone(&self, _taker: &ActorTaker, _disconnected: Duration) -> u64 {
+    /// `disconnected` ago, and that has not heartbeated for `quiet` either,
+    /// has gone: the operations this engine's polls took for it will get no
+    /// answer. Returns how many were recorded. Operations kept in this
+    /// engine's memory are answered here or not at all.
+    async fn mark_gone(
+        &self,
+        _taker: &ActorTaker,
+        _disconnected: Duration,
+        _quiet: Duration,
+    ) -> u64 {
         0
     }
 
@@ -548,7 +554,7 @@ impl ReadyOperations for DbReadyOperations {
         }
     }
 
-    async fn mark_gone(&self, taker: &ActorTaker, disconnected: Duration) -> u64 {
+    async fn mark_gone(&self, taker: &ActorTaker, disconnected: Duration, quiet: Duration) -> u64 {
         match self
             .repository
             .mark_gone(
@@ -557,6 +563,7 @@ impl ReadyOperations for DbReadyOperations {
                 &taker.service_id,
                 &taker.registration_id,
                 disconnected.as_secs_f64(),
+                quiet.as_secs_f64(),
             )
             .await
         {

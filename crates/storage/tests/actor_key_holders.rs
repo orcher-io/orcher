@@ -298,27 +298,52 @@ async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
 
     let nil = Uuid::nil();
     assert_eq!(
-        repo.mark_gone("node-a", nil, &gone, "r", 2.0)
+        repo.mark_gone("node-a", nil, &gone, "r", 2.0, 12.0)
             .await
             .expect("mark"),
         2
     );
     assert_eq!(
-        repo.mark_gone("node-a", nil, &moved, "r", 2.0)
+        repo.mark_gone("node-a", nil, &moved, "r", 2.0, 12.0)
             .await
             .expect("mark"),
         0,
         "it heartbeated after its connection closed"
     );
+    let recent = format!("recent-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &recent, 5.0).await;
+    take_for(&repo, &actor, &owner, &recent, "node-a").await;
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' \
+         WHERE service_id = $1",
+    )
+    .bind(&recent)
+    .execute(&pool)
+    .await
+    .expect("age the take");
     assert_eq!(
-        repo.mark_gone("node-b", nil, &gone, "r", 2.0)
+        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 12.0)
+            .await
+            .expect("mark"),
+        0,
+        "heard from within the quiet window: it may have moved to another engine"
+    );
+    assert_eq!(
+        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 4.0)
+            .await
+            .expect("mark"),
+        1,
+        "not heard from since the quiet window began"
+    );
+    assert_eq!(
+        repo.mark_gone("node-b", nil, &gone, "r", 2.0, 12.0)
             .await
             .expect("mark"),
         0,
         "only what this engine's polls took"
     );
     assert_eq!(
-        repo.mark_gone("node-a", nil, &gone, "r2", 2.0)
+        repo.mark_gone("node-a", nil, &gone, "r2", 2.0, 12.0)
             .await
             .expect("mark"),
         0,
@@ -389,7 +414,7 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     .await
     .expect("age the take");
     assert_eq!(
-        repo.mark_gone("node-a", nil, &stopping, "r", 2.0)
+        repo.mark_gone("node-a", nil, &stopping, "r", 2.0, 12.0)
             .await
             .expect("mark"),
         0

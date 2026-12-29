@@ -89,6 +89,12 @@ const WORKER_DEGRADED_AFTER_SECS: i64 = 60;
 /// tells the reader about staleness.
 const WORKER_OFFLINE_AFTER_SECS: i64 = 300;
 
+/// A worker whose connections here closed is taken for gone only once it
+/// has not heartbeated for this long either: the SDKs heartbeat every 10 s,
+/// over whichever engine they reach, so a live worker whose connection a
+/// load balancer recycled is heard from within it.
+const ACTOR_WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(12);
+
 /// How long before the drain deadline a stopping engine closes the worker
 /// sessions still open, so the gRPC server has ended every call by then.
 const SESSION_CLOSE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2502,6 +2508,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .then(|| Duration::from_millis(config.worker_liveness.disconnect_grace_ms));
         if disconnect_grace.is_some() {
             let polls = actor_router.poll_connections();
+            polls.enable();
             execution_service
                 .worker_liveness()
                 .on_connection_closed(Arc::new(move |peer| polls.connection_closed(peer)));
@@ -2514,7 +2521,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 tokio::select! {
                     _ = interval.tick() => {
                         if let Some(grace) = disconnect_grace {
-                            let marked = router.mark_gone_workers(grace).await;
+                            let marked = router
+                                .mark_gone_workers(grace, ACTOR_WORKER_QUIET)
+                                .await;
                             if marked > 0 {
                                 info!(marked, "Recorded actor operations whose worker's connections closed");
                             }

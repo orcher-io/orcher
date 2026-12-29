@@ -10,13 +10,14 @@ is missing). The release pull request names that section with its version.
 ## Unreleased
 
 - A worker killed while it runs an exclusive actor operation frees the
-  operation's key within a few seconds, instead of once its heartbeats have
-  stopped (about a minute): the engine its polls reached sees its
-  connections close, and after `ORCHER_WORKER_DISCONNECT_GRACE_MS` (2
-  seconds by default; 0 turns this off) the operations it took are failed
-  with "call again". A worker that cannot reach that engine for longer
-  than the grace, while it still runs an operation, is taken for gone too:
-  its caller is told to call again. This needs the worker's own connection
+  operation's key within about 12 seconds, instead of once its heartbeats
+  have stopped (about a minute): the engine its polls reached sees its
+  connections close, and once `ORCHER_WORKER_DISCONNECT_GRACE_MS` (2
+  seconds by default; 0 turns this off) has passed and the worker has not
+  heartbeated for 12 seconds either, the operations it took are failed
+  with "call again". A live worker whose connection closed and that went
+  on through another engine heartbeats there within that time, and is
+  left alone. This needs the worker's own connection
   to reach the engine: behind a proxy or load balancer that pools
   connections to the engines (Envoy, nginx, most Kubernetes ingresses), the
   engine sees the proxy's connection, which stays open when a worker dies,

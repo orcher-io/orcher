@@ -361,20 +361,6 @@ impl ActorService for ActorServiceImpl {
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let connection = request.remote_addr();
         let req = request.into_inner();
-        // Which connection the worker polls over, so that once it closes and
-        // the worker does not come back, the operations taken for it here are
-        // known to get no answer.
-        if let Some(peer) = connection.filter(|_| !req.service_id.is_empty()) {
-            self.router.poll_connections().seen(
-                peer,
-                &crate::actor::ActorTaker {
-                    organization_id: caller.unwrap_or_else(Uuid::nil),
-                    service_id: req.service_id.clone(),
-                    registration_id: req.registration_id.clone(),
-                },
-            );
-        }
-
         debug!(
             "PollActorOperation: service_id={}, max_operations={}, timeout_ms={}",
             req.service_id, req.max_operations, req.timeout_ms
@@ -420,6 +406,20 @@ impl ActorService for ActorServiceImpl {
                     "Poll under a registration that is no longer current; handed nothing"
                 );
                 return Ok(Response::new(PollActorOperationResponse::default()));
+            }
+            // Which connection the worker polls over, so that once it closes
+            // and the worker does not come back, the operations taken for it
+            // here are known to get no answer. Only under a current
+            // registration, so made-up service ids are not kept.
+            if let Some(peer) = connection {
+                self.router.poll_connections().seen(
+                    peer,
+                    &crate::actor::ActorTaker {
+                        organization_id: caller.unwrap_or_else(Uuid::nil),
+                        service_id: req.service_id.clone(),
+                        registration_id: req.registration_id.clone(),
+                    },
+                );
             }
             Some(registration as Arc<dyn PollRegistration>)
         };

@@ -470,8 +470,11 @@ impl ActorReadyOperationRepository {
     /// `service_id` under `registration_id`, whose every connection to
     /// `taker_node` closed `disconnected_secs` ago: the operations that
     /// engine's polls took for it will get no answer. Left alone if the
-    /// worker heartbeated since, under the same registration: it is alive on
-    /// another engine. Returns how many operations were marked.
+    /// worker heartbeated since, or within the last `quiet_secs`, under the
+    /// same registration: a live worker whose connection here closed (a
+    /// load balancer recycling it) and that went on through another engine
+    /// heartbeats there within its heartbeat interval, which `quiet_secs`
+    /// covers. Returns how many operations were marked.
     pub async fn mark_gone(
         &self,
         taker_node: &str,
@@ -479,6 +482,7 @@ impl ActorReadyOperationRepository {
         service_id: &str,
         registration_id: &str,
         disconnected_secs: f64,
+        quiet_secs: f64,
     ) -> OrcherResult<u64> {
         if registration_id.is_empty() {
             return Ok(0);
@@ -498,7 +502,8 @@ impl ActorReadyOperationRepository {
                   WHERE s.organization_id = t.organization_id
                     AND s.service_id = t.service_id
                     AND s.registration_id = t.registration_id
-                    AND s.last_heartbeat > NOW() - make_interval(secs => $5)
+                    AND s.last_heartbeat
+                        > NOW() - make_interval(secs => GREATEST($5, $6))
               )
               -- A worker stopping gracefully closes its polls and finishes
               -- what it holds: its heartbeats, in lost(), say when it went.
@@ -515,6 +520,7 @@ impl ActorReadyOperationRepository {
         .bind(service_id)
         .bind(registration_id)
         .bind(disconnected_secs)
+        .bind(quiet_secs)
         .execute(&self.pool)
         .await
         .map_err(|e| {
