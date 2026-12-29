@@ -7,7 +7,7 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
-## Unreleased
+## 0.7.23
 
 - A worker killed while it runs an exclusive actor operation frees the
   operation's key within about 25 seconds, instead of once its heartbeats

@@ -35,7 +35,17 @@ pub struct ShardOwnership {
     /// [`ShardOwnership::with_range_strict`].
     range_strict: Option<Arc<dyn PeerDirectory>>,
     held: RwLock<HashMap<ShardId, Generation>>,
+    /// Taken while a shard is acquired, by shard modulo their count. The
+    /// store's acquire raises the generation even for this node's own shard,
+    /// so two writes that found it uncached at once each took a generation:
+    /// the first one's write was refused, and when its answer reached the
+    /// cache last, every write after it was refused too, until maintenance
+    /// dropped the shard and the next pair raced again.
+    acquiring: Vec<tokio::sync::Mutex<()>>,
 }
+
+/// How many acquisitions can run at once, for different shards.
+const ACQUIRE_STRIPES: usize = 64;
 
 impl std::fmt::Debug for ShardOwnership {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,6 +70,9 @@ impl ShardOwnership {
             stale_after_secs,
             range_strict: None,
             held: RwLock::new(HashMap::new()),
+            acquiring: (0..ACQUIRE_STRIPES)
+                .map(|_| tokio::sync::Mutex::new(()))
+                .collect(),
         }
     }
 
@@ -129,6 +142,13 @@ impl ShardOwnership {
         if !self.may_take(shard) {
             return Ok(None);
         }
+        if let Some(gen) = self.held_generation(shard) {
+            return Ok(Some((shard, gen)));
+        }
+        let _acquiring = self.acquiring[shard.0 as usize % ACQUIRE_STRIPES]
+            .lock()
+            .await;
+        // Another write may have acquired it while this one waited.
         if let Some(gen) = self.held_generation(shard) {
             return Ok(Some((shard, gen)));
         }
@@ -275,13 +295,20 @@ mod tests {
         shards: Mutex<HashMap<ShardId, (NodeId, Generation)>>,
         // which nodes are "live" for the stale check
         live: Mutex<Vec<NodeId>>,
+        // let other tasks run inside acquire, as a store round trip does
+        yield_on_acquire: std::sync::atomic::AtomicBool,
     }
     impl FakeFencing {
         fn new(live: &[&str]) -> Arc<Self> {
             Arc::new(FakeFencing {
                 shards: Mutex::new(HashMap::new()),
                 live: Mutex::new(live.iter().map(|s| NodeId::new(*s)).collect()),
+                yield_on_acquire: Default::default(),
             })
+        }
+        fn yield_on_acquire(&self) {
+            self.yield_on_acquire
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         fn kill(&self, node: &str) {
             self.live.lock().unwrap().retain(|n| n.as_str() != node);
@@ -317,6 +344,12 @@ mod tests {
             node: &NodeId,
             _stale: i64,
         ) -> StoreResult<Option<Generation>> {
+            if self
+                .yield_on_acquire
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                tokio::task::yield_now().await;
+            }
             let live = self.live.lock().unwrap().clone();
             let mut shards = self.shards.lock().unwrap();
             match shards.get(&shard) {
@@ -367,6 +400,19 @@ mod tests {
             crate::DEFAULT_VSHARDS,
         ));
         ShardOwnership::new(NodeId::new(this), store, map, 30)
+    }
+
+    #[tokio::test]
+    async fn writes_that_find_a_shard_uncached_at_once_acquire_it_once() {
+        let store = FakeFencing::new(&["a"]);
+        store.yield_on_acquire();
+        let own = ownership("a", &["a"], store.clone());
+
+        let (first, second) = tokio::join!(own.acquire_for("wf-1"), own.acquire_for("wf-1"));
+        let (shard, gen) = first.unwrap().unwrap();
+        assert_eq!(second.unwrap().unwrap(), (shard, gen));
+        assert_eq!(gen, 1, "one acquisition, so one generation");
+        assert_eq!(own.held_generation(shard), Some(1));
     }
 
     #[tokio::test]
