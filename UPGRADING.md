@@ -4,8 +4,9 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
-A change adds its note under `## Unreleased` at the top (add the heading if it
-is missing). The release pull request names that section with its version.
+A change adds its note as a file of its own in [`upgrading.d/`](upgrading.d/),
+which says how. The release pull request moves those notes here, under its
+version.
 
 ## Unreleased
 

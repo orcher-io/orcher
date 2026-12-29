@@ -55,6 +55,9 @@ run_check() {
   # restore: so a migration added since that release may only expand it.
   step "migrations keep the previous release's schema"
   python3 scripts/check-migrations-expand.py
+  # The release PR's own steps, tested here since a fault shows only on it.
+  step "release scripts"
+  python3 -m unittest discover -s .github/scripts -p 'test_*.py'
   step "compile (offline, all targets, deny warnings)"
   # RUSTFLAGS turns rustc's warnings into errors but not Cargo's own (an unused
   # dependency, a redundant manifest field), so those are refused here: every
