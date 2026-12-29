@@ -15,7 +15,10 @@
   the worker's answer journals the update; a query's answer is kept for
   the engine where it waits (migration V133, two new tables,
   `carried_updates` and `question_answers`; run `orcher-migrate` first). An
-  update answered elsewhere is never sent to a worker twice. Rolling back
+  update answered elsewhere is never sent to a worker twice, once every
+  engine runs this release: an engine still on 0.7.23 drops an answer that
+  reaches it with nothing waiting, so during a rolling upgrade such an
+  update can be sent to a worker again. Rolling back
   leaves the tables in place, unused. An `UpdateWorkflow` whose update id is
   longer than 1 KiB, or holds a NUL character, is now refused with
   `INVALID_ARGUMENT`.
