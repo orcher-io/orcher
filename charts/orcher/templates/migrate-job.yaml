@@ -12,15 +12,23 @@ metadata:
     helm.sh/hook-weight: "0"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
   {{- else }}
-  # A new name per engine version, so Argo CD and Flux run it again.
-  name: {{ include "orcher.fullname" . }}-migrate-{{ default .Chart.AppVersion .Values.image.tag | replace "." "-" | trunc 20 | trimSuffix "-" }}
+  # A Job's pod template can't change, so the name changes with everything
+  # the template is made from: the engine version and a hash of the rest.
+  # Argo CD and Flux then run a new Job whenever the template changes.
+  {{- $version := default .Chart.AppVersion .Values.image.tag | replace "." "-" | trunc 12 | trimSuffix "-" }}
+  {{- $made := list .Chart.Version .Values.image .Values.imagePullSecrets .Values.migrations .Values.database | toJson | sha256sum | trunc 8 }}
+  name: {{ printf "%s-migrate-%s-%s" (include "orcher.fullname" . | trunc 32 | trimSuffix "-") $version $made }}
   {{- end }}
   labels:
     {{- include "orcher.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: migration
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
+  {{- if .Values.migrations.useHelmHooks }}
+  # Without hooks the finished Job stays, or Argo CD would find it missing
+  # and run it again.
   ttlSecondsAfterFinished: 600
+  {{- end }}
   template:
     metadata:
       labels:

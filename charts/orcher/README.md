@@ -56,7 +56,10 @@ An install is refused, with a message that names the value to change, when:
   for change listeners, and one per shard database. With the autoscaler's
   maximum of engines, that has to fit in `postgres.maxConnections` minus
   `postgres.reservedConnections`. Set `postgres.maxConnections` to the
-  database's `max_connections`.
+  database's `max_connections`. The defaults fill PostgreSQL's default of
+  100 exactly (6 engines × 15), so adding a shard database is refused until
+  you lower `engine.pool.maxConnections` or `autoscaling.maxReplicas`, or
+  raise `max_connections`.
 - **Drain time.** `engine.drainSecs` is not below
   `engine.terminationGracePeriodSeconds`.
 - **Authentication.** `auth.mode` is `none` without `auth.insecure`, or an
@@ -81,7 +84,8 @@ schema: old engines keep working on it. When a release's UPGRADING note says
 to stop every old engine first, upgrade with `--set upgrade.recreate=true`.
 
 For Argo CD, Flux or Terraform, set `migrations.useHelmHooks=false`. The Job
-is then an ordinary resource named after the engine version, and engines that
+is then an ordinary resource whose name changes with the engine version and
+the Job's settings, so a changed Job is a new Job, and engines that
 start before it finishes refuse the old schema and are restarted until it is
 there.
 

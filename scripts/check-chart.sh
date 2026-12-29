@@ -36,4 +36,15 @@ refused "needs tls.enabled" --set auth.mode=mtls
 refused "tls.existingSecret" --set tls.enabled=true
 refused "podDisruptionBudget.minAvailable" --set podDisruptionBudget.minAvailable=3
 refused "format" --set engine.log.format=text
+# Without hooks, a change to the Job's settings must give it a new name: its
+# pod template can't be changed in place.
+job_name() {
+  "$helm" template orcher . -f ci/default-values.yaml --set migrations.useHelmHooks=false "$@" |
+    grep -A2 '^kind: Job' | sed -n 's/^  name: //p'
+}
+if [ "$(job_name)" = "$(job_name --set migrations.resources.limits.cpu=1)" ]; then
+  echo "the migration Job kept its name when its settings changed" >&2
+  exit 1
+fi
+echo "the migration Job is renamed when its settings change"
 echo "chart checks passed"

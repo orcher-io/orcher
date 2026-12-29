@@ -1,4 +1,4 @@
-Orcher {{ .Chart.AppVersion }} is installed as {{ include "orcher.fullname" . }} in {{ .Release.Namespace }}.
+Orcher {{ default .Chart.AppVersion .Values.image.tag }} is installed as {{ include "orcher.fullname" . }} in {{ .Release.Namespace }}.
 
 Workers and clients reach the engines at:
   gRPC  {{ include "orcher.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.grpcPort }}
