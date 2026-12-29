@@ -10,6 +10,7 @@
 //! their snapshots converge on the same live set.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::shard::{range_owner, DEFAULT_VSHARDS};
@@ -34,7 +35,13 @@ pub struct DbCluster {
     vshards: u32,
     /// Shard databases the ownership ranges must align to, so a node's range
     /// stays inside one of them. 1 unless partitioned persistence is on.
-    n_pools: usize,
+    ///
+    /// Shared, so that it can follow the list of databases new runs are made
+    /// under, which every engine agrees on, rather than this engine's own
+    /// list: while engines are restarted with a longer list, engines with the
+    /// old list and the new one would otherwise split the shards differently,
+    /// leave some shards owned by no engine, and refuse each other's relays.
+    n_pools: Arc<AtomicUsize>,
     stale_after_secs: i64,
     /// Cached live set (and each member's registered address) the sync trait
     /// methods read. Replaced wholesale by `refresh`.
@@ -59,7 +66,7 @@ impl DbCluster {
             this,
             store,
             vshards,
-            n_pools: 1,
+            n_pools: Arc::new(AtomicUsize::new(1)),
             stale_after_secs,
             snapshot,
         }
@@ -77,9 +84,20 @@ impl DbCluster {
     /// Align ownership to `n_pools` shard databases. Defaults to 1; set this when
     /// partitioned persistence is on, or a node's range can straddle two
     /// databases and its claims fan out across both.
-    pub fn with_pools(mut self, n_pools: usize) -> Self {
-        self.n_pools = n_pools.max(1);
+    pub fn with_pools(self, n_pools: usize) -> Self {
+        self.with_pool_count(Arc::new(AtomicUsize::new(n_pools)))
+    }
+
+    /// Align ownership to the number of shard databases `count` holds when
+    /// asked, as it changes. Every engine must align to the same number: give
+    /// it the count of the list of databases new runs are made under.
+    pub fn with_pool_count(mut self, count: Arc<AtomicUsize>) -> Self {
+        self.n_pools = count;
         self
+    }
+
+    fn pools(&self) -> usize {
+        self.n_pools.load(Ordering::Relaxed).max(1)
     }
 
     /// Register (or refresh) this node's membership + heartbeat with its address.
@@ -152,7 +170,7 @@ impl DbCluster {
     /// or its heartbeat went stale). Callers must read that as *ownership
     /// unknown*, not *owns nothing*: see the fail-open note on `ClaimScope`.
     pub fn owned_ranges(&self) -> Vec<crate::shard::ShardRange> {
-        crate::shard::owned_ranges(&self.this, &self.members(), self.vshards, self.n_pools)
+        crate::shard::owned_ranges(&self.this, &self.members(), self.vshards, self.pools())
     }
 }
 
@@ -170,7 +188,7 @@ impl ShardMap for DbCluster {
         ShardId::of(workflow_id, self.vshards)
     }
     fn owner_of(&self, shard: ShardId) -> Option<NodeId> {
-        range_owner(shard, &self.members(), self.vshards, self.n_pools).cloned()
+        range_owner(shard, &self.members(), self.vshards, self.pools()).cloned()
     }
     fn owns(&self, shard: ShardId) -> bool {
         self.owner_of(shard).as_ref() == Some(&self.this)
@@ -257,6 +275,41 @@ mod tests {
             let owner = c.owner_of(ShardId(i)).unwrap();
             assert_eq!(owner, *range_owner(ShardId(i), &nodes, 4096, 1).unwrap());
             assert_eq!(c.owns(ShardId(i)), owner == NodeId::new("a"));
+        }
+    }
+
+    /// Engines restarted one at a time with a longer list of databases align
+    /// to the count they are given, and agree on every shard's owner when
+    /// they are all given the count of the list in use, whatever their own.
+    #[tokio::test]
+    async fn engines_with_different_lists_agree_on_the_count_in_use() {
+        let store = FakeStore::with(&["a", "b", "c"]);
+        let in_use_a = Arc::new(AtomicUsize::new(1));
+        let in_use_c = Arc::new(AtomicUsize::new(1));
+        let a = DbCluster::new(NodeId::new("a"), store.clone(), 4096, 30)
+            .with_pool_count(in_use_a.clone());
+        let c = DbCluster::new(NodeId::new("c"), store.clone(), 4096, 30)
+            .with_pool_count(in_use_c.clone());
+        a.refresh().await.unwrap();
+        c.refresh().await.unwrap();
+        let agree = || (0..4096u32).all(|i| a.owner_of(ShardId(i)) == c.owner_of(ShardId(i)));
+        assert!(agree());
+
+        // Aligned to two different counts, they disagree on some shards: the
+        // split this count exists to prevent.
+        in_use_a.store(2, Ordering::Relaxed);
+        assert!(!agree());
+
+        // Once the list in use has two databases for both, they agree again,
+        // and every shard has one owner.
+        in_use_c.store(2, Ordering::Relaxed);
+        assert!(agree());
+        let nodes: Vec<NodeId> = ["a", "b", "c"].iter().map(|s| NodeId::new(*s)).collect();
+        for i in (0..4096u32).step_by(97) {
+            assert_eq!(
+                a.owner_of(ShardId(i)).as_ref(),
+                range_owner(ShardId(i), &nodes, 4096, 2)
+            );
         }
     }
 
