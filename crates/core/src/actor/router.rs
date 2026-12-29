@@ -2551,17 +2551,17 @@ mod tests {
     #[tokio::test]
     async fn an_organization_at_its_limit_is_refused_and_another_is_not() {
         let router = ActorRouter::new().with_operation_limits(3, 1 << 20);
-        let flooding = Some(Uuid::new_v4());
+        let at_limit = Some(Uuid::new_v4());
         let other = Some(Uuid::new_v4());
         let mut waiting = Vec::new();
         for n in 0..3 {
             waiting.push(
-                invoke_as(&router, flooding, &format!("key-{n}"))
+                invoke_as(&router, at_limit, &format!("key-{n}"))
                     .await
                     .expect("admitted"),
             );
         }
-        let refused = invoke_as(&router, flooding, "yet-another-key")
+        let refused = invoke_as(&router, at_limit, "yet-another-key")
             .await
             .expect_err("over its limit");
         assert!(
@@ -2580,7 +2580,7 @@ mod tests {
         for (_, rx) in waiting {
             assert!(rx.await.expect("answered").is_ok());
         }
-        counted(&router, flooding, 0).await;
+        counted(&router, at_limit, 0).await;
         counted(&router, other, 0).await;
     }
 
