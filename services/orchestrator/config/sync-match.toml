@@ -12,21 +12,12 @@ grpc_addr = "127.0.0.1:50051"
 http_addr = "127.0.0.1:8001"
 max_concurrent_streams = 1000
 
-[orchestrator]
-max_workers = 100
-max_concurrent_tasks = 1000
-heartbeat_timeout_secs = 90
-
 [storage]
 database_url = "postgresql://localhost:5432/orcher"
 
 [logging]
 level = "info"
 format = "json"
-
-[health]
-readiness_enabled = true
-liveness_enabled = true
 
 # Service Execution Polling Configuration
 # Tuned for sync-match
