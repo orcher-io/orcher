@@ -9,6 +9,15 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Actor operations are limited per organization.** Each organization may
+  have at most 10,000 actor operations, of 256 MiB in all, waiting or running
+  on one engine. Set the limits with `ORCHER_ACTOR_MAX_OPERATIONS` and
+  `ORCHER_ACTOR_MAX_OPERATION_BYTES`. A call past either limit is refused
+  with `RESOURCE_EXHAUSTED` and a `retry-after` of 1 second; an engine that is
+  stopping still answers `UNAVAILABLE`. A namespace, actor name, key or
+  operation name longer than 1 KiB is refused with `INVALID_ARGUMENT`, both
+  on a call and when a worker registers handlers.
+
 - An actor call's `timeout_ms` is honoured. Before, the engine ignored it:
   a call waited until a worker answered, or for the engine's completion
   timeout (300 seconds). Now a call is answered with status `TIMEOUT` and

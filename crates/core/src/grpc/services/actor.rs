@@ -860,6 +860,9 @@ impl ActorService for ActorServiceImpl {
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, mut req) = request.into_parts();
+        // Before anything is relayed or stored.
+        crate::actor::router::check_names(&namespace, &req.actor_name, &req.key, &req.operation)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // How long the caller waits for the answer; 0 is as long as the
         // engine waits for a worker, its completion timeout.
         let wait = (req.timeout_ms > 0).then(|| std::time::Duration::from_millis(req.timeout_ms));
@@ -882,10 +885,19 @@ impl ActorService for ActorServiceImpl {
                 .unwrap_or_else(|| self.router.completion_timeout())
                 .min(self.router.completion_timeout())
                 + forwarder.default_timeout();
-            match forwarder
+            // A relay waiting on the owner holds a place here, so that this
+            // engine holds no more waiting relays than it would operations.
+            // The owner counts the operation again in its own allowance.
+            let relay_place = self
+                .router
+                .allowance()
+                .take(caller, invoke_bytes(&req, &namespace))
+                .map_err(|e| over_allowance(&e))?;
+            let relayed = forwarder
                 .invoke_operation(&node, &address, &metadata, req, start_time, relay_timeout)
-                .await
-            {
+                .await;
+            drop(relay_place);
+            match relayed {
                 Relayed::Answered(answer) => return answer,
                 // The owner is gone, so nothing it admitted is still queued:
                 // the operation is queued here instead.
@@ -1097,6 +1109,17 @@ impl ActorService for ActorServiceImpl {
                     }
                 }
             }
+            // Its organization has as many operations here as it may: refused
+            // at once, and nothing was stored.
+            Err(e @ orcher_common::error::OrcherError::RateLimit { .. }) => {
+                debug!(
+                    actor = %req.actor_name,
+                    key = %req.key,
+                    operation = %req.operation,
+                    "Actor call refused: its organization is at its limit on this engine"
+                );
+                Err(over_allowance(&e))
+            }
             Err(e) => {
                 let duration_ms = start_time.elapsed().as_millis() as u64;
                 error!(
@@ -1128,6 +1151,11 @@ impl ActorService for ActorServiceImpl {
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let req = request.into_inner();
+        // A handler under a name no call may use could never be called.
+        for h in &req.handlers {
+            crate::actor::router::check_names(&namespace, &h.actor_name, "", &h.operation)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
 
         info!(
             "RegisterHandlers: service_id={}, namespace={}, handlers={}",
@@ -1348,6 +1376,34 @@ impl PollRegistration for CurrentRegistration {
             }
         }
     }
+}
+
+/// The bytes an invoke is counted as in its organization's allowance.
+fn invoke_bytes(req: &InvokeOperationRequest, namespace: &str) -> usize {
+    crate::actor::allowance::operation_bytes(
+        &req.payload,
+        &req.metadata,
+        &[namespace, &req.actor_name, &req.key, &req.operation],
+    )
+}
+
+/// A call refused because its organization is at its limit, as
+/// `RESOURCE_EXHAUSTED` with the seconds to wait in `retry-after`, as a
+/// start over its quota is answered. An engine that is stopping answers
+/// `UNAVAILABLE` instead.
+fn over_allowance(e: &orcher_common::error::OrcherError) -> Status {
+    let orcher_common::error::OrcherError::RateLimit {
+        message,
+        retry_after_secs,
+    } = e
+    else {
+        return Status::internal(e.to_string());
+    };
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    if let Some(value) = retry_after_secs.and_then(|secs| secs.to_string().parse().ok()) {
+        metadata.insert("retry-after", value);
+    }
+    Status::with_metadata(tonic::Code::ResourceExhausted, message.clone(), metadata)
 }
 
 /// How long a call whose time passed as its operation ended waits for that
@@ -1785,5 +1841,45 @@ mod tenancy {
             poll(&service, "worker", org, 300).await.is_empty(),
             "neither queued call is handed out"
         );
+    }
+
+    #[tokio::test]
+    async fn a_namespace_too_long_is_refused_to_workers_and_callers() {
+        let service = service();
+        let org = Uuid::new_v4();
+        let long = "n".repeat(crate::actor::router::MAX_NAME_BYTES + 1);
+        let refused = service
+            .register_handlers(from(
+                RegisterHandlersRequest {
+                    service_id: "worker".to_string(),
+                    namespace: long.clone(),
+                    handlers: vec![ActorHandler {
+                        actor_name: ACTOR.to_string(),
+                        operation: OPERATION.to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                org,
+            ))
+            .await
+            .expect_err("a namespace over the limit");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+        let refused = service
+            .invoke_operation(from(
+                InvokeOperationRequest {
+                    namespace: long,
+                    actor_name: ACTOR.to_string(),
+                    key: "account-1".to_string(),
+                    operation: OPERATION.to_string(),
+                    ..Default::default()
+                },
+                org,
+            ))
+            .await
+            .expect_err("a namespace over the limit");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+        assert_eq!(service.router.allowance().used(Some(org)), (0, 0));
+        assert_eq!(service.router.open_queues(), 0);
     }
 }

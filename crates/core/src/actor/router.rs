@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use orcher_storage::repositories::domains::actor::DEFAULT_NAMESPACE;
 
+use super::allowance::{operation_bytes, OperationAllowance, Place};
 use super::ready_operations::{Handlers, InMemoryReadyOperations, Poll, ReadyOperations, Taken};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -44,6 +45,15 @@ const DEFAULT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a per-key dispatcher lingers idle before shutting down and
 /// removing its queue.
 const IDLE_QUEUE_TTL: Duration = Duration::from_secs(60);
+
+/// How many key queues an organization may keep open while they are empty,
+/// for the next call to its keys. Past this its queues end as soon as they
+/// empty: a caller names any keys it likes, and each lingering queue is kept
+/// in memory with its key.
+const LINGERING_QUEUES_PER_ORGANIZATION: usize = 1_000;
+
+/// The longest actor name, key or operation name a call may give, in bytes.
+pub const MAX_NAME_BYTES: usize = 1024;
 
 /// Maximum shared operations in flight concurrently for a single actor key.
 /// Acts as backpressure so one hot key cannot flood the work queue.
@@ -91,7 +101,26 @@ struct PendingOperation {
     priority: u32,
 
     /// Channel to send result back to client
-    response_tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
+    response_tx: Responder,
+}
+
+/// Where an operation's answer goes, with the operation's place in its
+/// organization's allowance: the place is given back when this is dropped,
+/// which is when the answer is sent or nobody can send it any more.
+#[derive(Debug)]
+struct Responder {
+    tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
+    _place: Place,
+}
+
+impl Responder {
+    fn send(self, answer: OrcherResult<Vec<u8>>) -> Result<(), OrcherResult<Vec<u8>>> {
+        self.tx.send(answer)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
 }
 
 /// Completed operation result
@@ -121,7 +150,7 @@ pub struct OperationResult {
 #[derive(Debug)]
 struct PendingEntry {
     /// Channel that answers the waiting client.
-    response_tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
+    response_tx: Responder,
 
     /// Completion signal for the per-key dispatcher.
     done_tx: oneshot::Sender<()>,
@@ -281,6 +310,32 @@ struct KeyQueue {
 /// ([`ActorRouter::drain`]).
 const STOPPING_ENGINE: &str = "stopping engine";
 
+/// Refuse a namespace, actor name, key or operation name longer than
+/// [`MAX_NAME_BYTES`]: each is kept in memory, and the key in a queue's map,
+/// for as long as the operation lives.
+pub fn check_names(
+    namespace: &str,
+    actor_name: &str,
+    key: &str,
+    operation: &str,
+) -> OrcherResult<()> {
+    for (field, value) in [
+        ("namespace", namespace),
+        ("actor_name", actor_name),
+        ("key", key),
+        ("operation", operation),
+    ] {
+        if value.len() > MAX_NAME_BYTES {
+            return Err(orcher_common::error::OrcherError::Validation {
+                field: field.to_string(),
+                message: format!("is {} bytes; at most {MAX_NAME_BYTES}", value.len()),
+                rule: Some("max_length".to_string()),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// What became of an operation its caller gave up: see
 /// [`ActorRouter::give_up`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +376,9 @@ pub struct ActorRouter {
     /// Per-key queues
     key_queues: Arc<DashMap<String, KeyQueue>>,
 
+    /// How many key queues each organization has open.
+    queues_of: Arc<DashMap<Option<Uuid>, usize>>,
+
     /// Where admitted operations wait for a worker
     ready: Arc<dyn ReadyOperations>,
 
@@ -350,6 +408,9 @@ pub struct ActorRouter {
     /// Set once this engine has begun to stop: it admits no operation, and
     /// waits only for those it already did.
     stopping: Arc<AtomicBool>,
+
+    /// The operations each organization may have here at once.
+    allowance: Arc<OperationAllowance>,
 }
 
 impl ActorRouter {
@@ -357,6 +418,7 @@ impl ActorRouter {
     pub fn new() -> Self {
         Self {
             key_queues: Arc::new(DashMap::new()),
+            queues_of: Arc::new(DashMap::new()),
             ready: Arc::new(InMemoryReadyOperations::new()),
             pending_results: Arc::new(DashMap::new()),
             undispatched: Arc::new(DashMap::new()),
@@ -365,7 +427,21 @@ impl ActorRouter {
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
             by_execution: Arc::new(DashMap::new()),
             stopping: Arc::new(AtomicBool::new(false)),
+            allowance: Arc::new(OperationAllowance::default()),
         }
+    }
+
+    /// Let each organization have at most `max_operations` operations, of
+    /// at most `max_bytes` bytes in all, waiting or running here at once.
+    pub fn with_operation_limits(mut self, max_operations: usize, max_bytes: usize) -> Self {
+        self.allowance = Arc::new(OperationAllowance::new(max_operations, max_bytes));
+        self
+    }
+
+    /// The operations each organization may have here at once. A call
+    /// relayed to another engine holds a place here while it waits.
+    pub fn allowance(&self) -> &Arc<OperationAllowance> {
+        &self.allowance
     }
 
     /// Offer admitted operations to workers through `ready` rather than this
@@ -476,8 +552,20 @@ impl ActorRouter {
             actor_name, key, operation, mode, execution_id
         );
 
+        check_names(namespace, &actor_name, &key, &operation)?;
+        // Counted before it is stored anywhere, so that an organization at
+        // its limit stores nothing.
+        let place = self.allowance.take(
+            organization_id,
+            operation_bytes(
+                &payload,
+                &metadata,
+                &[namespace, &actor_name, &key, &operation],
+            ),
+        )?;
         let operation_id = self.ready.new_operation_id();
-        let (response_tx, response_rx) = oneshot::channel();
+        let (tx, response_rx) = oneshot::channel();
+        let response_tx = Responder { tx, _place: place };
 
         let pending_op = PendingOperation {
             operation_id: operation_id.clone(),
@@ -514,7 +602,7 @@ impl ActorRouter {
         );
 
         for attempt in 0..ENQUEUE_ATTEMPTS {
-            let queue = self.get_or_create_queue(&actor_key);
+            let queue = self.get_or_create_queue(&actor_key, op.organization_id);
 
             // Increment before send so an idle-check never observes a queued
             // operation with a zero in-flight count.
@@ -973,7 +1061,7 @@ impl ActorRouter {
     /// and keeping this function non-async breaks the recursive-async type
     /// cycle that would otherwise prevent the compiler from proving the
     /// futures `Send`.
-    fn get_or_create_queue(&self, actor_key: &str) -> KeyQueue {
+    fn get_or_create_queue(&self, actor_key: &str, organization_id: Option<Uuid>) -> KeyQueue {
         if let Some(queue) = self.key_queues.get(actor_key) {
             return queue.value().clone();
         }
@@ -996,7 +1084,8 @@ impl ActorRouter {
             }
             Entry::Vacant(slot) => {
                 slot.insert(queue.clone());
-                info!(
+                *self.queues_of.entry(organization_id).or_default() += 1;
+                debug!(
                     "Created actor key queue: actor_key={}, queue_id={}",
                     actor_key, queue_id
                 );
@@ -1005,7 +1094,7 @@ impl ActorRouter {
                 let key = actor_key.to_string();
                 tokio::spawn(async move {
                     router
-                        .run_key_dispatcher(key, queue_id, rx, in_flight)
+                        .run_key_dispatcher(key, organization_id, queue_id, rx, in_flight)
                         .await;
                 });
 
@@ -1014,10 +1103,29 @@ impl ActorRouter {
         }
     }
 
+    /// How long an empty queue of `organization_id` waits for its next
+    /// call before it ends: a while, unless the organization already keeps
+    /// many queues open.
+    fn linger(&self, organization_id: Option<Uuid>) -> Duration {
+        let open = self.queues_of.get(&organization_id).map_or(0, |n| *n);
+        if open > LINGERING_QUEUES_PER_ORGANIZATION {
+            Duration::ZERO
+        } else {
+            IDLE_QUEUE_TTL
+        }
+    }
+
+    /// How many key queues are open, for tests.
+    #[cfg(test)]
+    pub(crate) fn open_queues(&self) -> usize {
+        self.key_queues.len()
+    }
+
     /// Per-key dispatcher implementing the fair readers–writer schedule.
     async fn run_key_dispatcher(
         self,
         actor_key: String,
+        organization_id: Option<Uuid>,
         queue_id: u64,
         mut rx: mpsc::UnboundedReceiver<PendingOperation>,
         in_flight: Arc<Mutex<usize>>,
@@ -1033,7 +1141,7 @@ impl ActorRouter {
         loop {
             let op = match carry.take() {
                 Some(op) => op,
-                None => match tokio::time::timeout(IDLE_QUEUE_TTL, rx.recv()).await {
+                None => match tokio::time::timeout(self.linger(organization_id), rx.recv()).await {
                     Ok(Some(op)) => op,
                     // All senders dropped (our map entry was replaced).
                     Ok(None) => break,
@@ -1068,6 +1176,10 @@ impl ActorRouter {
         // there is never more than one dispatcher scheduling a key.
         self.key_queues
             .remove_if(&actor_key, |_, q| q.queue_id == queue_id);
+        self.queues_of.remove_if_mut(&organization_id, |_, open| {
+            *open = open.saturating_sub(1);
+            *open == 0
+        });
         rx.close();
         while let Some(op) = rx.recv().await {
             {
@@ -2398,5 +2510,192 @@ mod tests {
         assert_eq!(result.error_message, "Something went wrong");
         assert_eq!(result.error_code, "ERR_TEST");
         assert_eq!(result.duration_ms, 50);
+    }
+
+    async fn invoke_as(
+        router: &ActorRouter,
+        organization_id: Option<Uuid>,
+        key: &str,
+    ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
+        router
+            .invoke_operation_for(
+                organization_id,
+                DEFAULT_NAMESPACE,
+                ACTOR.to_string(),
+                key.to_string(),
+                "op".to_string(),
+                b"payload".to_vec(),
+                OperationMode::Exclusive,
+                Uuid::new_v4().to_string(),
+                HashMap::new(),
+                0,
+            )
+            .await
+    }
+
+    /// Wait until `organization_id` has `n` operations counted here.
+    async fn counted(router: &ActorRouter, organization_id: Option<Uuid>, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while router.allowance().used(organization_id).0 != n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "counted {:?}, expected {n}",
+                router.allowance().used(organization_id)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An organization at its limit is refused at once, whatever keys it
+    /// names, while another organization's call is still taken; and each
+    /// place comes back when its operation ends.
+    #[tokio::test]
+    async fn an_organization_at_its_limit_is_refused_and_another_is_not() {
+        let router = ActorRouter::new().with_operation_limits(3, 1 << 20);
+        let flooding = Some(Uuid::new_v4());
+        let other = Some(Uuid::new_v4());
+        let mut waiting = Vec::new();
+        for n in 0..3 {
+            waiting.push(
+                invoke_as(&router, flooding, &format!("key-{n}"))
+                    .await
+                    .expect("admitted"),
+            );
+        }
+        let refused = invoke_as(&router, flooding, "yet-another-key")
+            .await
+            .expect_err("over its limit");
+        assert!(
+            matches!(refused, orcher_common::error::OrcherError::RateLimit { .. }),
+            "{refused}"
+        );
+        assert!(!is_engine_stopping(&refused));
+        let (_, answer) = invoke_as(&router, other, KEY)
+            .await
+            .expect("another organization");
+        let taken = poll_n(&router, 4).await;
+        for op in &taken {
+            complete_ok(&router, &op.operation_id).await;
+        }
+        assert!(answer.await.expect("answered").is_ok());
+        for (_, rx) in waiting {
+            assert!(rx.await.expect("answered").is_ok());
+        }
+        counted(&router, flooding, 0).await;
+        counted(&router, other, 0).await;
+    }
+
+    /// The place is given back on every ending: an operation given up
+    /// before a worker took it, one whose caller went while it was queued
+    /// behind another, one failed by the completion timeout, and one failed
+    /// as the engine stops.
+    #[tokio::test]
+    async fn every_ending_gives_the_place_back() {
+        let org = Some(Uuid::new_v4());
+
+        // Given up before a worker took it.
+        let router = ActorRouter::new();
+        let (id, _rx) = invoke_as(&router, org, KEY).await.expect("admitted");
+        while router.pending_results_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        counted(&router, org, 1).await;
+        assert_eq!(router.give_up(&id).await, GivenUp::NotRun);
+        counted(&router, org, 0).await;
+
+        // Its caller went while it waited behind the key's running
+        // operation: dropped when its turn comes, without running.
+        let router = ActorRouter::new();
+        let (_, _first) = invoke_as(&router, org, KEY).await.expect("admitted");
+        let (_, second) = invoke_as(&router, org, KEY).await.expect("admitted");
+        let running = poll_n(&router, 1).await;
+        counted(&router, org, 2).await;
+        drop(second);
+        complete_ok(&router, &running[0].operation_id).await;
+        counted(&router, org, 0).await;
+        assert_no_work(&router).await;
+
+        // Failed by the completion timeout.
+        let router = ActorRouter::new().with_completion_timeout(Duration::from_millis(100));
+        let (_, rx) = invoke_as(&router, org, KEY).await.expect("admitted");
+        poll_n(&router, 1).await;
+        assert!(rx.await.expect("answered").is_err());
+        counted(&router, org, 0).await;
+
+        // Failed as the engine stops.
+        let router = ActorRouter::new();
+        let (_, rx) = invoke_as(&router, org, KEY).await.expect("admitted");
+        while router.pending_results_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        router.drain(Duration::from_millis(50)).await;
+        assert!(is_engine_stopping(
+            &rx.await.expect("answered").expect_err("failed")
+        ));
+        counted(&router, org, 0).await;
+    }
+
+    /// Bytes count as well as operations.
+    #[tokio::test]
+    async fn an_organization_over_its_bytes_is_refused() {
+        let one = crate::actor::allowance::operation_bytes(
+            b"payload",
+            &HashMap::new(),
+            &[DEFAULT_NAMESPACE, ACTOR, "a", "op"],
+        );
+        let router = ActorRouter::new().with_operation_limits(100, 2 * one + one / 2);
+        let org = Some(Uuid::new_v4());
+        let _first = invoke_as(&router, org, "a").await.expect("admitted");
+        let _second = invoke_as(&router, org, "b").await.expect("admitted");
+        invoke_as(&router, org, "c")
+            .await
+            .expect_err("over its bytes");
+    }
+
+    /// A caller that names a new key each time, and gives each call up,
+    /// leaves no more than a bounded number of key queues behind it.
+    #[tokio::test]
+    async fn new_keys_given_up_leave_a_bounded_number_of_queues() {
+        let router = ActorRouter::new();
+        let org = Some(Uuid::new_v4());
+        let calls = LINGERING_QUEUES_PER_ORGANIZATION + 500;
+        for n in 0..calls {
+            let (id, rx) = invoke_as(&router, org, &format!("key-{n}"))
+                .await
+                .expect("admitted");
+            // Its caller goes at once: dropped at dispatch, or withdrawn if
+            // already dispatched, as the gRPC handler does.
+            drop(rx);
+            router.give_up(&id).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while router.open_queues() > LINGERING_QUEUES_PER_ORGANIZATION + 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{} queues open after {calls} given-up calls",
+                router.open_queues()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        counted(&router, org, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_name_too_long_is_refused() {
+        let router = ActorRouter::new();
+        let long = "k".repeat(MAX_NAME_BYTES + 1);
+        let refused = invoke_as(&router, None, &long).await.expect_err("too long");
+        assert!(
+            matches!(
+                refused,
+                orcher_common::error::OrcherError::Validation { .. }
+            ),
+            "{refused}"
+        );
+        assert_eq!(router.open_queues(), 0);
+        assert_eq!(router.allowance().used(None), (0, 0));
+        invoke_as(&router, None, &"k".repeat(MAX_NAME_BYTES))
+            .await
+            .expect("at the limit");
     }
 }

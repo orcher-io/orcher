@@ -1,5 +1,6 @@
 //! Server-side actor coordination (routing, state, service registry).
 
+pub mod allowance;
 pub mod handler_directory;
 pub mod ready_operations;
 pub mod router;
@@ -8,6 +9,7 @@ pub mod state_storage;
 pub mod streams;
 
 // Re-export main types
+pub use allowance::OperationAllowance;
 pub use handler_directory::{DbHandlerDirectory, HandlerDirectory};
 pub use ready_operations::{DbReadyOperations, InMemoryReadyOperations, Poll, ReadyOperations};
 pub use router::{ActorRouter, StateWriteRefusal};
