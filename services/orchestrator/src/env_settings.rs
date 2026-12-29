@@ -26,6 +26,8 @@ enum Kind {
 /// number. Text settings (addresses, URLs, ids, paths) take any value.
 const SETTINGS: &[(&str, Kind)] = &[
     ("ORCHER_ACTIVATION_IN_FLIGHT_SECS", Kind::AtLeast(1)),
+    ("ORCHER_ACTOR_MAX_OPERATIONS", Kind::AtLeast(1)),
+    ("ORCHER_ACTOR_MAX_OPERATION_BYTES", Kind::AtLeast(1)),
     ("ORCHER_ACTOR_STREAMS_KEEP_CHUNKS", Kind::AtLeast(1)),
     ("ORCHER_ACTOR_STREAMS_KEEP_FOR_SECS", Kind::AtLeast(1)),
     ("ORCHER_ALLOW_SCHEMA_DRIFT", Kind::Flag),

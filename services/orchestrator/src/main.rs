@@ -2507,6 +2507,22 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         Some(ready) => ActorRouter::new().with_ready_operations(ready.clone()),
         None => ActorRouter::new(),
     };
+    // How many actor operations, and how many bytes of them, one
+    // organization may have waiting or running on this engine.
+    // Checked at start (env_settings): a value that is not a whole number
+    // above 0 refuses to start.
+    let actor_limit =
+        |name: &str, default: usize| env_settings::number::<usize>(name).unwrap_or(default);
+    let actor_router = actor_router.with_operation_limits(
+        actor_limit(
+            "ORCHER_ACTOR_MAX_OPERATIONS",
+            orcher_core::actor::allowance::DEFAULT_MAX_OPERATIONS,
+        ),
+        actor_limit(
+            "ORCHER_ACTOR_MAX_OPERATION_BYTES",
+            orcher_core::actor::allowance::DEFAULT_MAX_BYTES,
+        ),
+    );
     let actor_router = Arc::new(actor_router);
     // Kept to drain at shutdown, before the gRPC server stops serving.
     let draining_actors = actor_router.clone();

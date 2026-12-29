@@ -1,0 +1,37 @@
+database:
+  existingSecret: orcher-db
+  shardCount: 2
+postgres:
+  maxConnections: 200
+auth:
+  mode: api-key-and-mtls
+tls:
+  enabled: true
+  existingSecret: orcher-tls
+  requireClientCert: true
+engine:
+  workerSessions: true
+  extraConfig: |
+    [polling]
+    batch_size = 20
+ui:
+  enabled: false
+metrics:
+  serviceMonitor:
+    enabled: true
+networkPolicy:
+  callers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: workers
+  metricsScrapers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+  database:
+    - ipBlock:
+        cidr: 10.20.0.0/24
+migrations:
+  useHelmHooks: false
+upgrade:
+  recreate: true

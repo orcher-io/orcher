@@ -10,7 +10,8 @@
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": true,
       "extra-files": [
-        { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" }
+        { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" },
+        { "type": "generic", "path": "charts/orcher/Chart.yaml" }
       ],
       "changelog-sections": [
         { "type": "feat", "section": "Features" },
