@@ -909,7 +909,7 @@ async fn a_completion_applied_part_way_is_finished_as_the_worker_sent_it() {
 }
 
 /// A completion applied whole leaves nothing saved, and one of a single
-/// command is not saved at all.
+/// command is not saved at all, even when it fails.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn a_completion_applied_whole_leaves_nothing_saved() {
@@ -927,7 +927,88 @@ async fn a_completion_applied_whole_leaves_nothing_saved() {
     .expect("the completion is applied");
     let left = saved_completions(&pool, &a).await;
     let events = received(&engine, &b).await;
+
+    // A completion of one command is applied whole or not at all by its own
+    // transaction, so it is not saved: refused, it leaves nothing behind.
+    let (c, d) = sender_and_target(&engine, &pool).await;
+    let allow = refuse_sends_of(&pool, &c).await;
+    let refused = complete(
+        &engine,
+        c.id,
+        &c.execution,
+        &c.token,
+        vec![send_step(&d.workflow_id, "send-1")],
+    )
+    .await;
+    let left_single = saved_completions(&pool, &c).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(allow))
+        .execute(&pool)
+        .await
+        .expect("allow sends again");
+    cleanup(&pool, &[(c.id, &c.execution), (d.id, &d.execution)]).await;
+
     cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
     assert_eq!(left, 0);
     assert_eq!(events, vec![(EVENT.to_string(), PAYLOAD.to_vec())]);
+    assert!(refused.is_err(), "the refused send fails the completion");
+    assert_eq!(left_single, 0, "a completion of one command is not saved");
+}
+
+/// A saved completion that keeps failing is never given up: handing its
+/// run out would lose what it has not applied. Ending the run lets it go.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_that_keeps_failing_holds_its_run_until_the_run_ends() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    let allow = refuse_sends_of(&pool, &a).await;
+    let refused = complete(
+        &engine,
+        a.id,
+        &a.execution,
+        &a.token,
+        vec![value("value-0", "1"), send_step(&b.workflow_id, "send-1")],
+    )
+    .await;
+    // Long past the tries after which it used to be given up.
+    let due = "UPDATE unfinished_completions SET saved_at = NOW() - interval '1 hour', \
+               next_attempt_at = NOW(), attempts = 25 WHERE execution_id = $1";
+    sqlx::query(due)
+        .bind(&a.execution)
+        .execute(&pool)
+        .await
+        .expect("make it due");
+    let applied = engine.service.finish_unfinished_completions().await;
+    let left = saved_completions(&pool, &a).await;
+    let handed_out = engine
+        .executions
+        .claim_execution_by_id(&a.execution, WORKER, 300, None, None)
+        .await
+        .expect("try to claim the sender");
+
+    let ended = engine
+        .executions
+        .terminate(&a.execution)
+        .await
+        .expect("terminate the sender");
+    sqlx::query(due)
+        .bind(&a.execution)
+        .execute(&pool)
+        .await
+        .expect("make it due again");
+    engine.service.finish_unfinished_completions().await;
+    let left_after_end = saved_completions(&pool, &a).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(allow))
+        .execute(&pool)
+        .await
+        .expect("allow sends again");
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert!(refused.is_err());
+    assert_eq!(applied, 0, "it still fails");
+    assert_eq!(left, 1, "and stays saved");
+    assert!(handed_out.is_none(), "its run is not handed out");
+    assert!(ended, "the run can still be ended");
+    assert_eq!(left_after_end, 0, "and then the completion is let go");
 }

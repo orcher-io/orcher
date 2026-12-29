@@ -1220,6 +1220,9 @@ pub struct UnfinishedCompletion {
     pub request: Vec<u8>,
     /// How often a sweep has taken it, this time included.
     pub attempts: i32,
+    /// Whether its run is still open. A run that has ended since (cancelled,
+    /// terminated, or deleted) takes no more of its completions.
+    pub run_live: bool,
 }
 
 /// What renewing an activation's claim did; see [`ActivationFence::renewed`].
@@ -3552,7 +3555,7 @@ impl WorkflowExecutionRepository {
             SET attempts = u.attempts + 1,
                 next_attempt_at = NOW() + make_interval(secs => LEAST(60, power(2, u.attempts)))
             FROM (
-                SELECT c.execution_id
+                SELECT c.execution_id, COALESCE({live}, FALSE) AS run_live
                 FROM unfinished_completions c
                 LEFT JOIN workflow_executions w ON w.execution_id = c.execution_id
                 WHERE c.next_attempt_at <= NOW()
@@ -3563,13 +3566,15 @@ impl WorkflowExecutionRepository {
                 FOR UPDATE OF c SKIP LOCKED
             ) AS due
             WHERE u.execution_id = due.execution_id
-            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts
+            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts,
+                      due.run_live
             "#,
             shard = shard_predicate("w", 3),
+            live = STILL_LIVE,
         );
         let mut taken = Vec::new();
         for &pool in &pools {
-            let rows: Vec<(String, i64, Option<Uuid>, Vec<u8>, i32)> =
+            let rows: Vec<(String, i64, Option<Uuid>, Vec<u8>, i32, bool)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                     .bind(limit)
                     .bind(settle_secs)
@@ -3583,13 +3588,14 @@ impl WorkflowExecutionRepository {
                         OrcherError::internal(format!("Failed to take unfinished completions: {e}"))
                     })?;
             taken.extend(rows.into_iter().map(
-                |(execution_id, activation, organization_id, request, attempts)| {
+                |(execution_id, activation, organization_id, request, attempts, run_live)| {
                     UnfinishedCompletion {
                         execution_id,
                         activation,
                         organization_id,
                         request,
                         attempts,
+                        run_live,
                     }
                 },
             ));
@@ -3598,8 +3604,8 @@ impl WorkflowExecutionRepository {
     }
 
     /// Forget the saved completion of `activation` of `execution_id`, if it
-    /// is still the one saved: it has been applied, can no longer be, or has
-    /// been tried too often.
+    /// is still the one saved: it has been applied, or can no longer be (its
+    /// run has ended or is gone).
     pub async fn forget_unfinished_completion(
         &self,
         execution_id: &str,
@@ -3616,6 +3622,34 @@ impl WorkflowExecutionRepository {
             .await
             .map_err(|e| {
                 OrcherError::internal(format!("Failed to forget a saved completion: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Try the saved completion of `activation` of `execution_id` again in
+    /// `after_secs`, without counting the try just made: it failed because a
+    /// database does not answer, which says nothing of the completion.
+    pub async fn postpone_unfinished_completion(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        after_secs: f64,
+    ) -> OrcherResult<()> {
+        for pool in self.pools_for_execution(execution_id) {
+            sqlx::query(
+                "UPDATE unfinished_completions \
+                 SET attempts = GREATEST(attempts - 1, 0), \
+                     next_attempt_at = NOW() + make_interval(secs => $3) \
+                 WHERE execution_id = $1 AND activation_seq = $2",
+            )
+            .bind(execution_id)
+            .bind(activation)
+            .bind(after_secs)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to postpone a saved completion: {e}"))
             })?;
         }
         Ok(())

@@ -116,8 +116,34 @@ const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::
 /// the sweep does not wait on one still being applied.
 pub const UNFINISHED_COMPLETION_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How often a sweep tries an unfinished completion before giving up on it.
+/// After how many tries a saved completion that still fails is logged as an
+/// error, and again every as many tries after (about every 10 minutes, at
+/// one try a minute). It is never given up: handing its run out with the
+/// completion applied only in part would lose what it had not applied.
 pub const UNFINISHED_COMPLETION_ATTEMPTS: i32 = 10;
+
+/// What a sweep does with a saved completion that failed again.
+#[derive(Debug, PartialEq, Eq)]
+enum UnfinishedFailed {
+    /// A database does not answer: tried again once it may, without
+    /// counting the try, however long the outage lasts.
+    WaitForTheDatabase,
+    /// Tried again after its backoff; logged as an error when `loud`.
+    TryAgain { loud: bool },
+}
+
+impl UnfinishedFailed {
+    fn after(attempts: i32, database_down: bool) -> Self {
+        if database_down {
+            Self::WaitForTheDatabase
+        } else {
+            Self::TryAgain {
+                loud: attempts >= UNFINISHED_COMPLETION_ATTEMPTS
+                    && attempts % UNFINISHED_COMPLETION_ATTEMPTS == 0,
+            }
+        }
+    }
+}
 
 /// Marks a worker's task report — a completion, failure or cancellation —
 /// as already running on a task of its own.
@@ -2452,9 +2478,11 @@ impl ExecutionService {
     /// nor released. Returns how many were applied.
     ///
     /// One applied, refused as no longer current, or whose run is gone is
-    /// forgotten. One that fails is tried again after a backoff, and given up
-    /// after [`UNFINISHED_COMPLETION_ATTEMPTS`] tries, which hands the run
-    /// out again as before the completion was saved.
+    /// forgotten. One that fails is tried again after a backoff of up to a
+    /// minute, and never given up, so its run is not handed out with part
+    /// of the completion missing; one that fails because a database does
+    /// not answer is tried again soon after, without counting the try.
+    /// Ending the run (cancelling or terminating it) lets it go.
     pub async fn finish_unfinished_completions(&self) -> usize {
         let taken = match self
             .workflow_execution_repository
@@ -2469,6 +2497,15 @@ impl ExecutionService {
         };
         let mut applied = 0;
         for unfinished in taken {
+            if !unfinished.run_live {
+                info!(
+                    execution_id = %unfinished.execution_id,
+                    activation = unfinished.activation,
+                    "Forgetting a completion applied only in part: its run has ended"
+                );
+                self.forget_unfinished(&unfinished).await;
+                continue;
+            }
             let mut req = match <CompleteWorkflowExecutionRequest as prost::Message>::decode(
                 unfinished.request.as_slice(),
             ) {
@@ -2511,25 +2548,47 @@ impl ExecutionService {
                 Err(status) if status.code() == tonic::Code::NotFound => {
                     self.forget_unfinished(&unfinished).await;
                 }
-                Err(status) if unfinished.attempts >= UNFINISHED_COMPLETION_ATTEMPTS => {
-                    error!(
-                        execution_id = %unfinished.execution_id,
-                        activation = unfinished.activation,
-                        attempts = unfinished.attempts,
-                        error = %status.message(),
-                        "Giving up on a completion applied only in part; the run is handed out again"
-                    );
-                    self.forget_unfinished(&unfinished).await;
-                }
-                Err(status) => {
-                    debug!(
-                        execution_id = %unfinished.execution_id,
-                        activation = unfinished.activation,
-                        attempts = unfinished.attempts,
-                        error = %status.message(),
-                        "A completion applied only in part failed again; tried again later"
-                    );
-                }
+                Err(status) => match UnfinishedFailed::after(
+                    unfinished.attempts,
+                    orcher_storage::sharding::database_health::count_if_down(status.message()),
+                ) {
+                    UnfinishedFailed::WaitForTheDatabase => {
+                        if let Err(e) = self
+                            .workflow_execution_repository
+                            .postpone_unfinished_completion(
+                                &unfinished.execution_id,
+                                unfinished.activation,
+                                HOLD_WHILE_A_DATABASE_IS_DOWN.as_secs_f64(),
+                            )
+                            .await
+                        {
+                            debug!(
+                                execution_id = %unfinished.execution_id,
+                                error = %e,
+                                "Could not postpone a saved completion; it is tried again"
+                            );
+                        }
+                    }
+                    UnfinishedFailed::TryAgain { loud: true } => {
+                        error!(
+                            execution_id = %unfinished.execution_id,
+                            activation = unfinished.activation,
+                            attempts = unfinished.attempts,
+                            error = %status.message(),
+                            "A completion applied only in part still fails; its run is held \
+                             until it applies, or until the run is ended"
+                        );
+                    }
+                    UnfinishedFailed::TryAgain { loud: false } => {
+                        debug!(
+                            execution_id = %unfinished.execution_id,
+                            activation = unfinished.activation,
+                            attempts = unfinished.attempts,
+                            error = %status.message(),
+                            "A completion applied only in part failed again; tried again later"
+                        );
+                    }
+                },
             }
         }
         applied
@@ -8284,6 +8343,31 @@ impl ExecutionService {
 
 #[cfg(test)]
 mod tests {
+    use super::{UnfinishedFailed, UNFINISHED_COMPLETION_ATTEMPTS};
+
+    #[test]
+    fn a_saved_completion_is_never_given_up_and_an_outage_is_not_counted() {
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS * 100, true),
+            UnfinishedFailed::WaitForTheDatabase
+        );
+        assert_eq!(
+            UnfinishedFailed::after(1, false),
+            UnfinishedFailed::TryAgain { loud: false }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS, false),
+            UnfinishedFailed::TryAgain { loud: true }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS + 1, false),
+            UnfinishedFailed::TryAgain { loud: false }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS * 3, false),
+            UnfinishedFailed::TryAgain { loud: true }
+        );
+    }
 
     /// An activation with entries of `entry_bytes` each, `count` of them.
     fn activation_of(

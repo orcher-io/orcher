@@ -20,8 +20,10 @@ is missing). The release pull request names that section with its version.
   out, and each engine applies, once a second, the saved completions of
   the runs it owns, as the worker sent them. A run whose engine stopped part
   way through a completion goes on within a few seconds. A completion that
-  still fails after 10 tries, about 4 minutes, is given up and its run
-  handed out as before, with an error in the log. While a 0.7.23 engine is
+  keeps failing is never given up, since handing its run out would lose what
+  it had not applied: it is tried again at most a minute apart, and logged as
+  an error every 10 tries. While a database is down it waits for it, however
+  long the outage. Cancelling or terminating the run lets the completion go. While a 0.7.23 engine is
   still in the cluster, a completion it applies is not saved first, so an
   engine stopping part way through it can still lose what came after, as
   before; the protection is whole once every engine runs this release.
