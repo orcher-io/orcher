@@ -192,6 +192,11 @@ pub struct WorkflowService {
 
     /// Reads waiting on a run stream for its next chunk.
     run_stream_waiters: RunStreamWaiters,
+
+    /// With clustering on, relays a query or update to the engine that owns
+    /// its run: only that engine hands out the activations that carry it to
+    /// a worker.
+    owner_forwarder: Option<Arc<crate::grpc::forward::OwnerForwarder>>,
 }
 
 /// A stored chunk as a reader receives it.
@@ -248,7 +253,18 @@ impl WorkflowService {
             child_repository: None,
             payload_limits: PayloadLimits::default(),
             run_stream_waiters: RunStreamWaiters::default(),
+            owner_forwarder: None,
         }
+    }
+
+    /// Relay queries and updates to the engine that owns their run through
+    /// `forwarder`.
+    pub fn with_owner_forwarder(
+        mut self,
+        forwarder: Arc<crate::grpc::forward::OwnerForwarder>,
+    ) -> Self {
+        self.owner_forwarder = Some(forwarder);
+        self
     }
 
     /// How large a workflow input, event payload or update argument may be.
@@ -2264,9 +2280,10 @@ impl WorkflowServiceTrait for WorkflowService {
         &self,
         request: Request<QueryWorkflowRequest>,
     ) -> Result<Response<QueryWorkflowResponse>, Status> {
+        let received_at = std::time::Instant::now();
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
 
         debug!(
             workflow_id = %req.workflow_id,
@@ -2282,6 +2299,36 @@ impl WorkflowServiceTrait for WorkflowService {
         }
         if req.query_type.is_empty() {
             return Err(Status::invalid_argument("query_type is required"));
+        }
+
+        // Asked on the engine that owns the run, the only one that hands out
+        // the activation carrying the query to a worker.
+        if let Some(forwarder) = &self.owner_forwarder {
+            use crate::grpc::forward::{Relayed, Route};
+            if let Route::Owner { node, address } = forwarder.route(&req.workflow_id, &metadata) {
+                debug!(
+                    workflow_id = %req.workflow_id,
+                    owner = %node.as_str(),
+                    peer = %address,
+                    "Relaying a query to the workflow's owner"
+                );
+                match forwarder
+                    .query_workflow(
+                        &node,
+                        &address,
+                        &metadata,
+                        req,
+                        received_at,
+                        std::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS),
+                    )
+                    .await
+                {
+                    Relayed::Answered(answer) => return answer,
+                    // The owner is gone, or does not know the call: asked
+                    // here, as before relaying existed.
+                    Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+                }
+            }
         }
 
         // The target run, if the caller may see it. A query runs a handler
@@ -2407,8 +2454,9 @@ impl WorkflowServiceTrait for WorkflowService {
         &self,
         request: Request<UpdateWorkflowRequest>,
     ) -> Result<Response<UpdateWorkflowResponse>, Status> {
+        let received_at = std::time::Instant::now();
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
 
         debug!(
             workflow_id = %req.workflow_id,
@@ -2430,6 +2478,33 @@ impl WorkflowServiceTrait for WorkflowService {
             &format!("the arguments of update {:?}", req.update_type),
             req.args.len(),
         )?;
+
+        // Asked on the engine that owns the run, as a query is.
+        if let Some(forwarder) = &self.owner_forwarder {
+            use crate::grpc::forward::{Relayed, Route};
+            if let Route::Owner { node, address } = forwarder.route(&req.workflow_id, &metadata) {
+                debug!(
+                    workflow_id = %req.workflow_id,
+                    owner = %node.as_str(),
+                    peer = %address,
+                    "Relaying an update to the workflow's owner"
+                );
+                match forwarder
+                    .update_workflow(
+                        &node,
+                        &address,
+                        &metadata,
+                        req,
+                        received_at,
+                        std::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS),
+                    )
+                    .await
+                {
+                    Relayed::Answered(answer) => return answer,
+                    Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+                }
+            }
+        }
 
         // The target run, if the caller may see it. An update mutates the
         // target's state through its journal.

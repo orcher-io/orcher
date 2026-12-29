@@ -1857,6 +1857,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         ),
     )))
     .with_payload_limits(config.limits.payload_limits());
+    // A query or update is answered by the engine that owns its run.
+    let workflow_service = match owner_forwarder.clone() {
+        Some(forwarder) => workflow_service.with_owner_forwarder(forwarder),
+        None => workflow_service,
+    };
 
     // A client waiting on a run's result here hears of its end on another
     // engine when that engine says so, not at its next look (#280).

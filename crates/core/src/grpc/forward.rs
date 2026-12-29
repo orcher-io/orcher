@@ -17,6 +17,10 @@
 //! the whole request is relayed there and the owner's answer is returned
 //! unchanged; otherwise it is handled here.
 //!
+//! A query or update a client asks of a run is relayed to the run's owner
+//! too: only the owner hands out the run's activations, which carry the
+//! question to a worker, so asked anywhere else it waited unanswered.
+//!
 //! An actor operation's completion is relayed the same way, to the node that
 //! admitted the operation: its invoker waits there, and its operation id names
 //! that node.
@@ -71,15 +75,17 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardMap, ShardOwnership};
 use orcher_proto::orcher::v1::actor_service_client::ActorServiceClient;
 use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
+use orcher_proto::orcher::v1::workflow_service_client::WorkflowServiceClient;
 use orcher_proto::orcher::v1::{
     AppendRunStreamRequest, AppendRunStreamResponse, CheckpointWorkflowExecutionRequest,
     CheckpointWorkflowExecutionResponse, CompleteActorOperationRequest,
     CompleteActorOperationResponse, CompleteWorkflowExecutionRequest,
     CompleteWorkflowExecutionResponse, DeleteStateRequest, DeleteStateResponse,
     InvokeOperationRequest, InvokeOperationResponse, PollWorkflowExecutionRequest,
-    PollWorkflowExecutionResponse, ReadActorStreamRequest, ReadActorStreamResponse,
-    ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse, SetStateRequest,
-    SetStateResponse,
+    PollWorkflowExecutionResponse, QueryWorkflowRequest, QueryWorkflowResponse,
+    ReadActorStreamRequest, ReadActorStreamResponse, ReleaseWorkflowExecutionRequest,
+    ReleaseWorkflowExecutionResponse, SetStateRequest, SetStateResponse, UpdateWorkflowRequest,
+    UpdateWorkflowResponse,
 };
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -121,6 +127,12 @@ const RPC_DELETE_STATE: &str = "DeleteState";
 const RPC_APPEND_ACTOR_STREAM: &str = "AppendRunStream";
 const RPC_READ_ACTOR_STREAM: &str = "ReadActorStream";
 const RPC_POLL_WORKFLOW_EXECUTION: &str = "PollWorkflowExecution";
+const RPC_QUERY_WORKFLOW: &str = "QueryWorkflow";
+const RPC_UPDATE_WORKFLOW: &str = "UpdateWorkflow";
+
+/// Beyond a relayed query's or update's own wait for its answer, for the
+/// owner to answer at its end.
+const QUESTION_RELAY_MARGIN: Duration = Duration::from_secs(5);
 
 /// Beyond a relayed poll's own wait, for the owner to answer at its end.
 const POLL_RELAY_MARGIN: Duration = Duration::from_secs(5);
@@ -505,6 +517,64 @@ impl OwnerForwarder {
             |channel, limit, request| async move {
                 execution_client(channel, limit)
                     .poll_workflow_execution(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay a `QueryWorkflow` to `owner` at `address`, the node that hands
+    /// out the run's activations, one of which carries the query to a worker.
+    /// `waits` is how long the owner waits for the answer; the relay may take
+    /// that long, and a little more.
+    pub async fn query_workflow(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: QueryWorkflowRequest,
+        received_at: Instant,
+        waits: Duration,
+    ) -> Relayed<QueryWorkflowRequest, QueryWorkflowResponse> {
+        self.relay(
+            RPC_QUERY_WORKFLOW,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            waits + QUESTION_RELAY_MARGIN,
+            |channel, limit, request| async move {
+                workflow_client(channel, limit)
+                    .query_workflow(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay an `UpdateWorkflow` to `owner` at `address`, as
+    /// [`query_workflow`](Self::query_workflow) does a query.
+    pub async fn update_workflow(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: UpdateWorkflowRequest,
+        received_at: Instant,
+        waits: Duration,
+    ) -> Relayed<UpdateWorkflowRequest, UpdateWorkflowResponse> {
+        self.relay(
+            RPC_UPDATE_WORKFLOW,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            waits + QUESTION_RELAY_MARGIN,
+            |channel, limit, request| async move {
+                workflow_client(channel, limit)
+                    .update_workflow(request)
                     .await
             },
         )
@@ -965,6 +1035,13 @@ impl OwnerForwarder {
 /// An `ExecutionService` client on `channel`, passing messages up to `limit`.
 fn execution_client(channel: Channel, limit: usize) -> ExecutionServiceClient<Channel> {
     ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit)
+}
+
+/// A `WorkflowService` client on `channel`, passing messages up to `limit`.
+fn workflow_client(channel: Channel, limit: usize) -> WorkflowServiceClient<Channel> {
+    WorkflowServiceClient::new(channel)
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit)
 }

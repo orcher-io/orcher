@@ -20,10 +20,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardId, ShardMap, StaticCluster};
 use orcher_core::engine::dispatch::PollingManager;
 use orcher_core::engine::queues::outbox::OutboxQueue;
 use orcher_core::engine::WorkflowCoordinator;
 use orcher_core::events::EventBus;
+use orcher_core::grpc::forward::{ForwardConfig, OwnerForwarder};
 use orcher_core::grpc::services::{ExecutionService, WorkflowService};
 use orcher_core::grpc::tenant::ORGANIZATION_METADATA_KEY;
 use orcher_core::workflows::{
@@ -62,6 +64,19 @@ async fn pool() -> PgPool {
 /// One engine's poll and completion paths, and its execution repository.
 async fn engine(
     pool: &PgPool,
+) -> (
+    Arc<ExecutionService>,
+    Arc<WorkflowService>,
+    Arc<WorkflowExecutionRepository>,
+) {
+    engine_relaying(pool, None).await
+}
+
+/// [`engine`], relaying queries and updates to their run's owner through
+/// `forwarder`.
+async fn engine_relaying(
+    pool: &PgPool,
+    forwarder: Option<Arc<OwnerForwarder>>,
 ) -> (
     Arc<ExecutionService>,
     Arc<WorkflowService>,
@@ -126,6 +141,10 @@ async fn engine(
         exec_repo.clone(),
     )
     .with_event_support(journal_repo.clone(), polling_manager.clone());
+    let workflows = match forwarder {
+        Some(forwarder) => workflows.with_owner_forwarder(forwarder),
+        None => workflows,
+    };
     let service = ExecutionService::new(
         Arc::new(command_processor),
         polling_manager,
@@ -175,7 +194,11 @@ struct Run {
 
 /// A running workflow of `organization`, alone on a task queue of its own.
 async fn run(pool: &PgPool, organization: Uuid) -> Run {
-    let id = Uuid::new_v4();
+    run_with_id(pool, organization, Uuid::new_v4()).await
+}
+
+/// [`run`], with workflow id `id`.
+async fn run_with_id(pool: &PgPool, organization: Uuid, id: Uuid) -> Run {
     let execution_id = Uuid::new_v4().to_string();
     let task_queue = format!("answers-{}", Uuid::new_v4().simple());
     sqlx::query(
@@ -527,6 +550,191 @@ async fn another_organizations_query_answer_is_refused() {
         .respond_query_task(as_org(ours.organization, respond(&our_token, "state")))
         .await
         .expect("our worker answers");
+    let answered = tokio::time::timeout(Duration::from_secs(5), queried)
+        .await
+        .expect("the query is answered")
+        .expect("query task")
+        .expect("query answered")
+        .into_inner();
+    assert_eq!(answered.result, b"state");
+}
+
+/// Two engines, as `this` sees them, splitting the shards by range, with the
+/// second reachable at `b_address`.
+struct TwoEngines {
+    view: StaticCluster,
+    b: NodeId,
+    b_address: String,
+}
+
+impl Membership for TwoEngines {
+    fn this_node(&self) -> &NodeId {
+        self.view.this_node()
+    }
+    fn live_nodes(&self) -> Vec<NodeId> {
+        self.view.live_nodes()
+    }
+}
+impl ShardMap for TwoEngines {
+    fn shard_of(&self, workflow_id: &str) -> ShardId {
+        self.view.shard_of(workflow_id)
+    }
+    fn owner_of(&self, shard: ShardId) -> Option<NodeId> {
+        self.view.owner_of(shard)
+    }
+    fn owns(&self, shard: ShardId) -> bool {
+        self.view.owns(shard)
+    }
+}
+impl PeerDirectory for TwoEngines {
+    fn address_of(&self, node: &NodeId) -> Option<String> {
+        (node == &self.b).then(|| self.b_address.clone())
+    }
+}
+
+/// Engine `b`, serving its workflow service on a local port, and engine `a`,
+/// which relays to it; and a running workflow of a new organization on a
+/// shard `b` owns. Returns a's workflow service, b's engine, and the run.
+async fn two_engines_and_a_run_owned_by_b(
+    pool: &PgPool,
+) -> (
+    Arc<WorkflowService>,
+    (
+        Arc<ExecutionService>,
+        Arc<WorkflowService>,
+        Arc<WorkflowExecutionRepository>,
+    ),
+    Run,
+) {
+    use orcher_proto::orcher::v1::workflow_service_server::WorkflowServiceServer;
+    let names = Uuid::new_v4().simple().to_string();
+    let (a, b) = (
+        NodeId::new(format!("answers-{names}-a")),
+        NodeId::new(format!("answers-{names}-b")),
+    );
+    let b_engine = engine(pool).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let b_address = listener.local_addr().unwrap().to_string();
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .expect("incoming");
+    let served = b_engine.1.clone();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(WorkflowServiceServer::from_arc(served))
+            .serve_with_incoming(incoming)
+            .await
+            .expect("engine b's server");
+    });
+    let a_view = Arc::new(TwoEngines {
+        view: StaticCluster::new(
+            a.clone(),
+            vec![a.clone(), b.clone()],
+            orcher_cluster::DEFAULT_VSHARDS,
+        ),
+        b: b.clone(),
+        b_address,
+    });
+    let (_, a_workflows, _) = engine_relaying(
+        pool,
+        Some(Arc::new(OwnerForwarder::new(
+            a_view.clone(),
+            ForwardConfig::default(),
+        ))),
+    )
+    .await;
+    let id = loop {
+        let id = Uuid::new_v4();
+        if a_view.owner_of(a_view.shard_of(&id.to_string())) == Some(b.clone()) {
+            break id;
+        }
+    };
+    let run = run_with_id(pool, organization(pool).await, id).await;
+    (a_workflows, b_engine, run)
+}
+
+/// An update asked on an engine that does not own its run waits on the
+/// owner, the only engine that hands out the run's activations, and the
+/// owner's worker answers it. Before, it waited on the engine it reached,
+/// where no activation ever carried it, until it timed out.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_asked_of_another_engine_is_answered_by_the_runs_owner() {
+    let pool = pool().await;
+    let (a_workflows, (b_executions, b_workflows, b_repo), run) =
+        two_engines_and_a_run_owned_by_b(&pool).await;
+
+    let asked = ask(&a_workflows, &run, "relayed");
+    updates_waiting(&b_workflows, &run, 1).await;
+    assert!(
+        a_workflows
+            .pending_updates()
+            .questions_for(&run.execution_id)
+            .is_empty(),
+        "the update also waits on the engine it reached"
+    );
+    let token = claim(&b_repo, &run).await;
+    b_executions
+        .respond_update_task(as_org(
+            run.organization,
+            respond(&token, vec![answer("relayed", "approved")]),
+        ))
+        .await
+        .expect("the owner's worker answers");
+    assert_eq!(returned(asked).await, b"approved");
+}
+
+/// A query, too, is asked of the run's owner and answered there.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_query_asked_of_another_engine_is_answered_by_the_runs_owner() {
+    let pool = pool().await;
+    let (a_workflows, (b_executions, b_workflows, b_repo), run) =
+        two_engines_and_a_run_owned_by_b(&pool).await;
+
+    let queried = {
+        let request = as_org(
+            run.organization,
+            QueryWorkflowRequest {
+                workflow_id: run.id.to_string(),
+                execution_id: run.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                query_type: "state".to_string(),
+                ..Default::default()
+            },
+        );
+        tokio::spawn(async move { a_workflows.query_workflow(request).await })
+    };
+    let mut query_id = None;
+    for _ in 0..200 {
+        query_id = b_workflows
+            .pending_queries()
+            .questions_for(&run.execution_id)
+            .first()
+            .map(|q| q.query_id.clone());
+        if query_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let query_id = query_id.expect("the query waits on the owner");
+    let token = claim(&b_repo, &run).await;
+    b_executions
+        .respond_query_task(as_org(
+            run.organization,
+            RespondQueryTaskRequest {
+                task_token: token,
+                namespace: NAMESPACE.to_string(),
+                query_results: vec![QueryResult {
+                    query_id,
+                    result_type: 1,
+                    result: Some(query_result::Result::Answer(b"state".to_vec())),
+                }],
+            },
+        ))
+        .await
+        .expect("the owner's worker answers");
     let answered = tokio::time::timeout(Duration::from_secs(5), queried)
         .await
         .expect("the query is answered")

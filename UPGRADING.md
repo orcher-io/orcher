@@ -9,6 +9,15 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- **Clusters: queries and updates reach the run's engine.** With
+  clustering on, a query or update asked of an engine that did not own the
+  run waited there until it timed out, because only the owner hands out the
+  activations that carry it to a worker. Behind a balancer with two engines
+  about half of them failed. The engine that receives one now relays it to
+  the owner, with the caller's credentials, as it does completions and actor
+  calls. An owner that cannot be reached is asked nothing, and the question
+  is asked where it arrived, as before. Nothing to migrate.
+
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
   start a child there, for example) was handed out again at once each time
