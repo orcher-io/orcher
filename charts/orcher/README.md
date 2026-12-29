@@ -70,9 +70,9 @@ An install is refused, with a message that names the value to change, when:
   installed. A shard database can be added, but never removed. This check
   reads the installed release from the cluster, so it runs only under
   `helm install` and `helm upgrade`, not where the chart is rendered with
-  `helm template` (Argo CD, or a `--dry-run` without a cluster). Flux's Helm
-  controller installs and upgrades as Helm does, so the check runs there. There the
-  engines still refuse to start with a database removed.
+  `helm template` (Argo CD, or a `--dry-run` without a cluster); there the
+  engines still refuse to start with a database removed. Flux's Helm
+  controller installs and upgrades as Helm does, so the check runs there.
 - **Values.** A value does not match `values.schema.json`, for example a log
   format the engine does not take.
 

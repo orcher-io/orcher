@@ -7,12 +7,14 @@ metadata:
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
-  {{- else if and (lookup "v1" "Namespace" "" .Release.Namespace) (not (lookup "apps/v1" "Deployment" .Release.Namespace (include "orcher.fullname" .))) }}
-  # A first install starts at the autoscaler's minimum, not at one engine.
-  # After that the autoscaler owns the count. Rendered without a cluster
-  # (helm template, Argo CD) the field is left out, and the autoscaler
-  # raises the count from one within a few seconds.
-  replicas: {{ .Values.autoscaling.minReplicas }}
+  {{- else if lookup "v1" "Namespace" "" .Release.Namespace }}
+  {{- $current := lookup "apps/v1" "Deployment" .Release.Namespace (include "orcher.fullname" .) }}
+  # The autoscaler owns the count. A first install starts at its minimum;
+  # an upgrade writes the count the autoscaler has set, since leaving the
+  # field out would let Kubernetes set it back to one. Rendered without a
+  # cluster (helm template, Argo CD) the field is always left out, and the
+  # autoscaler raises the count from one within a few seconds.
+  replicas: {{ dig "spec" "replicas" .Values.autoscaling.minReplicas $current }}
   {{- end }}
   {{- if .Values.upgrade.recreate }}
   # This upgrade's UPGRADING note says to stop every old engine first.
