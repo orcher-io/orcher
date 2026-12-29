@@ -172,6 +172,12 @@ impl Connections {
         self.stopping.store(true, Ordering::Release);
         let mut open = self.open.lock().expect("connections lock");
         for (key, connection) in open.iter_mut() {
+            // A connection with no call may have one on its way as the server
+            // stops: give it a quiet time to be answered or refused by the
+            // server's own close, rather than cut it at once.
+            if connection.calls.is_empty() {
+                connection.close.mark_write();
+            }
             self.close_when_quiet(*key, connection);
         }
     }
