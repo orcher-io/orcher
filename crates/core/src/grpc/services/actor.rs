@@ -860,6 +860,9 @@ impl ActorService for ActorServiceImpl {
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
         let (metadata, _, mut req) = request.into_parts();
+        // How long the caller waits for the answer; 0 is as long as the
+        // engine waits for a worker, its completion timeout.
+        let wait = (req.timeout_ms > 0).then(|| std::time::Duration::from_millis(req.timeout_ms));
 
         // The instance's operations are queued one after another on the node
         // owning it, so the invoke is made there. The owner answers once a
@@ -875,7 +878,10 @@ impl ActorService for ActorServiceImpl {
                 owner = %node.as_str(),
                 "Relaying actor invoke to the instance's owner"
             );
-            let relay_timeout = self.router.completion_timeout() + forwarder.default_timeout();
+            let relay_timeout = wait
+                .unwrap_or_else(|| self.router.completion_timeout())
+                .min(self.router.completion_timeout())
+                + forwarder.default_timeout();
             match forwarder
                 .invoke_operation(&node, &address, &metadata, req, start_time, relay_timeout)
                 .await
@@ -967,8 +973,53 @@ impl ActorService for ActorServiceImpl {
                     req.actor_name, req.key, req.operation, operation_id
                 );
 
-                // Wait for result from service
-                match result_rx.await {
+                // Until the caller stops waiting, by hanging up or at its
+                // timeout: then what no worker has taken yet does not run.
+                let mut waiting = GiveUpOnDrop {
+                    router: Some(self.router.clone()),
+                    operation_id: operation_id.clone(),
+                };
+                let answered = match wait {
+                    Some(wait) => {
+                        let left = wait.saturating_sub(start_time.elapsed());
+                        tokio::time::timeout(left, result_rx).await.ok()
+                    }
+                    None => Some(result_rx.await),
+                };
+                let Some(answered) = answered else {
+                    waiting.router = None;
+                    let ran = !self.router.give_up(&operation_id).await;
+                    let duration_ms = start_time.elapsed().as_millis() as u64;
+                    warn!(
+                        actor = %req.actor_name,
+                        key = %req.key,
+                        operation = %req.operation,
+                        execution_id = %execution_id,
+                        timeout_ms = req.timeout_ms,
+                        ran,
+                        "Actor call timed out"
+                    );
+                    return Ok(Response::new(InvokeOperationResponse {
+                        result: Vec::new(),
+                        status: ExecutionStatus::Timeout as i32,
+                        error_message: if ran {
+                            format!(
+                                "no answer within {} ms; a worker had taken the operation, and it runs to its end",
+                                req.timeout_ms
+                            )
+                        } else {
+                            format!(
+                                "no answer within {} ms; no worker had taken the operation, and it will not run",
+                                req.timeout_ms
+                            )
+                        },
+                        error_code: "TIMEOUT".to_string(),
+                        execution_id,
+                        duration_ms,
+                    }));
+                };
+                waiting.router = None;
+                match answered {
                     Ok(Ok(result)) => {
                         let duration_ms = start_time.elapsed().as_millis() as u64;
                         info!(
@@ -1287,6 +1338,27 @@ impl PollRegistration for CurrentRegistration {
 /// operation id alone, so a worker of any organization was handed any
 /// organization's operation, and any caller that learned an operation id could
 /// complete it with a result of its choosing.
+/// Gives up an actor call's operation when the call ends without its
+/// answer, its caller having hung up: see [`ActorRouter::give_up`].
+struct GiveUpOnDrop {
+    router: Option<Arc<ActorRouter>>,
+    operation_id: String,
+}
+
+impl Drop for GiveUpOnDrop {
+    fn drop(&mut self) {
+        let Some(router) = self.router.take() else {
+            return;
+        };
+        let operation_id = std::mem::take(&mut self.operation_id);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                router.give_up(&operation_id).await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tenancy {
     use super::*;
@@ -1558,5 +1630,128 @@ mod tenancy {
         let done = complete(&service, &taken[0].operation_id, first, b"ok").await;
         assert!(done.success, "{}", done.error_message);
         assert_eq!(invocation.await.expect("invocation task").result, b"ok");
+    }
+
+    async fn call(
+        service: &ActorServiceImpl,
+        key: &str,
+        organization: Uuid,
+        timeout_ms: u64,
+    ) -> InvokeOperationResponse {
+        service
+            .invoke_operation(from(
+                InvokeOperationRequest {
+                    actor_name: ACTOR.to_string(),
+                    key: key.to_string(),
+                    operation: OPERATION.to_string(),
+                    timeout_ms,
+                    ..Default::default()
+                },
+                organization,
+            ))
+            .await
+            .expect("invoke")
+            .into_inner()
+    }
+
+    /// A call no worker takes within its `timeout_ms` is answered TIMEOUT
+    /// then, and its operation is not run later: the key's next call is
+    /// the one a worker is handed.
+    #[tokio::test]
+    async fn a_call_no_worker_took_in_time_times_out_and_does_not_run() {
+        let service = service();
+        let org = Uuid::new_v4();
+        register(&service, "worker", org).await;
+
+        let started = tokio::time::Instant::now();
+        let timed_out = call(&service, "acct", org, 300).await;
+        assert_eq!(timed_out.status, ExecutionStatus::Timeout as i32);
+        assert_eq!(timed_out.error_code, "TIMEOUT");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(service.router().pending_results_count(), 0);
+
+        let caller = service.clone();
+        let next = tokio::spawn(async move { call(&caller, "acct", org, 5_000).await });
+        let taken = poll(&service, "worker", org, 2_000).await;
+        assert_eq!(taken.len(), 1, "only the waited-for call is handed out");
+        assert!(
+            complete(&service, &taken[0].operation_id, org, b"ok")
+                .await
+                .success
+        );
+        let answered = next.await.expect("call");
+        assert_eq!(answered.result, b"ok");
+        assert!(poll(&service, "worker", org, 100).await.is_empty());
+    }
+
+    /// A call whose worker is still running its operation at `timeout_ms`
+    /// is answered TIMEOUT, but the operation keeps its instance until it
+    /// ends: the key's next operation does not start beside it.
+    #[tokio::test]
+    async fn a_timed_out_call_s_running_operation_keeps_its_instance() {
+        let service = service();
+        let org = Uuid::new_v4();
+        register(&service, "worker", org).await;
+
+        let caller = service.clone();
+        let first = tokio::spawn(async move { call(&caller, "acct", org, 400).await });
+        let taken = poll(&service, "worker", org, 2_000).await;
+        assert_eq!(taken.len(), 1);
+        let timed_out = first.await.expect("call");
+        assert_eq!(timed_out.status, ExecutionStatus::Timeout as i32);
+
+        let caller = service.clone();
+        let second = tokio::spawn(async move { call(&caller, "acct", org, 5_000).await });
+        assert!(
+            poll(&service, "worker", org, 300).await.is_empty(),
+            "the key is still held by the running operation"
+        );
+        assert!(
+            complete(&service, &taken[0].operation_id, org, b"late")
+                .await
+                .success
+        );
+        let next = poll(&service, "worker", org, 2_000).await;
+        assert_eq!(next.len(), 1, "the next operation starts once it ended");
+        assert!(
+            complete(&service, &next[0].operation_id, org, b"second")
+                .await
+                .success
+        );
+        assert_eq!(second.await.expect("call").result, b"second");
+    }
+
+    /// A call queued behind its instance's running operation, whose caller
+    /// stops waiting, never runs.
+    #[tokio::test]
+    async fn a_queued_call_whose_caller_stopped_waiting_never_runs() {
+        let service = service();
+        let org = Uuid::new_v4();
+        register(&service, "worker", org).await;
+
+        let caller = service.clone();
+        let first = tokio::spawn(async move { call(&caller, "acct", org, 5_000).await });
+        let taken = poll(&service, "worker", org, 2_000).await;
+        assert_eq!(taken.len(), 1);
+
+        let queued = call(&service, "acct", org, 200).await;
+        assert_eq!(queued.status, ExecutionStatus::Timeout as i32);
+        // And one whose caller hangs up.
+        let caller = service.clone();
+        let hung_up = tokio::spawn(async move { call(&caller, "acct", org, 0).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        hung_up.abort();
+        let _ = hung_up.await;
+
+        assert!(
+            complete(&service, &taken[0].operation_id, org, b"one")
+                .await
+                .success
+        );
+        assert_eq!(first.await.expect("call").result, b"one");
+        assert!(
+            poll(&service, "worker", org, 300).await.is_empty(),
+            "neither queued call is handed out"
+        );
     }
 }

@@ -1142,6 +1142,19 @@ impl ActorRouter {
             response_tx,
         } = op;
 
+        // Queued behind the instance's earlier operations, and its caller
+        // stopped waiting meanwhile (it hung up, or its timeout passed): no
+        // one would read its answer, so it does not run.
+        if response_tx.is_closed() {
+            debug!(
+                operation_id,
+                actor = %actor_name,
+                key = %key,
+                "Actor operation dropped before it ran: its caller no longer waits"
+            );
+            return futures::future::Either::Left(std::future::ready(()));
+        }
+
         // Queued behind the instance's earlier operations when the engine
         // began to stop: it never ran, and its caller may call again.
         if self.is_stopping() {
@@ -1264,6 +1277,37 @@ impl ActorRouter {
                 shared_in_flight.remove_if(&actor_key, |_, count| *count == 0);
             }
         })
+    }
+
+    /// The caller of `operation_id` no longer waits for it: it hung up, or
+    /// the time it asked to wait passed. One no worker has taken yet does
+    /// not run, and its instance moves on at once; true then. One a worker
+    /// has taken runs to its end, holding its instance as before, since
+    /// failing it early would start the instance's next operation beside
+    /// it; its answer goes to no one. One still queued behind its
+    /// instance's earlier operations is dropped when its turn comes.
+    pub async fn give_up(&self, operation_id: &str) -> bool {
+        if !self.pending_results.contains_key(operation_id) {
+            return false;
+        }
+        if !self.ready.withdraw(operation_id).await {
+            return false;
+        }
+        let gate = self
+            .pending_results
+            .get(operation_id)
+            .map(|entry| entry.gate.clone());
+        if let Some(gate) = gate {
+            gate.end().await;
+        }
+        let given_up = self.pending_results.remove(operation_id).is_some();
+        if given_up {
+            debug!(
+                operation_id,
+                "Actor operation withdrawn before a worker took it: its caller no longer waits"
+            );
+        }
+        given_up
     }
 
     /// Fail each operation admitted here whose answer will not come: the
@@ -1817,8 +1861,9 @@ mod tests {
     #[tokio::test]
     async fn shared_operations_dispatch_concurrently() {
         let router = ActorRouter::new();
+        let mut waiting = Vec::new();
         for i in 0..3 {
-            invoke(&router, &format!("read{}", i), OperationMode::Shared).await;
+            waiting.push(invoke(&router, &format!("read{}", i), OperationMode::Shared).await);
         }
 
         // All three shared ops are dispatchable before ANY completion.
@@ -1832,13 +1877,13 @@ mod tests {
     #[tokio::test]
     async fn exclusive_is_a_barrier_for_shared_batches() {
         let router = ActorRouter::new();
-        invoke(&router, "read1", OperationMode::Shared).await;
-        invoke(&router, "read2", OperationMode::Shared).await;
+        let _waiting1 = invoke(&router, "read1", OperationMode::Shared).await;
+        let _waiting2 = invoke(&router, "read2", OperationMode::Shared).await;
         // Let the batch open before the barrier arrives.
         let shared = poll_n(&router, 2).await;
 
-        invoke(&router, "write", OperationMode::Exclusive).await;
-        invoke(&router, "read3", OperationMode::Shared).await;
+        let _waiting3 = invoke(&router, "write", OperationMode::Exclusive).await;
+        let _waiting4 = invoke(&router, "read3", OperationMode::Shared).await;
 
         // The exclusive op is NOT dispatchable while the batch is in flight,
         // and read3 queues behind the exclusive (no starvation).
@@ -1895,7 +1940,7 @@ mod tests {
     #[tokio::test]
     async fn an_operation_begun_on_is_not_handed_back() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting5 = invoke(&router, "op", OperationMode::Exclusive).await;
         let op = poll_n(&router, 1).await.remove(0);
 
         assert_eq!(
@@ -1924,7 +1969,7 @@ mod tests {
     #[tokio::test]
     async fn only_its_own_state_calls_begin_an_operation() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting6 = invoke(&router, "op", OperationMode::Exclusive).await;
         let op = poll_n(&router, 1).await.remove(0);
         router.begun(None, ACTOR, KEY, "another-execution");
         router.begun(None, "OtherActor", KEY, &op.execution_id);
@@ -2026,7 +2071,7 @@ mod tests {
     #[tokio::test]
     async fn a_stopping_engine_hands_out_nothing() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting7 = invoke(&router, "op", OperationMode::Exclusive).await;
         router.stopping.store(true, Ordering::Release);
         let ops = router
             .poll_operations(
@@ -2043,7 +2088,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_completion_is_rejected() {
         let router = ActorRouter::new();
-        invoke(&router, "op", OperationMode::Exclusive).await;
+        let _waiting8 = invoke(&router, "op", OperationMode::Exclusive).await;
         let ops = poll_n(&router, 1).await;
 
         complete_ok(&router, &ops[0].operation_id).await;
@@ -2061,7 +2106,7 @@ mod tests {
         let router = ActorRouter::new();
         assert!(!router.state_writes_blocked(ACTOR, KEY));
 
-        invoke(&router, "read", OperationMode::Shared).await;
+        let _waiting9 = invoke(&router, "read", OperationMode::Shared).await;
         let ops = poll_n(&router, 1).await;
         assert!(router.state_writes_blocked(ACTOR, KEY));
 
@@ -2080,7 +2125,7 @@ mod tests {
     #[tokio::test]
     async fn exclusive_operations_do_not_block_state_writes() {
         let router = ActorRouter::new();
-        invoke(&router, "write", OperationMode::Exclusive).await;
+        let _waiting10 = invoke(&router, "write", OperationMode::Exclusive).await;
         poll_n(&router, 1).await;
         assert!(!router.state_writes_blocked(ACTOR, KEY));
     }
@@ -2185,7 +2230,7 @@ mod tests {
     #[tokio::test]
     async fn different_keys_are_independent() {
         let router = ActorRouter::new();
-        router
+        let _waiting_a = router
             .invoke_operation(
                 ACTOR.to_string(),
                 "key-a".to_string(),
@@ -2197,7 +2242,7 @@ mod tests {
             )
             .await
             .unwrap();
-        router
+        let _waiting_b = router
             .invoke_operation(
                 ACTOR.to_string(),
                 "key-b".to_string(),
@@ -2221,7 +2266,7 @@ mod tests {
 
         // Two operations on two different actors, on independent keys so both
         // are dispatchable at once.
-        router
+        let _waiting_cart = router
             .invoke_operation(
                 "CartActor".to_string(),
                 "cart-1".to_string(),
@@ -2233,7 +2278,7 @@ mod tests {
             )
             .await
             .unwrap();
-        router
+        let _waiting_order = router
             .invoke_operation(
                 "OrderActor".to_string(),
                 "order-1".to_string(),
