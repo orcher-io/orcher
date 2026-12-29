@@ -1088,6 +1088,17 @@ impl Ledger {
         Some((max, *state))
     }
 
+    /// Set aside up to `wanted` of the credit no request has asked for, for
+    /// the tasks a workflow completion on this session schedules (see
+    /// [`Shared::hand_scheduled_tasks`]). Given back with
+    /// [`answered`](Self::answered), as a request's share is.
+    fn reserve_up_to(&self, wanted: u32) -> u32 {
+        let mut state = self.state.lock().expect("ledger lock");
+        let free = state.credit.saturating_sub(state.claiming).min(wanted);
+        state.claiming += free;
+        free
+    }
+
     /// A request that asked for `max` has been answered (what it was handed
     /// is already taken from the credit). What it did not use is free again,
     /// for whichever request asks next.
@@ -1119,6 +1130,10 @@ struct Shared {
     settings: SessionSettings,
     out: mpsc::Sender<Result<EngineMessage, Status>>,
     held_runs: Mutex<HashSet<String>>,
+    /// The queue each activation pushed and not yet answered came from, by
+    /// run: the queue whose tasks its completion schedules are handed out
+    /// with the answer.
+    activation_queues: Mutex<HashMap<String, String>>,
     /// The actor handler registration the session made from its hello, if
     /// it declared handlers: polled under, kept alive while the stream is
     /// open, made again should it lapse, and ended with the session.
@@ -1389,6 +1404,16 @@ impl Shared {
                     };
                     match over_stream(self.delivery.activations(&self.caller, poll, max)).await {
                         Ok(items) => {
+                            {
+                                let mut queues = self
+                                    .activation_queues
+                                    .lock()
+                                    .expect("activation queues lock");
+                                for item in &items {
+                                    queues
+                                        .insert(item.execution_id.clone(), item.task_queue.clone());
+                                }
+                            }
                             self.push(ledger, items, engine_message::Message::Activation)
                                 .await
                         }
@@ -1456,6 +1481,40 @@ impl Shared {
             };
             pushed
         }
+    }
+
+    /// Hand out, on this session, the tasks a workflow completion scheduled
+    /// past the slots the worker offered with it (`offered`): started for
+    /// this worker in the completion, as eager tasks are, against the
+    /// `reserved` credit of `ledger` that was added to the slots, and pushed
+    /// as the ledger's claims are. The worker reserves its slots for eager
+    /// tasks from the credits it has not granted, and on a session it grants
+    /// all it has free, so without this nearly every task a completion
+    /// schedules waits for a claim of its own; when polling, the same slots
+    /// are offered with the completion. The answer keeps the tasks the
+    /// worker offered slots for.
+    async fn hand_scheduled_tasks(
+        &self,
+        mut answer: Result<Option<session_reply::Answer>, Status>,
+        ledger: &Ledger,
+        reserved: u32,
+        offered: u32,
+    ) -> Result<Option<session_reply::Answer>, Status> {
+        if let Ok(Some(session_reply::Answer::CompleteWorkflow(done))) = &mut answer {
+            let offered = usize::try_from(offered).unwrap_or(usize::MAX);
+            if done.eager_tasks.len() > offered {
+                let pushed = done.eager_tasks.split_off(offered);
+                self.watch_tasks(&pushed);
+                // A stream that ended meanwhile: the tasks were started for
+                // this worker process, and a resumed session hands back the
+                // ones it no longer holds, as it does pushed ones.
+                let _ = self
+                    .push(ledger, pushed, engine_message::Message::Task)
+                    .await;
+            }
+        }
+        ledger.answered(reserved);
+        answer
     }
 
     /// Watch the tasks about to be pushed for cancellation, until the worker
@@ -1599,6 +1658,7 @@ where
             settings,
             out,
             held_runs: Mutex::new(HashSet::new()),
+            activation_queues: Mutex::new(HashMap::new()),
             actor_registration: Mutex::new(actor_registration),
             running_tasks: Mutex::new(HashMap::new()),
             opened_at: session_id::opened_at(&accepted.session_id),
@@ -1896,17 +1956,79 @@ where
                         .expect("running tasks lock")
                         .remove(token);
                 }
+                let scheduled = self.credit_for_scheduled_tasks(&mut message);
                 let shared = Arc::clone(&self.shared);
                 self.replies.spawn(async move {
                     let answer = match fill_from_session(&shared.hello, &mut message) {
                         Ok(()) => shared.delivery.handle(&shared.caller, message).await,
                         Err(status) => Err(status),
                     };
+                    let answer = match scheduled {
+                        Some((ledger, reserved, offered)) => {
+                            shared
+                                .hand_scheduled_tasks(answer, &ledger, reserved, offered)
+                                .await
+                        }
+                        None => answer,
+                    };
                     reply_to(&shared, request_id, answer).await;
                 });
                 Ok(())
             }
         }
+    }
+
+    /// For a workflow completion, set aside the credit of the task ledger of
+    /// the queue its activation came from for the tasks it schedules past the
+    /// slots the worker offered with it, and offer that credit as slots too:
+    /// the ledger, the credit set aside and the slots the worker offered. See
+    /// [`Shared::hand_scheduled_tasks`]. None for any other message, or
+    /// when there is no such credit to give.
+    fn credit_for_scheduled_tasks(
+        &self,
+        message: &mut worker_message::Message,
+    ) -> Option<(Arc<Ledger>, u32, u32)> {
+        use worker_message::Message as M;
+        let execution_id = match message {
+            M::CompleteWorkflow(m) => m.execution_id.clone(),
+            M::FailWorkflow(m) => m.execution_id.clone(),
+            M::ReleaseWorkflow(m) => m.execution_id.clone(),
+            _ => return None,
+        };
+        let queue = self
+            .shared
+            .activation_queues
+            .lock()
+            .expect("activation queues lock")
+            .remove(&execution_id)?;
+        let M::CompleteWorkflow(m) = message else {
+            return None;
+        };
+        if self.draining || self.close_by.is_some() {
+            return None;
+        }
+        let scheduled = m
+            .commands
+            .iter()
+            .filter(|c| {
+                orcher_proto::orcher::v1::CommandType::try_from(c.command_type)
+                    == Ok(orcher_proto::orcher::v1::CommandType::ScheduleTask)
+            })
+            .count();
+        let offered = m.eager_task_slots;
+        let wanted = u32::try_from(scheduled)
+            .unwrap_or(u32::MAX)
+            .saturating_sub(offered);
+        if wanted == 0 {
+            return None;
+        }
+        let ledger = Arc::clone(self.ledgers.get(&(WorkKind::Task, queue))?);
+        let reserved = ledger.reserve_up_to(wanted);
+        if reserved == 0 {
+            return None;
+        }
+        m.eager_task_slots = offered.saturating_add(reserved);
+        Some((ledger, reserved, offered))
     }
 
     /// Apply one credit change, starting the request that serves its ledger
