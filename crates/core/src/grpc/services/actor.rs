@@ -1332,12 +1332,6 @@ impl PollRegistration for CurrentRegistration {
     }
 }
 
-/// An actor operation belongs to the organization that invoked it.
-///
-/// Operations wait in one queue shared by every tenant and are answered by
-/// operation id alone, so a worker of any organization was handed any
-/// organization's operation, and any caller that learned an operation id could
-/// complete it with a result of its choosing.
 /// Gives up an actor call's operation when the call ends without its
 /// answer, its caller having hung up: see [`ActorRouter::give_up`].
 struct GiveUpOnDrop {
@@ -1359,6 +1353,12 @@ impl Drop for GiveUpOnDrop {
     }
 }
 
+/// An actor operation belongs to the organization that invoked it.
+///
+/// Operations wait in one queue shared by every tenant and are answered by
+/// operation id alone, so a worker of any organization was handed any
+/// organization's operation, and any caller that learned an operation id could
+/// complete it with a result of its choosing.
 #[cfg(test)]
 mod tenancy {
     use super::*;
