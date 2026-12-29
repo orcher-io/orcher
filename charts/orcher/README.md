@@ -1,0 +1,91 @@
+# Orcher Helm chart
+
+Installs the Orcher engine as one cluster of engines on Kubernetes, on a
+PostgreSQL database you run yourself (a managed service, or an operator such
+as CloudNativePG). The chart installs no database.
+
+What it installs:
+
+- the engines (a Deployment, three at least), each named by its pod and
+  reached at its pod IP, so the cluster settings cannot be left out;
+- a migration Job that applies the schema before new engines start;
+- the API Service (gRPC and HTTP), a headless Service, and a separate
+  metrics Service;
+- a network policy, on by default;
+- an autoscaler, a disruption budget and a service account with no
+  Kubernetes API access;
+- optionally a Prometheus Operator ServiceMonitor.
+
+The dashboard is served by the engine itself on the HTTP port, beside the REST
+API and under the same API keys (`ui.enabled`, on by default).
+
+## Install
+
+Create a Secret with the database URL:
+
+```bash
+kubectl create namespace orcher
+kubectl -n orcher create secret generic orcher-db \
+  --from-literal=database-url='postgresql://orcher:PASSWORD@db.example.internal:5432/orcher'
+```
+
+The migration creates the `pg_stat_statements` extension, which needs a
+superuser the first time. Create it yourself first
+(`CREATE EXTENSION pg_stat_statements;` as a superuser) to run the migration
+as the database owner.
+
+Then install, naming the Secret and who may call the engines:
+
+```bash
+helm install orcher ./charts/orcher -n orcher \
+  --set database.existingSecret=orcher-db \
+  --set 'networkPolicy.callers[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=my-workers'
+```
+
+The install notes print the command that issues the first API key.
+
+## Checks
+
+An install is refused, with a message that names the value to change, when:
+
+- **Connections.** The engines could open more connections than PostgreSQL
+  allows at peak. Each engine opens `engine.pool.maxConnections`, up to 9
+  for change listeners, and one per shard database. With the autoscaler's
+  maximum of engines, that has to fit in `postgres.maxConnections` minus
+  `postgres.reservedConnections`. Set `postgres.maxConnections` to the
+  database's `max_connections`.
+- **Drain time.** `engine.drainSecs` is not below
+  `engine.terminationGracePeriodSeconds`.
+- **Authentication.** `auth.mode` is `none` without `auth.insecure`, or an
+  mTLS mode is set without TLS and client certificates.
+- **TLS.** TLS is on without a Secret.
+- **Disruption budget.** It would never let a node drain.
+- **Shard databases.** `database.shardCount` is lower than in the release
+  installed. A shard database can be added, but never removed.
+- **Values.** A value does not match `values.schema.json`, for example a log
+  format the engine does not take.
+
+## Upgrades
+
+The migration runs as a pre-upgrade hook. Then engines are replaced one at a
+time, and none are added, which is safe because a migration only adds to the
+schema: old engines keep working on it. When a release's UPGRADING note says
+to stop every old engine first, upgrade with `--set upgrade.recreate=true`.
+
+For Argo CD, Flux or Terraform, set `migrations.useHelmHooks=false`. The Job
+is then an ordinary resource named after the engine version, and engines that
+start before it finishes refuse the old schema and are restarted until it is
+there.
+
+## Shard databases
+
+Put a comma-separated list of the shard database URLs in the same Secret,
+under `shard-database-urls`, and set `database.shardCount` to the number of
+URLs. To add one, run the migration on it, append it to the list, raise the
+count, and upgrade. Never remove one or change the order.
+
+## Values
+
+Every value is described in `values.yaml`. The chart is 0.x until engine 1.0.
+Until then a value may still be renamed in a minor version, and the chart's
+notes in UPGRADING say so.

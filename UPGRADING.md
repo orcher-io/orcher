@@ -7,6 +7,14 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- **A Helm chart.** `charts/orcher` installs a cluster of engines on your own
+  PostgreSQL, with the migration as a hook, a network policy on by default,
+  and checks that refuse an install whose connections, drain time or
+  authentication would not work. See its README. The kustomize bundle in
+  `infra/k8s/deploy` stays as it is for now.
+
 ## 0.7.23
 
 - **Shard databases can be added.** Before, a run's database was worked

@@ -1,0 +1,50 @@
+{{- if .Values.migrations.enabled }}
+# Applies the schema before new engines start. Migrations only expand the
+# schema (CI checks it), so engines still running the old version keep
+# working on it while the rollout replaces them.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  {{- if .Values.migrations.useHelmHooks }}
+  name: {{ include "orcher.fullname" . }}-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  {{- else }}
+  # A new name per engine version, so Argo CD and Flux run it again.
+  name: {{ include "orcher.fullname" . }}-migrate-{{ default .Chart.AppVersion .Values.image.tag | replace "." "-" | trunc 20 | trimSuffix "-" }}
+  {{- end }}
+  labels:
+    {{- include "orcher.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "orcher.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "orcher.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "orcher.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "orcher.containerSecurityContext" . | nindent 12 }}
+          command: ["orcher-migrate", "run"]
+          env:
+            {{- include "orcher.databaseEnv" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+{{- end }}

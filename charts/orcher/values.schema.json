@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["database", "postgres", "engine", "auth", "autoscaling"],
+  "properties": {
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "database": {
+      "type": "object",
+      "required": ["existingSecret", "urlKey", "shardCount"],
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "urlKey": { "type": "string", "minLength": 1 },
+        "shardUrlsKey": { "type": "string", "minLength": 1 },
+        "shardCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "postgres": {
+      "type": "object",
+      "properties": {
+        "maxConnections": { "type": "integer", "minimum": 1 },
+        "reservedConnections": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "properties": {
+        "pool": {
+          "type": "object",
+          "properties": {
+            "maxConnections": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            "minConnections": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          }
+        },
+        "drainSecs": { "type": "integer", "minimum": 0 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "log": {
+          "type": "object",
+          "properties": {
+            "level": { "type": "string", "minLength": 1 },
+            "format": { "enum": ["compact", "json", "pretty", "bunyan"] }
+          }
+        },
+        "workerSessions": { "type": "boolean" },
+        "extraEnv": { "type": "array" },
+        "extraConfig": { "type": "string" }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["api-key", "oidc", "mtls", "api-key-and-mtls", "none"] },
+        "insecure": { "type": "boolean" }
+      }
+    },
+    "tls": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "existingSecret": { "type": "string" },
+        "requireClientCert": { "type": "boolean" },
+        "forwardDomain": { "type": "string" }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "dir": { "type": "string" }
+      }
+    },
+    "migrations": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "useHelmHooks": { "type": "boolean" },
+        "backoffLimit": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "upgrade": {
+      "type": "object",
+      "properties": { "recreate": { "type": "boolean" } }
+    },
+    "autoscaling": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minReplicas": { "type": "integer", "minimum": 1 },
+        "maxReplicas": { "type": "integer", "minimum": 1 },
+        "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "targetMemoryUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "service": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+        "grpcPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "callers": { "type": "array" },
+        "metricsScrapers": { "type": "array" },
+        "database": { "type": "array" },
+        "databasePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "extraEgress": { "type": "array" }
+      }
+    }
+  }
+}
