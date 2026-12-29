@@ -124,6 +124,18 @@ const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::
 #[derive(Clone, Copy)]
 struct AppliedApart;
 
+/// When answers that found no question waiting are handed to the other
+/// engines: at once, then again to the engines not reached yet as this
+/// engine's view of them catches up (a membership refresh, and the few
+/// seconds an engine that refused a connection is passed over). Well inside
+/// the 10 seconds a query waits.
+const PASS_ON_ANSWERS_AGAIN_AFTER: [std::time::Duration; 4] = [
+    std::time::Duration::ZERO,
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(3),
+];
+
 /// ExecutionService gRPC implementation
 ///
 /// Handles polling for workflow/task work and processing execution results.
@@ -2175,6 +2187,15 @@ impl ExecutionService {
                         )
                         .await;
                 }
+                // Questions this engine sent out in it, still unanswered, can
+                // go out again: handed back unrun, it carries them to no
+                // worker, and the next activation may be handed out elsewhere.
+                if let Some(queries) = &self.pending_queries {
+                    queries.uncarry(execution_id, activation);
+                }
+                if let Some(updates) = &self.pending_updates {
+                    updates.uncarry(execution_id, activation);
+                }
                 self.give_back_permit(
                     organization_id,
                     &task_queue,
@@ -2298,12 +2319,31 @@ impl ExecutionService {
         &self,
     ) -> orcher_storage::sharding::work_signals::PermitReturnedHook {
         let capacity = Arc::clone(&self.capacity_registry);
+        let queries = self.pending_queries.clone();
+        let updates = self.pending_updates.clone();
         Arc::new(move |execution_id: &str, activation: i64| {
             if capacity.release_activation_anywhere(execution_id, activation) {
                 debug!(
                     execution_id = %execution_id,
                     activation,
                     "Returned the permit of an activation completed on another engine"
+                );
+            }
+            // Questions this engine sent out in it wait no longer on it: it
+            // was handed back unrun, or completed elsewhere, with its answers
+            // handed on to this engine. Unanswered, they can go out again, or
+            // move to the run's owner.
+            let freed = queries
+                .as_ref()
+                .is_some_and(|q| q.uncarry(execution_id, activation))
+                | updates
+                    .as_ref()
+                    .is_some_and(|u| u.uncarry(execution_id, activation));
+            if freed {
+                debug!(
+                    execution_id = %execution_id,
+                    activation,
+                    "Questions carried by an activation settled on another engine can go out again"
                 );
             }
         })
@@ -3199,8 +3239,9 @@ impl ExecutionService {
         );
 
         // Resolve any query results piggybacked on this completion
+        let mut unmatched_queries = Vec::new();
         if !req.query_results.is_empty() {
-            self.resolve_query_results(&req.execution_id, &req.query_results);
+            unmatched_queries = self.resolve_query_results(&req.execution_id, &req.query_results);
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
@@ -3210,14 +3251,25 @@ impl ExecutionService {
         }
 
         // Resolve any update results piggybacked on this completion
+        let mut unmatched_updates = Vec::new();
         if !req.update_results.is_empty() {
-            self.resolve_update_results(&req.execution_id, &req.update_results)
+            unmatched_updates = self
+                .resolve_update_results(&req.execution_id, &req.update_results)
                 .await;
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
                 update_count = req.update_results.len(),
                 "Update results delivered via CompleteWorkflowExecution"
+            );
+        }
+        if let Some(metadata) = &metadata {
+            self.pass_on_answers(
+                metadata,
+                &req.task_token,
+                &req.namespace,
+                unmatched_queries,
+                unmatched_updates,
             );
         }
 
@@ -6386,7 +6438,7 @@ impl ExecutionServiceTrait for ExecutionService {
         )?;
 
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, req) = request.into_parts();
 
         debug!(
             namespace = %req.namespace,
@@ -6408,7 +6460,17 @@ impl ExecutionServiceTrait for ExecutionService {
             .await?;
 
         // Resolve pending queries — delivers results to waiting clients
-        self.resolve_query_results(&execution_id, &req.query_results);
+        let unmatched = self.resolve_query_results(&execution_id, &req.query_results);
+        // Answers handed on by another engine go no further.
+        if !metadata.contains_key(crate::grpc::forward::FORWARDED_BY_HEADER) {
+            self.pass_on_answers(
+                &metadata,
+                &req.task_token,
+                &req.namespace,
+                unmatched,
+                Vec::new(),
+            );
+        }
 
         info!(
             query_count = req.query_results.len(),
@@ -6436,7 +6498,7 @@ impl ExecutionServiceTrait for ExecutionService {
         )?;
 
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, req) = request.into_parts();
 
         debug!(
             namespace = %req.namespace,
@@ -6458,8 +6520,19 @@ impl ExecutionServiceTrait for ExecutionService {
             .await?;
 
         // Resolve pending updates — journals results and delivers to waiting clients
-        self.resolve_update_results(&execution_id, &req.update_results)
+        let unmatched = self
+            .resolve_update_results(&execution_id, &req.update_results)
             .await;
+        // Answers handed on by another engine go no further.
+        if !metadata.contains_key(crate::grpc::forward::FORWARDED_BY_HEADER) {
+            self.pass_on_answers(
+                &metadata,
+                &req.task_token,
+                &req.namespace,
+                Vec::new(),
+                unmatched,
+            );
+        }
 
         info!(
             update_count = req.update_results.len(),
@@ -7628,11 +7701,12 @@ impl ExecutionService {
         &self,
         execution_id: &str,
         query_results: &[orcher_proto::orcher::v1::QueryResult],
-    ) {
+    ) -> Vec<orcher_proto::orcher::v1::QueryResult> {
         let Some(ref registry) = self.pending_queries else {
-            return;
+            return Vec::new();
         };
 
+        let mut unmatched = Vec::new();
         for qr in query_results {
             if let Some(answering) = registry.answer(execution_id, &qr.query_id) {
                 answering.deliver(qr.clone());
@@ -7641,13 +7715,15 @@ impl ExecutionService {
                     "Query result delivered to waiting client"
                 );
             } else {
-                warn!(
+                debug!(
                     execution_id = %execution_id,
                     query_id = %qr.query_id,
-                    "Received a query result for no query of this run waiting"
+                    "Received a query result for no query of this run waiting here"
                 );
+                unmatched.push(qr.clone());
             }
         }
+        unmatched
     }
 
     /// Collect pending updates for a given execution_id from the shared registry.
@@ -7690,10 +7766,11 @@ impl ExecutionService {
         &self,
         execution_id: &str,
         update_results: &[orcher_proto::orcher::v1::UpdateResult],
-    ) {
+    ) -> Vec<orcher_proto::orcher::v1::UpdateResult> {
         let Some(ref registry) = self.pending_updates else {
-            return;
+            return Vec::new();
         };
+        let mut unmatched = Vec::new();
 
         let journal_service = JournalService::new(self.journal_repository.clone());
 
@@ -7771,13 +7848,105 @@ impl ExecutionService {
                     "Update result journaled and delivered to waiting client"
                 );
             } else {
-                warn!(
+                debug!(
                     execution_id = %execution_id,
                     update_id = %ur.update_id,
-                    "Received an update result for no update of this run waiting"
+                    "Received an update result for no update of this run waiting here"
                 );
+                unmatched.push(ur.clone());
             }
         }
+        unmatched
+    }
+
+    /// Hand the answers no question waits for here to the other engines.
+    ///
+    /// A question waits on the engine that handed out the activation carrying
+    /// it, and the worker's completion goes to the engine that owns the run.
+    /// The two are one engine, except for the moment engines disagree on
+    /// who owns the run, as one starts, stops or comes back; the answer then
+    /// reaches an engine with nothing waiting for it. Each other engine is
+    /// handed it once; the one whose question it answers journals and
+    /// delivers it, and the rest find nothing waiting and keep nothing.
+    ///
+    /// This engine's view of the others is the one that just disagreed: an
+    /// engine that came back moments ago may not be in it yet, or may still
+    /// be counted as refusing connections. So engines not reached are tried
+    /// again as the view catches up, for a few seconds, well inside the time
+    /// a question waits. Sent in the background: the completion does not
+    /// wait for it.
+    fn pass_on_answers(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        task_token: &[u8],
+        namespace: &str,
+        queries: Vec<orcher_proto::orcher::v1::QueryResult>,
+        updates: Vec<orcher_proto::orcher::v1::UpdateResult>,
+    ) {
+        if queries.is_empty() && updates.is_empty() {
+            return;
+        }
+        let Some(forwarder) = self.owner_forwarder.clone() else {
+            warn!(
+                queries = queries.len(),
+                updates = updates.len(),
+                "Received answers for no question waiting"
+            );
+            return;
+        };
+        let metadata = metadata.clone();
+        let task_token = task_token.to_vec();
+        let namespace = namespace.to_string();
+        tokio::spawn(async move {
+            use crate::grpc::forward::Relayed;
+            let mut reached: std::collections::HashSet<orcher_cluster::NodeId> =
+                std::collections::HashSet::new();
+            for wait in PASS_ON_ANSWERS_AGAIN_AFTER {
+                tokio::time::sleep(wait).await;
+                let received_at = std::time::Instant::now();
+                for (node, address) in forwarder.other_nodes() {
+                    if reached.contains(&node) {
+                        continue;
+                    }
+                    let mut sent = true;
+                    if !queries.is_empty() {
+                        let relayed = forwarder
+                            .respond_query_task(
+                                &node,
+                                &address,
+                                &metadata,
+                                RespondQueryTaskRequest {
+                                    task_token: task_token.clone(),
+                                    namespace: namespace.clone(),
+                                    query_results: queries.clone(),
+                                },
+                                received_at,
+                            )
+                            .await;
+                        sent &= matches!(relayed, Relayed::Answered(Ok(_)));
+                    }
+                    if !updates.is_empty() {
+                        let relayed = forwarder
+                            .respond_update_task(
+                                &node,
+                                &address,
+                                &metadata,
+                                RespondUpdateTaskRequest {
+                                    task_token: task_token.clone(),
+                                    namespace: namespace.clone(),
+                                    update_results: updates.clone(),
+                                },
+                                received_at,
+                            )
+                            .await;
+                        sent &= matches!(relayed, Relayed::Answered(Ok(_)));
+                    }
+                    if sent {
+                        reached.insert(node);
+                    }
+                }
+            }
+        });
     }
 
     /// Re-queue workflow execution for continuation after task completion

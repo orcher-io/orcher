@@ -84,8 +84,9 @@ use orcher_proto::orcher::v1::{
     InvokeOperationRequest, InvokeOperationResponse, PollWorkflowExecutionRequest,
     PollWorkflowExecutionResponse, QueryWorkflowRequest, QueryWorkflowResponse,
     ReadActorStreamRequest, ReadActorStreamResponse, ReleaseWorkflowExecutionRequest,
-    ReleaseWorkflowExecutionResponse, SetStateRequest, SetStateResponse, UpdateWorkflowRequest,
-    UpdateWorkflowResponse,
+    ReleaseWorkflowExecutionResponse, RespondQueryTaskRequest, RespondQueryTaskResponse,
+    RespondUpdateTaskRequest, RespondUpdateTaskResponse, SetStateRequest, SetStateResponse,
+    UpdateWorkflowRequest, UpdateWorkflowResponse,
 };
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -129,6 +130,8 @@ const RPC_READ_ACTOR_STREAM: &str = "ReadActorStream";
 const RPC_POLL_WORKFLOW_EXECUTION: &str = "PollWorkflowExecution";
 const RPC_QUERY_WORKFLOW: &str = "QueryWorkflow";
 const RPC_UPDATE_WORKFLOW: &str = "UpdateWorkflow";
+const RPC_RESPOND_QUERY_TASK: &str = "RespondQueryTask";
+const RPC_RESPOND_UPDATE_TASK: &str = "RespondUpdateTask";
 
 /// Beyond a relayed query's or update's own wait for its answer, for the
 /// owner to answer at its end.
@@ -398,6 +401,33 @@ impl OwnerForwarder {
         self.route_key(&canonical_workflow_id(workflow_id), metadata)
     }
 
+    /// The node that owns `workflow_id` now, and where to dial it, when that
+    /// is another node, whether or not the request in hand was relayed. For a
+    /// question waiting here that no activation has carried yet: ownership
+    /// can move while it waits, as engines start, stop and come back, and
+    /// the new owner hands out the activation that carries the question.
+    pub fn owner_elsewhere(&self, workflow_id: &str) -> Option<(NodeId, String)> {
+        let owner = self
+            .directory
+            .owner_of_key(&canonical_workflow_id(workflow_id))?;
+        if &owner == self.directory.this_node() {
+            return None;
+        }
+        let address = self.peers.address_of(&owner)?;
+        Some((owner, address))
+    }
+
+    /// Every other live node that can be dialed, with its address.
+    pub fn other_nodes(&self) -> Vec<(NodeId, String)> {
+        let this = self.directory.this_node();
+        self.directory
+            .live_nodes()
+            .into_iter()
+            .filter(|node| node != this)
+            .filter_map(|node| self.peers.address_of(&node).map(|address| (node, address)))
+            .collect()
+    }
+
     /// Where the request acting on `key`, carrying `metadata`, is handled, by
     /// the same rules as [`route`](Self::route). `key` is hashed as given.
     pub fn route_key(&self, key: &str, metadata: &MetadataMap) -> Route {
@@ -597,6 +627,64 @@ impl OwnerForwarder {
             |channel, limit, request| async move {
                 workflow_client(channel, limit)
                     .update_workflow(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Hand `node` at `address` the answers of a worker for questions that
+    /// do not wait here: the engine that handed out the activation holds
+    /// them, and while engines disagree on who owns the run, the worker's
+    /// completion can reach another. Relayed once; the receiver keeps them
+    /// if none of its questions match.
+    pub async fn respond_query_task(
+        &self,
+        node: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: RespondQueryTaskRequest,
+        received_at: Instant,
+    ) -> Relayed<RespondQueryTaskRequest, RespondQueryTaskResponse> {
+        self.relay(
+            RPC_RESPOND_QUERY_TASK,
+            Lane::Prompt,
+            node,
+            address,
+            metadata,
+            body,
+            received_at,
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .respond_query_task(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// As [`respond_query_task`](Self::respond_query_task), for updates.
+    pub async fn respond_update_task(
+        &self,
+        node: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: RespondUpdateTaskRequest,
+        received_at: Instant,
+    ) -> Relayed<RespondUpdateTaskRequest, RespondUpdateTaskResponse> {
+        self.relay(
+            RPC_RESPOND_UPDATE_TASK,
+            Lane::Prompt,
+            node,
+            address,
+            metadata,
+            body,
+            received_at,
+            self.config.default_timeout,
+            |channel, limit, request| async move {
+                execution_client(channel, limit)
+                    .respond_update_task(request)
                     .await
             },
         )
