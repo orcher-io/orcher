@@ -979,7 +979,7 @@ impl OwnerForwarder {
         use orcher_monitoring::metrics::sharding::record_forwarded_request as record;
         // Counted on its connection until the call ends, so the next call
         // goes to a connection with a stream to spare.
-        let (channel, _in_flight) = match self.channel(address, lane).await {
+        let (channel, in_flight) = match self.channel(address, lane).await {
             Ok(channel) => channel,
             Err(failure) if failure.refused => {
                 self.peers.mark_unreachable(owner);
@@ -1030,9 +1030,9 @@ impl OwnerForwarder {
         {
             Ok(answer) => answer,
             Err(_) => {
-                // A hung owner: drop the channel so the next relay reconnects
-                // rather than queueing on the same connection.
-                self.channels_for(lane).remove(address);
+                // A hung connection: dropped, so the next relay opens another
+                // rather than queueing on this one.
+                self.drop_connection(lane, address, &in_flight);
                 record(rpc, "timeout");
                 warn!(peer = %address, ?timeout, "the owner did not answer in time");
                 return Relayed::Answered(Err(Status::unavailable(format!(
@@ -1059,7 +1059,9 @@ impl OwnerForwarder {
             Err(status) if is_transport_failure(&status) => {
                 // The connection broke under the call. Whether the owner applied
                 // it is unknown, so it is not repeated here; the caller retries.
-                self.channels_for(lane).remove(address);
+                // Only this connection goes: the others to the peer are
+                // healthy until a call on them says otherwise.
+                self.drop_connection(lane, address, &in_flight);
                 record(rpc, "failed");
                 warn!(peer = %address, error = %status, "relay to the owner failed");
                 Relayed::Answered(Err(Status::unavailable(format!(
@@ -1095,6 +1097,16 @@ impl OwnerForwarder {
             Lane::Waits => &self.waiting_channels,
             Lane::Sessions => &self.session_channels,
         }
+    }
+
+    /// Drop the connection that `call` is counted on, and the peer's pool
+    /// once it has none left. Calls already on it keep their channel.
+    fn drop_connection(&self, lane: Lane, address: &str, call: &InFlight) {
+        let channels = self.channels_for(lane);
+        if let Some(mut pool) = channels.get_mut(address) {
+            pool.retain(|c| !Arc::ptr_eq(&c.in_flight, &call.0));
+        }
+        channels.remove_if(address, |_, pool| pool.is_empty());
     }
 
     /// A connection to `address` in `lane` with a stream to spare, opening
@@ -1970,6 +1982,28 @@ mod tests {
             connections(&f, &address, Lane::Waits),
             1,
             "the idle extra goes"
+        );
+    }
+
+    /// A broken connection is dropped alone; the peer's other connections
+    /// stay.
+    #[tokio::test]
+    async fn a_broken_connection_is_dropped_alone() {
+        let address = http2_peer().await;
+        let f = forwarder_with(ForwardConfig {
+            streams_per_connection: 1,
+            ..ForwardConfig::default()
+        });
+        let first = f.channel(&address, Lane::Waits).await.expect("connected");
+        let second = f.channel(&address, Lane::Waits).await.expect("connected");
+        assert_eq!(connections(&f, &address, Lane::Waits), 2);
+        f.drop_connection(Lane::Waits, &address, &first.1);
+        assert_eq!(connections(&f, &address, Lane::Waits), 1, "the other stays");
+        f.drop_connection(Lane::Waits, &address, &second.1);
+        assert_eq!(
+            connections(&f, &address, Lane::Waits),
+            0,
+            "and the pool goes"
         );
     }
 
