@@ -2216,3 +2216,57 @@ async fn requests_on_other_engines_end_when_this_engine_stops() {
         "asked to drain at once: {drain:?}"
     );
 }
+
+/// A request on another engine that brings a run after this engine began to
+/// stop does not push it to a session that is draining: the run is handed
+/// back for another poll, and the drain does not wait for the request.
+#[tokio::test]
+async fn a_run_brought_after_the_stop_is_handed_back() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_delay.lock().unwrap() = Duration::from_millis(600);
+    fake.elsewhere.lock().unwrap().insert(
+        "node-b".into(),
+        VecDeque::from([PollWorkflowExecutionResponse {
+            workflow_id: "late".into(),
+            execution_id: "late".into(),
+            task_queue: "orders".into(),
+            stream_entry_id: "step-1".into(),
+            ..Default::default()
+        }]),
+    );
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 4,
+            ..Default::default()
+        }])
+        .await;
+    until("node-b is asked", || {
+        fake.elsewhere_now.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(30));
+    let drain = tokio::time::timeout(Duration::from_millis(400), worker.receive.next()).await;
+    assert!(
+        matches!(
+            drain,
+            Ok(Some(Ok(EngineMessage {
+                message: Some(engine_message::Message::Drain(_)),
+                ..
+            })))
+        ),
+        "asked to drain before node-b answers: {drain:?}"
+    );
+    until("the late run is handed back", || {
+        fake.handled.lock().unwrap().iter().any(|m| {
+            matches!(m, worker_message::Message::ReleaseWorkflow(r)
+                if r.execution_id == "late" && r.task_token == b"step-1")
+        })
+    })
+    .await;
+}

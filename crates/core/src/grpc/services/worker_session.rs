@@ -59,10 +59,10 @@ use orcher_proto::orcher::v1::{
     DrainRequested, EngineMessage, HeartbeatRequest, HeldRuns, PollActorOperationRequest,
     PollTaskExecutionRequest, PollTaskExecutionResponse, PollTaskExecutionsRequest,
     PollWorkflowExecutionRequest, PollWorkflowExecutionResponse, PollWorkflowExecutionsRequest,
-    Pong, RegisterHandlersRequest, RegisterWorkerRequest, ReleaseTask, SessionAccepted,
-    SessionError, SessionHello, SessionReply, ShutdownWorkerRequest, WorkKind,
-    WorkerHeartbeatRequest, WorkerLoadMetrics, WorkerMessage, WorkerRegistrationStatus,
-    WorkerStatus,
+    Pong, RegisterHandlersRequest, RegisterWorkerRequest, ReleaseTask,
+    ReleaseWorkflowExecutionRequest, SessionAccepted, SessionError, SessionHello, SessionReply,
+    ShutdownWorkerRequest, WorkKind, WorkerHeartbeatRequest, WorkerLoadMetrics, WorkerMessage,
+    WorkerRegistrationStatus, WorkerStatus,
 };
 use orcher_proto::tonic::{
     self, metadata::MetadataMap, Extensions, Request, Response, Status, Streaming,
@@ -1614,6 +1614,8 @@ impl Shared {
         let mut engines = tokio::task::JoinSet::new();
         loop {
             if self.settings.stop.close_by().is_some() {
+                // Each engine's requests end as the engine stops.
+                while engines.join_next().await.is_some() {}
                 return;
             }
             let now: Vec<String> = self.delivery.other_engines();
@@ -1638,7 +1640,10 @@ impl Shared {
                 }
             }
             while engines.try_join_next().is_some() {}
-            tokio::time::sleep(OTHER_ENGINES_EVERY).await;
+            tokio::select! {
+                () = tokio::time::sleep(OTHER_ENGINES_EVERY) => {}
+                () = engine_stopping(&self.settings.stop) => {}
+            }
         }
     }
 
@@ -1703,7 +1708,7 @@ impl Shared {
                 tokio::select! {
                     found = is_busy.wait_for(|busy| *busy) => if found.is_err() { return },
                     _ = left.wait_for(|left| *left) => return,
-                    () = engine_closed(&self.settings.stop) => return,
+                    () = engine_stopping(&self.settings.stop) => return,
                 }
             }
             // A place among the requests on that engine is held only while a
@@ -1734,7 +1739,7 @@ impl Shared {
                             Err(_) => return,
                         },
                         _ = left.wait_for(|left| *left) => return,
-                        () = engine_closed(&self.settings.stop) => return,
+                        () = engine_stopping(&self.settings.stop) => return,
                     }
                     continue;
                 }
@@ -1743,15 +1748,33 @@ impl Shared {
                 tokio::select! {
                     () = granted => {}
                     _ = left.wait_for(|left| *left) => return,
+                    () = engine_stopping(&self.settings.stop) => return,
                 }
             };
             let poll = self.activation_poll(&task_queue, wait, state);
-            // Not waited out once this engine stops: its sessions drain only
-            // when nothing is asked for them any more. The other engine hands
-            // back what it claimed for a request whose caller left.
+            // Asked in a task of its own, so that it is not waited out once
+            // this engine stops: its sessions drain only when nothing is
+            // asked for them any more. The request is let finish then, its
+            // credit and place given back at once, and a run it brings is
+            // handed back for another poll rather than left claimed.
+            let mut asked = tokio::spawn({
+                let shared = Arc::clone(&self);
+                let node = node.clone();
+                async move {
+                    over_stream(shared.delivery.activation_on(&shared.caller, &node, poll)).await
+                }
+            });
             let answer = tokio::select! {
-                answer = over_stream(self.delivery.activation_on(&self.caller, &node, poll)) => answer,
-                () = engine_stopping(&self.settings.stop) => return,
+                answer = &mut asked => answer.ok().flatten(),
+                () = engine_stopping(&self.settings.stop) => {
+                    let shared = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        if let Ok(Some(Ok(item))) = asked.await {
+                            shared.hand_back_activation(item).await;
+                        }
+                    });
+                    return;
+                }
             };
             let pushed = match answer {
                 Some(Ok(item)) if !item.execution_id.is_empty() => {
@@ -1783,7 +1806,11 @@ impl Shared {
                         task_queue = %task_queue,
                         "worker session: could not ask another engine for activations; asking again"
                     );
-                    tokio::time::sleep(self.settings.retry_after.max(Duration::from_secs(1))).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(self.settings.retry_after.max(Duration::from_secs(1))) => {}
+                        () = engine_stopping(&self.settings.stop) => return,
+                        _ = left.wait_for(|left| *left) => return,
+                    }
                 }
             }
         }
@@ -1791,6 +1818,32 @@ impl Shared {
 
     /// The poll for activations of `task_queue` this session's requests
     /// make, waiting up to `wait`, under the ledger state `state`.
+    /// Hand back an activation claimed for this session that it will not
+    /// push, for the next poll of the engine that claimed it.
+    async fn hand_back_activation(&self, item: PollWorkflowExecutionResponse) {
+        if item.execution_id.is_empty() {
+            return;
+        }
+        let release = ReleaseWorkflowExecutionRequest {
+            workflow_id: item.workflow_id,
+            execution_id: item.execution_id,
+            namespace: self.hello.namespace.clone(),
+            identity: self.hello.identity.clone(),
+            task_token: item.stream_entry_id.into_bytes(),
+            ..Default::default()
+        };
+        if let Err(status) = self
+            .delivery
+            .handle(
+                &self.caller,
+                worker_message::Message::ReleaseWorkflow(release),
+            )
+            .await
+        {
+            debug!(error = %status, "worker session: an activation could not be handed back");
+        }
+    }
+
     fn activation_poll(
         &self,
         task_queue: &str,
