@@ -1757,3 +1757,34 @@ async fn tasks_a_completion_schedules_are_handed_out_against_the_sessions_credit
     }
     worker.quiet().await;
 }
+
+#[test]
+fn activations_never_answered_are_forgotten_once_old() {
+    let start = tokio::time::Instant::now();
+    let mut queues = HashMap::new();
+    let old: Vec<_> = (0..MAX_ACTIVATION_QUEUES)
+        .map(|i| (format!("old-{i}"), "q".to_string()))
+        .collect();
+    remember_activation_queues(&mut queues, old.into_iter(), start);
+    assert_eq!(queues.len(), MAX_ACTIVATION_QUEUES);
+
+    // Still young: nothing is forgotten, even past the size.
+    remember_activation_queues(
+        &mut queues,
+        std::iter::once(("young".to_string(), "q".to_string())),
+        start + Duration::from_secs(60),
+    );
+    assert_eq!(queues.len(), MAX_ACTIVATION_QUEUES + 1);
+
+    // Once old, the next push forgets them and keeps the young one.
+    let later = start + ACTIVATION_QUEUE_AGE + Duration::from_secs(1);
+    remember_activation_queues(
+        &mut queues,
+        std::iter::once(("new".to_string(), "q2".to_string())),
+        later,
+    );
+    let mut left: Vec<_> = queues.keys().cloned().collect();
+    left.sort();
+    assert_eq!(left, ["new", "young"]);
+    assert_eq!(queues["new"].0, "q2");
+}

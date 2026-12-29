@@ -102,6 +102,16 @@ const CLAIMS_PER_LEDGER: usize = 4;
 /// The most held runs passed on to the poll path, as `HeldRuns` reads them.
 const MAX_HELD_RUNS: usize = 1000;
 
+/// Past this many remembered activation queues, a session forgets those
+/// older than [`ACTIVATION_QUEUE_AGE`]: activations the worker never answered
+/// on it, whose claims ran out. Forgetting one only means its completion,
+/// should one still come, gets no extra task slots.
+const MAX_ACTIVATION_QUEUES: usize = 1024;
+
+/// How long a session remembers the queue of an activation it pushed and
+/// the worker has not answered; long past any claim's life.
+const ACTIVATION_QUEUE_AGE: Duration = Duration::from_secs(600);
+
 /// Messages queued for the worker before the session stops reading more.
 const OUTBOUND_BUFFER: usize = 256;
 
@@ -1122,6 +1132,22 @@ impl Ledger {
     }
 }
 
+/// Remember the queue of each activation pushed, by run, at `now`; first
+/// forgetting, once the map would pass [`MAX_ACTIVATION_QUEUES`], those older
+/// than [`ACTIVATION_QUEUE_AGE`].
+fn remember_activation_queues(
+    queues: &mut HashMap<String, (String, tokio::time::Instant)>,
+    pushed: impl ExactSizeIterator<Item = (String, String)>,
+    now: tokio::time::Instant,
+) {
+    if queues.len() + pushed.len() > MAX_ACTIVATION_QUEUES {
+        queues.retain(|_, (_, at)| now.duration_since(*at) < ACTIVATION_QUEUE_AGE);
+    }
+    for (execution_id, queue) in pushed {
+        queues.insert(execution_id, (queue, now));
+    }
+}
+
 /// What a session shares with the tasks that serve its credits.
 struct Shared {
     delivery: Arc<dyn Delivery>,
@@ -1133,7 +1159,8 @@ struct Shared {
     /// The queue each activation pushed and not yet answered came from, by
     /// run: the queue whose tasks its completion schedules are handed out
     /// with the answer.
-    activation_queues: Mutex<HashMap<String, String>>,
+    /// Bounded by [`MAX_ACTIVATION_QUEUES`] and [`ACTIVATION_QUEUE_AGE`].
+    activation_queues: Mutex<HashMap<String, (String, tokio::time::Instant)>>,
     /// The actor handler registration the session made from its hello, if
     /// it declared handlers: polled under, kept alive while the stream is
     /// open, made again should it lapse, and ended with the session.
@@ -1409,10 +1436,13 @@ impl Shared {
                                     .activation_queues
                                     .lock()
                                     .expect("activation queues lock");
-                                for item in &items {
-                                    queues
-                                        .insert(item.execution_id.clone(), item.task_queue.clone());
-                                }
+                                remember_activation_queues(
+                                    &mut queues,
+                                    items
+                                        .iter()
+                                        .map(|i| (i.execution_id.clone(), i.task_queue.clone())),
+                                    tokio::time::Instant::now(),
+                                );
                             }
                             self.push(ledger, items, engine_message::Message::Activation)
                                 .await
@@ -2000,7 +2030,8 @@ where
             .activation_queues
             .lock()
             .expect("activation queues lock")
-            .remove(&execution_id)?;
+            .remove(&execution_id)?
+            .0;
         let M::CompleteWorkflow(m) = message else {
             return None;
         };
