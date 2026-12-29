@@ -131,6 +131,10 @@ use orcher_storage::repositories::domains::journal::JournalRepository;
 /// Default timeout for GetWorkflowResult if not specified (60 seconds)
 const DEFAULT_RESULT_TIMEOUT_SECS: i64 = 60;
 
+/// How often a question that no activation has carried yet checks whether
+/// its run's owner moved to another engine.
+const OWNER_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Default timeout for QueryWorkflow if not specified (10 seconds)
 const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 10;
 
@@ -439,6 +443,28 @@ impl WorkflowService {
                 }
             });
         })
+    }
+
+    /// Have the run `execution` handed out again, so that a question waiting
+    /// for it here goes out: its claim given up for a resume, and a poller
+    /// told it is ready.
+    async fn ask_for_activation(
+        &self,
+        execution: &orcher_storage::schema::types::WorkflowExecution,
+    ) {
+        let _ = self
+            .workflow_execution_repository
+            .release_claim_to_resume(&execution.execution_id)
+            .await;
+        if let Some(ref pm) = self.polling_manager {
+            pm.notify_run_ready(
+                execution.organization_id,
+                &execution.task_queue,
+                &execution.namespace,
+                &execution.execution_id,
+            )
+            .await;
+        }
     }
 
     /// The journal entry of the run's last answered update (its
@@ -2423,6 +2449,10 @@ impl WorkflowServiceTrait for WorkflowService {
                 query_args: req.query_args.clone(),
             },
         );
+        // Counted out however the wait ends, the caller hanging up included.
+        let mut leaving = self
+            .pending_queries
+            .leaving(&execution.execution_id, &query_id);
 
         debug!(
             query_id = %query_id,
@@ -2448,13 +2478,71 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
         }
 
-        // Wait for the worker to respond (with timeout)
+        // Wait for the worker to respond (with timeout). Until an activation
+        // carries the query, it moves to the engine that owns the run if that
+        // changes: only the owner hands out the activation that carries it.
         let timeout = tokio::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS);
-        let answered = wait_for_answer(&mut answer, timeout).await;
+        let deadline = std::time::Instant::now() + timeout;
+        let answered = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            if let Some(found) = wait_for_answer(&mut answer, left.min(OWNER_RECHECK)).await {
+                break Some(found);
+            }
+            let Some(forwarder) = &self.owner_forwarder else {
+                continue;
+            };
+            let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
+                // Still the owner, and still not sent out: another engine
+                // that took itself for the owner may have handed out the
+                // activation asked for, without it. Ask for another.
+                if self
+                    .pending_queries
+                    .waits_uncarried(&execution.execution_id, &query_id)
+                {
+                    self.ask_for_activation(&execution).await;
+                }
+                continue;
+            };
+            if !self
+                .pending_queries
+                .take_back(&execution.execution_id, &query_id)
+            {
+                continue;
+            }
+            leaving.taken_back();
+            debug!(
+                query_id = %query_id,
+                owner = %node.as_str(),
+                "The run's owner changed before the query went out; asking it there"
+            );
+            use crate::grpc::forward::Relayed;
+            match forwarder
+                .query_workflow(&node, &address, &metadata, req.clone(), received_at, left)
+                .await
+            {
+                // The seat taken on arrival is held until this call ends.
+                Relayed::Answered(answer) => return answer,
+                Relayed::NotSent(_) | Relayed::Unsupported(_) => {
+                    answer = self.pending_queries.join(
+                        &execution.execution_id,
+                        &query_id,
+                        &execution.id.to_string(),
+                        asked_after,
+                        || QueryRequest {
+                            query_id: query_id.clone(),
+                            query_type: req.query_type.clone(),
+                            query_args: req.query_args.clone(),
+                        },
+                    );
+                    leaving.joined_again();
+                }
+            }
+        };
 
-        // Clean up the pending query entry regardless of outcome
-        self.pending_queries
-            .leave(&execution.execution_id, &query_id);
+        drop(leaving);
 
         let Some(query_result) = answered else {
             warn!(
@@ -2614,6 +2702,10 @@ impl WorkflowServiceTrait for WorkflowService {
                 args: req.args.clone(),
             },
         );
+        // Counted out however the wait ends, the caller hanging up included.
+        let mut leaving = self
+            .pending_updates
+            .leaving(&execution.execution_id, &update_id);
 
         debug!(
             update_id = %update_id,
@@ -2638,13 +2730,74 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
         }
 
-        // Wait for the worker to respond (with timeout)
+        // Wait for the worker to respond (with timeout), moving the update to
+        // the run's owner while no activation has carried it, as a query is.
         let timeout = tokio::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS);
-        let answered = wait_for_answer(&mut answer, timeout).await;
+        let deadline = std::time::Instant::now() + timeout;
+        let answered = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            if let Some(found) = wait_for_answer(&mut answer, left.min(OWNER_RECHECK)).await {
+                break Some(found);
+            }
+            let Some(forwarder) = &self.owner_forwarder else {
+                continue;
+            };
+            let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
+                // Still the owner, and still not sent out: another engine
+                // that took itself for the owner may have handed out the
+                // activation asked for, without it. Ask for another.
+                if self
+                    .pending_updates
+                    .waits_uncarried(&execution.execution_id, &update_id)
+                {
+                    self.ask_for_activation(&execution).await;
+                }
+                continue;
+            };
+            if !self
+                .pending_updates
+                .take_back(&execution.execution_id, &update_id)
+            {
+                continue;
+            }
+            leaving.taken_back();
+            debug!(
+                update_id = %update_id,
+                owner = %node.as_str(),
+                "The run's owner changed before the update went out; asking it there"
+            );
+            use crate::grpc::forward::Relayed;
+            // Under the same id, so the owner joins a caller that asked it
+            // there meanwhile.
+            let mut moved = req.clone();
+            moved.update_id = update_id.clone();
+            match forwarder
+                .update_workflow(&node, &address, &metadata, moved, received_at, left)
+                .await
+            {
+                // The seat taken on arrival is held until this call ends.
+                Relayed::Answered(answer) => return answer,
+                Relayed::NotSent(_) | Relayed::Unsupported(_) => {
+                    answer = self.pending_updates.join(
+                        &execution.execution_id,
+                        &update_id,
+                        &execution.id.to_string(),
+                        asked_after,
+                        || orcher_proto::orcher::v1::UpdateRequest {
+                            update_id: update_id.clone(),
+                            update_type: req.update_type.clone(),
+                            args: req.args.clone(),
+                        },
+                    );
+                    leaving.joined_again();
+                }
+            }
+        };
 
-        // Clean up the pending update entry regardless of outcome
-        self.pending_updates
-            .leave(&execution.execution_id, &update_id);
+        drop(leaving);
 
         let Some(update_result) = answered else {
             warn!(
