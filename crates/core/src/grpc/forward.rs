@@ -67,6 +67,7 @@
 //! between relays. If the connection breaks after sending, the owner may or
 //! may not have applied the request, so it is not repeated here either.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -141,7 +142,16 @@ enum Lane {
     Prompt,
     /// Waits for its answer: a poll, a query or update, an actor call.
     Waits,
+    /// The polls a worker session keeps waiting on each other engine. They
+    /// are renewed as soon as they are answered, so they wait only for each
+    /// other.
+    Sessions,
 }
+
+/// The most connections to one peer in one lane. Another one is opened when
+/// every one carries [`ForwardConfig::streams_per_connection`] calls; past
+/// this many, calls share the least busy.
+const CONNECTIONS_PER_PEER: usize = 16;
 
 /// Beyond a relayed poll's own wait, for the owner to answer at its end.
 const POLL_RELAY_MARGIN: Duration = Duration::from_secs(5);
@@ -278,6 +288,18 @@ pub struct ForwardConfig {
     /// relayed completion is the worker's, and the owner's answer is the
     /// worker's too.
     pub max_message_bytes: usize,
+    /// The most calls relayed at once over one connection to a peer. Below
+    /// the limit on concurrent streams the engines serve, so a further call
+    /// opens another connection instead of waiting for a stream.
+    pub streams_per_connection: usize,
+}
+
+impl ForwardConfig {
+    /// The calls per connection for peers that serve at most `max_streams`
+    /// concurrent streams: nine in ten of them.
+    pub fn streams_per_connection_for(max_streams: u32) -> usize {
+        ((max_streams as usize) * 9 / 10).max(1)
+    }
 }
 
 impl Default for ForwardConfig {
@@ -287,6 +309,7 @@ impl Default for ForwardConfig {
             connect_timeout: Duration::from_secs(1),
             tls: None,
             max_message_bytes: crate::grpc::payload_limits::DEFAULT_MAX_MESSAGE_BYTES,
+            streams_per_connection: Self::streams_per_connection_for(1000),
         }
     }
 }
@@ -309,6 +332,45 @@ type Connecting = Shared<BoxFuture<'static, Result<Channel, ConnectFailure>>>;
 enum Slot {
     Ready(Channel),
     Connecting(Connecting),
+}
+
+/// One connection to a peer, and how many relayed calls it carries now.
+#[derive(Clone)]
+struct Connection {
+    slot: Slot,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Connection {
+    fn new(slot: Slot) -> Self {
+        Connection {
+            slot,
+            in_flight: Arc::default(),
+        }
+    }
+
+    fn load(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+}
+
+/// A peer's connections in one lane, the first opened first.
+type Pool = Vec<Connection>;
+
+/// One call counted on its connection until it is dropped.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn on(connection: &Connection) -> Self {
+        connection.in_flight.fetch_add(1, Ordering::Relaxed);
+        InFlight(Arc::clone(&connection.in_flight))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The result of trying to relay a request.
@@ -336,13 +398,15 @@ pub struct OwnerForwarder {
     /// multiplexes every concurrent relay to that peer over one connection.
     /// For the calls that are answered at once: completions, releases,
     /// checkpoints, state writes.
-    channels: DashMap<String, Slot>,
+    channels: DashMap<String, Pool>,
     /// The same, for the calls that wait for their answer (polls, queries,
     /// updates, actor calls, stream reads), each holding a stream of the
     /// connection while it waits. On a connection of their own, a peer's
     /// limit on concurrent streams filled by them cannot hold up the calls
     /// that are answered at once.
-    waiting_channels: DashMap<String, Slot>,
+    waiting_channels: DashMap<String, Pool>,
+    /// The same, for the polls of worker sessions.
+    session_channels: DashMap<String, Pool>,
     /// When cached channels were last checked against the live membership.
     last_prune: std::sync::Mutex<Instant>,
 }
@@ -366,6 +430,7 @@ impl OwnerForwarder {
             config,
             channels: DashMap::new(),
             waiting_channels: DashMap::new(),
+            session_channels: DashMap::new(),
             last_prune: std::sync::Mutex::new(Instant::now()),
         }
     }
@@ -531,6 +596,19 @@ impl OwnerForwarder {
         body: PollWorkflowExecutionRequest,
         received_at: Instant,
     ) -> Relayed<PollWorkflowExecutionRequest, PollWorkflowExecutionResponse> {
+        self.poll_workflow_execution_in(Lane::Waits, owner, address, metadata, body, received_at)
+            .await
+    }
+
+    async fn poll_workflow_execution_in(
+        &self,
+        lane: Lane,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: PollWorkflowExecutionRequest,
+        received_at: Instant,
+    ) -> Relayed<PollWorkflowExecutionRequest, PollWorkflowExecutionResponse> {
         let wait = body
             .poll_timeout
             .as_ref()
@@ -538,7 +616,7 @@ impl OwnerForwarder {
             .unwrap_or_default();
         self.relay(
             RPC_POLL_WORKFLOW_EXECUTION,
-            Lane::Waits,
+            lane,
             owner,
             address,
             metadata,
@@ -552,6 +630,21 @@ impl OwnerForwarder {
             },
         )
         .await
+    }
+
+    /// Relay a worker session's poll to the engine `owner` at `address`,
+    /// like [`Self::poll_workflow_execution`], on connections of the
+    /// sessions' own.
+    pub async fn poll_workflow_execution_for_session(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: PollWorkflowExecutionRequest,
+        received_at: Instant,
+    ) -> Relayed<PollWorkflowExecutionRequest, PollWorkflowExecutionResponse> {
+        self.poll_workflow_execution_in(Lane::Sessions, owner, address, metadata, body, received_at)
+            .await
     }
 
     /// Relay a `QueryWorkflow` to `owner` at `address`, the node that hands
@@ -868,7 +961,9 @@ impl OwnerForwarder {
         Answer: std::future::Future<Output = Result<tonic::Response<Resp>, Status>>,
     {
         use orcher_monitoring::metrics::sharding::record_forwarded_request as record;
-        let channel = match self.channel(address, lane).await {
+        // Counted on its connection until the call ends, so the next call
+        // goes to a connection with a stream to spare.
+        let (channel, _in_flight) = match self.channel(address, lane).await {
             Ok(channel) => channel,
             Err(failure) if failure.refused => {
                 self.peers.mark_unreachable(owner);
@@ -978,62 +1073,92 @@ impl OwnerForwarder {
     /// The channel to `address`, opening one if there is none, or joining the
     /// attempt already under way.
     /// The channels of `lane`.
-    fn channels_for(&self, lane: Lane) -> &DashMap<String, Slot> {
+    fn channels_for(&self, lane: Lane) -> &DashMap<String, Pool> {
         match lane {
             Lane::Prompt => &self.channels,
             Lane::Waits => &self.waiting_channels,
+            Lane::Sessions => &self.session_channels,
         }
     }
 
-    async fn channel(&self, address: &str, lane: Lane) -> Result<Channel, ConnectFailure> {
+    /// A connection to `address` in `lane` with a stream to spare, opening
+    /// one if there is none, or joining the attempt already under way. The
+    /// call is counted on it until the returned [`InFlight`] is dropped.
+    async fn channel(
+        &self,
+        address: &str,
+        lane: Lane,
+    ) -> Result<(Channel, InFlight), ConnectFailure> {
         self.prune_if_due();
         let channels = self.channels_for(lane);
+        let limit = self.config.streams_per_connection.max(1);
         // The map guard is released before any await: a DashMap shard lock held
         // across one blocks every other relay hashing to that shard.
-        let connecting = {
-            let slot = channels.get(address).map(|slot| slot.clone());
-            match slot {
-                Some(Slot::Ready(channel)) => return Ok(channel),
-                Some(Slot::Connecting(connecting)) => connecting,
-                None => {
-                    let endpoint = self.endpoint(address).map_err(|e| ConnectFailure {
-                        refused: false,
-                        message: format!("peer address is not a usable endpoint: {e}"),
-                    })?;
-                    let connecting = connect(endpoint, self.config.connect_timeout)
-                        .boxed()
-                        .shared();
-                    // Another relay may have started one in the meantime; join
-                    // whichever is in the map.
-                    let slot = channels
-                        .entry(address.to_string())
-                        .or_insert(Slot::Connecting(connecting))
-                        .clone();
-                    match slot {
-                        Slot::Ready(channel) => return Ok(channel),
-                        Slot::Connecting(connecting) => connecting,
-                    }
+        let (connecting, in_flight) = {
+            let mut pool = channels.entry(address.to_string()).or_default();
+            let spare = pool.iter().find(|c| c.load() < limit).cloned();
+            let connection = match spare {
+                Some(connection) => connection,
+                // Every connection is busy, or one is still being opened and
+                // is joined: at most one is opened at a time.
+                None if pool.len() >= CONNECTIONS_PER_PEER
+                    || pool.iter().any(|c| matches!(c.slot, Slot::Connecting(_))) =>
+                {
+                    pool.iter()
+                        .min_by_key(|c| c.load())
+                        .cloned()
+                        .expect("a full pool has connections")
                 }
+                None => match self.endpoint(address) {
+                    Ok(endpoint) => {
+                        let connection = Connection::new(Slot::Connecting(
+                            connect(endpoint, self.config.connect_timeout)
+                                .boxed()
+                                .shared(),
+                        ));
+                        pool.push(connection.clone());
+                        connection
+                    }
+                    Err(e) => {
+                        let empty = pool.is_empty();
+                        drop(pool);
+                        if empty {
+                            channels.remove_if(address, |_, pool| pool.is_empty());
+                        }
+                        return Err(ConnectFailure {
+                            refused: false,
+                            message: format!("peer address is not a usable endpoint: {e}"),
+                        });
+                    }
+                },
+            };
+            let in_flight = InFlight::on(&connection);
+            match connection.slot {
+                Slot::Ready(channel) => return Ok((channel, in_flight)),
+                Slot::Connecting(connecting) => (connecting, in_flight),
             }
         };
 
         let result = connecting.clone().await;
         // Settle the slot, unless a later attempt already replaced this one.
-        let current = channels.get(address).map(|slot| slot.clone());
-        if let Some(Slot::Connecting(in_map)) = current {
-            if in_map.ptr_eq(&connecting) {
+        if let Some(mut pool) = channels.get_mut(address) {
+            let at = pool.iter().position(
+                |c| matches!(&c.slot, Slot::Connecting(in_map) if in_map.ptr_eq(&connecting)),
+            );
+            if let Some(at) = at {
                 match &result {
                     Ok(channel) => {
                         debug!(peer = %address, "connected to peer for owner forwarding");
-                        channels.insert(address.to_string(), Slot::Ready(channel.clone()));
+                        pool[at].slot = Slot::Ready(channel.clone());
                     }
                     Err(_) => {
-                        channels.remove(address);
+                        pool.remove(at);
                     }
                 }
             }
         }
-        result
+        channels.remove_if(address, |_, pool| pool.is_empty());
+        result.map(|channel| (channel, in_flight))
     }
 
     /// Drop channels to addresses no live member has any more. At most every
@@ -1057,9 +1182,29 @@ impl OwnerForwarder {
             .iter()
             .filter_map(|node| self.directory.address_of(node))
             .collect();
-        self.channels.retain(|address, _| live.contains(address));
-        self.waiting_channels
-            .retain(|address, _| live.contains(address));
+        for channels in [
+            &self.channels,
+            &self.waiting_channels,
+            &self.session_channels,
+        ] {
+            channels.retain(|address, _| live.contains(address));
+        }
+        self.drop_idle_extra_connections();
+    }
+
+    /// A peer keeps its first connection in each lane; the others, opened for
+    /// a busy spell, go once they carry nothing.
+    fn drop_idle_extra_connections(&self) {
+        for channels in [
+            &self.channels,
+            &self.waiting_channels,
+            &self.session_channels,
+        ] {
+            for mut pool in channels.iter_mut() {
+                let mut first = true;
+                pool.retain(|c| std::mem::take(&mut first) || c.load() > 0);
+            }
+        }
     }
 
     fn endpoint(&self, address: &str) -> Result<Endpoint, tonic::transport::Error> {
@@ -1482,7 +1627,7 @@ mod tests {
     async fn a_refused_call_on_a_cached_channel_hands_the_request_back() {
         // A channel cached while the owner was up, called after it died.
         let f = forwarder("a", &["a", "b"], &[]);
-        f.channels.insert(
+        f.channels.insert_slot(
             "127.0.0.1:1".to_string(),
             Slot::Ready(Endpoint::from_static("http://127.0.0.1:1").connect_lazy()),
         );
@@ -1607,7 +1752,7 @@ mod tests {
             default_timeout: Duration::from_millis(300),
             ..ForwardConfig::default()
         });
-        f.channels.insert(
+        f.channels.insert_slot(
             address.clone(),
             Slot::Ready(
                 Endpoint::from_shared(format!("http://{address}"))
@@ -1712,12 +1857,111 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                f.channels.insert("b:50051".to_string(), lazy("b:50051"));
                 f.channels
-                    .insert("gone:50051".to_string(), lazy("gone:50051"));
+                    .insert_slot("b:50051".to_string(), lazy("b:50051"));
+                f.channels
+                    .insert_slot("gone:50051".to_string(), lazy("gone:50051"));
                 f.prune_channels();
             });
         assert!(f.channels.contains_key("b:50051"));
         assert!(!f.channels.contains_key("gone:50051"));
+    }
+
+    /// A pool of one connection in a lane, for tests that place a channel.
+    trait InsertSlot {
+        fn insert_slot(&self, address: String, slot: Slot);
+    }
+
+    impl InsertSlot for DashMap<String, Pool> {
+        fn insert_slot(&self, address: String, slot: Slot) {
+            self.insert(address, vec![Connection::new(slot)]);
+        }
+    }
+
+    /// A peer that speaks HTTP/2 and serves nothing.
+    async fn http2_peer() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming(incoming),
+        );
+        address
+    }
+
+    fn connections(f: &OwnerForwarder, address: &str, lane: Lane) -> usize {
+        f.channels_for(lane)
+            .get(address)
+            .map_or(0, |pool| pool.len())
+    }
+
+    /// Each lane has connections of its own: sessions' polls, waiting calls
+    /// and the calls answered at once never share one.
+    #[tokio::test]
+    async fn sessions_have_connections_of_their_own() {
+        let address = http2_peer().await;
+        let f = forwarder_with(ForwardConfig::default());
+        for lane in [Lane::Sessions, Lane::Waits, Lane::Prompt] {
+            let _call = f.channel(&address, lane).await.expect("connected");
+        }
+        for lane in [Lane::Sessions, Lane::Waits, Lane::Prompt] {
+            assert_eq!(connections(&f, &address, lane), 1);
+        }
+    }
+
+    /// A connection carrying as many calls as it may has another opened
+    /// beside it, rather than holding the next call; a call that has ended
+    /// frees its place, and the extra connection goes once idle.
+    #[tokio::test]
+    async fn a_busy_connection_has_another_opened_beside_it() {
+        let address = http2_peer().await;
+        let f = forwarder_with(ForwardConfig {
+            streams_per_connection: 2,
+            ..ForwardConfig::default()
+        });
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            calls.push(f.channel(&address, Lane::Waits).await.expect("connected"));
+        }
+        assert_eq!(connections(&f, &address, Lane::Waits), 1);
+        calls.push(f.channel(&address, Lane::Waits).await.expect("connected"));
+        assert_eq!(connections(&f, &address, Lane::Waits), 2, "a second one");
+
+        calls.remove(0);
+        let _again = f.channel(&address, Lane::Waits).await.expect("connected");
+        assert_eq!(connections(&f, &address, Lane::Waits), 2, "the freed place");
+        drop(calls);
+        drop(_again);
+        f.drop_idle_extra_connections();
+        assert_eq!(
+            connections(&f, &address, Lane::Waits),
+            1,
+            "the idle extra goes"
+        );
+    }
+
+    /// Past [`CONNECTIONS_PER_PEER`], calls share the least busy connection.
+    #[tokio::test]
+    async fn a_peer_has_a_bounded_number_of_connections() {
+        let address = http2_peer().await;
+        let f = forwarder_with(ForwardConfig {
+            streams_per_connection: 1,
+            ..ForwardConfig::default()
+        });
+        let mut calls = Vec::new();
+        for _ in 0..CONNECTIONS_PER_PEER + 5 {
+            calls.push(
+                f.channel(&address, Lane::Sessions)
+                    .await
+                    .expect("connected"),
+            );
+        }
+        assert_eq!(
+            connections(&f, &address, Lane::Sessions),
+            CONNECTIONS_PER_PEER
+        );
     }
 }

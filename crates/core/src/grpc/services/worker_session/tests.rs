@@ -81,6 +81,11 @@ struct Fake {
     elsewhere_wait: Mutex<Duration>,
     /// Every queue asked for on another engine.
     queues_asked_elsewhere: Mutex<std::collections::BTreeSet<String>>,
+    /// How long a request on another engine takes to answer with a run.
+    elsewhere_delay: Mutex<Duration>,
+    /// Requests on other engines under way now, and the most there were.
+    elsewhere_now: std::sync::atomic::AtomicUsize,
+    elsewhere_most: std::sync::atomic::AtomicUsize,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -117,6 +122,9 @@ impl Default for Fake {
             elsewhere: Default::default(),
             elsewhere_wait: Mutex::new(Duration::from_millis(20)),
             queues_asked_elsewhere: Default::default(),
+            elsewhere_delay: Mutex::new(Duration::ZERO),
+            elsewhere_now: Default::default(),
+            elsewhere_most: Default::default(),
         }
     }
 }
@@ -184,6 +192,11 @@ impl Delivery for Fake {
             .lock()
             .unwrap()
             .insert(poll.task_queue);
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.elsewhere_now.fetch_add(1, SeqCst) + 1;
+        self.elsewhere_most.fetch_max(now, SeqCst);
+        let delay = *self.elsewhere_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let found = self
             .elsewhere
             .lock()
@@ -194,6 +207,7 @@ impl Delivery for Fake {
             let wait = *self.elsewhere_wait.lock().unwrap();
             tokio::time::sleep(wait).await;
         }
+        self.elsewhere_now.fetch_sub(1, SeqCst);
         Some(Ok(found.unwrap_or_default()))
     }
 
@@ -2009,4 +2023,46 @@ async fn a_session_asks_other_engines_for_a_bounded_number_of_queues() {
         fake.queues_asked_elsewhere.lock().unwrap().len(),
         QUEUES_ASKED_ELSEWHERE
     );
+}
+
+/// However many sessions an engine serves for one queue, together they keep
+/// at most [`REQUESTS_PER_ENGINE_AND_QUEUE`] requests on another engine.
+#[tokio::test]
+async fn sessions_together_ask_another_engine_a_bounded_number_of_times() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_delay.lock().unwrap() = Duration::from_millis(50);
+    fake.elsewhere.lock().unwrap().insert(
+        "node-b".to_string(),
+        (0..10_000)
+            .map(|i| PollWorkflowExecutionResponse {
+                execution_id: format!("there-{i}"),
+                task_queue: "orders".into(),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let client = serve(Arc::clone(&fake)).await;
+    let mut workers = Vec::new();
+    for i in 0..8 {
+        let hello = SessionHello {
+            worker_instance_id: format!("instance-{i}"),
+            ..hello()
+        };
+        let (worker, _) = open_on(client.clone(), hello).await;
+        worker
+            .grant(vec![Credit {
+                kind: WorkKind::WorkflowActivation.into(),
+                task_queue: "orders".into(),
+                grant: 100,
+                ..Default::default()
+            }])
+            .await;
+        workers.push(worker);
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let most = fake
+        .elsewhere_most
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(most > CLAIMS_PER_LEDGER, "the sessions ask it: {most}");
+    assert!(most <= REQUESTS_PER_ENGINE_AND_QUEUE, "{most}");
 }

@@ -172,6 +172,38 @@ pub struct SessionSettings {
     /// time, so that the connection of a worker that has read nothing since
     /// the request is closed as soon as the session is.
     pub drain_answer_timeout: Duration,
+    /// The requests all of this engine's sessions keep on the other engines,
+    /// bounded per engine and queue.
+    pub asked_elsewhere: AskedElsewhere,
+}
+
+/// The most requests this engine's sessions keep at once on one other engine
+/// for one queue of one tenant, together. More sessions on a queue share
+/// them, so what other engines are asked grows with engines and queues, not
+/// with sessions.
+const REQUESTS_PER_ENGINE_AND_QUEUE: usize = 16;
+
+/// Which queue of which engine a request elsewhere asks: the engine, the
+/// tenant, the namespace and the queue.
+type AskedQueue = (String, Option<Uuid>, String, String);
+
+/// The requests this engine's sessions keep on other engines, by the queue
+/// they ask.
+#[derive(Debug, Clone, Default)]
+pub struct AskedElsewhere(Arc<std::sync::Mutex<HashMap<AskedQueue, Arc<tokio::sync::Semaphore>>>>);
+
+impl AskedElsewhere {
+    /// The requests that may ask `queue` at once.
+    fn requests(&self, queue: AskedQueue) -> Arc<tokio::sync::Semaphore> {
+        let mut asked = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Queues nothing asks any more are forgotten, now and then.
+        if asked.len() >= 1024 {
+            asked.retain(|_, requests| Arc::strong_count(requests) > 1);
+        }
+        Arc::clone(asked.entry(queue).or_insert_with(|| {
+            Arc::new(tokio::sync::Semaphore::new(REQUESTS_PER_ENGINE_AND_QUEUE))
+        }))
+    }
 }
 
 /// The engine stopping, as its sessions hear of it.
@@ -227,6 +259,7 @@ impl Default for SessionSettings {
             stop: EngineStop::default(),
             move_timeout: Duration::from_secs(10),
             drain_answer_timeout: crate::grpc::connections::QUIET,
+            asked_elsewhere: AskedElsewhere::default(),
         }
     }
 }
@@ -1647,6 +1680,12 @@ impl Shared {
             prost_types::Duration::default()
         };
         let mut is_busy = busy.subscribe();
+        let requests = self.settings.asked_elsewhere.requests((
+            node.clone(),
+            self.caller.organization_id(),
+            self.hello.namespace.clone(),
+            task_queue.clone(),
+        ));
         loop {
             if !waits {
                 tokio::select! {
@@ -1655,6 +1694,15 @@ impl Shared {
                     () = engine_closed(&self.settings.stop) => return,
                 }
             }
+            // Taken before the credit, which serves this engine meanwhile.
+            let permit = tokio::select! {
+                permit = Arc::clone(&requests).acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+                _ = left.wait_for(|left| *left) => return,
+                () = engine_closed(&self.settings.stop) => return,
+            };
             let (state, reserved) = loop {
                 let granted = ledger.granted.notified();
                 if self.settings.stop.close_by().is_some() || *left.borrow() {
@@ -1691,6 +1739,7 @@ impl Shared {
                 None => Err(Status::unavailable("the engine cannot be asked now")),
             };
             drop(reserved);
+            drop(permit);
             if self.settings.stop.close_by().is_some() || *left.borrow() {
                 return;
             }

@@ -1100,7 +1100,13 @@ impl ExecutionService {
             return None;
         };
         match forwarder
-            .poll_workflow_execution(&node, &address, &metadata, body, std::time::Instant::now())
+            .poll_workflow_execution_for_session(
+                &node,
+                &address,
+                &metadata,
+                body,
+                std::time::Instant::now(),
+            )
             .await
         {
             Relayed::Answered(answer) => Some(answer),
