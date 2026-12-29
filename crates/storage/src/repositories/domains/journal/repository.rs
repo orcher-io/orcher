@@ -1204,6 +1204,35 @@ impl JournalRepository {
         Ok(last)
     }
 
+    /// The payload of the run's `UpdateCompleted` entry for the update
+    /// `update_id`, `None` when it has none: the update was answered, and
+    /// its answer journaled, on whichever engine it was.
+    pub async fn update_completed(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        update_id: &str,
+    ) -> OrcherResult<Option<serde_json::Value>> {
+        let mut conn = self.acquire_for(workflow_id).await?;
+        let found: Option<serde_json::Value> = retry_on_stale_plan!("journal read", conn => {
+            sqlx::query_scalar(
+                r#"
+                SELECT payload FROM workflow_execution_journal
+                WHERE workflow_id = $1 AND execution_id = $2
+                  AND event_type = 'UpdateCompleted' AND payload->>'update_id' = $3
+                ORDER BY event_id DESC LIMIT 1
+                "#,
+            )
+            .bind(workflow_id)
+            .bind(execution_id)
+            .bind(update_id)
+            .fetch_optional(&mut *conn)
+            .await
+        })
+        .map_err(|e| OrcherError::internal(format!("Failed to read the journal: {}", e)))?;
+        Ok(found)
+    }
+
     /// Get journal entries after a specific event ID (for incremental loading)
     ///
     /// This method is optimized for incremental cache updates. It returns only

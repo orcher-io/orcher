@@ -805,6 +805,30 @@ pub enum ResetOutcome {
     AlreadyReplaced,
 }
 
+/// The most answers [`WorkflowExecutionRepository::save_answers`] keeps for
+/// one run at once. An answer past it, or past [`MAX_SAVED_ANSWER_BYTES`], is
+/// not kept, and its question times out, as one the worker did not answer.
+pub const MAX_SAVED_ANSWERS: i64 = 64;
+
+/// The most bytes of answers kept for one run at once.
+pub const MAX_SAVED_ANSWER_BYTES: i64 = 8 << 20;
+
+/// How long an answer kept for another engine is kept untaken. A question
+/// waits at most 30 seconds.
+pub const SAVED_ANSWERS_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Where an activation of a run stands, for a question it carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivationSettled {
+    /// It is the run's last completed activation: its answers, if any, are
+    /// kept.
+    pub completed: bool,
+    /// It is over: completed, handed back, taken from its worker, or passed
+    /// by a later activation. Not `completed` as well, it may have completed
+    /// before a later one did, or never.
+    pub over: bool,
+}
+
 /// Workflow execution repository
 #[derive(Clone, Debug)]
 pub struct WorkflowExecutionRepository {
@@ -6436,6 +6460,113 @@ impl WorkflowExecutionRepository {
         }
 
         Ok(cleared)
+    }
+
+    /// Keep a worker's `answers` to questions of the run `execution_id` that
+    /// do not wait on this engine, for the engine where they wait to take
+    /// with [`saved_answer`](Self::saved_answer). `kind` tells queries (1)
+    /// from updates (2); each answer is `(question id, encoded result)`, from
+    /// activation `activation`. Kept before the activation counts as
+    /// completed, so that an engine that sees it completed and finds no
+    /// answer knows none came. A run keeps at most [`MAX_SAVED_ANSWERS`]
+    /// ([`MAX_SAVED_ANSWER_BYTES`]);
+    /// an answer kept already is not replaced, and old ones are swept.
+    pub async fn save_answers(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        kind: i16,
+        answers: &[(String, Vec<u8>)],
+    ) -> OrcherResult<()> {
+        let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
+            return Ok(());
+        };
+        let failed = |e: sqlx::Error| OrcherError::internal(format!("Failed to keep answers: {e}"));
+        sqlx::query(
+            "DELETE FROM question_answers WHERE ctid IN \
+             (SELECT ctid FROM question_answers \
+              WHERE saved_at < NOW() - make_interval(secs => $1) LIMIT 100)",
+        )
+        .bind(SAVED_ANSWERS_KEPT_FOR.as_secs_f64())
+        .execute(pool)
+        .await
+        .map_err(failed)?;
+        for (question_id, answer) in answers {
+            sqlx::query(
+                "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer) \
+                 SELECT $1, $2, $3, $4, $5 \
+                 FROM (SELECT COUNT(*) AS n, COALESCE(SUM(octet_length(answer)), 0) AS bytes \
+                       FROM question_answers WHERE execution_id = $1) kept \
+                 WHERE kept.n < $6 AND kept.bytes + octet_length($5) <= $7 \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(execution_id)
+            .bind(kind)
+            .bind(question_id)
+            .bind(activation)
+            .bind(answer)
+            .bind(MAX_SAVED_ANSWERS)
+            .bind(MAX_SAVED_ANSWER_BYTES)
+            .execute(pool)
+            .await
+            .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Take the answer kept by [`save_answers`](Self::save_answers) for the
+    /// question `question_id` of `kind` of the run `execution_id`: the
+    /// activation it came from, and the encoded result. Removed as taken.
+    pub async fn take_saved_answer(
+        &self,
+        execution_id: &str,
+        kind: i16,
+        question_id: &str,
+    ) -> OrcherResult<Option<(i64, Vec<u8>)>> {
+        for pool in self.pools_for_execution(execution_id) {
+            let taken: Option<(i64, Vec<u8>)> = sqlx::query_as(
+                "DELETE FROM question_answers \
+                 WHERE execution_id = $1 AND kind = $2 AND question_id = $3 \
+                 RETURNING activation, answer",
+            )
+            .bind(execution_id)
+            .bind(kind)
+            .bind(question_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to read a kept answer: {e}")))?;
+            if taken.is_some() {
+                return Ok(taken);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where activation `activation` of the run `execution_id` stands; see
+    /// [`ActivationSettled`]. `None` when the run is not found.
+    pub async fn activation_settled(
+        &self,
+        execution_id: &str,
+        activation: i64,
+    ) -> OrcherResult<Option<ActivationSettled>> {
+        for pool in self.pools_for_execution(execution_id) {
+            let row: Option<(i64, Option<i64>, bool)> = sqlx::query_as(
+                "SELECT activation_seq, completed_activation, claimed_by IS NOT NULL \
+                 FROM workflow_executions WHERE execution_id = $1",
+            )
+            .bind(execution_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to read a run: {e}")))?;
+            if let Some((current, completed, claimed)) = row {
+                let completed = completed.unwrap_or_default();
+                return Ok(Some(ActivationSettled {
+                    completed: completed == activation,
+                    over: completed >= activation || current > activation || !claimed,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Wake a parked execution: release its claim so it is handed out again —

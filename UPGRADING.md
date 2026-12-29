@@ -47,7 +47,13 @@ is missing). The release pull request names that section with its version.
   is asked where it arrived, as before. An engine's occasional sweep of
   every shard can hand out a run's activation without the questions waiting
   on the owner; the owner now hands the run out again when that activation
-  completes. Nothing to migrate.
+  completes. While engines briefly disagree on who owns a run, as one
+  starts, stops or comes back, a worker's answer can reach an engine other
+  than the one where the question waits. That engine now keeps the answer
+  (migration V133, a new table, `question_answers`; run `orcher-migrate`
+  first), and the engine where the question waits takes it from there. An
+  update answered elsewhere is never sent to a worker twice. Rolling back
+  leaves the table in place, unused.
 - **Waiting queries and updates are limited per organization.** Each
   organization may have at most 256 queries and updates waiting on one
   engine at once (`ORCHER_MAX_WAITING_QUESTIONS`, a whole number above 0; any other value
