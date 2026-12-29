@@ -9,13 +9,6 @@ grpc_addr = "0.0.0.0:50051"
 http_addr = "0.0.0.0:8080"
 max_concurrent_streams = 1000
 
-[orchestrator]
-# Core orchestrator configuration
-# Adjust based on expected workload
-max_workers = 100
-max_concurrent_tasks = 1000
-heartbeat_timeout_secs = 90
-
 [storage]
 # Storage configuration
 # Use environment variables for sensitive values
@@ -30,11 +23,6 @@ database_url = "${DATABASE_URL}"
 # Use 'info' for normal operations, 'json' for structured logging
 level = "info"
 format = "json"
-
-[health]
-# Health check configuration
-readiness_enabled = true
-liveness_enabled = true
 
 [background_jobs]
 # Background jobs configuration
