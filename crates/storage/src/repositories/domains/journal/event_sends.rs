@@ -37,6 +37,14 @@ pub struct EventSend {
     pub payload: Vec<u8>,
 }
 
+/// A send as taken for delivery, with its place in the order sends were made.
+#[derive(sqlx::FromRow)]
+struct Numbered {
+    seq: i64,
+    #[sqlx(flatten)]
+    send: EventSend,
+}
+
 /// The entry type a send is recorded as in its sender's journal.
 const SEND_TYPES: &[&str] = &["ExternalEventSent"];
 /// The payload key holding the send id in that entry.
@@ -115,9 +123,49 @@ impl JournalRepository {
         .map_err(|e| failed("read an owed event send", e))
     }
 
-    /// Up to `limit` sends on `db` whose delivery is due, each put back
-    /// `backoff` (doubled per attempt, at most `max_backoff`) so that no
-    /// other sweep takes it meanwhile.
+    /// Whether a send from the same run to the same target as `send`, made
+    /// before it, is still owed: `send` waits for it, so that the target
+    /// gets them in the order they were sent (V131).
+    pub async fn earlier_send_owed(&self, send: &EventSend) -> OrcherResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM event_sends e, event_sends s \
+               WHERE s.send_id = $1 \
+                 AND e.sender_execution_id = s.sender_execution_id \
+                 AND e.target_workflow_id = s.target_workflow_id \
+                 AND e.target_run_id = s.target_run_id \
+                 AND e.seq < s.seq)",
+        )
+        .bind(&send.send_id)
+        .fetch_one(self.pool_for(&send.sender_workflow_id))
+        .await
+        .map_err(|e| failed("read whether an earlier event send is owed", e))
+    }
+
+    /// `send` waits for an earlier one: try it again after `after`, without
+    /// counting the attempt that found it waiting.
+    pub async fn defer_event_send(
+        &self,
+        send: &EventSend,
+        after: std::time::Duration,
+    ) -> OrcherResult<()> {
+        sqlx::query(
+            "UPDATE event_sends \
+             SET attempts = GREATEST(attempts - 1, 0), \
+                 next_attempt_at = NOW() + make_interval(secs => $2) \
+             WHERE send_id = $1",
+        )
+        .bind(&send.send_id)
+        .bind(after.as_secs_f64())
+        .execute(self.pool_for(&send.sender_workflow_id))
+        .await
+        .map_err(|e| failed("defer an event send", e))?;
+        Ok(())
+    }
+
+    /// Up to `limit` sends on `db` whose delivery is due, in the order they
+    /// were made, each put back `backoff` (doubled per attempt, at most
+    /// `max_backoff`) so that no other sweep takes it meanwhile.
     pub async fn take_due_event_sends(
         db: &PgPool,
         limit: i64,
@@ -131,9 +179,9 @@ impl JournalRepository {
                      LEAST($2 * power(2, LEAST(s.attempts, 20)), $3)) \
              FROM (SELECT send_id FROM event_sends \
                    WHERE next_attempt_at <= NOW() \
-                   ORDER BY next_attempt_at LIMIT $1 FOR UPDATE SKIP LOCKED) due \
+                   ORDER BY seq LIMIT $1 FOR UPDATE SKIP LOCKED) due \
              WHERE s.send_id = due.send_id \
-             RETURNING s.send_id, s.organization_id, s.namespace, s.sender_workflow_id, \
+             RETURNING s.seq, s.send_id, s.organization_id, s.namespace, s.sender_workflow_id, \
                        s.sender_execution_id, s.target_workflow_id, s.target_run_id, \
                        s.event_name, s.payload",
         )
@@ -143,6 +191,12 @@ impl JournalRepository {
         .fetch_all(db)
         .await
         .map_err(|e| failed("take due event sends", e))
+        .map(|mut due: Vec<Numbered>| {
+            // RETURNING keeps no order; each is delivered after those made
+            // before it.
+            due.sort_by_key(|numbered| numbered.seq);
+            due.into_iter().map(|numbered| numbered.send).collect()
+        })
     }
 
     /// The send is delivered, or has nowhere to go: it is owed no more.
