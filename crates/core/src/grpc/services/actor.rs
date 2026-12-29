@@ -30,7 +30,7 @@ const ENGINE_STOPPING: &str =
 
 use crate::actor::handler_directory::HandlerDirectory;
 use crate::actor::ready_operations::owner_of_operation;
-use crate::actor::router::{ActorRouter, PollRegistration, StateWriteRefusal};
+use crate::actor::router::{ActorRouter, GivenUp, PollRegistration, StateWriteRefusal};
 use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
 use crate::actor::state_storage::ActorStateStorage;
 use crate::grpc::forward::{OwnerForwarder, Relayed, Route};
@@ -967,7 +967,7 @@ impl ActorService for ActorServiceImpl {
             )
             .await
         {
-            Ok((operation_id, result_rx)) => {
+            Ok((operation_id, mut result_rx)) => {
                 debug!(
                     "Operation queued: actor={}, key={}, operation={}, operation_id={}",
                     req.actor_name, req.key, req.operation, operation_id
@@ -982,41 +982,59 @@ impl ActorService for ActorServiceImpl {
                 let answered = match wait {
                     Some(wait) => {
                         let left = wait.saturating_sub(start_time.elapsed());
-                        tokio::time::timeout(left, result_rx).await.ok()
+                        tokio::time::timeout(left, &mut result_rx).await.ok()
                     }
-                    None => Some(result_rx.await),
+                    None => Some((&mut result_rx).await),
                 };
-                let Some(answered) = answered else {
-                    waiting.router = None;
-                    let ran = !self.router.give_up(&operation_id).await;
-                    let duration_ms = start_time.elapsed().as_millis() as u64;
-                    warn!(
-                        actor = %req.actor_name,
-                        key = %req.key,
-                        operation = %req.operation,
-                        execution_id = %execution_id,
-                        timeout_ms = req.timeout_ms,
-                        ran,
-                        "Actor call timed out"
-                    );
-                    return Ok(Response::new(InvokeOperationResponse {
-                        result: Vec::new(),
-                        status: ExecutionStatus::Timeout as i32,
-                        error_message: if ran {
-                            format!(
+                let answered = match answered {
+                    Some(answered) => answered,
+                    None => {
+                        waiting.router = None;
+                        let given_up = self.router.give_up(&operation_id).await;
+                        // One that ended as the time passed has its answer
+                        // on its way: the caller gets that, not a timeout.
+                        let late = if given_up == GivenUp::Ended {
+                            tokio::time::timeout(LATE_ANSWER_WAIT, &mut result_rx)
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        match late {
+                            Some(answered) => answered,
+                            None => {
+                                let ran = given_up != GivenUp::NotRun;
+                                let duration_ms = start_time.elapsed().as_millis() as u64;
+                                warn!(
+                                    actor = %req.actor_name,
+                                    key = %req.key,
+                                    operation = %req.operation,
+                                    execution_id = %execution_id,
+                                    timeout_ms = req.timeout_ms,
+                                    ran,
+                                    "Actor call timed out"
+                                );
+                                return Ok(Response::new(InvokeOperationResponse {
+                                    result: Vec::new(),
+                                    status: ExecutionStatus::Timeout as i32,
+                                    error_message: if ran {
+                                        format!(
                                 "no answer within {} ms; a worker had taken the operation, and it runs to its end",
                                 req.timeout_ms
                             )
-                        } else {
-                            format!(
+                                    } else {
+                                        format!(
                                 "no answer within {} ms; no worker had taken the operation, and it will not run",
                                 req.timeout_ms
                             )
-                        },
-                        error_code: "TIMEOUT".to_string(),
-                        execution_id,
-                        duration_ms,
-                    }));
+                                    },
+                                    error_code: "TIMEOUT".to_string(),
+                                    execution_id,
+                                    duration_ms,
+                                }));
+                            }
+                        }
+                    }
                 };
                 waiting.router = None;
                 match answered {
@@ -1331,6 +1349,10 @@ impl PollRegistration for CurrentRegistration {
         }
     }
 }
+
+/// How long a call whose time passed as its operation ended waits for that
+/// operation's answer, which is then already on its way.
+const LATE_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Gives up an actor call's operation when the call ends without its
 /// answer, its caller having hung up: see [`ActorRouter::give_up`].
@@ -1699,6 +1721,11 @@ mod tenancy {
         assert_eq!(taken.len(), 1);
         let timed_out = first.await.expect("call");
         assert_eq!(timed_out.status, ExecutionStatus::Timeout as i32);
+        assert!(
+            timed_out.error_message.contains("runs to its end"),
+            "{}",
+            timed_out.error_message
+        );
 
         let caller = service.clone();
         let second = tokio::spawn(async move { call(&caller, "acct", org, 5_000).await });
@@ -1736,6 +1763,11 @@ mod tenancy {
 
         let queued = call(&service, "acct", org, 200).await;
         assert_eq!(queued.status, ExecutionStatus::Timeout as i32);
+        assert!(
+            queued.error_message.contains("will not run"),
+            "{}",
+            queued.error_message
+        );
         // And one whose caller hangs up.
         let caller = service.clone();
         let hung_up = tokio::spawn(async move { call(&caller, "acct", org, 0).await });

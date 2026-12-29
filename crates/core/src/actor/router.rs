@@ -281,6 +281,19 @@ struct KeyQueue {
 /// ([`ActorRouter::drain`]).
 const STOPPING_ENGINE: &str = "stopping engine";
 
+/// What became of an operation its caller gave up: see
+/// [`ActorRouter::give_up`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GivenUp {
+    /// It never runs.
+    NotRun,
+    /// A worker has it and runs it to its end.
+    Running,
+    /// It had already ended, or was never here; its answer, if it has one,
+    /// is on its way to the caller.
+    Ended,
+}
+
 /// The error of an operation its engine stopped before it finished.
 fn engine_stopped(operation_id: &str) -> orcher_common::error::OrcherError {
     orcher_common::error::OrcherError::ResourceExhausted {
@@ -313,6 +326,11 @@ pub struct ActorRouter {
 
     /// Dispatched-but-not-completed operations (operation_id -> entry)
     pending_results: Arc<DashMap<String, PendingEntry>>,
+    /// Operations in a key's queue that its dispatcher has not reached yet.
+    /// A dispatcher takes an operation out of here, under the entry's lock,
+    /// only once it is in `pending_results` or will never run, so that
+    /// [`give_up`](ActorRouter::give_up) always finds it in one of the two.
+    undispatched: Arc<DashMap<String, ()>>,
 
     /// Count of shared operations currently in flight per actor key.
     /// Non-zero means the key is in a shared (read-only) window and state
@@ -341,6 +359,7 @@ impl ActorRouter {
             key_queues: Arc::new(DashMap::new()),
             ready: Arc::new(InMemoryReadyOperations::new()),
             pending_results: Arc::new(DashMap::new()),
+            undispatched: Arc::new(DashMap::new()),
             shared_in_flight: Arc::new(DashMap::new()),
             queue_seq: Arc::new(AtomicU64::new(0)),
             completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
@@ -475,7 +494,11 @@ impl ActorRouter {
             response_tx,
         };
 
-        self.enqueue(pending_op).await?;
+        self.undispatched.insert(operation_id.clone(), ());
+        if let Err(e) = self.enqueue(pending_op).await {
+            self.undispatched.remove(&operation_id);
+            return Err(e);
+        }
 
         Ok((operation_id, response_rx))
     }
@@ -1142,10 +1165,26 @@ impl ActorRouter {
             response_tx,
         } = op;
 
+        // Held until the operation is in `pending_results` or dropped, so
+        // that `give_up` finds it in one place or the other. No await
+        // happens while it is held.
+        let Entry::Occupied(undispatched) = self.undispatched.entry(operation_id.clone()) else {
+            // Given up while it waited behind the instance's earlier
+            // operations: it does not run.
+            debug!(
+                operation_id,
+                actor = %actor_name,
+                key = %key,
+                "Actor operation dropped before it ran: its caller gave it up"
+            );
+            return futures::future::Either::Left(std::future::ready(()));
+        };
+
         // Queued behind the instance's earlier operations, and its caller
         // stopped waiting meanwhile (it hung up, or its timeout passed): no
         // one would read its answer, so it does not run.
         if response_tx.is_closed() {
+            undispatched.remove();
             debug!(
                 operation_id,
                 actor = %actor_name,
@@ -1158,6 +1197,7 @@ impl ActorRouter {
         // Queued behind the instance's earlier operations when the engine
         // began to stop: it never ran, and its caller may call again.
         if self.is_stopping() {
+            undispatched.remove();
             let _ = response_tx.send(Err(engine_stopped(&operation_id)));
             return futures::future::Either::Left(std::future::ready(()));
         }
@@ -1196,6 +1236,7 @@ impl ActorRouter {
                 handout: Arc::new(AtomicU8::new(Handout::HANDED)),
             },
         );
+        undispatched.remove();
 
         if is_shared {
             *self
@@ -1280,18 +1321,22 @@ impl ActorRouter {
     }
 
     /// The caller of `operation_id` no longer waits for it: it hung up, or
-    /// the time it asked to wait passed. One no worker has taken yet does
-    /// not run, and its instance moves on at once; true then. One a worker
-    /// has taken runs to its end, holding its instance as before, since
-    /// failing it early would start the instance's next operation beside
-    /// it; its answer goes to no one. One still queued behind its
-    /// instance's earlier operations is dropped when its turn comes.
-    pub async fn give_up(&self, operation_id: &str) -> bool {
+    /// the time it asked to wait passed. One still queued behind its
+    /// instance's earlier operations is dropped when its turn comes, and
+    /// one no worker has taken yet does not run, its instance moving on at
+    /// once: [`GivenUp::NotRun`] for both. One a worker has taken runs to
+    /// its end, holding its instance as before, since failing it early
+    /// would start the instance's next operation beside it; its answer goes
+    /// to no one: [`GivenUp::Running`].
+    pub async fn give_up(&self, operation_id: &str) -> GivenUp {
+        if self.undispatched.remove(operation_id).is_some() {
+            return GivenUp::NotRun;
+        }
         if !self.pending_results.contains_key(operation_id) {
-            return false;
+            return GivenUp::Ended;
         }
         if !self.ready.withdraw(operation_id).await {
-            return false;
+            return GivenUp::Running;
         }
         let gate = self
             .pending_results
@@ -1300,14 +1345,14 @@ impl ActorRouter {
         if let Some(gate) = gate {
             gate.end().await;
         }
-        let given_up = self.pending_results.remove(operation_id).is_some();
-        if given_up {
-            debug!(
-                operation_id,
-                "Actor operation withdrawn before a worker took it: its caller no longer waits"
-            );
+        if self.pending_results.remove(operation_id).is_none() {
+            return GivenUp::Ended;
         }
-        given_up
+        debug!(
+            operation_id,
+            "Actor operation withdrawn before a worker took it: its caller no longer waits"
+        );
+        GivenUp::NotRun
     }
 
     /// Fail each operation admitted here whose answer will not come: the
