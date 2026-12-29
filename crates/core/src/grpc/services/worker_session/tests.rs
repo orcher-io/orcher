@@ -77,6 +77,10 @@ struct Fake {
     completion_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// The activations other engines of the cluster claim, by node id.
     elsewhere: Mutex<std::collections::BTreeMap<String, VecDeque<PollWorkflowExecutionResponse>>>,
+    /// How long a request on another engine waits there when it has nothing.
+    elsewhere_wait: Mutex<Duration>,
+    /// Every queue asked for on another engine.
+    queues_asked_elsewhere: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -111,6 +115,8 @@ impl Default for Fake {
             activations_released: Default::default(),
             completion_gate: Default::default(),
             elsewhere: Default::default(),
+            elsewhere_wait: Mutex::new(Duration::from_millis(20)),
+            queues_asked_elsewhere: Default::default(),
         }
     }
 }
@@ -172,8 +178,12 @@ impl Delivery for Fake {
         &self,
         _caller: &Caller,
         node: &str,
-        _poll: PollWorkflowExecutionRequest,
+        poll: PollWorkflowExecutionRequest,
     ) -> Option<Result<PollWorkflowExecutionResponse, Status>> {
+        self.queues_asked_elsewhere
+            .lock()
+            .unwrap()
+            .insert(poll.task_queue);
         let found = self
             .elsewhere
             .lock()
@@ -181,7 +191,8 @@ impl Delivery for Fake {
             .get_mut(node)
             .and_then(VecDeque::pop_front);
         if found.is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let wait = *self.elsewhere_wait.lock().unwrap();
+            tokio::time::sleep(wait).await;
         }
         Some(Ok(found.unwrap_or_default()))
     }
@@ -1929,4 +1940,74 @@ fn requests_here_leave_credit_for_each_other_engine() {
     scarce.set_engines(3);
     scarce.state.lock().unwrap().credit = 1;
     assert_eq!(scarce.reserve().map(|(max, _)| max), Some(1));
+}
+
+/// An engine that leaves the live set while a request waits there takes
+/// none of the session's credit with it: the request ends as a poll does,
+/// and the credit it held serves the engines that remain.
+#[tokio::test]
+async fn credit_comes_back_when_another_engine_leaves() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_millis(500);
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".to_string(), VecDeque::new());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 2,
+            ..Default::default()
+        }])
+        .await;
+    // A request is waiting on node-b, holding one of the two.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fake.elsewhere.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for i in 0..2 {
+        fake.activations
+            .lock()
+            .unwrap()
+            .push_back(PollWorkflowExecutionResponse {
+                execution_id: format!("here-{i}"),
+                task_queue: "orders".into(),
+                ..Default::default()
+            });
+    }
+    fake.ready.notify_waiters();
+    for _ in 0..2 {
+        assert!(matches!(
+            worker.next().await,
+            engine_message::Message::Activation(_)
+        ));
+    }
+}
+
+/// Each queue asked elsewhere keeps requests waiting on every other engine,
+/// over connections those engines share: a session asks them for no more
+/// than [`QUEUES_ASKED_ELSEWHERE`] of its queues.
+#[tokio::test]
+async fn a_session_asks_other_engines_for_a_bounded_number_of_queues() {
+    let fake = Arc::new(Fake::default());
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".to_string(), VecDeque::new());
+    let (worker, _) = open(&fake, hello()).await;
+    let credits = (0..QUEUES_ASKED_ELSEWHERE + 6)
+        .map(|i| Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: format!("queue-{i}"),
+            grant: 2,
+            ..Default::default()
+        })
+        .collect();
+    worker.grant(credits).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fake.queues_asked_elsewhere.lock().unwrap().len(),
+        QUEUES_ASKED_ELSEWHERE
+    );
 }

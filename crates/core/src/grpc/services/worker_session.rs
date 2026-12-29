@@ -99,9 +99,20 @@ const MAX_ITEMS_PER_REQUEST: u32 = 16;
 /// credit granted while that one request waited could not widen it.
 const CLAIMS_PER_LEDGER: usize = 4;
 
+/// The most workflow queues of one session that it also asks the other
+/// engines for. Each keeps a request waiting on every other engine, and the
+/// requests that wait between two engines share a connection: past this, a
+/// session's further queues are served by this engine and by relays as
+/// before.
+const QUEUES_ASKED_ELSEWHERE: usize = 64;
+
 /// How often a session looks again at which other engines there are, to ask
 /// each of them for activations too.
-const OTHER_ENGINES_EVERY: Duration = Duration::from_secs(5);
+const OTHER_ENGINES_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
 
 /// The most held runs passed on to the poll path, as `HeldRuns` reads them.
 const MAX_HELD_RUNS: usize = 1000;
@@ -1651,7 +1662,13 @@ impl Shared {
                     return;
                 }
                 if let Some(state) = ledger.reserve_elsewhere(waits) {
-                    break (state, ReservedElsewhere { ledger: &ledger, waits });
+                    break (
+                        state,
+                        ReservedElsewhere {
+                            ledger: &ledger,
+                            waits,
+                        },
+                    );
                 }
                 tokio::select! {
                     () = granted => {}
@@ -1924,6 +1941,9 @@ struct Session<S> {
     /// Whether the worker has been registered (or registering was tried).
     registered: bool,
     ledgers: HashMap<(WorkKind, String), Arc<Ledger>>,
+    /// How many of the session's workflow queues it also asks the other
+    /// engines for ([`QUEUES_ASKED_ELSEWHERE`] at most).
+    asked_elsewhere: usize,
     presences: Vec<PollPresence>,
     serving: JoinSet<()>,
     replies: JoinSet<()>,
@@ -2027,6 +2047,7 @@ where
             registration_id: None,
             registered: false,
             ledgers: HashMap::new(),
+            asked_elsewhere: 0,
             presences: Vec::new(),
             serving: JoinSet::new(),
             replies: JoinSet::new(),
@@ -2422,7 +2443,10 @@ where
             Some(ledger) => Arc::clone(ledger),
             None => {
                 let ledger = Arc::new(Ledger::default());
-                if kind == WorkKind::WorkflowActivation {
+                let asks_elsewhere = kind == WorkKind::WorkflowActivation
+                    && self.asked_elsewhere < QUEUES_ASKED_ELSEWHERE;
+                if asks_elsewhere {
+                    self.asked_elsewhere += 1;
                     ledger.set_engines(1 + self.shared.delivery.other_engines().len() as u32);
                 }
                 self.ledgers.insert(key.clone(), Arc::clone(&ledger));
@@ -2448,7 +2472,7 @@ where
                         Arc::clone(&ledger),
                     ));
                 }
-                if kind == WorkKind::WorkflowActivation {
+                if asks_elsewhere {
                     self.serving.spawn(
                         Arc::clone(&self.shared)
                             .serve_other_engines(key.1.clone(), Arc::clone(&ledger)),
