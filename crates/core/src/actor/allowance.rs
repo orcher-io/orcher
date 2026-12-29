@@ -9,8 +9,8 @@
 //! operation that finds its organization at either limit is refused at once
 //! and stores nothing.
 //!
-//! The count is by organization and not by key, because a caller names any
-//! keys it likes. Operations that name no organization share one allowance.
+//! The count is by organization, not by key. Operations that name no
+//! organization share one allowance.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

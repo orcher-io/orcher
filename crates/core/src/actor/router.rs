@@ -48,8 +48,7 @@ const IDLE_QUEUE_TTL: Duration = Duration::from_secs(60);
 
 /// How many key queues an organization may keep open while they are empty,
 /// for the next call to its keys. Past this its queues end as soon as they
-/// empty: a caller names any keys it likes, and each lingering queue is kept
-/// in memory with its key.
+/// empty.
 const LINGERING_QUEUES_PER_ORGANIZATION: usize = 1_000;
 
 /// The longest actor name, key or operation name a call may give, in bytes.
@@ -2652,8 +2651,7 @@ mod tests {
             .expect_err("over its bytes");
     }
 
-    /// A caller that names a new key each time, and gives each call up,
-    /// leaves no more than a bounded number of key queues behind it.
+    /// An organization keeps a bounded number of empty queues.
     #[tokio::test]
     async fn new_keys_given_up_leave_a_bounded_number_of_queues() {
         let router = ActorRouter::new();
