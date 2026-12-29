@@ -469,6 +469,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Database health check failed: {}", e))?;
     info!("Database connection verified");
+    // Said while it lasts when the server's connection limit is what
+    // requests wait on: its refusals are otherwise never logged.
+    orcher_storage::backends::postgres::connection_limit::watch(
+        "database".to_string(),
+        (*pool.connect_options()).clone(),
+    );
 
     // Refuse to run against a schema this build does not match. Migrations are
     // applied by `orcher-migrate` (or the k8s migration Job), never by this
@@ -519,6 +525,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .fetch_one(&shard_pool)
             .await
             .map_err(|e| anyhow::anyhow!("Shard database health check failed: {}", e))?;
+        let label = format!("shard database {}", shard_pools.len() + 1);
+        orcher_storage::backends::postgres::connection_limit::watch(
+            label,
+            (*shard_pool.connect_options()).clone(),
+        );
         shard_pools.push(Arc::new(shard_pool));
     }
     if !shard_pools.is_empty() {
