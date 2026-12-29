@@ -20,7 +20,11 @@ is missing). The release pull request names that section with its version.
   out, and each engine applies, once a second, the saved completions of
   the runs it owns, as the worker sent them. A run whose engine stopped part
   way through a completion goes on within a few seconds. A completion that
-  still fails after 10 tries, about 4 minutes, is given up and its run handed out as before, with an error in the log.
+  still fails after 10 tries, about 4 minutes, is given up and its run
+  handed out as before, with an error in the log. While a 0.7.23 engine is
+  still in the cluster, a completion it applies is not saved first, so an
+  engine stopping part way through it can still lose what came after, as
+  before; the protection is whole once every engine runs this release.
   Rolling back to 0.7.23 leaves the table in place, unused.
 - Events one workflow sends another arrive in the order they were sent. A
   send whose delivery failed used to be retried after a backoff while a
