@@ -427,9 +427,11 @@ impl RetryPolicyEvaluator {
             });
         }
 
-        // Calculate backoff and schedule retry
+        // The wait before retry number `current_attempt`: the first retry,
+        // after attempt 1 failed, waits the initial interval, as a workflow's
+        // does and as the SDKs document it.
         let next_attempt = current_attempt + 1;
-        let backoff_duration = retry_policy.calculate_backoff(next_attempt);
+        let backoff_duration = retry_policy.calculate_backoff(current_attempt);
         let scheduled_at = Timestamptz::now()
             + SignedDuration::try_from(backoff_duration).map_err(|e| {
                 OrcherError::internal(format!("Failed to calculate scheduled time: {}", e))
@@ -702,7 +704,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(next_attempt, 2);
-                assert_eq!(backoff_duration, Duration::from_secs(2));
+                assert_eq!(backoff_duration, Duration::from_secs(1));
             }
             _ => panic!("Expected Retry decision"),
         }
@@ -718,7 +720,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(next_attempt, 3);
-                assert_eq!(backoff_duration, Duration::from_secs(4));
+                assert_eq!(backoff_duration, Duration::from_secs(2));
             }
             _ => panic!("Expected Retry decision"),
         }
@@ -814,7 +816,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(next_attempt, 2);
-                assert_eq!(backoff_duration, Duration::from_secs(2));
+                assert_eq!(backoff_duration, Duration::from_secs(1));
             }
             _ => panic!("Expected Retry decision for timeout"),
         }
