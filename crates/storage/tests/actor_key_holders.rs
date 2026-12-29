@@ -298,13 +298,13 @@ async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
 
     let nil = Uuid::nil();
     assert_eq!(
-        repo.mark_gone("node-a", nil, &gone, "r", 2.0, 12.0)
+        repo.mark_gone("node-a", nil, &gone, "r", 2.0, 25.0)
             .await
             .expect("mark"),
         2
     );
     assert_eq!(
-        repo.mark_gone("node-a", nil, &moved, "r", 2.0, 12.0)
+        repo.mark_gone("node-a", nil, &moved, "r", 2.0, 25.0)
             .await
             .expect("mark"),
         0,
@@ -322,7 +322,7 @@ async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
     .await
     .expect("age the take");
     assert_eq!(
-        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 12.0)
+        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 25.0)
             .await
             .expect("mark"),
         0,
@@ -336,14 +336,14 @@ async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
         "not heard from since the quiet window began"
     );
     assert_eq!(
-        repo.mark_gone("node-b", nil, &gone, "r", 2.0, 12.0)
+        repo.mark_gone("node-b", nil, &gone, "r", 2.0, 25.0)
             .await
             .expect("mark"),
         0,
         "only what this engine's polls took"
     );
     assert_eq!(
-        repo.mark_gone("node-a", nil, &gone, "r2", 2.0, 12.0)
+        repo.mark_gone("node-a", nil, &gone, "r2", 2.0, 25.0)
             .await
             .expect("mark"),
         0,
@@ -414,7 +414,7 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     .await
     .expect("age the take");
     assert_eq!(
-        repo.mark_gone("node-a", nil, &stopping, "r", 2.0, 12.0)
+        repo.mark_gone("node-a", nil, &stopping, "r", 2.0, 25.0)
             .await
             .expect("mark"),
         0

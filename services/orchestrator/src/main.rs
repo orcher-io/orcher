@@ -91,9 +91,10 @@ const WORKER_OFFLINE_AFTER_SECS: i64 = 300;
 
 /// A worker whose connections here closed is taken for gone only once it
 /// has not heartbeated for this long either: the SDKs heartbeat every 10 s,
-/// over whichever engine they reach, so a live worker whose connection a
-/// load balancer recycled is heard from within it.
-const ACTOR_WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(12);
+/// over whichever engine they reach, and the first heartbeat after a closed
+/// connection can be lost, so a live worker whose connection a load
+/// balancer recycled is heard from within two intervals and some room.
+const ACTOR_WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// How long before the drain deadline a stopping engine closes the worker
 /// sessions still open, so the gRPC server has ended every call by then.
