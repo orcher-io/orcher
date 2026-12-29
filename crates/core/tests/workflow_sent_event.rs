@@ -1012,3 +1012,89 @@ async fn a_completion_that_keeps_failing_holds_its_run_until_the_run_ends() {
     assert!(ended, "the run can still be ended");
     assert_eq!(left_after_end, 0, "and then the completion is let go");
 }
+
+/// A run of `queue` waiting to be claimed, submitted `age_secs` ago.
+async fn waiting(db: &PgPool, queue: &str, age_secs: i64) -> (Uuid, String) {
+    let (id, execution_id) = (Uuid::new_v4(), Uuid::new_v4().to_string());
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_executions (
+            id, execution_id, workflow_id, workflow_name, workflow_type, workflow_version,
+            namespace, task_queue, status, parameters, context, environment, progress,
+            total_steps, completed_steps, failed_steps, retried_steps, submitted_at
+        )
+        VALUES ($1, $2, $3, 'sent-event', 'sent-event', '1.0.0', $4, $5, 'pending',
+                '{}', '{}', '{}', '{}', 0, 0, 0, 0, NOW() - make_interval(secs => $6))
+        "#,
+    )
+    .bind(id)
+    .bind(&execution_id)
+    .bind(format!("waiting-{id}"))
+    .bind(NAMESPACE)
+    .bind(queue)
+    .bind(age_secs as f64)
+    .execute(db)
+    .await
+    .expect("insert a waiting run");
+    (id, execution_id)
+}
+
+/// Runs held for a saved completion are left out of a claim's candidates,
+/// not picked and then refused: older ones in front of a queue, as while a
+/// database is down and their completions wait for it, must not keep the
+/// claim from the runs behind them.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn runs_held_for_saved_completions_do_not_block_the_runs_behind_them() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let queue = format!("held-{}", Uuid::new_v4().simple());
+    let mut runs = Vec::new();
+    for age in [300, 200, 100] {
+        let held = waiting(&pool, &queue, age).await;
+        sqlx::query(
+            "INSERT INTO unfinished_completions (execution_id, activation_seq, request) \
+             VALUES ($1, 1, '\\x00')",
+        )
+        .bind(&held.1)
+        .execute(&pool)
+        .await
+        .expect("save a completion for it");
+        runs.push(held);
+    }
+    let first = waiting(&pool, &queue, 10).await;
+    let second = waiting(&pool, &queue, 5).await;
+
+    let batch = engine
+        .executions
+        .claim_batch(&queue, NAMESPACE, WORKER, 300, 1, None, None)
+        .await
+        .expect("claim a batch");
+    let single = engine
+        .executions
+        .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
+        .await
+        .expect("claim one");
+
+    for (_, execution_id) in &runs {
+        let _ = sqlx::query("DELETE FROM unfinished_completions WHERE execution_id = $1")
+            .bind(execution_id)
+            .execute(&pool)
+            .await;
+    }
+    runs.push(first.clone());
+    runs.push(second.clone());
+    let all: Vec<(Uuid, &str)> = runs.iter().map(|(id, e)| (*id, e.as_str())).collect();
+    cleanup(&pool, &all).await;
+    let batch: Vec<String> = batch.into_iter().map(|run| run.execution_id).collect();
+    assert_eq!(
+        batch,
+        vec![first.1],
+        "a batch reaches the run behind the held ones"
+    );
+    assert_eq!(
+        single.map(|run| run.execution_id),
+        Some(second.1),
+        "and so does a single claim"
+    );
+}
