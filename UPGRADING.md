@@ -128,6 +128,11 @@ is missing). The release pull request names that section with its version.
   A call whose caller hangs up is handled the same way, and a call queued
   behind its instance's earlier operations is dropped when its turn comes
   if its caller no longer waits. Before, it ran anyway.
+- **A Helm chart.** `charts/orcher` installs a cluster of engines on your own
+  PostgreSQL, with the migration as a hook, a network policy on by default,
+  and checks that refuse an install whose connections, drain time or
+  authentication would not work. See its README. The kustomize bundle in
+  `infra/k8s/deploy` stays as it is for now.
 
 ## 0.7.23
 

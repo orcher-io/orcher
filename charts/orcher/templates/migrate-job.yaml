@@ -1,0 +1,58 @@
+{{- if .Values.migrations.enabled }}
+# Applies the schema before new engines start. Migrations only expand the
+# schema (CI checks it), so engines still running the old version keep
+# working on it while the rollout replaces them.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  {{- if .Values.migrations.useHelmHooks }}
+  name: {{ include "orcher.fullname" . }}-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  {{- else }}
+  # A Job's pod template can't change, so the name changes with everything
+  # the template is made from: the engine version and a hash of the rest.
+  # Argo CD and Flux then run a new Job whenever the template changes.
+  {{- $version := default .Chart.AppVersion .Values.image.tag | replace "." "-" | trunc 12 | trimSuffix "-" }}
+  {{- $made := list .Chart.Version .Values.image .Values.imagePullSecrets .Values.migrations .Values.database | toJson | sha256sum | trunc 8 }}
+  name: {{ printf "%s-migrate-%s-%s" (include "orcher.fullname" . | trunc 32 | trimSuffix "-") $version $made }}
+  {{- end }}
+  labels:
+    {{- include "orcher.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  {{- if .Values.migrations.useHelmHooks }}
+  # Without hooks the finished Job stays, or Argo CD would find it missing
+  # and run it again.
+  ttlSecondsAfterFinished: 600
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "orcher.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "orcher.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "orcher.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "orcher.containerSecurityContext" . | nindent 12 }}
+          command: ["orcher-migrate", "run"]
+          env:
+            {{- include "orcher.databaseEnv" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+{{- end }}

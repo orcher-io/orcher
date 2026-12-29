@@ -1,0 +1,9 @@
+database:
+  existingSecret: orcher-db
+autoscaling:
+  enabled: false
+replicaCount: 4
+networkPolicy:
+  enabled: false
+podDisruptionBudget:
+  minAvailable: 3
