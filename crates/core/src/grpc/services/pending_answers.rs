@@ -33,11 +33,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// The kind of a query's answer kept for another engine
-/// (`WorkflowExecutionRepository::save_answers`).
-pub const ANSWER_KIND_QUERY: i16 = 1;
-/// The kind of an update's answer kept for another engine.
-pub const ANSWER_KIND_UPDATE: i16 = 2;
+pub use orcher_storage::repositories::domains::workflow_execution::{
+    ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE,
+};
 
 /// How long a run's last answered update is remembered here. Every
 /// activation claimed since has that update in its history, and the journal
@@ -57,6 +55,9 @@ struct Pending<Q, A> {
     /// The activation of the run this engine last handed out with it, by
     /// number.
     carried_in: Option<i64>,
+    /// The activation that carried it completed without an answer to it: it
+    /// is not sent out again, in case its worker ran it.
+    ran: bool,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
@@ -72,6 +73,17 @@ pub struct PendingAnswers<Q, A> {
     answered: DashMap<String, (i64, Instant)>,
     /// When `answered` was last swept.
     swept: std::sync::Mutex<Instant>,
+}
+
+/// A question an earlier activation carried; see
+/// [`PendingAnswers::carried_before`].
+pub struct CarriedBefore {
+    /// The question's id.
+    pub id: String,
+    /// The activation that carried it.
+    pub activation: i64,
+    /// The run's internal id.
+    pub workflow_id: String,
 }
 
 /// One caller's wait on a question; see [`PendingAnswers::leaving`].
@@ -161,6 +173,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     workflow_id: workflow_id.to_string(),
                     answered: false,
                     carried_in: None,
+                    ran: false,
                     waiters: 1,
                     answer: Arc::new(answer),
                     asked_after,
@@ -258,10 +271,25 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         history_reaches: i64,
         activation: i64,
     ) -> (Vec<Q>, bool) {
+        self.carry_except(execution_id, history_reaches, activation, &[])
+    }
+
+    /// [`carry`](Self::carry), leaving out the questions `except` names.
+    pub fn carry_except(
+        &self,
+        execution_id: &str,
+        history_reaches: i64,
+        activation: i64,
+        except: &[String],
+    ) -> (Vec<Q>, bool) {
         let mut questions = Vec::new();
         let mut held_back = false;
         for mut entry in self.entries.iter_mut() {
-            if entry.key().0 != execution_id || entry.value().answered {
+            if entry.key().0 != execution_id
+                || entry.value().answered
+                || entry.value().ran
+                || except.contains(&entry.key().1)
+            {
                 continue;
             }
             if entry.value().asked_after > history_reaches {
@@ -286,6 +314,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             let pending = entry.value();
             entry.key().0 == execution_id
                 && !pending.answered
+                && !pending.ran
                 && match (pending.carried_in, activation) {
                     (None, _) => true,
                     (Some(carried), Some(completed)) => carried != completed,
@@ -314,6 +343,43 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             }
         }
         any
+    }
+
+    /// The questions of the run `execution_id` waiting here unanswered that
+    /// an activation before `activation` carried, with that activation: about
+    /// to go out again, in `activation`.
+    pub fn carried_before(&self, execution_id: &str, activation: i64) -> Vec<CarriedBefore> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let pending = entry.value();
+                entry.key().0 == execution_id
+                    && !pending.answered
+                    && !pending.ran
+                    && pending
+                        .carried_in
+                        .is_some_and(|carried| carried < activation)
+            })
+            .filter_map(|entry| {
+                Some(CarriedBefore {
+                    id: entry.key().1.clone(),
+                    activation: entry.value().carried_in?,
+                    workflow_id: entry.value().workflow_id.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Record that the activation carrying `id` of the run `execution_id`
+    /// completed without an answer to it: it waits for an answer still, but
+    /// goes out with no other activation.
+    pub fn ran(&self, execution_id: &str, id: &str) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            pending.ran = true;
+        }
     }
 
     /// The activation that carries `id` of the run `execution_id`, while it

@@ -10,15 +10,16 @@
 -- where the question waits takes it from here.
 --
 -- kind: 1 a query, 2 an update. answer: the worker's QueryResult or
--- UpdateResult, encoded. A run keeps a bounded number; rows are removed when
--- taken, and swept once old.
+-- UpdateResult, encoded; NULL for an update whose answer was past what a run
+-- may keep, as a record that it ran. A run keeps a bounded number; rows are
+-- removed when taken, with their run, and swept once old.
 
 CREATE TABLE IF NOT EXISTS question_answers (
     execution_id TEXT NOT NULL,
     kind SMALLINT NOT NULL,
     question_id TEXT NOT NULL,
     activation BIGINT NOT NULL,
-    answer BYTEA NOT NULL,
+    answer BYTEA,
     saved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (execution_id, kind, question_id)
 );

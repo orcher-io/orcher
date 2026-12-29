@@ -134,3 +134,163 @@ pub fn result_from_journal(update_id: &str, payload: &serde_json::Value) -> Upda
         result,
     }
 }
+
+/// What became of an update waiting on this engine that activation
+/// `carried`, handed out here, carried; see [`update_carried_elsewhere`].
+pub enum UpdateCarried {
+    /// The activation is out still.
+    Out,
+    /// Answered by its worker, the answer kept for this engine: journal it
+    /// here and deliver it.
+    Kept(UpdateResult),
+    /// Answered, and journaled where it was answered: deliver it.
+    Answered(UpdateResult),
+    /// Its activation completed without an answer to it: it may have run, so
+    /// it goes out with no other activation.
+    Ran,
+    /// Its activation is over without completing, or passed by a later one,
+    /// and the update is nowhere answered: it can go out again.
+    Again,
+}
+
+/// What became of the update `update_id` of the run `execution_id` (internal
+/// id `workflow_id`) that activation `carried` carried, once the run's
+/// completion may have gone to another engine: one that took itself for the
+/// run's owner while engines disagreed on it, and kept the answers it found
+/// nothing waiting for (V133).
+pub async fn update_carried_elsewhere(
+    runs: &orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository,
+    journal: &orcher_storage::repositories::domains::journal::JournalRepository,
+    execution_id: &str,
+    workflow_id: &str,
+    update_id: &str,
+    carried: i64,
+) -> orcher_common::error::OrcherResult<UpdateCarried> {
+    use orcher_storage::repositories::domains::workflow_execution::{
+        KeptAnswer, ANSWER_KIND_UPDATE,
+    };
+    let kept = || async {
+        Ok::<_, orcher_common::error::OrcherError>(
+            match runs
+                .take_saved_answer(execution_id, ANSWER_KIND_UPDATE, update_id)
+                .await?
+            {
+                Some(KeptAnswer::Answer(encoded)) => {
+                    use prost::Message;
+                    match UpdateResult::decode(encoded.as_slice()) {
+                        Ok(result) => Some(UpdateCarried::Kept(result)),
+                        Err(e) => {
+                            warn!(update_id = %update_id, error = %e, "A kept answer could not be read");
+                            Some(UpdateCarried::Answered(ran_unanswered(update_id)))
+                        }
+                    }
+                }
+                Some(KeptAnswer::Ran) => Some(UpdateCarried::Answered(ran_unanswered(update_id))),
+                None => None,
+            },
+        )
+    };
+    if let Some(found) = kept().await? {
+        return Ok(found);
+    }
+    let Some(settled) = runs.activation_settled(execution_id, carried).await? else {
+        return Ok(UpdateCarried::Out);
+    };
+    if !settled.over {
+        return Ok(UpdateCarried::Out);
+    }
+    // Kept in the transaction that recorded the activation completed: what
+    // is not kept now, its completion did not bring.
+    if let Some(found) = kept().await? {
+        return Ok(found);
+    }
+    if let Some(payload) = journal
+        .update_completed(workflow_id, execution_id, update_id)
+        .await?
+    {
+        return Ok(UpdateCarried::Answered(result_from_journal(
+            update_id, &payload,
+        )));
+    }
+    Ok(if settled.completed {
+        UpdateCarried::Ran
+    } else {
+        UpdateCarried::Again
+    })
+}
+
+/// The answer to give the callers of an update that ran, but whose answer
+/// could not be kept for the engine where they wait.
+fn ran_unanswered(update_id: &str) -> UpdateResult {
+    UpdateResult {
+        update_id: update_id.to_string(),
+        result_type: orcher_proto::orcher::v1::UpdateResultType::Failed as i32,
+        result: Some(
+            orcher_proto::orcher::v1::update_result::Result::ErrorMessage(
+                "the update ran, but its answer was too large to pass to the engine its caller \
+             waits on"
+                    .to_string(),
+            ),
+        ),
+    }
+}
+
+/// Where an update carried by an earlier activation stands, once
+/// [`settle_update_carried`] has acted on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    /// Its activation is out still, or it could not be told: it waits.
+    Waiting,
+    /// Answered, or held as having run: it goes out no more.
+    Settled,
+    /// It can go out again.
+    Again,
+}
+
+/// Find out with [`update_carried_elsewhere`] what became of the update
+/// `update_id` that activation `carried` carried, and act on it: deliver
+/// its answer, journaling one kept for this engine, or hold it as having
+/// run.
+pub async fn settle_update_carried(
+    registry: &PendingUpdateRegistry,
+    runs: &orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository,
+    journal: &Arc<orcher_storage::repositories::domains::journal::JournalRepository>,
+    execution_id: &str,
+    workflow_id: &str,
+    update_id: &str,
+    carried: i64,
+) -> Settle {
+    match update_carried_elsewhere(runs, journal, execution_id, workflow_id, update_id, carried)
+        .await
+    {
+        Ok(UpdateCarried::Out) => Settle::Waiting,
+        Ok(UpdateCarried::Kept(result)) => {
+            if let Some(answering) = registry.answer(execution_id, update_id) {
+                journal_and_deliver(
+                    &JournalService::new(journal.clone()),
+                    registry,
+                    execution_id,
+                    answering,
+                    &result,
+                )
+                .await;
+            }
+            Settle::Settled
+        }
+        Ok(UpdateCarried::Answered(result)) => {
+            if let Some(answering) = registry.answer(execution_id, update_id) {
+                answering.deliver(result);
+            }
+            Settle::Settled
+        }
+        Ok(UpdateCarried::Ran) => {
+            registry.ran(execution_id, update_id);
+            Settle::Settled
+        }
+        Ok(UpdateCarried::Again) => Settle::Again,
+        Err(e) => {
+            warn!(update_id = %update_id, error = %e, "Could not tell what became of an update sent out");
+            Settle::Waiting
+        }
+    }
+}

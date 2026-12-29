@@ -124,6 +124,52 @@ const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::
 #[derive(Clone, Copy)]
 struct AppliedApart;
 
+/// `queries` and `updates`, encoded by kind, for keeping; kinds with none
+/// left out.
+fn encoded_answers(
+    queries: &[orcher_proto::orcher::v1::QueryResult],
+    updates: &[orcher_proto::orcher::v1::UpdateResult],
+) -> Vec<(i16, Vec<(String, Vec<u8>)>)> {
+    use orcher_storage::repositories::domains::workflow_execution::{
+        ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE,
+    };
+    use prost::Message;
+    [
+        (
+            ANSWER_KIND_QUERY,
+            queries
+                .iter()
+                .map(|q| (q.query_id.clone(), q.encode_to_vec()))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            ANSWER_KIND_UPDATE,
+            updates
+                .iter()
+                .map(|u| (u.update_id.clone(), u.encode_to_vec()))
+                .collect(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, answers)| !answers.is_empty())
+    .collect()
+}
+
+/// Keep a completion's answers that no question waits for here in its
+/// activation's fence, so that they are kept with the record that the
+/// activation completed; see `ExecutionService::keep_answers_for_elsewhere`.
+async fn keep_answers_in(
+    fence: &mut orcher_storage::repositories::domains::workflow_execution::ActivationFence,
+    activation: i64,
+    queries: &[orcher_proto::orcher::v1::QueryResult],
+    updates: &[orcher_proto::orcher::v1::UpdateResult],
+) -> orcher_common::error::OrcherResult<()> {
+    for (kind, answers) in encoded_answers(queries, updates) {
+        fence.keep_answers(activation, kind, &answers).await?;
+    }
+    Ok(())
+}
+
 /// ExecutionService gRPC implementation
 ///
 /// Handles polling for workflow/task work and processing execution results.
@@ -3132,21 +3178,43 @@ impl ExecutionService {
         // Answers to queries and updates that came with the completion. Those
         // that wait here are delivered; the rest wait on another engine, which
         // handed out the activation while engines disagreed on who owns the
-        // run, and are kept for it. Kept before the activation counts as
-        // completed, so the engine where a question waits, seeing it completed
-        // and no answer kept, knows the worker sent none.
+        // run, and are kept for it, in the transaction that records the
+        // activation completed: an engine that sees it completed and finds no
+        // answer kept knows the worker sent none. Not kept, an update's answer
+        // would be lost and the update sent out again, so the completion
+        // fails instead and its worker sends it again.
+        let mut fence = fence;
         if !req.query_results.is_empty() || !req.update_results.is_empty() {
             let queries = self.resolve_query_results(&req.execution_id, &req.query_results);
             let updates = self
                 .resolve_update_results(&req.execution_id, &req.update_results)
                 .await;
-            self.keep_answers_for_elsewhere(
-                &req.execution_id,
-                activation.unwrap_or_default(),
-                &queries,
-                &updates,
-            )
-            .await;
+            let kept = match (fence.as_mut(), activation) {
+                (Some(fence), Some(activation)) => {
+                    keep_answers_in(fence, activation, &queries, &updates).await
+                }
+                _ => {
+                    self.keep_answers_for_elsewhere(
+                        &req.execution_id,
+                        activation.unwrap_or_default(),
+                        &queries,
+                        &updates,
+                    )
+                    .await
+                }
+            };
+            if let Err(e) = kept {
+                let message = format!("Failed to keep answers for another engine: {e}");
+                warn!(
+                    workflow_id = %req.workflow_id,
+                    execution_id = %req.execution_id,
+                    error = %e,
+                    "Completion given up: its answers could not be kept"
+                );
+                self.abandon_activation(&req.execution_id, fence, activation, &message)
+                    .await;
+                return Err(Status::unavailable(message));
+            }
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
@@ -4065,10 +4133,17 @@ impl ExecutionServiceTrait for ExecutionService {
             history_reaches,
             poll_response.activation_seq,
         );
+        let not_again = self
+            .settle_updates_carried_before(
+                &poll_response.execution_id,
+                poll_response.activation_seq,
+            )
+            .await;
         let (updates, updates_held) = self.collect_pending_updates(
             &poll_response.execution_id,
             history_reaches,
             poll_response.activation_seq,
+            &not_again,
         );
         if queries_held || updates_held {
             // Asked after an update this history may not have: they go with
@@ -6423,7 +6498,8 @@ impl ExecutionServiceTrait for ExecutionService {
         // Resolve pending queries — delivers results to waiting clients
         let unmatched = self.resolve_query_results(&execution_id, &req.query_results);
         self.keep_answers_for_elsewhere(&execution_id, 0, &unmatched, &[])
-            .await;
+            .await
+            .map_err(|e| Status::unavailable(format!("Failed to keep answers: {e}")))?;
 
         info!(
             query_count = req.query_results.len(),
@@ -6477,7 +6553,8 @@ impl ExecutionServiceTrait for ExecutionService {
             .resolve_update_results(&execution_id, &req.update_results)
             .await;
         self.keep_answers_for_elsewhere(&execution_id, 0, &[], &unmatched)
-            .await;
+            .await
+            .map_err(|e| Status::unavailable(format!("Failed to keep answers: {e}")))?;
 
         info!(
             update_count = req.update_results.len(),
@@ -7682,12 +7759,14 @@ impl ExecutionService {
         execution_id: &str,
         history_reaches: i64,
         activation: i64,
+        except: &[String],
     ) -> (Vec<orcher_proto::orcher::v1::UpdateRequest>, bool) {
         let Some(ref registry) = self.pending_updates else {
             return (vec![], false);
         };
 
-        let (updates, held_back) = registry.carry(execution_id, history_reaches, activation);
+        let (updates, held_back) =
+            registry.carry_except(execution_id, history_reaches, activation, except);
 
         if !updates.is_empty() {
             debug!(
@@ -7698,6 +7777,41 @@ impl ExecutionService {
         }
 
         (updates, held_back)
+    }
+
+    /// Before activation `activation` of the run `execution_id` carries
+    /// again the updates an earlier activation carried, find out what became
+    /// of that one: its completion, on another engine, may have answered
+    /// them, or its worker may have run them. Each is answered, held as
+    /// having run, or let go out again; the ids of those that must not go out
+    /// with this activation are returned.
+    async fn settle_updates_carried_before(
+        &self,
+        execution_id: &str,
+        activation: i64,
+    ) -> Vec<String> {
+        use crate::grpc::services::update_dispatch::{settle_update_carried, Settle};
+        let Some(ref registry) = self.pending_updates else {
+            return Vec::new();
+        };
+        let mut not_again = Vec::new();
+        for carried in registry.carried_before(execution_id, activation) {
+            match settle_update_carried(
+                registry,
+                &self.workflow_execution_repository,
+                &self.journal_repository,
+                execution_id,
+                &carried.workflow_id,
+                &carried.id,
+                carried.activation,
+            )
+            .await
+            {
+                Settle::Again => {}
+                Settle::Waiting | Settle::Settled => not_again.push(carried.id),
+            }
+        }
+        not_again
     }
 
     /// Resolve pending updates of the run `execution_id` with a worker's results.
@@ -7745,53 +7859,25 @@ impl ExecutionService {
     /// they wait.
     ///
     /// A question waits on the engine that handed out the activation carrying
-    /// it, and the worker's completion goes to the engine that owns the run.
-    /// The two are one engine, except for the moment engines disagree on
-    /// who owns the run, as one starts, stops or comes back; the answer then
+    /// it, and the worker's answer goes to the engine that owns the run. The
+    /// two are one engine, except for the moment engines disagree on who
+    /// owns the run, as one starts, stops or comes back; the answer then
     /// reaches an engine with nothing waiting for it. It is kept with the
-    /// run, and the engine where the question waits takes it from there. On
-    /// failure it is lost and the question times out, as when the worker
-    /// does not answer.
+    /// run, and the engine where the question waits takes it from there. A
+    /// completion keeps its answers with [`keep_answers_in`] instead.
     async fn keep_answers_for_elsewhere(
         &self,
         execution_id: &str,
         activation: i64,
         queries: &[orcher_proto::orcher::v1::QueryResult],
         updates: &[orcher_proto::orcher::v1::UpdateResult],
-    ) {
-        use prost::Message;
-        for (kind, answers) in [
-            (
-                crate::grpc::services::pending_answers::ANSWER_KIND_QUERY,
-                queries
-                    .iter()
-                    .map(|q| (q.query_id.clone(), q.encode_to_vec()))
-                    .collect::<Vec<_>>(),
-            ),
-            (
-                crate::grpc::services::pending_answers::ANSWER_KIND_UPDATE,
-                updates
-                    .iter()
-                    .map(|u| (u.update_id.clone(), u.encode_to_vec()))
-                    .collect(),
-            ),
-        ] {
-            if answers.is_empty() {
-                continue;
-            }
-            if let Err(e) = self
-                .workflow_execution_repository
+    ) -> orcher_common::error::OrcherResult<()> {
+        for (kind, answers) in encoded_answers(queries, updates) {
+            self.workflow_execution_repository
                 .save_answers(execution_id, activation, kind, &answers)
-                .await
-            {
-                warn!(
-                    execution_id = %execution_id,
-                    answers = answers.len(),
-                    error = %e,
-                    "Failed to keep answers for another engine"
-                );
-            }
+                .await?;
         }
+        Ok(())
     }
 
     /// Re-queue workflow execution for continuation after task completion

@@ -1166,3 +1166,154 @@ async fn an_update_not_sent_out_yet_moves_to_the_runs_new_owner() {
         .expect("the new owner's worker answers");
     assert_eq!(returned(asked).await, b"moved");
 }
+
+/// Complete `activation` of `run` on `engine`, answering `updates`.
+async fn complete_answering(
+    engine: &ExecutionService,
+    run: &Run,
+    activation: &orcher_proto::orcher::v1::PollWorkflowExecutionResponse,
+    updates: Vec<UpdateResult>,
+) {
+    engine
+        .complete_workflow_execution(as_org(
+            run.organization,
+            CompleteWorkflowExecutionRequest {
+                workflow_id: run.id.to_string(),
+                execution_id: run.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                stream_entry_id: activation.stream_entry_id.clone(),
+                task_token: activation.stream_entry_id.clone().into_bytes(),
+                update_results: updates,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("completion applied");
+}
+
+/// Make `run` claimable again, as a wake-up does once its activation
+/// completed.
+async fn wake(pool: &PgPool, run: &Run) {
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_by = NULL, claimed_at = NULL, \
+         claim_timeout_at = NULL WHERE execution_id = $1",
+    )
+    .bind(&run.execution_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// An update whose activation completed on another engine is not carried by
+/// the run's next activation, however soon that is handed out: its answer
+/// is looked for first. Woken 50 ms after the completion, the next
+/// activation carried it again, though its answer was kept.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_answered_elsewhere_is_not_carried_by_the_next_activation() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&b_workflows, &ours, "once");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["once"]);
+    complete_answering(&a_executions, &ours, &first, vec![answer("once", "ran")]).await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    wake(&pool, &ours).await;
+    let next = poll(&b_executions, &ours).await;
+    assert!(
+        carried(&next).is_empty(),
+        "carried again: {:?}",
+        carried(&next)
+    );
+    assert_eq!(returned(asked).await, b"ran");
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), 1);
+}
+
+/// Answers past what a run may keep are not lost: an update whose answer
+/// could not be kept is recorded as having run, its caller gets an error,
+/// and it is not sent out again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_whose_answer_is_too_large_to_keep_is_not_sent_again() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let ids: Vec<String> = (0..10).map(|i| format!("big-{i}")).collect();
+    let asked: Vec<_> = ids.iter().map(|id| ask(&b_workflows, &ours, id)).collect();
+    updates_waiting(&b_workflows, &ours, ids.len()).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first).len(), ids.len());
+    // 10 MiB of answers: past the 8 MiB a run may keep.
+    let big = "x".repeat(1 << 20);
+    complete_answering(
+        &a_executions,
+        &ours,
+        &first,
+        ids.iter().map(|id| answer(id, &big)).collect(),
+    )
+    .await;
+
+    wake(&pool, &ours).await;
+    let next = poll(&b_executions, &ours).await;
+    assert!(
+        carried(&next).is_empty(),
+        "sent out again: {:?}",
+        carried(&next)
+    );
+
+    let (mut answered, mut refused) = (0, 0);
+    for call in asked {
+        match tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("every caller hears back")
+            .expect("update task")
+        {
+            Ok(response) => match response.into_inner().outcome {
+                Some(update_workflow_response::Outcome::Result(answer)) => {
+                    assert_eq!(answer.len(), big.len());
+                    answered += 1;
+                }
+                _ => refused += 1,
+            },
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(answered >= 1, "some answers were kept");
+    assert!(refused >= 1, "some were past the limit");
+    assert_eq!(answered + refused, ids.len());
+}
+
+/// Answers nobody took are swept once old.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn kept_answers_nobody_takes_are_swept() {
+    use orcher_storage::repositories::domains::workflow_execution::sweep_kept_answers;
+    let pool = pool().await;
+    let execution_id = format!("swept-{}", Uuid::new_v4());
+    for (id, age) in [("old", "1 hour"), ("new", "1 second")] {
+        sqlx::query(
+            "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer, saved_at) \
+             VALUES ($1, 2, $2, 1, 'a', NOW() - $3::interval)",
+        )
+        .bind(&execution_id)
+        .bind(id)
+        .bind(age)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sweep_kept_answers(&pool, 100000).await.expect("swept");
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT question_id FROM question_answers WHERE execution_id = $1")
+            .bind(&execution_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, vec!["new"]);
+}
