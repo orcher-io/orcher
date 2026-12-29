@@ -423,7 +423,7 @@ impl WorkflowService {
             return here;
         };
         match journal
-            .last_entry_of_type(workflow_id, execution_id, "UpdateCompleted")
+            .last_update_completed(workflow_id, execution_id)
             .await
         {
             Ok(last) => last.unwrap_or(0).max(here),

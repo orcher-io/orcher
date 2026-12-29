@@ -85,6 +85,38 @@ async fn the_next_event_id_reads_one_entry_of_a_long_journal() {
     }
 }
 
+/// A run with a long journal and no answered update: every query and update
+/// asked of it reads its last UpdateCompleted entry (V130), and that read
+/// finds none without reading the run's entries.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn the_last_answered_update_of_a_long_journal_reads_no_entry() {
+    let pool = pool().await;
+    let mut tx = many_runs_and_a_long_one(&pool).await;
+    // As JournalRepository::last_update_completed asks it.
+    sqlx::query(
+        "PREPARE last_update(varchar, varchar) AS \
+         SELECT MAX(event_id) FROM workflow_execution_journal \
+         WHERE workflow_id = $1 AND execution_id = $2 \
+           AND event_type = 'UpdateCompleted'",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("prepare");
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE last_update('wf-long', 'ex-long')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("explain");
+    tx.rollback().await.expect("roll back");
+    let rows_read = journal_rows_read(&plan[0]["Plan"]);
+    assert!(
+        rows_read < 1.0,
+        "finding the last answered update read {rows_read} of {TASKS} entries:\n{plan:#}"
+    );
+}
+
 /// Entries of a long run: as many as a long workflow's tasks.
 const TASKS: i64 = 5_000;
 
