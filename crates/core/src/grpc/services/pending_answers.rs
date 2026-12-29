@@ -18,25 +18,23 @@
 //!
 //! A question is answered from the history its activation carries, so it must
 //! not go out with a history older than the updates answered before it was
-//! asked. Each answered update is numbered on a clock ([`record_answered`]),
-//! each question keeps the number of its run's last answered update when it
-//! was asked, and an activation is given only the questions whose number is
-//! no later than the clock when its history was read
-//! ([`questions_for`]). The others wait for the run's next activation.
+//! asked. Each run's last answered update is kept by its journal entry
+//! ([`record_answered`]), each question keeps that entry as it was when the
+//! question was asked, and an activation is given only the questions whose
+//! entry its history reaches ([`questions_for`]). The others wait for the
+//! run's next activation.
 //!
 //! [`record_answered`]: PendingAnswers::record_answered
 //! [`questions_for`]: PendingAnswers::questions_for
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// How long a run's last answered update is remembered on its own. After
-/// that it is forgotten, and the run counts as answered at the newest of the
-/// forgotten numbers: a question can only wait one activation longer.
+/// How long a run's last answered update is remembered once there are many.
+/// Every activation claimed since has that update in its history.
 const ANSWERED_KEPT_FOR: Duration = Duration::from_secs(600);
 
 /// How many runs' last answered updates are kept before old ones are
@@ -53,19 +51,16 @@ struct Pending<Q, A> {
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
-    /// The number of the run's last answered update when this was asked.
-    asked_after: u64,
+    /// The journal entry of the run's last answered update when this was
+    /// asked: the activation that carries it must reach that entry.
+    asked_after: i64,
 }
 
 /// The questions of every run waiting on this engine.
 pub struct PendingAnswers<Q, A> {
     entries: DashMap<(String, String), Pending<Q, A>>,
-    /// Numbers each answered update; never goes back.
-    clock: AtomicU64,
-    /// Each run's last answered update: its number, and when.
-    answered: DashMap<String, (u64, Instant)>,
-    /// The newest number forgotten from `answered`.
-    forgotten: AtomicU64,
+    /// Each run's last answered update: its journal entry, and when.
+    answered: DashMap<String, (i64, Instant)>,
 }
 
 /// The right to deliver one question's answer, held by the first answer for it.
@@ -88,9 +83,7 @@ impl<Q: Clone, A: Clone> Default for PendingAnswers<Q, A> {
     fn default() -> Self {
         Self {
             entries: DashMap::new(),
-            clock: AtomicU64::new(0),
             answered: DashMap::new(),
-            forgotten: AtomicU64::new(0),
         }
     }
 }
@@ -106,7 +99,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         execution_id: &str,
         id: &str,
         workflow_id: &str,
-        asked_after: u64,
+        asked_after: i64,
         ask: impl FnOnce() -> Q,
     ) -> watch::Receiver<Option<A>> {
         match self
@@ -147,52 +140,40 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         }
     }
 
-    /// The clock now: read it before an activation's history is read, and
-    /// pass it to [`questions_for`](Self::questions_for).
-    pub fn now(&self) -> u64 {
-        self.clock.load(Ordering::SeqCst)
-    }
-
-    /// The number of the run's last answered update, 0 for none.
-    pub fn last_answered(&self, execution_id: &str) -> u64 {
-        match self.answered.get(execution_id) {
-            Some(answered) => answered.0,
-            None => self.forgotten.load(Ordering::SeqCst),
-        }
-    }
-
-    /// Number an update of the run `execution_id` as answered. Call it once
-    /// the update is in the run's history and before its answer is
-    /// delivered, so that a question asked after the answer is never given
-    /// a history without the update.
-    pub fn record_answered(&self, execution_id: &str) {
-        let number = self.clock.fetch_add(1, Ordering::SeqCst) + 1;
+    /// The journal entry of the run's last answered update, 0 for none.
+    pub fn last_answered(&self, execution_id: &str) -> i64 {
         self.answered
-            .insert(execution_id.to_string(), (number, Instant::now()));
+            .get(execution_id)
+            .map_or(0, |answered| answered.0)
+    }
+
+    /// Keep `entry`, the journal entry that records an update of the run
+    /// `execution_id` as answered. Call it once that entry is written and
+    /// before the answer is delivered, so that a question asked after the
+    /// answer is never given a history without the update.
+    pub fn record_answered(&self, execution_id: &str, entry: i64) {
+        self.answered
+            .entry(execution_id.to_string())
+            .and_modify(|answered| *answered = (answered.0.max(entry), Instant::now()))
+            .or_insert((entry, Instant::now()));
         if self.answered.len() > ANSWERED_KEPT_RUNS {
-            let forgotten = &self.forgotten;
-            self.answered.retain(|_, (number, at)| {
-                let keep = at.elapsed() < ANSWERED_KEPT_FOR;
-                if !keep {
-                    forgotten.fetch_max(*number, Ordering::SeqCst);
-                }
-                keep
-            });
+            self.answered
+                .retain(|_, (_, at)| at.elapsed() < ANSWERED_KEPT_FOR);
         }
     }
 
     /// The unanswered questions of the run `execution_id` for an activation
-    /// whose history was read when the clock showed `history_read_at`, and
-    /// whether any was left for a later activation because it was asked
-    /// after an update that history may not have.
-    pub fn questions_for(&self, execution_id: &str, history_read_at: u64) -> (Vec<Q>, bool) {
+    /// whose history reaches journal entry `history_reaches`, and whether
+    /// any was left for a later activation because it was asked after an
+    /// update that history does not have.
+    pub fn questions_for(&self, execution_id: &str, history_reaches: i64) -> (Vec<Q>, bool) {
         let mut questions = Vec::new();
         let mut held_back = false;
         for entry in self.entries.iter() {
             if entry.key().0 != execution_id || entry.value().answered {
                 continue;
             }
-            if entry.value().asked_after > history_read_at {
+            if entry.value().asked_after > history_reaches {
                 held_back = true;
             } else {
                 questions.push(entry.value().request.clone());
@@ -258,10 +239,10 @@ mod tests {
             None
         );
         assert_eq!(
-            registry.questions_for("run-a", registry.now()).0,
+            registry.questions_for("run-a", i64::MAX).0,
             vec!["a's question"]
         );
-        assert!(registry.questions_for("run-b", registry.now()).0.is_empty());
+        assert!(registry.questions_for("run-b", i64::MAX).0.is_empty());
     }
 
     #[tokio::test]
@@ -269,10 +250,7 @@ mod tests {
         let registry = Registry::default();
         let mut first = registry.join("run", "approve", "wf", 0, || "first");
         let mut second = registry.join("run", "approve", "wf", 0, || "second");
-        assert_eq!(
-            registry.questions_for("run", registry.now()).0,
-            vec!["first"]
-        );
+        assert_eq!(registry.questions_for("run", i64::MAX).0, vec!["first"]);
 
         let answering = registry.answer("run", "approve").expect("waiting");
         assert!(registry.answer("run", "approve").is_none(), "answered once");
@@ -294,33 +272,29 @@ mod tests {
         let _first = registry.join("run", "approve", "wf", 0, || "q");
         let _second = registry.join("run", "approve", "wf", 0, || "q");
         registry.leave("run", "approve");
-        assert_eq!(registry.questions_for("run", registry.now()).0, vec!["q"]);
+        assert_eq!(registry.questions_for("run", i64::MAX).0, vec!["q"]);
         registry.leave("run", "approve");
-        assert!(registry.questions_for("run", registry.now()).0.is_empty());
+        assert!(registry.questions_for("run", i64::MAX).0.is_empty());
         assert!(registry.answer("run", "approve").is_none());
     }
 
     #[tokio::test]
-    async fn a_question_asked_after_an_answered_update_waits_for_a_newer_history() {
+    async fn a_question_asked_after_an_answered_update_waits_for_a_history_with_it() {
         let registry = Registry::default();
-        // An activation's history is read; then an update is answered.
-        let history_read_at = registry.now();
-        registry.record_answered("run");
+        // An update is answered, recorded at entry 7 of the run's journal.
+        registry.record_answered("run", 7);
         // Asked after that answer, the question must see the update.
         let _later = registry.join("run", "count", "wf", registry.last_answered("run"), || {
             "count"
         });
-        assert_eq!(
-            registry.questions_for("run", history_read_at),
-            (vec![], true)
-        );
-        // The next activation reads a history that has the update.
-        assert_eq!(
-            registry.questions_for("run", registry.now()),
-            (vec!["count"], false)
-        );
+        // A history read before entry 7 was written does not get it.
+        assert_eq!(registry.questions_for("run", 6), (vec![], true));
+        // One that reaches entry 7 does.
+        assert_eq!(registry.questions_for("run", 7), (vec!["count"], false));
+        // An older answer recorded late does not move the run back.
+        registry.record_answered("run", 5);
+        assert_eq!(registry.last_answered("run"), 7);
         // Another run's answers hold nothing back here.
-        registry.record_answered("other");
         let _mine = registry.join(
             "mine",
             "count",
@@ -328,9 +302,6 @@ mod tests {
             registry.last_answered("mine"),
             || "mine",
         );
-        assert_eq!(
-            registry.questions_for("mine", history_read_at),
-            (vec!["mine"], false)
-        );
+        assert_eq!(registry.questions_for("mine", 0), (vec!["mine"], false));
     }
 }

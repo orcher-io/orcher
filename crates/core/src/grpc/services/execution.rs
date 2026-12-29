@@ -3730,10 +3730,6 @@ impl ExecutionServiceTrait for ExecutionService {
         // existed, its workflow standing still until the claim timed out.
         // Run apart, the poll stops waiting once nobody waits for it, and an
         // activation it claimed regardless is handed back at once.
-        // The answered-update clock before the claim reads the history: a
-        // question asked after an update answered later than this waits for
-        // the run's next activation, whose history has that update.
-        let history_read_at = self.pending_updates.as_ref().map_or(0, |r| r.now());
         let (polled_tx, polled) = tokio::sync::oneshot::channel();
         {
             let polling_manager = self.polling_manager.clone();
@@ -3989,16 +3985,28 @@ impl ExecutionServiceTrait for ExecutionService {
             poll_response.claim_timeout_at,
         );
 
+        // How far into the run's journal this activation's history reaches:
+        // the entries it carries, or those the worker was sent before. A
+        // question asked after an update answered beyond that waits for the
+        // run's next activation, whose history has the update.
+        let history_reaches = poll_response
+            .journal
+            .iter()
+            .map(|entry| entry.event_id)
+            .max()
+            .unwrap_or(0)
+            .max(poll_response.history_after_entry_id);
         let (queries, queries_held) =
-            self.collect_pending_queries(&poll_response.execution_id, history_read_at);
+            self.collect_pending_queries(&poll_response.execution_id, history_reaches);
         let (updates, updates_held) =
-            self.collect_pending_updates(&poll_response.execution_id, history_read_at);
+            self.collect_pending_updates(&poll_response.execution_id, history_reaches);
         if queries_held || updates_held {
             // Asked after an update this history may not have: they go with
             // the run's next activation, which this asks for once this one
             // completes.
             debug!(
                 execution_id = %poll_response.execution_id,
+                history_reaches,
                 "Questions asked after an answered update wait for the next activation"
             );
             if let Err(e) = self
@@ -7516,19 +7524,19 @@ impl ExecutionService {
     /// Collect pending queries for a given execution_id from the shared registry.
     ///
     /// Returns `QueryRequest` proto messages to attach to the poll response,
-    /// for a history read when the answered-update clock showed
-    /// `history_read_at`, and whether any was held back for a later one.
+    /// for a history that reaches journal entry `history_reaches`, and
+    /// whether any was held back for a later one.
     /// Does not remove queries from the registry — they stay until resolved.
     fn collect_pending_queries(
         &self,
         execution_id: &str,
-        history_read_at: u64,
+        history_reaches: i64,
     ) -> (Vec<orcher_proto::orcher::v1::QueryRequest>, bool) {
         let Some(ref registry) = self.pending_queries else {
             return (vec![], false);
         };
 
-        let (queries, held_back) = registry.questions_for(execution_id, history_read_at);
+        let (queries, held_back) = registry.questions_for(execution_id, history_reaches);
 
         if !queries.is_empty() {
             debug!(
@@ -7575,19 +7583,19 @@ impl ExecutionService {
     /// Collect pending updates for a given execution_id from the shared registry.
     ///
     /// Returns `UpdateRequest` proto messages to attach to the poll response,
-    /// for a history read when the answered-update clock showed
-    /// `history_read_at`, and whether any was held back for a later one.
+    /// for a history that reaches journal entry `history_reaches`, and
+    /// whether any was held back for a later one.
     /// Does not remove updates from the registry — they stay until resolved.
     fn collect_pending_updates(
         &self,
         execution_id: &str,
-        history_read_at: u64,
+        history_reaches: i64,
     ) -> (Vec<orcher_proto::orcher::v1::UpdateRequest>, bool) {
         let Some(ref registry) = self.pending_updates else {
             return (vec![], false);
         };
 
-        let (updates, held_back) = registry.questions_for(execution_id, history_read_at);
+        let (updates, held_back) = registry.questions_for(execution_id, history_reaches);
 
         if !updates.is_empty() {
             debug!(
@@ -7666,7 +7674,7 @@ impl ExecutionService {
                         })
                     }
                 };
-                if let Err(e) = journal_service
+                match journal_service
                     .append_entry(
                         &pending.workflow_id,
                         execution_id,
@@ -7675,16 +7683,15 @@ impl ExecutionService {
                     )
                     .await
                 {
-                    warn!(
+                    // Kept now it is in the history, before anyone learns
+                    // the answer and asks again.
+                    Ok(entry) => registry.record_answered(execution_id, entry),
+                    Err(e) => warn!(
                         error = %e,
                         update_id = %ur.update_id,
                         "Failed to journal UpdateCompleted"
-                    );
+                    ),
                 }
-
-                // Numbered now it is in the history, before anyone learns
-                // the answer and asks again.
-                registry.record_answered(execution_id);
                 // Hand the result to the waiting clients
                 pending.deliver(ur.clone());
 
