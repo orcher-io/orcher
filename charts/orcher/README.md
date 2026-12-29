@@ -84,6 +84,21 @@ under `shard-database-urls`, and set `database.shardCount` to the number of
 URLs. To add one, run the migration on it, append it to the list, raise the
 count, and upgrade. Never remove one or change the order.
 
+## The dashboard
+
+The dashboard is served by the engines on the HTTP port, beside the REST API,
+under the same API keys. Set `ui.enabled=false` to turn it off. The chart has
+no Ingress: point yours at the `http` port of the engines' Service, at the
+host root (not a sub-path). Live logs stream as server-sent events, so turn
+off response buffering and allow long reads. With ingress-nginx:
+
+```yaml
+nginx.ingress.kubernetes.io/proxy-buffering: "off"
+nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+```
+
+Add the ingress controller's namespace to `networkPolicy.callers`.
+
 ## Values
 
 Every value is described in `values.yaml`. The chart is 0.x until engine 1.0.
