@@ -1141,6 +1141,20 @@ struct LedgerState {
     or_journal_up_to: u32,
 }
 
+/// One of a ledger's credit set aside for a request on another engine,
+/// given back when dropped: when the request is answered, and also when the
+/// session ends while it waits.
+struct ReservedElsewhere<'a> {
+    ledger: &'a Ledger,
+    waits: bool,
+}
+
+impl Drop for ReservedElsewhere<'_> {
+    fn drop(&mut self) {
+        self.ledger.answered_elsewhere(self.waits);
+    }
+}
+
 impl LedgerState {
     /// Of `free` credit, how much this engine's requests leave for the
     /// waiting request each other engine keeps that has none open: one
@@ -1539,7 +1553,10 @@ impl Shared {
     /// a backlog none ever did, and the runs on that engine, those its
     /// workers already held among them, waited until the rest were done.
     async fn serve_other_engines(self: Arc<Self>, task_queue: String, ledger: Arc<Ledger>) {
-        let mut serving: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+        // An engine that leaves the live set is told to stop, not aborted:
+        // a request waiting there ends as a poll does, by its wait, and what
+        // it claimed is still pushed, its credit given back.
+        let mut serving: HashMap<String, tokio::sync::watch::Sender<bool>> = HashMap::new();
         let mut engines = tokio::task::JoinSet::new();
         loop {
             if self.settings.stop.close_by().is_some() {
@@ -1547,21 +1564,23 @@ impl Shared {
             }
             let now: Vec<String> = self.delivery.other_engines();
             ledger.set_engines(1 + now.len() as u32);
-            serving.retain(|node, handle| {
-                let stays = now.contains(node) && !handle.is_finished();
+            serving.retain(|node, leave| {
+                let stays = now.contains(node) && !leave.is_closed();
                 if !stays {
-                    handle.abort();
+                    leave.send_replace(true);
                 }
                 stays
             });
             for node in now {
                 if let std::collections::hash_map::Entry::Vacant(entry) = serving.entry(node) {
-                    let handle = engines.spawn(Arc::clone(&self).serve_engine(
+                    let (leave, left) = tokio::sync::watch::channel(false);
+                    engines.spawn(Arc::clone(&self).serve_engine(
                         entry.key().clone(),
                         task_queue.clone(),
                         Arc::clone(&ledger),
+                        left,
                     ));
-                    entry.insert(handle);
+                    entry.insert(leave);
                 }
             }
             while engines.try_join_next().is_some() {}
@@ -1575,7 +1594,14 @@ impl Shared {
     /// ([`CLAIMS_PER_LEDGER`]). A waiting request holds one of the credit,
     /// which [`Ledger::reserve`] leaves it; the others ask only while that
     /// engine has had runs to hand out, so an engine with none holds no more.
-    async fn serve_engine(self: Arc<Self>, node: String, task_queue: String, ledger: Arc<Ledger>) {
+    /// Each request stops once `left` says the engine has left the live set.
+    async fn serve_engine(
+        self: Arc<Self>,
+        node: String,
+        task_queue: String,
+        ledger: Arc<Ledger>,
+        left: tokio::sync::watch::Receiver<bool>,
+    ) {
         let busy = Arc::new(tokio::sync::watch::channel(false).0);
         let mut requests = tokio::task::JoinSet::new();
         for waits in std::iter::once(true).chain(std::iter::repeat_n(false, CLAIMS_PER_LEDGER - 1))
@@ -1586,6 +1612,7 @@ impl Shared {
                 Arc::clone(&ledger),
                 waits,
                 Arc::clone(&busy),
+                left.clone(),
             ));
         }
         while requests.join_next().await.is_some() {}
@@ -1602,6 +1629,7 @@ impl Shared {
         ledger: Arc<Ledger>,
         waits: bool,
         busy: Arc<tokio::sync::watch::Sender<bool>>,
+        mut left: tokio::sync::watch::Receiver<bool>,
     ) {
         let wait = if waits {
             prost_types::Duration::try_from(self.settings.poll_wait).unwrap_or_default()
@@ -1613,18 +1641,22 @@ impl Shared {
             if !waits {
                 tokio::select! {
                     found = is_busy.wait_for(|busy| *busy) => if found.is_err() { return },
+                    _ = left.wait_for(|left| *left) => return,
                     () = engine_closed(&self.settings.stop) => return,
                 }
             }
-            let state = loop {
+            let (state, reserved) = loop {
                 let granted = ledger.granted.notified();
-                if self.settings.stop.close_by().is_some() {
+                if self.settings.stop.close_by().is_some() || *left.borrow() {
                     return;
                 }
                 if let Some(state) = ledger.reserve_elsewhere(waits) {
-                    break state;
+                    break (state, ReservedElsewhere { ledger: &ledger, waits });
                 }
-                granted.await;
+                tokio::select! {
+                    () = granted => {}
+                    _ = left.wait_for(|left| *left) => return,
+                }
             };
             let poll = self.activation_poll(&task_queue, wait, state);
             let answer = over_stream(self.delivery.activation_on(&self.caller, &node, poll)).await;
@@ -1642,8 +1674,8 @@ impl Shared {
                 // again in a while, as the membership may say otherwise.
                 None => Err(Status::unavailable("the engine cannot be asked now")),
             };
-            ledger.answered_elsewhere(waits);
-            if self.settings.stop.close_by().is_some() {
+            drop(reserved);
+            if self.settings.stop.close_by().is_some() || *left.borrow() {
                 return;
             }
             match pushed {
