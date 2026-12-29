@@ -429,6 +429,31 @@ impl WorkflowService {
         })
     }
 
+    /// The journal entry of the run's last answered update (its
+    /// `UpdateCompleted`), 0 for none. Read from the journal, so an update
+    /// answered on any engine counts; this engine's own record stands in
+    /// when the journal can't be read.
+    async fn last_answered_update(&self, workflow_id: &str, execution_id: &str) -> i64 {
+        let here = self.pending_updates.last_answered(execution_id);
+        let Some(journal) = &self.journal_repository else {
+            return here;
+        };
+        match journal
+            .last_update_completed(workflow_id, execution_id)
+            .await
+        {
+            Ok(last) => last.unwrap_or(0).max(here),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    execution_id = %execution_id,
+                    "Could not read the run's last answered update; using this engine's record"
+                );
+                here
+            }
+        }
+    }
+
     /// Get the shared pending query registry for wiring to ExecutionService
     pub fn pending_queries(&self) -> PendingQueryRegistry {
         self.pending_queries.clone()
@@ -2366,10 +2391,16 @@ impl WorkflowServiceTrait for WorkflowService {
         let query_id = uuid::Uuid::new_v4().to_string();
 
         // Put the query to the run; only an answer for this run reaches it.
+        // Asked after its run's last answered update, which the activation
+        // that answers it must carry.
+        let asked_after = self
+            .last_answered_update(&execution.id.to_string(), &execution.execution_id)
+            .await;
         let mut answer = self.pending_queries.join(
             &execution.execution_id,
             &query_id,
             &execution.id.to_string(),
+            asked_after,
             || QueryRequest {
                 query_id: query_id.clone(),
                 query_type: req.query_type.clone(),
@@ -2547,10 +2578,16 @@ impl WorkflowServiceTrait for WorkflowService {
         // Put the update to the run; only an answer for this run reaches it.
         // The same id asked again while it waits joins it: the id is the
         // client's idempotency key.
+        // Asked after its run's last answered update, which the activation
+        // that runs it must carry.
+        let asked_after = self
+            .last_answered_update(&execution.id.to_string(), &execution.execution_id)
+            .await;
         let mut answer = self.pending_updates.join(
             &execution.execution_id,
             &update_id,
             &execution.id.to_string(),
+            asked_after,
             || orcher_proto::orcher::v1::UpdateRequest {
                 update_id: update_id.clone(),
                 update_type: req.update_type.clone(),

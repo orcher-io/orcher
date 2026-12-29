@@ -608,6 +608,9 @@ pub mod sql {
         /// V129 — the actor operations a worker that has died took.
         pub const V129_ACTOR_TAKERS_GONE: &str =
             include_str!("sql/postgres/V129__actor_takers_gone.sql");
+        /// V130 — a run's last UpdateCompleted entry, found by index.
+        pub const V130_JOURNAL_LAST_UPDATE_COMPLETED: &str =
+            include_str!("sql/postgres/V130__journal_last_update_completed.sql");
     }
 }
 

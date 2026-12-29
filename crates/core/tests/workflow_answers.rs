@@ -280,7 +280,8 @@ async fn updates_waiting(workflows: &WorkflowService, run: &Run, count: usize) {
     for _ in 0..200 {
         if workflows
             .pending_updates()
-            .questions_for(&run.execution_id)
+            .questions_for(&run.execution_id, i64::MAX)
+            .0
             .len()
             == count
         {
@@ -391,7 +392,8 @@ async fn another_organizations_answer_reaches_no_update_of_this_run() {
     assert_eq!(
         workflows
             .pending_updates()
-            .questions_for(&ours.execution_id)
+            .questions_for(&ours.execution_id, i64::MAX)
+            .0
             .len(),
         1,
         "our update still waits"
@@ -449,7 +451,8 @@ async fn a_completion_answers_only_its_own_runs_updates() {
     assert_eq!(
         workflows
             .pending_updates()
-            .questions_for(&ours.execution_id)
+            .questions_for(&ours.execution_id, i64::MAX)
+            .0
             .len(),
         1,
         "our update still waits"
@@ -519,7 +522,8 @@ async fn another_organizations_query_answer_is_refused() {
     for _ in 0..200 {
         query_id = workflows
             .pending_queries()
-            .questions_for(&ours.execution_id)
+            .questions_for(&ours.execution_id, i64::MAX)
+            .0
             .first()
             .map(|q| q.query_id.clone());
         if query_id.is_some() {
@@ -683,7 +687,8 @@ async fn an_update_asked_of_another_engine_is_answered_by_the_runs_owner() {
     assert!(
         a_workflows
             .pending_updates()
-            .questions_for(&run.execution_id)
+            .questions_for(&run.execution_id, i64::MAX)
+            .0
             .is_empty(),
         "the update also waits on the engine it reached"
     );
@@ -723,7 +728,8 @@ async fn a_query_asked_of_another_engine_is_answered_by_the_runs_owner() {
     for _ in 0..200 {
         query_id = b_workflows
             .pending_queries()
-            .questions_for(&run.execution_id)
+            .questions_for(&run.execution_id, i64::MAX)
+            .0
             .first()
             .map(|q| q.query_id.clone());
         if query_id.is_some() {

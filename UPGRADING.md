@@ -9,6 +9,11 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- A query or update asked right after an update was answered waits, if it
+  must, for an activation whose history has that update. Before, it could
+  run without it. Migration V130 adds a small index for this (built
+  without blocking writes); run `orcher-migrate` first. An engine without
+  it still works, but each query and update reads its run's whole journal.
 - **Clusters: queries and updates reach the run's engine.** With
   clustering on, a query or update asked of an engine that did not own the
   run waited there until it timed out, because only the owner hands out the
