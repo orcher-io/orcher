@@ -56,7 +56,10 @@ An install is refused, with a message that names the value to change, when:
   for change listeners, and one per shard database. With the autoscaler's
   maximum of engines, that has to fit in `postgres.maxConnections` minus
   `postgres.reservedConnections`. Set `postgres.maxConnections` to the
-  database's `max_connections`. The defaults fill PostgreSQL's default of
+  database's `max_connections`. That limit is for the whole PostgreSQL
+  server, shared by everything on it: with two releases, or other apps, on
+  one server, give each a share in `postgres.maxConnections`, or the
+  migration Job can fail with "too many clients". The defaults fill PostgreSQL's default of
   100 exactly (6 engines × 15), so adding a shard database is refused until
   you lower `engine.pool.maxConnections` or `autoscaling.maxReplicas`, or
   raise `max_connections`.
@@ -82,6 +85,12 @@ The migration runs as a pre-upgrade hook. Then engines are replaced one at a
 time, and none are added, which is safe because a migration only adds to the
 schema: old engines keep working on it. When a release's UPGRADING note says
 to stop every old engine first, upgrade with `--set upgrade.recreate=true`.
+
+To go back a version, prefer `helm upgrade` with the old image tag and
+values over `helm rollback`. A rollback restores the engine count written in
+the old revision, so with the autoscaler it can drop engines for a few
+seconds, or longer under load, until the autoscaler adds them again. An
+upgrade keeps the current count.
 
 For Argo CD, Flux or Terraform, set `migrations.useHelmHooks=false`. The Job
 is then an ordinary resource whose name changes with the engine version and
