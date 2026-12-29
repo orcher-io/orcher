@@ -61,7 +61,11 @@ An install is refused, with a message that names the value to change, when:
 - **TLS.** TLS is on without a Secret.
 - **Disruption budget.** It would never let a node drain.
 - **Shard databases.** `database.shardCount` is lower than in the release
-  installed. A shard database can be added, but never removed.
+  installed. A shard database can be added, but never removed. This check
+  reads the installed release from the cluster, so it runs only under
+  `helm install` and `helm upgrade`, not where the chart is rendered with
+  `helm template` (Argo CD, Flux's templating, or a dry run). There the
+  engines still refuse to start with a database removed.
 - **Values.** A value does not match `values.schema.json`, for example a log
   format the engine does not take.
 
