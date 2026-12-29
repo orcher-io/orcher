@@ -611,6 +611,9 @@ pub mod sql {
         /// V131 — events one workflow sends another arrive in the order sent.
         pub const V131_EVENT_SEND_ORDER: &str =
             include_str!("sql/postgres/V131__event_send_order.sql");
+        /// V132 — completions saved until they are applied whole.
+        pub const V132_UNFINISHED_COMPLETIONS: &str =
+            include_str!("sql/postgres/V132__unfinished_completions.sql");
     }
 }
 
