@@ -9,6 +9,15 @@ is missing). The release pull request names that section with its version.
 
 ## Unreleased
 
+- Events one workflow sends another arrive in the order they were sent. A
+  send whose delivery failed used to be retried after a backoff while a
+  later send from the same run to the same workflow went through at once.
+  Now a send waits while an earlier one from the same run to the same
+  target is owed, so a send that keeps failing holds back every later send
+  from that run to that target until it is delivered. Migration V131
+  numbers the sends owed in `event_sends`;
+  run `orcher-migrate` first. Engines from before this version deliver as
+  before, so the order holds once every engine runs this one.
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
   start a child there, for example) was handed out again at once each time
@@ -25,6 +34,14 @@ is missing). The release pull request names that section with its version.
   starts could each hold one and wait for another until the pool's acquire
   timeout. At most a quarter of the primary's pool now holds ids at once.
   On 0.7.23, add a database at a quiet time.
+- **Shard databases: no runs wait while engines get a new list.** Engines
+  split the shards among themselves by the number of databases in their
+  own list. While some ran with the old list and some with the new one,
+  they split them differently: some runs had no engine to hand them out,
+  and engines refused each other's relayed completions, until the last
+  engine was restarted with the new list. Engines now split the shards by
+  the list new runs are made under, which they all agree on. On 0.7.23,
+  restart every engine with the new list without a long break.
 - A worker killed while it runs an exclusive actor operation frees the
   operation's key within about 25 seconds, instead of once its heartbeats
   have stopped (about a minute): the engine its polls reached sees its
