@@ -1414,6 +1414,48 @@ impl ActivationFence {
         }))
     }
 
+    /// Keep the claim of `activation`, whose completion failed because a
+    /// database it needed did not answer, for `hold` more and no longer.
+    ///
+    /// Giving it up as [`abandon`](Self::abandon) does hands the workflow out
+    /// again at once, and it fails again at once for as long as the database
+    /// stays down: one run did this thousands of times a minute, and enough of
+    /// them crowded out every other run on the engine and its workers. Kept,
+    /// the same completion sent again is admitted, and applied as soon as the
+    /// database answers. If its worker gives up first, the claim runs out
+    /// after `hold` and the reclaimer hands the workflow out again, so a run
+    /// waiting on a database tries about once a `hold`.
+    ///
+    /// Only the activation that holds the claim is kept; for any other this
+    /// changes nothing, as `abandon` would.
+    pub async fn hold_for_retry(
+        mut self,
+        activation: i64,
+        hold: std::time::Duration,
+    ) -> OrcherResult<()> {
+        sqlx::query(
+            r#"
+            UPDATE workflow_executions
+            SET claim_timeout_at = NOW() + make_interval(secs => $3),
+                updated_at = NOW()
+            WHERE execution_id = $1
+              AND activation_seq = $2
+              AND claimed_by IS NOT NULL
+            "#,
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .bind(hold.as_secs_f64())
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to keep the activation: {e}")))?;
+        self.tx
+            .commit()
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to keep the activation: {e}")))?;
+        Ok(())
+    }
+
     /// Renew the claim of `activation`, which its worker says it is still
     /// running, and let the next completion of this execution in.
     ///
