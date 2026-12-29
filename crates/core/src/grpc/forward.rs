@@ -418,7 +418,7 @@ impl OwnerForwarder {
     }
 
     /// Every other live node that can be dialed, with its address.
-    pub fn other_nodes(&self) -> Vec<(NodeId, String)> {
+    pub fn other_nodes_to_dial(&self) -> Vec<(NodeId, String)> {
         let this = self.directory.this_node();
         self.directory
             .live_nodes()
