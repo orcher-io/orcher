@@ -3339,7 +3339,7 @@ impl ExecutionService {
             // another engine's sweep handed the activation out, and it does
             // not hold the questions asked here. Nothing else asks for the
             // run again, so the question would wait out its timeout.
-            if self.holds_uncarried_questions(&req.execution_id) {
+            if self.holds_uncarried_questions(&req.execution_id, activation) {
                 debug!(
                     execution_id = %req.execution_id,
                     "A question waiting here was not in this activation; handing the run out again"
@@ -4052,8 +4052,10 @@ impl ExecutionServiceTrait for ExecutionService {
             journal: proto_journal,
             previous_started_event_id: poll_response.previous_started_event_id.unwrap_or(0),
             started_event_id: poll_response.started_event_id,
-            queries: self.collect_pending_queries(&poll_response.execution_id),
-            updates: self.collect_pending_updates(&poll_response.execution_id),
+            queries: self
+                .collect_pending_queries(&poll_response.execution_id, poll_response.activation_seq),
+            updates: self
+                .collect_pending_updates(&poll_response.execution_id, poll_response.activation_seq),
             workflow_start_time,
             execution_start_time,
             input: serde_json::to_vec(&poll_response.input).map_err(|e| {
@@ -7535,16 +7537,16 @@ impl ExecutionService {
         }
     }
 
-    /// Whether a query or update of the run `execution_id` waits here that no
-    /// activation handed out here carried.
-    fn holds_uncarried_questions(&self, execution_id: &str) -> bool {
+    /// Whether a query or update of the run `execution_id` waits here that
+    /// its activation `activation`, just completed, did not carry.
+    fn holds_uncarried_questions(&self, execution_id: &str, activation: Option<i64>) -> bool {
         self.pending_queries
             .as_ref()
-            .is_some_and(|r| r.has_uncarried(execution_id))
+            .is_some_and(|r| r.has_uncarried(execution_id, activation))
             || self
                 .pending_updates
                 .as_ref()
-                .is_some_and(|r| r.has_uncarried(execution_id))
+                .is_some_and(|r| r.has_uncarried(execution_id, activation))
     }
 
     /// Collect pending queries for a given execution_id from the shared registry.
@@ -7554,12 +7556,13 @@ impl ExecutionService {
     fn collect_pending_queries(
         &self,
         execution_id: &str,
+        activation: i64,
     ) -> Vec<orcher_proto::orcher::v1::QueryRequest> {
         let Some(ref registry) = self.pending_queries else {
             return vec![];
         };
 
-        let queries = registry.carry(execution_id);
+        let queries = registry.carry(execution_id, activation);
 
         if !queries.is_empty() {
             debug!(
@@ -7610,12 +7613,13 @@ impl ExecutionService {
     fn collect_pending_updates(
         &self,
         execution_id: &str,
+        activation: i64,
     ) -> Vec<orcher_proto::orcher::v1::UpdateRequest> {
         let Some(ref registry) = self.pending_updates else {
             return vec![];
         };
 
-        let updates = registry.carry(execution_id);
+        let updates = registry.carry(execution_id, activation);
 
         if !updates.is_empty() {
             debug!(

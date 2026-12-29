@@ -28,8 +28,9 @@ struct Pending<Q, A> {
     workflow_id: String,
     /// Taken by the first answer; later ones are ignored.
     answered: bool,
-    /// Attached to an activation this engine handed out.
-    carried: bool,
+    /// The activation of the run this engine last handed out with it, by
+    /// number.
+    carried_in: Option<i64>,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
@@ -90,7 +91,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     request: ask(),
                     workflow_id: workflow_id.to_string(),
                     answered: false,
-                    carried: false,
+                    carried_in: None,
                     waiters: 1,
                     answer: Arc::new(answer),
                 });
@@ -122,26 +123,37 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             .collect()
     }
 
-    /// [`questions_for`](Self::questions_for), for an activation this
-    /// engine hands out: each is counted as carried to a worker.
-    pub fn carry(&self, execution_id: &str) -> Vec<Q> {
+    /// [`questions_for`](Self::questions_for), for activation `activation`
+    /// of the run, which this engine hands out: each is recorded as carried
+    /// in it.
+    pub fn carry(&self, execution_id: &str, activation: i64) -> Vec<Q> {
         self.entries
             .iter_mut()
             .filter(|entry| entry.key().0 == execution_id && !entry.value().answered)
             .map(|mut entry| {
-                entry.value_mut().carried = true;
+                entry.value_mut().carried_in = Some(activation);
                 entry.value().request.clone()
             })
             .collect()
     }
 
-    /// Whether the run `execution_id` has a question waiting that no
-    /// activation this engine handed out has carried. With clustering on,
-    /// another engine's sweep may hand out the run's activation, without the
-    /// questions waiting here; this one must then ask for another.
-    pub fn has_uncarried(&self, execution_id: &str) -> bool {
+    /// Whether the run `execution_id` has a question waiting that its
+    /// activation `activation`, just completed, did not carry: none carried
+    /// it, or another did. With clustering on, another engine's sweep may
+    /// hand out the run's activation without the questions waiting here, and
+    /// an activation that carried one may be handed back unrun or lost; this
+    /// engine must then ask for another. `None`, for a completion that names
+    /// no activation, counts only a question none carried.
+    pub fn has_uncarried(&self, execution_id: &str, activation: Option<i64>) -> bool {
         self.entries.iter().any(|entry| {
-            entry.key().0 == execution_id && !entry.value().answered && !entry.value().carried
+            let pending = entry.value();
+            entry.key().0 == execution_id
+                && !pending.answered
+                && match (pending.carried_in, activation) {
+                    (None, _) => true,
+                    (Some(carried), Some(completed)) => carried != completed,
+                    (Some(_), None) => false,
+                }
         })
     }
 
@@ -243,24 +255,37 @@ mod tests {
 mod carried_tests {
     use super::*;
 
-    /// A question no activation handed out here carried is told apart from
-    /// one that was, and from one answered.
+    /// A question the completed activation did not carry is told apart from
+    /// one it did, and from one answered.
     #[test]
-    fn a_question_not_yet_carried_is_told_apart() {
+    fn a_question_the_completed_activation_did_not_carry_is_told_apart() {
         let pending: PendingAnswers<String, String> = PendingAnswers::default();
         let _waiting = pending.join("run", "q1", "wf", || "q1".to_string());
-        assert!(pending.has_uncarried("run"));
+        assert!(pending.has_uncarried("run", Some(1)));
+        assert!(pending.has_uncarried("run", None));
         assert_eq!(pending.questions_for("run"), vec!["q1".to_string()]);
-        assert!(pending.has_uncarried("run"), "looking is not carrying");
-        assert_eq!(pending.carry("run"), vec!["q1".to_string()]);
-        assert!(!pending.has_uncarried("run"));
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "looking is not carrying"
+        );
+        assert_eq!(pending.carry("run", 1), vec!["q1".to_string()]);
+        assert!(!pending.has_uncarried("run", Some(1)));
+        assert!(!pending.has_uncarried("run", None));
+        // Activation 1 handed back unrun, and 2 handed out elsewhere.
+        assert!(
+            pending.has_uncarried("run", Some(2)),
+            "carried by another activation"
+        );
         let _later = pending.join("run", "q2", "wf", || "q2".to_string());
-        assert!(pending.has_uncarried("run"), "asked after the activation");
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "asked after the activation"
+        );
         pending
             .answer("run", "q2")
             .expect("q2 waits")
             .deliver("a".to_string());
-        assert!(!pending.has_uncarried("run"), "answered");
-        assert!(!pending.has_uncarried("another run"));
+        assert!(!pending.has_uncarried("run", Some(1)), "answered");
+        assert!(!pending.has_uncarried("another run", Some(1)));
     }
 }
