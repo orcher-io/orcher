@@ -8,7 +8,8 @@ helm=${HELM:-helm}
 # The chart installs the engine it is released with: the release PR moves
 # appVersion with the workspace version (release-please-config.json).
 engine=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../Cargo.toml | head -1)
-app=$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' Chart.yaml)
+# Quoted or not, with or without a comment after it.
+app=$(sed -n 's/^appVersion:[[:space:]]*"\{0,1\}\([^"[:space:]#]*\)"\{0,1\}.*$/\1/p' Chart.yaml)
 if [[ "$app" != "$engine" ]]; then
   echo "Chart.yaml appVersion is $app, but the engine is $engine" >&2
   exit 1
