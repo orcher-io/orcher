@@ -7949,6 +7949,7 @@ impl ExecutionService {
             .await
             {
                 Settle::Again => {}
+                Settle::HandedBack => registry.handed_back(execution_id, &carried.id),
                 Settle::Waiting | Settle::Settled => not_again.push(carried.id),
             }
         }
