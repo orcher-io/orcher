@@ -74,7 +74,8 @@ jobs:
       - name: Put the released version on every workspace member
         run: python3 .github/scripts/sync_lockfile_version.py
 
-      # Upgrade notes land under "## Unreleased"; the release names them.
+      # Each change's upgrade note is a file in upgrading.d/; the release
+      # gathers them, and any left under "## Unreleased", into its section.
       - name: Gather the upgrade notes under the released version
         run: python3 .github/scripts/name_upgrading_release.py
 
