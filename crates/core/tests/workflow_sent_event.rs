@@ -715,3 +715,79 @@ async fn a_send_to_a_missing_workflow_is_not_left_owed() {
     cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
     assert_eq!(owed, 0, "a send with nowhere to go is not owed");
 }
+
+/// A send whose delivery has not gone through holds back the sends the same
+/// run makes to the same workflow after it: the target gets them in the order
+/// they were sent, once the first is delivered.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_later_send_waits_for_an_earlier_one_still_owed() {
+    use orcher_storage::repositories::domains::journal::EventSend;
+    use orcher_storage::schema::types::journal::JournalEntry;
+    const FIRST: &[u8] = br#"{"first":true}"#;
+
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    let send_id = format!("{}:send-0", a.execution);
+    let first = EventSend {
+        send_id: send_id.clone(),
+        organization_id: None,
+        namespace: NAMESPACE.to_string(),
+        sender_workflow_id: a.id.to_string(),
+        sender_execution_id: a.execution.clone(),
+        target_workflow_id: b.workflow_id.clone(),
+        target_run_id: String::new(),
+        event_name: EVENT.to_string(),
+        payload: FIRST.to_vec(),
+    };
+    let entry = JournalEntry::new(
+        a.id.to_string(),
+        a.execution.clone(),
+        0,
+        "ExternalEventSent".to_string(),
+        serde_json::json!({ "send_id": send_id, "event_name": EVENT }),
+    );
+    // The first send's delivery failed: owed, and not due for a while.
+    engine
+        .journal
+        .record_event_send(entry, &first, std::time::Duration::from_secs(60))
+        .await
+        .expect("record the first send");
+
+    // The run sends again; that send must not overtake the first.
+    complete(
+        &engine,
+        a.id,
+        &a.execution,
+        &a.token,
+        vec![send_step(&b.workflow_id, "send-1")],
+    )
+    .await
+    .expect("the sender's completion is accepted");
+    let owed_while_waiting = owed_sends(&pool, &a).await;
+
+    // The first comes due and is delivered; the second follows it.
+    sqlx::query("UPDATE event_sends SET next_attempt_at = NOW() WHERE send_id = $1")
+        .bind(&send_id)
+        .execute(&pool)
+        .await
+        .expect("make the first send due");
+    engine.delivery.deliver_due_sends().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    engine.delivery.deliver_due_sends().await;
+    let events = received(&engine, &b).await;
+    let owed_after = owed_sends(&pool, &a).await;
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert_eq!(owed_while_waiting, 2, "the second send waits, owed");
+    assert_eq!(
+        events,
+        vec![
+            (EVENT.to_string(), FIRST.to_vec()),
+            (EVENT.to_string(), PAYLOAD.to_vec())
+        ],
+        "the target gets them in the order they were sent"
+    );
+    assert_eq!(owed_after, 0, "nothing is left owed");
+}
