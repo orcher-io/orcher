@@ -8,14 +8,18 @@
 //! already"), and the pool retries them without a word until its acquire
 //! timeout: requests waited 30 seconds, stops waited on them, and the log
 //! said only "pool timed out while waiting for an open connection", never
-//! why. So the limit is read at start, against what is in use there already,
-//! and watched afterwards, and said in so many words when it is reached.
+//! why. So each server's connections are counted while the engine runs, and
+//! its limit said in so many words when it is reached.
+//!
+//! Not judged at start from the pool's size: behind PgBouncer the pool's
+//! connections are not the server's, and a setup that fits would be warned
+//! about. A server at its limit is a fact either way.
 
 use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{Connection, PgPool};
-use tracing::{info, warn};
+use sqlx::Connection;
+use tracing::warn;
 
 /// How often a database's connections are counted.
 pub const COUNT_EVERY: Duration = Duration::from_secs(10);
@@ -39,15 +43,16 @@ impl Connections {
     pub fn at_limit(&self) -> bool {
         self.in_use + 1 >= self.allowed
     }
-
-    /// Whether `more` connections could still be opened.
-    pub fn room_for(&self, more: i64) -> bool {
-        self.in_use + more <= self.allowed
-    }
 }
 
+/// Client connections are those of `client backend`s. A role without
+/// `pg_read_all_stats` sees no `backend_type` for other roles' sessions, so
+/// a session with a role and no type is counted too: a little high (a
+/// launcher or a parallel worker of another role), never low, and exact for
+/// a role that sees the types.
 const COUNT: &str = "SELECT \
-     (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'), \
+     (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' \
+        OR (backend_type IS NULL AND usesysid IS NOT NULL)), \
      current_setting('max_connections')::int8 \
      - current_setting('superuser_reserved_connections')::int8 \
      - COALESCE(current_setting('reserved_connections', true)::int8, 0)";
@@ -56,46 +61,6 @@ const COUNT: &str = "SELECT \
 pub async fn count(connection: &mut PgConnection) -> Result<Connections, sqlx::Error> {
     let (in_use, allowed): (i64, i64) = sqlx::query_as(COUNT).fetch_one(connection).await?;
     Ok(Connections { in_use, allowed })
-}
-
-/// At start, say whether `pool`, which may grow to `max_connections`, fits
-/// what the server `label` names has left. A warning only: an engine whose
-/// pool never fills works, and the next one started may be what does not fit.
-pub async fn check_at_start(label: &str, pool: &PgPool, max_connections: u32) {
-    let mut connection = match pool.acquire().await {
-        Ok(connection) => connection,
-        Err(_) => return,
-    };
-    let Ok(connections) = count(&mut connection).await else {
-        return;
-    };
-    // This engine's open connections are counted in use already.
-    let open = i64::from(pool.size());
-    let more = i64::from(max_connections) - open;
-    if connections.room_for(more) {
-        info!(
-            database = label,
-            pool_max = max_connections,
-            in_use = connections.in_use,
-            allowed = connections.allowed,
-            "the database server has room for this engine's pool"
-        );
-    } else {
-        warn!(
-            database = label,
-            pool_max = max_connections,
-            in_use = connections.in_use,
-            allowed = connections.allowed,
-            "this engine's pool may open {max_connections} connections, but the database server \
-             allows {} and {} are in use, this engine's {open} among them: once it is full, new \
-             connections are refused and requests wait for the pool's timeout. Every engine on \
-             the server (and, while one restarts, its old process too) must fit: lower \
-             ORCHER_PG_MAX_CONNECTIONS, raise the server's max_connections, or put PgBouncer in \
-             front",
-            connections.allowed,
-            connections.in_use
-        );
-    }
 }
 
 /// Count the connections of the server `label` names every [`COUNT_EVERY`],
@@ -135,8 +100,10 @@ pub fn watch(label: String, options: PgConnectOptions) {
                 allowed = connections.allowed,
                 "the database server is at its connection limit ({} in use, {} allowed): \
                  new connections are refused (\"too many clients\"), and requests wait for a pool \
-                 connection until the pool's timeout. Lower ORCHER_PG_MAX_CONNECTIONS on the \
-                 engines, raise the server's max_connections, or put PgBouncer in front",
+                 connection until the pool's timeout. Every engine's pool \
+                 (ORCHER_PG_MAX_CONNECTIONS, and the old process too while one restarts), or \
+                 PgBouncer's pools where it is in front, must fit in max_connections: lower \
+                 them or raise it",
                 connections.in_use,
                 connections.allowed
             );
@@ -159,17 +126,6 @@ mod tests {
         assert!(at(97).at_limit());
     }
 
-    #[test]
-    fn two_default_pools_do_not_fit_a_default_server() {
-        // One engine at its default 80 open, the second starting.
-        let server = Connections {
-            in_use: 80,
-            allowed: 97,
-        };
-        assert!(!server.room_for(80));
-        assert!(server.room_for(17));
-    }
-
     #[tokio::test]
     #[ignore] // Requires PostgreSQL
     async fn the_limit_and_what_is_in_use_are_read() {
@@ -183,5 +139,44 @@ mod tests {
             "this one at least: {connections:?}"
         );
         assert!(connections.allowed > connections.in_use, "{connections:?}");
+    }
+
+    /// A role that may not read other roles' statistics still counts their
+    /// connections, not only its own.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL, as a role that may create roles
+    async fn a_role_without_statistics_counts_other_roles_connections() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let mut admin = PgConnection::connect(&url).await.unwrap();
+        sqlx::query(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = \
+             'orcher_count_probe') THEN CREATE ROLE orcher_count_probe LOGIN PASSWORD \
+             'orcher_count_probe'; END IF; END $$",
+        )
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        let options: PgConnectOptions = url.parse().unwrap();
+        let mut plain = PgConnection::connect_with(
+            &options
+                .username("orcher_count_probe")
+                .password("orcher_count_probe"),
+        )
+        .await
+        .unwrap();
+        // Others' connections, held open while counting.
+        let mut others = Vec::new();
+        for _ in 0..3 {
+            others.push(PgConnection::connect(&url).await.unwrap());
+        }
+        let seen_by_admin = count(&mut admin).await.unwrap().in_use;
+        let seen_by_plain = count(&mut plain).await.unwrap().in_use;
+        assert!(
+            seen_by_plain >= seen_by_admin,
+            "the plain role sees {seen_by_plain}, an administrator {seen_by_admin}"
+        );
+        drop(others);
     }
 }

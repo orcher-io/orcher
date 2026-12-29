@@ -469,14 +469,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Database health check failed: {}", e))?;
     info!("Database connection verified");
-    // Said at start, and while it lasts, when the server's connection limit
-    // is what requests wait on: its refusals are otherwise never logged.
-    orcher_storage::backends::postgres::connection_limit::check_at_start(
-        "database",
-        &pool,
-        pg_max_connections,
-    )
-    .await;
+    // Said while it lasts when the server's connection limit is what
+    // requests wait on: its refusals are otherwise never logged.
     orcher_storage::backends::postgres::connection_limit::watch(
         "database".to_string(),
         (*pool.connect_options()).clone(),
@@ -532,12 +526,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("Shard database health check failed: {}", e))?;
         let label = format!("shard database {}", shard_pools.len() + 1);
-        orcher_storage::backends::postgres::connection_limit::check_at_start(
-            &label,
-            &shard_pool,
-            pg_max_connections,
-        )
-        .await;
         orcher_storage::backends::postgres::connection_limit::watch(
             label,
             (*shard_pool.connect_options()).clone(),
