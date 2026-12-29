@@ -642,7 +642,7 @@ impl Delivery for Engine {
             return;
         };
         if let Err(e) = actors
-            .deregister_handlers(caller.request(DeregisterHandlersRequest {
+            .deregister_handlers_of_ended_session(caller.request(DeregisterHandlersRequest {
                 service_id: hello.worker_instance_id.clone(),
                 registration_id: registration_id.to_string(),
                 namespace: hello.namespace.clone(),

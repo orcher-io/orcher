@@ -7,6 +7,37 @@ for every release between the one you run and the one you are moving to.
 A change adds its note under `## Unreleased` at the top (add the heading if it
 is missing). The release pull request names that section with its version.
 
+## Unreleased
+
+- A worker killed while it runs an exclusive actor operation frees the
+  operation's key within about 25 seconds, instead of once its heartbeats
+  have stopped (about a minute): the engine its polls reached sees its
+  connections close, and once `ORCHER_WORKER_DISCONNECT_GRACE_MS` (2
+  seconds by default; 0 turns this off) has passed and the worker has not
+  heartbeated for 25 seconds either, the operations it took are failed
+  with "call again". A live worker whose connection closed and that went
+  on through another engine heartbeats there within that time, even when
+  one heartbeat is lost, and is left alone. That assumes the SDKs' default
+  heartbeat interval of 10 seconds: if your workers heartbeat less often
+  (Rust `heartbeat_interval`, TypeScript `heartbeatIntervalMs`), set
+  `ORCHER_WORKER_DISCONNECT_GRACE_MS=0`. This needs the worker's own connection
+  to reach the engine: behind a proxy or load balancer that pools
+  connections to the engines (Envoy, nginx, most Kubernetes ingresses), the
+  engine sees the proxy's connection, which stays open when a worker dies,
+  and the key is freed once the worker's heartbeats stop, as before.
+  Migration V129 adds two columns to
+  `actor_operation_takers` and the table `actor_draining_registrations`;
+  run `orcher-migrate` first. Engines from before this version keep using
+  heartbeats alone.
+- A worker that stops gracefully finishes the actor operations it is
+  running. Before, once it ended its registration (the first step of a
+  graceful stop), the operations it still ran were failed as lost a few
+  seconds later and the key's next operation started on another worker
+  beside them. The ended registration is now kept while the worker
+  heartbeats, and its operations are failed only once those heartbeats
+  stop. A worker session that ends without a graceful stop still frees its
+  keys at once.
+
 ## 0.7.23
 
 - **Shard databases can be added.** Before, a run's database was worked
