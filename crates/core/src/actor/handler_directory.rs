@@ -172,10 +172,16 @@ impl HandlerDirectory for ServiceRegistry {
         namespace: &str,
         service_id: &str,
         registration_id: &str,
-        _draining: bool,
+        draining: bool,
     ) -> OrcherResult<bool> {
-        self.unregister_registration(organization_id, namespace, service_id, registration_id)
-            .await
+        self.end_registration(
+            organization_id,
+            namespace,
+            service_id,
+            registration_id,
+            draining,
+        )
+        .await
     }
 }
 
