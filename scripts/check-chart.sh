@@ -40,7 +40,7 @@ refused "format" --set engine.log.format=text
 # pod template can't be changed in place.
 job_name() {
   "$helm" template orcher . -f ci/default-values.yaml --set migrations.useHelmHooks=false "$@" |
-    grep -A2 '^kind: Job' | sed -n 's/^  name: //p'
+    grep -A12 '^kind: Job' | sed -n 's/^  name: //p' | head -1
 }
 if [ "$(job_name)" = "$(job_name --set migrations.resources.limits.cpu=1)" ]; then
   echo "the migration Job kept its name when its settings changed" >&2
