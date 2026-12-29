@@ -611,6 +611,9 @@ pub mod sql {
         /// V130 — a run's last UpdateCompleted entry, found by index.
         pub const V130_JOURNAL_LAST_UPDATE_COMPLETED: &str =
             include_str!("sql/postgres/V130__journal_last_update_completed.sql");
+        /// V131 — events one workflow sends another arrive in the order sent.
+        pub const V131_EVENT_SEND_ORDER: &str =
+            include_str!("sql/postgres/V131__event_send_order.sql");
     }
 }
 

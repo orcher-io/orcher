@@ -38,6 +38,7 @@
 //! use refuses to start. The list must not change while engines older than
 //! this one run: they do not say which list they have.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -149,6 +150,9 @@ pub struct DatabaseLayouts {
     /// Set as the engine stops: it no longer says which list it runs with.
     left: std::sync::atomic::AtomicBool,
     known: RwLock<Known>,
+    /// Where the number of databases in the list in use is kept for others,
+    /// as each read of the lists finds it ([`Self::follow_databases_in_use`]).
+    databases_in_use: std::sync::OnceLock<Arc<AtomicUsize>>,
 }
 
 /// The databases a run routed beside an anchor can be on.
@@ -183,6 +187,7 @@ impl DatabaseLayouts {
             this_epoch: active,
             engine: Uuid::new_v4().to_string(),
             left: Default::default(),
+            databases_in_use: Default::default(),
             known: RwLock::new(Known {
                 layouts,
                 complete,
@@ -333,6 +338,7 @@ impl DatabaseLayouts {
                 this_epoch,
                 engine,
                 left: Default::default(),
+                databases_in_use: Default::default(),
                 known: RwLock::new(known),
             },
             new,
@@ -366,6 +372,8 @@ impl DatabaseLayouts {
             active_since,
             ..known
         };
+        drop(held);
+        self.publish_databases_in_use();
         Ok(())
     }
 
@@ -432,6 +440,32 @@ impl DatabaseLayouts {
             || known
                 .active_since
                 .is_some_and(|since| since.elapsed() < SWITCH_SETTLES)
+    }
+
+    /// How many databases the list new runs are made under has: the number
+    /// every engine agrees on, whichever list each was started with. This
+    /// engine's own until the lists are read.
+    pub fn databases_in_use(&self) -> usize {
+        let known = self.known.read().unwrap_or_else(|e| e.into_inner());
+        known
+            .layouts
+            .get(known.active as usize)
+            .map_or(self.this.databases.len(), |layout| layout.databases.len())
+    }
+
+    /// Keep [`Self::databases_in_use`] in `count` from now on, as each read
+    /// of the lists finds it. Shard ownership aligns to it, so that engines
+    /// restarted one at a time with a longer list split the shards the same
+    /// way as the engines not restarted yet.
+    pub fn follow_databases_in_use(&self, count: Arc<AtomicUsize>) {
+        let count = self.databases_in_use.get_or_init(|| count);
+        count.store(self.databases_in_use(), Ordering::Relaxed);
+    }
+
+    fn publish_databases_in_use(&self) {
+        if let Some(count) = self.databases_in_use.get() {
+            count.store(self.databases_in_use(), Ordering::Relaxed);
+        }
     }
 
     /// The epoch new runs are made under.
@@ -881,6 +915,7 @@ mod tests {
             this_epoch: 0,
             engine: String::new(),
             left: Default::default(),
+            databases_in_use: Default::default(),
             known: RwLock::new(Known {
                 layouts: vec![two, three],
                 complete: true,
@@ -890,6 +925,42 @@ mod tests {
         };
         assert_eq!(behind.homes(&lazy(2), id(200)), Homes::Behind);
         assert_eq!(behind.homes(&lazy(2), id(100)), Homes::These(vec![0, 1]));
+    }
+
+    /// An engine restarted with a longer list aligns shard ownership to the
+    /// list in use, which the engines not restarted yet run, until the longer
+    /// one comes in use.
+    #[test]
+    fn ownership_follows_the_list_in_use_not_this_engines() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let one = Layout {
+            databases: vec![a],
+            vshards: 256,
+        };
+        let two = Layout {
+            databases: vec![a, b],
+            vshards: 256,
+        };
+        let ahead = DatabaseLayouts {
+            this: two.clone(),
+            this_epoch: 1,
+            engine: String::new(),
+            left: Default::default(),
+            databases_in_use: Default::default(),
+            known: RwLock::new(Known {
+                layouts: vec![one, two],
+                complete: true,
+                active: 0,
+                active_since: None,
+            }),
+        };
+        let count = Arc::new(AtomicUsize::new(2));
+        ahead.follow_databases_in_use(count.clone());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+
+        ahead.known.write().unwrap().active = 1;
+        ahead.publish_databases_in_use();
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
