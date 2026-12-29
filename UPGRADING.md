@@ -4,8 +4,9 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
-A change adds its note under `## Unreleased` at the top (add the heading if it
-is missing). The release pull request names that section with its version.
+A change adds its note as a file of its own in [`upgrading.d/`](upgrading.d/),
+which says how. The release pull request moves those notes here, under its
+version.
 
 ## Unreleased
 
@@ -51,6 +52,11 @@ is missing). The release pull request names that section with its version.
   retry and doubled from there (2 and 4 seconds for a 1-second interval).
   It now waits the initial interval, as a workflow's retry does and as the
   SDKs document it: 1, then 2 seconds.
+- A query or update asked right after an update was answered waits, if it
+  must, for an activation whose history has that update. Before, it could
+  run without it. Migration V130 adds a small index for this (built
+  without blocking writes); run `orcher-migrate` first. An engine without
+  it still works, but each query and update reads its run's whole journal.
 
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
@@ -127,6 +133,16 @@ is missing). The release pull request names that section with its version.
 - **The `--coordination-mode` flag is removed.** It only logged its value.
   An engine started with it refuses the unknown flag: drop it. The
   `COORDINATION_MODE` environment variable is ignored with a warning.
+- **Actor operations are limited per organization.** Each organization may
+  have at most 10,000 actor operations, of 256 MiB in all, waiting or running
+  on one engine. Set the limits with `ORCHER_ACTOR_MAX_OPERATIONS` and
+  `ORCHER_ACTOR_MAX_OPERATION_BYTES` (a whole number above 0; any other
+  value refuses to start). A call past either limit is refused
+  with `RESOURCE_EXHAUSTED` and a `retry-after` of 1 second; an engine that is
+  stopping still answers `UNAVAILABLE`. A namespace, actor name, key or
+  operation name longer than 1 KiB is refused with `INVALID_ARGUMENT`, both
+  on a call and when a worker registers handlers.
+
 - An actor call's `timeout_ms` is honoured. Before, the engine ignored it:
   a call waited until a worker answered, or for the engine's completion
   timeout (300 seconds). Now a call is answered with status `TIMEOUT` and
@@ -137,6 +153,11 @@ is missing). The release pull request names that section with its version.
   A call whose caller hangs up is handled the same way, and a call queued
   behind its instance's earlier operations is dropped when its turn comes
   if its caller no longer waits. Before, it ran anyway.
+- **A Helm chart.** `charts/orcher` installs a cluster of engines on your own
+  PostgreSQL, with the migration as a hook, a network policy on by default,
+  and checks that refuse an install whose connections, drain time or
+  authentication would not work. See its README. The kustomize bundle in
+  `infra/k8s/deploy` stays as it is for now.
 
 ## 0.7.23
 

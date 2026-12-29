@@ -131,6 +131,20 @@ impl Pair {
     }
 
     async fn with_completion_timeout(completion_timeout: Duration) -> Self {
+        Self::build(
+            completion_timeout,
+            orcher_core::actor::allowance::DEFAULT_MAX_OPERATIONS,
+        )
+        .await
+    }
+
+    /// Engines that let each organization have `max_operations` operations
+    /// at once.
+    async fn with_operation_limit(max_operations: usize) -> Self {
+        Self::build(COMPLETION_TIMEOUT, max_operations).await
+    }
+
+    async fn build(completion_timeout: Duration, max_operations: usize) -> Self {
         let pool = pool().await;
         let run = Uuid::new_v4().simple().to_string();
         let names = [
@@ -163,6 +177,10 @@ impl Pair {
             let router = Arc::new(
                 ActorRouter::new()
                     .with_completion_timeout(completion_timeout)
+                    .with_operation_limits(
+                        max_operations,
+                        orcher_core::actor::allowance::DEFAULT_MAX_BYTES,
+                    )
                     .with_ready_operations(ready.clone()),
             );
             let forwarder = Arc::new(OwnerForwarder::new(view.clone(), ForwardConfig::default()));
@@ -777,6 +795,69 @@ async fn an_invoke_reaching_another_engine_is_queued_on_the_instance_owner() {
         .expect("invoke task");
     assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
     assert_eq!(answer.result, b"balance 10");
+
+    pair.cleanup().await;
+}
+
+/// A call relayed to the instance's owner counts on both engines: on the
+/// one it reached, while it waits there for the owner's answer, and on the
+/// owner, which holds the operation. So neither holds more than its limit,
+/// and both places come back with the answer.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_relayed_call_counts_on_both_engines() {
+    let pair = Pair::with_operation_limit(1).await;
+    let organization = Some(pair.organization);
+    let owned_by_b = pair.key_owned_by(&pair.b);
+    let owned_by_a = pair.key_owned_by(&pair.a);
+    pair.register(&pair.a, "worker-on-a").await;
+
+    let relayed = pair.invoke(&pair.a, &owned_by_b);
+    let handed = poll_until_handed(&pair, &pair.a, "worker-on-a").await;
+    assert_eq!(handed.len(), 1);
+    for engine in [&pair.a, &pair.b] {
+        assert_eq!(engine.service.router().allowance().used(organization).0, 1);
+    }
+
+    // Each engine is at the limit: a call of the same organization is
+    // refused at once, as one to call again later, wherever it is made.
+    for (engine, key) in [(&pair.a, &owned_by_a), (&pair.b, &owned_by_b)] {
+        let refused = engine
+            .service
+            .invoke_operation(pair.request(InvokeOperationRequest {
+                actor_name: pair.actor.clone(),
+                key: key.clone(),
+                operation: OPERATION.to_string(),
+                payload: b"credit 10".to_vec(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("over the limit");
+        assert_eq!(
+            refused.code(),
+            tonic::Code::ResourceExhausted,
+            "{refused:?}"
+        );
+        assert!(refused.metadata().get("retry-after").is_some());
+    }
+
+    assert!(
+        pair.complete(&pair.a, &handed[0].operation_id, b"balance 10")
+            .await
+            .success
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(5), relayed)
+        .await
+        .expect("the invoke must be answered")
+        .expect("invoke task");
+    assert_eq!(answer.status, ExecutionStatus::Success as i32, "{answer:?}");
+    for engine in [&pair.a, &pair.b] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while engine.service.router().allowance().used(organization).0 != 0 {
+            assert!(tokio::time::Instant::now() < deadline, "a place was kept");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     pair.cleanup().await;
 }
