@@ -1752,29 +1752,29 @@ impl Shared {
                 }
             };
             let poll = self.activation_poll(&task_queue, wait, state);
-            // Asked in a task of its own, so that it is not waited out once
-            // this engine stops: its sessions drain only when nothing is
-            // asked for them any more. The request is let finish then, its
-            // credit and place given back at once, and a run it brings is
-            // handed back for another poll rather than left claimed.
-            let mut asked = tokio::spawn({
+            // Asked in a task of its own, which holds the place until the
+            // request is over and hands back a run that no one is left to
+            // take: this engine began to stop (its sessions drain only when
+            // nothing is asked for them any more), or the session ended
+            // while the request was out. The credit comes back as this
+            // returns.
+            let (answered, answer) = tokio::sync::oneshot::channel();
+            tokio::spawn({
                 let shared = Arc::clone(&self);
                 let node = node.clone();
                 async move {
-                    over_stream(shared.delivery.activation_on(&shared.caller, &node, poll)).await
+                    let _place = permit;
+                    let found =
+                        over_stream(shared.delivery.activation_on(&shared.caller, &node, poll))
+                            .await;
+                    if let Err(Some(Ok(item))) = answered.send(found) {
+                        shared.hand_back_activation(item).await;
+                    }
                 }
             });
             let answer = tokio::select! {
-                answer = &mut asked => answer.ok().flatten(),
-                () = engine_stopping(&self.settings.stop) => {
-                    let shared = Arc::clone(&self);
-                    tokio::spawn(async move {
-                        if let Ok(Some(Ok(item))) = asked.await {
-                            shared.hand_back_activation(item).await;
-                        }
-                    });
-                    return;
-                }
+                answer = answer => answer.ok().flatten(),
+                () = engine_stopping(&self.settings.stop) => return,
             };
             let pushed = match answer {
                 Some(Ok(item)) if !item.execution_id.is_empty() => {
@@ -1791,7 +1791,6 @@ impl Shared {
                 None => Err(Status::unavailable("the engine cannot be asked now")),
             };
             drop(reserved);
-            drop(permit);
             if self.settings.stop.close_by().is_some() || *left.borrow() {
                 return;
             }
@@ -1816,8 +1815,6 @@ impl Shared {
         }
     }
 
-    /// The poll for activations of `task_queue` this session's requests
-    /// make, waiting up to `wait`, under the ledger state `state`.
     /// Hand back an activation claimed for this session that it will not
     /// push, for the next poll of the engine that claimed it.
     async fn hand_back_activation(&self, item: PollWorkflowExecutionResponse) {
@@ -1844,6 +1841,8 @@ impl Shared {
         }
     }
 
+    /// The poll for activations of `task_queue` this session's requests
+    /// make, waiting up to `wait`, under the ledger state `state`.
     fn activation_poll(
         &self,
         task_queue: &str,

@@ -2270,3 +2270,55 @@ async fn a_run_brought_after_the_stop_is_handed_back() {
     })
     .await;
 }
+
+/// A session that ends while a request is out on another engine, by its
+/// worker leaving or draining, leaves no run claimed there: the run the
+/// request brings is handed back.
+#[tokio::test]
+async fn a_session_that_ends_with_a_request_out_leaves_no_run_claimed() {
+    for drains in [false, true] {
+        let fake = Arc::new(Fake::default());
+        *fake.elsewhere_delay.lock().unwrap() = Duration::from_millis(600);
+        fake.elsewhere.lock().unwrap().insert(
+            "node-b".into(),
+            VecDeque::from([PollWorkflowExecutionResponse {
+                workflow_id: "late".into(),
+                execution_id: "late".into(),
+                task_queue: "orders".into(),
+                stream_entry_id: "step-1".into(),
+                ..Default::default()
+            }]),
+        );
+        let client = serve(Arc::clone(&fake)).await;
+        let (mut worker, _) = open_on(client, hello()).await;
+        worker
+            .grant(vec![Credit {
+                kind: WorkKind::WorkflowActivation.into(),
+                task_queue: "orders".into(),
+                grant: 4,
+                ..Default::default()
+            }])
+            .await;
+        until("node-b is asked", || {
+            fake.elsewhere_now.load(std::sync::atomic::Ordering::SeqCst) > 0
+        })
+        .await;
+        let kept = if drains {
+            worker
+                .send(1, worker_message::Message::Drain(Default::default()))
+                .await;
+            Some(worker)
+        } else {
+            drop(worker);
+            None
+        };
+        until("the run node-b brings is handed back", || {
+            fake.handled.lock().unwrap().iter().any(|m| {
+                matches!(m, worker_message::Message::ReleaseWorkflow(r)
+                    if r.execution_id == "late" && r.task_token == b"step-1")
+            })
+        })
+        .await;
+        drop(kept);
+    }
+}
