@@ -1783,10 +1783,9 @@ impl ActivationFence {
 /// refused, and the runs behind them are never reached, as while a
 /// database is down and many completions wait for it.
 fn not_held_for_a_saved_completion(alias: &str) -> String {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM unfinished_completions u \
-                     WHERE u.execution_id = {alias}.execution_id)"
-    )
+    // A hashed filter, read once per statement, rather than a join the
+    // planner may choose to drive the claim's own reading of the runs.
+    format!("{alias}.execution_id NOT IN (SELECT u.execution_id FROM unfinished_completions u)")
 }
 
 fn fence_free(alias: &str) -> String {
