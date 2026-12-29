@@ -195,19 +195,26 @@ impl Delivery for Fake {
         _caller: &Caller,
         message: worker_message::Message,
     ) -> Result<Option<session_reply::Answer>, Status> {
-        if let worker_message::Message::CompleteWorkflow(_) = &message {
+        if let worker_message::Message::CompleteWorkflow(m) = &message {
             let gate = self.completion_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await.expect("gate open");
             }
+            // As many eager tasks as it offers slots for, or one when it
+            // offers none (as the engine would when it has tasks).
+            let eager_tasks = (0..m.eager_task_slots.max(1))
+                .map(|i| PollTaskExecutionResponse {
+                    task_token: task_token(&if i == 0 {
+                        "eager".to_string()
+                    } else {
+                        format!("eager-{i}")
+                    }),
+                    ..Default::default()
+                })
+                .collect();
             self.handled.lock().unwrap().push(message);
             return Ok(Some(session_reply::Answer::CompleteWorkflow(
-                orcher_proto::orcher::v1::CompleteWorkflowExecutionResponse {
-                    eager_tasks: vec![PollTaskExecutionResponse {
-                        task_token: task_token("eager"),
-                        ..Default::default()
-                    }],
-                },
+                orcher_proto::orcher::v1::CompleteWorkflowExecutionResponse { eager_tasks },
             )));
         }
         self.handled.lock().unwrap().push(message);
@@ -1667,4 +1674,117 @@ async fn a_worker_that_moves_beside_a_stalled_one_leaves_cleanly() {
         "the server took {took:?}"
     );
     drop(stalled);
+}
+
+/// The tasks a workflow's completion schedules past the slots the worker
+/// offers with it are handed out with it all the same, against the task
+/// credit the worker granted for the queue its activation came from: the
+/// answer keeps those it offered slots for, and the rest are pushed, using
+/// the credit.
+#[tokio::test]
+async fn tasks_a_completion_schedules_are_handed_out_against_the_sessions_credit() {
+    let fake = Arc::new(Fake::default());
+    fake.activations
+        .lock()
+        .unwrap()
+        .push_back(PollWorkflowExecutionResponse {
+            execution_id: "run-1".into(),
+            task_queue: "orders".into(),
+            ..Default::default()
+        });
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(vec![
+            Credit {
+                kind: WorkKind::WorkflowActivation.into(),
+                ..tasks("orders", 1)
+            },
+            // More than the requests the ledger keeps open ask for (four of
+            // sixteen): two are left for the completion.
+            tasks("orders", 66),
+        ])
+        .await;
+    let engine_message::Message::Activation(activation) = worker.next().await else {
+        panic!("expected the activation");
+    };
+    assert_eq!(activation.execution_id, "run-1");
+    let schedule = orcher_proto::orcher::v1::Command {
+        command_type: orcher_proto::orcher::v1::CommandType::ScheduleTask.into(),
+        ..Default::default()
+    };
+    worker
+        .send(
+            1,
+            worker_message::Message::CompleteWorkflow(
+                orcher_proto::orcher::v1::CompleteWorkflowExecutionRequest {
+                    execution_id: "run-1".into(),
+                    commands: vec![schedule.clone(), schedule.clone(), schedule],
+                    eager_task_slots: 1,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await;
+    let mut pushed = Vec::new();
+    let answered = loop {
+        match worker.next().await {
+            engine_message::Message::Task(task) => pushed.push(task.task_token),
+            engine_message::Message::Reply(reply) => break reply,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let Some(session_reply::Answer::CompleteWorkflow(done)) = answered.answer else {
+        panic!("expected the completion's answer");
+    };
+    assert_eq!(
+        done.eager_tasks.len(),
+        1,
+        "the answer keeps the slot offered"
+    );
+    assert_eq!(pushed.len(), 2, "the other two are pushed");
+    let offered = match fake.handled.lock().unwrap().last() {
+        Some(worker_message::Message::CompleteWorkflow(sent)) => sent.eager_task_slots,
+        other => panic!("expected the completion handled, got {other:?}"),
+    };
+    assert_eq!(offered, 3, "offered with the session's credit");
+    // The credit they used is gone: of 70 tasks more, the 64 it leaves are
+    // pushed, no more.
+    fake.add_tasks(70);
+    for _ in 0..64 {
+        let engine_message::Message::Task(_) = worker.next().await else {
+            panic!("expected a task the credit allows");
+        };
+    }
+    worker.quiet().await;
+}
+
+#[test]
+fn activations_never_answered_are_forgotten_once_old() {
+    let start = tokio::time::Instant::now();
+    let mut queues = HashMap::new();
+    let old: Vec<_> = (0..MAX_ACTIVATION_QUEUES)
+        .map(|i| (format!("old-{i}"), "q".to_string()))
+        .collect();
+    remember_activation_queues(&mut queues, old.into_iter(), start);
+    assert_eq!(queues.len(), MAX_ACTIVATION_QUEUES);
+
+    // Still young: nothing is forgotten, even past the size.
+    remember_activation_queues(
+        &mut queues,
+        std::iter::once(("young".to_string(), "q".to_string())),
+        start + Duration::from_secs(60),
+    );
+    assert_eq!(queues.len(), MAX_ACTIVATION_QUEUES + 1);
+
+    // Once old, the next push forgets them and keeps the young one.
+    let later = start + ACTIVATION_QUEUE_AGE + Duration::from_secs(1);
+    remember_activation_queues(
+        &mut queues,
+        std::iter::once(("new".to_string(), "q2".to_string())),
+        later,
+    );
+    let mut left: Vec<_> = queues.keys().cloned().collect();
+    left.sort();
+    assert_eq!(left, ["new", "young"]);
+    assert_eq!(queues["new"].0, "q2");
 }
