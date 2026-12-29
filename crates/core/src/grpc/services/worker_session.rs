@@ -102,6 +102,16 @@ const CLAIMS_PER_LEDGER: usize = 4;
 /// The most held runs passed on to the poll path, as `HeldRuns` reads them.
 const MAX_HELD_RUNS: usize = 1000;
 
+/// Past this many remembered activation queues, a session forgets those
+/// older than [`ACTIVATION_QUEUE_AGE`]: activations the worker never answered
+/// on it, whose claims ran out. Forgetting one only means its completion,
+/// should one still come, gets no extra task slots.
+const MAX_ACTIVATION_QUEUES: usize = 1024;
+
+/// How long a session remembers the queue of an activation it pushed and
+/// the worker has not answered; long past any claim's life.
+const ACTIVATION_QUEUE_AGE: Duration = Duration::from_secs(600);
+
 /// Messages queued for the worker before the session stops reading more.
 const OUTBOUND_BUFFER: usize = 256;
 
@@ -138,6 +148,16 @@ pub struct SessionSettings {
     /// reading (a frozen process, a lost network), and the session is closed,
     /// with its connection when nothing else is served on it.
     pub move_timeout: Duration,
+    /// How long, once the session has asked its worker to drain, the worker
+    /// has to end the stream. A worker that reads the stream ends it as soon
+    /// as it reads the request, a round trip later; one that has not by then
+    /// is taken to have stopped reading, and the session is closed without
+    /// waiting out the rest of `move_timeout`. Counted from when the session
+    /// began to send the request, so a worker whose stream is too full to
+    /// take it counts as not reading too. As long as the connections' quiet
+    /// time, so that the connection of a worker that has read nothing since
+    /// the request is closed as soon as the session is.
+    pub drain_answer_timeout: Duration,
 }
 
 /// The engine stopping, as its sessions hear of it.
@@ -192,6 +212,7 @@ impl Default for SessionSettings {
             actor_heartbeat: Duration::from_secs(10),
             stop: EngineStop::default(),
             move_timeout: Duration::from_secs(10),
+            drain_answer_timeout: crate::grpc::connections::QUIET,
         }
     }
 }
@@ -621,7 +642,7 @@ impl Delivery for Engine {
             return;
         };
         if let Err(e) = actors
-            .deregister_handlers(caller.request(DeregisterHandlersRequest {
+            .deregister_handlers_of_ended_session(caller.request(DeregisterHandlersRequest {
                 service_id: hello.worker_instance_id.clone(),
                 registration_id: registration_id.to_string(),
                 namespace: hello.namespace.clone(),
@@ -1088,6 +1109,17 @@ impl Ledger {
         Some((max, *state))
     }
 
+    /// Set aside up to `wanted` of the credit no request has asked for, for
+    /// the tasks a workflow completion on this session schedules (see
+    /// [`Shared::hand_scheduled_tasks`]). Given back with
+    /// [`answered`](Self::answered), as a request's share is.
+    fn reserve_up_to(&self, wanted: u32) -> u32 {
+        let mut state = self.state.lock().expect("ledger lock");
+        let free = state.credit.saturating_sub(state.claiming).min(wanted);
+        state.claiming += free;
+        free
+    }
+
     /// A request that asked for `max` has been answered (what it was handed
     /// is already taken from the credit). What it did not use is free again,
     /// for whichever request asks next.
@@ -1111,6 +1143,22 @@ impl Ledger {
     }
 }
 
+/// Remember the queue of each activation pushed, by run, at `now`; first
+/// forgetting, once the map would pass [`MAX_ACTIVATION_QUEUES`], those older
+/// than [`ACTIVATION_QUEUE_AGE`].
+fn remember_activation_queues(
+    queues: &mut HashMap<String, (String, tokio::time::Instant)>,
+    pushed: impl ExactSizeIterator<Item = (String, String)>,
+    now: tokio::time::Instant,
+) {
+    if queues.len() + pushed.len() > MAX_ACTIVATION_QUEUES {
+        queues.retain(|_, (_, at)| now.duration_since(*at) < ACTIVATION_QUEUE_AGE);
+    }
+    for (execution_id, queue) in pushed {
+        queues.insert(execution_id, (queue, now));
+    }
+}
+
 /// What a session shares with the tasks that serve its credits.
 struct Shared {
     delivery: Arc<dyn Delivery>,
@@ -1119,6 +1167,11 @@ struct Shared {
     settings: SessionSettings,
     out: mpsc::Sender<Result<EngineMessage, Status>>,
     held_runs: Mutex<HashSet<String>>,
+    /// The queue each activation pushed and not yet answered came from, by
+    /// run: the queue whose tasks its completion schedules are handed out
+    /// with the answer.
+    /// Bounded by [`MAX_ACTIVATION_QUEUES`] and [`ACTIVATION_QUEUE_AGE`].
+    activation_queues: Mutex<HashMap<String, (String, tokio::time::Instant)>>,
     /// The actor handler registration the session made from its hello, if
     /// it declared handlers: polled under, kept alive while the stream is
     /// open, made again should it lapse, and ended with the session.
@@ -1389,6 +1442,19 @@ impl Shared {
                     };
                     match over_stream(self.delivery.activations(&self.caller, poll, max)).await {
                         Ok(items) => {
+                            {
+                                let mut queues = self
+                                    .activation_queues
+                                    .lock()
+                                    .expect("activation queues lock");
+                                remember_activation_queues(
+                                    &mut queues,
+                                    items
+                                        .iter()
+                                        .map(|i| (i.execution_id.clone(), i.task_queue.clone())),
+                                    tokio::time::Instant::now(),
+                                );
+                            }
                             self.push(ledger, items, engine_message::Message::Activation)
                                 .await
                         }
@@ -1456,6 +1522,40 @@ impl Shared {
             };
             pushed
         }
+    }
+
+    /// Hand out, on this session, the tasks a workflow completion scheduled
+    /// past the slots the worker offered with it (`offered`): started for
+    /// this worker in the completion, as eager tasks are, against the
+    /// `reserved` credit of `ledger` that was added to the slots, and pushed
+    /// as the ledger's claims are. The worker reserves its slots for eager
+    /// tasks from the credits it has not granted, and on a session it grants
+    /// all it has free, so without this nearly every task a completion
+    /// schedules waits for a claim of its own; when polling, the same slots
+    /// are offered with the completion. The answer keeps the tasks the
+    /// worker offered slots for.
+    async fn hand_scheduled_tasks(
+        &self,
+        mut answer: Result<Option<session_reply::Answer>, Status>,
+        ledger: &Ledger,
+        reserved: u32,
+        offered: u32,
+    ) -> Result<Option<session_reply::Answer>, Status> {
+        if let Ok(Some(session_reply::Answer::CompleteWorkflow(done))) = &mut answer {
+            let offered = usize::try_from(offered).unwrap_or(usize::MAX);
+            if done.eager_tasks.len() > offered {
+                let pushed = done.eager_tasks.split_off(offered);
+                self.watch_tasks(&pushed);
+                // A stream that ended meanwhile: the tasks were started for
+                // this worker process, and a resumed session hands back the
+                // ones it no longer holds, as it does pushed ones.
+                let _ = self
+                    .push(ledger, pushed, engine_message::Message::Task)
+                    .await;
+            }
+        }
+        ledger.answered(reserved);
+        answer
     }
 
     /// Watch the tasks about to be pushed for cancellation, until the worker
@@ -1599,6 +1699,7 @@ where
             settings,
             out,
             held_runs: Mutex::new(HashSet::new()),
+            activation_queues: Mutex::new(HashMap::new()),
             actor_registration: Mutex::new(actor_registration),
             running_tasks: Mutex::new(HashMap::new()),
             opened_at: session_id::opened_at(&accepted.session_id),
@@ -1781,9 +1882,13 @@ where
             return;
         }
         self.drain_sent = true;
-        let deadline = close_by.saturating_duration_since(tokio::time::Instant::now());
-        // Not past the session's close time: a worker that stopped reading
-        // leaves no room for it.
+        // A worker that reads the stream ends it a round trip after reading
+        // the request: one still on it after the drain answer time has
+        // stopped reading, as has one whose stream cannot take the request.
+        let asked_at = tokio::time::Instant::now();
+        let close_by = close_by.min(asked_at + self.shared.settings.drain_answer_timeout);
+        self.close_by = Some(close_by);
+        let deadline = close_by.saturating_duration_since(asked_at);
         tokio::select! {
             _ = self.shared.send(engine_message::Message::Drain(DrainRequested {
                 deadline: prost_types::Duration::try_from(deadline).ok(),
@@ -1896,17 +2001,80 @@ where
                         .expect("running tasks lock")
                         .remove(token);
                 }
+                let scheduled = self.credit_for_scheduled_tasks(&mut message);
                 let shared = Arc::clone(&self.shared);
                 self.replies.spawn(async move {
                     let answer = match fill_from_session(&shared.hello, &mut message) {
                         Ok(()) => shared.delivery.handle(&shared.caller, message).await,
                         Err(status) => Err(status),
                     };
+                    let answer = match scheduled {
+                        Some((ledger, reserved, offered)) => {
+                            shared
+                                .hand_scheduled_tasks(answer, &ledger, reserved, offered)
+                                .await
+                        }
+                        None => answer,
+                    };
                     reply_to(&shared, request_id, answer).await;
                 });
                 Ok(())
             }
         }
+    }
+
+    /// For a workflow completion, set aside the credit of the task ledger of
+    /// the queue its activation came from for the tasks it schedules past the
+    /// slots the worker offered with it, and offer that credit as slots too:
+    /// the ledger, the credit set aside and the slots the worker offered. See
+    /// [`Shared::hand_scheduled_tasks`]. None for any other message, or
+    /// when there is no such credit to give.
+    fn credit_for_scheduled_tasks(
+        &self,
+        message: &mut worker_message::Message,
+    ) -> Option<(Arc<Ledger>, u32, u32)> {
+        use worker_message::Message as M;
+        let execution_id = match message {
+            M::CompleteWorkflow(m) => m.execution_id.clone(),
+            M::FailWorkflow(m) => m.execution_id.clone(),
+            M::ReleaseWorkflow(m) => m.execution_id.clone(),
+            _ => return None,
+        };
+        let queue = self
+            .shared
+            .activation_queues
+            .lock()
+            .expect("activation queues lock")
+            .remove(&execution_id)?
+            .0;
+        let M::CompleteWorkflow(m) = message else {
+            return None;
+        };
+        if self.draining || self.close_by.is_some() {
+            return None;
+        }
+        let scheduled = m
+            .commands
+            .iter()
+            .filter(|c| {
+                orcher_proto::orcher::v1::CommandType::try_from(c.command_type)
+                    == Ok(orcher_proto::orcher::v1::CommandType::ScheduleTask)
+            })
+            .count();
+        let offered = m.eager_task_slots;
+        let wanted = u32::try_from(scheduled)
+            .unwrap_or(u32::MAX)
+            .saturating_sub(offered);
+        if wanted == 0 {
+            return None;
+        }
+        let ledger = Arc::clone(self.ledgers.get(&(WorkKind::Task, queue))?);
+        let reserved = ledger.reserve_up_to(wanted);
+        if reserved == 0 {
+            return None;
+        }
+        m.eager_task_slots = offered.saturating_add(reserved);
+        Some((ledger, reserved, offered))
     }
 
     /// Apply one credit change, starting the request that serves its ledger
