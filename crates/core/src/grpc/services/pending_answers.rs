@@ -55,6 +55,10 @@ struct Pending<Q, A> {
     /// The activation of the run this engine last handed out with it, by
     /// number.
     carried_in: Option<i64>,
+    /// Whether an activation this engine handed out carried it, once or
+    /// more: its worker may answer it with a later activation, whichever
+    /// engine hands that out.
+    carried_once: bool,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
@@ -170,6 +174,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     workflow_id: workflow_id.to_string(),
                     answered: false,
                     carried_in: None,
+                    carried_once: false,
                     waiters: 1,
                     answer: Arc::new(answer),
                     asked_after,
@@ -291,6 +296,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                 held_back = true;
             } else {
                 entry.value_mut().carried_in = Some(activation);
+                entry.value_mut().carried_once = true;
                 questions.push(entry.value().request.clone());
             }
         }
@@ -338,6 +344,29 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         any
     }
 
+    /// Count `id` of the run `execution_id` as carried by none, if activation
+    /// `activation` carried it: it could not be recorded as carried, so the
+    /// activation goes out without it.
+    pub fn uncarry_one(&self, execution_id: &str, id: &str, activation: i64) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            if !pending.answered && pending.carried_in == Some(activation) {
+                pending.carried_in = None;
+            }
+        }
+    }
+
+    /// The question `id` of the run `execution_id`, while it waits here
+    /// unanswered.
+    pub fn waiting(&self, execution_id: &str, id: &str) -> Option<Q> {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .filter(|pending| !pending.answered)
+            .map(|pending| pending.request.clone())
+    }
+
     /// The questions of the run `execution_id` waiting here unanswered that
     /// an activation before `activation` carried, with that activation: about
     /// to go out again, in `activation`.
@@ -360,6 +389,35 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                 })
             })
             .collect()
+    }
+
+    /// The questions of the run `execution_id` waiting here unanswered that
+    /// an activation carried once and none carries now, by id and the run's
+    /// internal id: a worker may have answered one with an activation another
+    /// engine handed out.
+    pub fn carried_once(&self, execution_id: &str) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let pending = entry.value();
+                entry.key().0 == execution_id
+                    && !pending.answered
+                    && pending.carried_once
+                    && pending.carried_in.is_none()
+            })
+            .map(|entry| (entry.key().1.clone(), entry.value().workflow_id.clone()))
+            .collect()
+    }
+
+    /// Whether `id` of the run `execution_id` waits here unanswered, carried
+    /// once by an activation and by none now; see
+    /// [`carried_once`](Self::carried_once).
+    pub fn waits_carried_once(&self, execution_id: &str, id: &str) -> bool {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .is_some_and(|pending| {
+                !pending.answered && pending.carried_once && pending.carried_in.is_none()
+            })
     }
 
     /// The activation that carries `id` of the run `execution_id`, while it

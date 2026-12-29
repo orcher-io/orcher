@@ -273,6 +273,12 @@ async fn cleanup_workflow_executions(
             WHERE q.execution_id = gone.execution_id
             RETURNING 1
         ),
+        carried AS (
+            DELETE FROM carried_updates c
+            USING gone
+            WHERE c.execution_id = gone.execution_id
+            RETURNING 1
+        ),
         tasks AS (
             DELETE FROM task_executions t
             WHERE t.status IN {ENDED_TASK_STATUSES}
@@ -283,7 +289,7 @@ async fn cleanup_workflow_executions(
             RETURNING 1
         )
         SELECT (SELECT COUNT(*) FROM gone), (SELECT COUNT(*) FROM journal),
-               (SELECT COUNT(*) FROM tasks) + (SELECT COUNT(*) FROM answers),
+               (SELECT COUNT(*) FROM tasks) + (SELECT COUNT(*) FROM answers) + (SELECT COUNT(*) FROM carried),
                ARRAY(SELECT id FROM gone)
         "#,
         shortest = shortest_retention_days("$1"),

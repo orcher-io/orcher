@@ -2795,6 +2795,23 @@ impl WorkflowServiceTrait for WorkflowService {
                             .uncarry(&execution.execution_id, carried);
                     }
                 }
+            } else if let Some(journal) = self.journal_repository.as_ref().filter(|_| {
+                self.pending_updates
+                    .waits_carried_once(&execution.execution_id, &update_id)
+            }) {
+                // Sent out before and not now: its worker may have answered
+                // it with an activation another engine handed out.
+                if crate::grpc::services::update_dispatch::settle_update_journaled(
+                    &self.pending_updates,
+                    journal,
+                    &execution.execution_id,
+                    &execution.id.to_string(),
+                    &update_id,
+                )
+                .await
+                {
+                    continue;
+                }
             }
             let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
                 // Still the owner, and still not sent out: another engine

@@ -20,9 +20,48 @@ pub fn new_pending_update_registry() -> PendingUpdateRegistry {
     Arc::new(PendingAnswers::default())
 }
 
+/// The payload of the `UpdateAccepted` journal entry of the update
+/// `update_id` of type `update_type`, asked with `args`.
+pub fn accepted_payload(update_id: &str, update_type: &str, args: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "update_id": update_id,
+        "update_type": update_type,
+        "args": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, args),
+        "identity": "client",
+    })
+}
+
+/// The payload of the `UpdateCompleted` journal entry of the worker's answer
+/// `ur` to an update of type `update_type`; read back by
+/// [`result_from_journal`].
+pub fn completed_payload(ur: &UpdateResult, update_type: &str) -> serde_json::Value {
+    match &ur.result {
+        Some(orcher_proto::orcher::v1::update_result::Result::Answer(answer)) => {
+            serde_json::json!({
+                "update_id": ur.update_id,
+                "update_type": update_type,
+                "result": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, answer),
+            })
+        }
+        Some(orcher_proto::orcher::v1::update_result::Result::ErrorMessage(msg)) => {
+            serde_json::json!({
+                "update_id": ur.update_id,
+                "update_type": update_type,
+                "failure": { "message": msg },
+            })
+        }
+        None => serde_json::json!({
+            "update_id": ur.update_id,
+            "update_type": update_type,
+        }),
+    }
+}
+
 /// Journal the worker's answer `ur` to an update of the run `execution_id`
 /// (`UpdateAccepted` then `UpdateCompleted`), and hand it to the callers
 /// waiting on it. `pending` is the right to answer it, taken from `registry`.
+/// For an answer kept by an engine from before updates carried were
+/// recorded; see [`journal_update_answers`] for the rest.
 pub async fn journal_and_deliver(
     journal_service: &JournalService,
     registry: &PendingUpdateRegistry,
@@ -30,19 +69,13 @@ pub async fn journal_and_deliver(
     pending: Answering<UpdateRequest, UpdateResult>,
     ur: &UpdateResult,
 ) {
-    // Journal UpdateAccepted entry
-    let accepted_attrs = serde_json::json!({
-        "update_id": ur.update_id,
-        "update_type": pending.request.update_type,
-        "args": base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&pending.request.args),
-        "identity": "client",
-    });
+    let update_type = &pending.request.update_type;
     if let Err(e) = journal_service
         .append_entry(
             &pending.workflow_id,
             execution_id,
             "UpdateAccepted",
-            accepted_attrs,
+            accepted_payload(&ur.update_id, update_type, &pending.request.args),
         )
         .await
     {
@@ -52,36 +85,12 @@ pub async fn journal_and_deliver(
             "Failed to journal UpdateAccepted"
         );
     }
-
-    // Journal UpdateCompleted entry
-    let completed_attrs = match &ur.result {
-        Some(orcher_proto::orcher::v1::update_result::Result::Answer(answer)) => {
-            serde_json::json!({
-                "update_id": ur.update_id,
-                "update_type": pending.request.update_type,
-                "result": base64::Engine::encode(&base64::engine::general_purpose::STANDARD,answer),
-            })
-        }
-        Some(orcher_proto::orcher::v1::update_result::Result::ErrorMessage(msg)) => {
-            serde_json::json!({
-                "update_id": ur.update_id,
-                "update_type": pending.request.update_type,
-                "failure": { "message": msg },
-            })
-        }
-        None => {
-            serde_json::json!({
-                "update_id": ur.update_id,
-                "update_type": pending.request.update_type,
-            })
-        }
-    };
     match journal_service
         .append_entry(
             &pending.workflow_id,
             execution_id,
             "UpdateCompleted",
-            completed_attrs,
+            completed_payload(ur, update_type),
         )
         .await
     {
@@ -101,6 +110,111 @@ pub async fn journal_and_deliver(
         update_id = %ur.update_id,
         "Update result journaled and delivered to waiting client"
     );
+}
+
+/// A worker's answers to updates, as [`journal_update_answers`] journaled
+/// them.
+#[derive(Debug, Default)]
+pub struct JournaledUpdates {
+    /// Each answer journaled, with its `UpdateCompleted` entry's event id:
+    /// to deliver with [`deliver_journaled`] once the journal entries are
+    /// committed.
+    pub journaled: Vec<(UpdateResult, i64)>,
+    /// Answers to updates no record names and none waits for here: handed
+    /// out by an engine from before updates carried were recorded, or not an
+    /// answer to anything asked. Not known to be strays, they are kept for
+    /// the engine where they may wait.
+    pub unknown: Vec<UpdateResult>,
+}
+
+/// Journal the worker's `answers` to updates of the run `execution_id`
+/// (internal id `workflow_id`) through `conn`, in the caller's transaction:
+/// `UpdateAccepted` and `UpdateCompleted` for each, as the activation that
+/// carried it recorded it, whether a caller still waits for it or not, and
+/// on whichever engine: a worker that ran an update has it in the run's
+/// history, for replay. An update recorded by none but waiting here
+/// (`waiting_here`) is journaled as asked here. The first answer to an
+/// update counts; one whose id no question can have is left out.
+pub async fn journal_update_answers(
+    conn: &mut sqlx::PgConnection,
+    workflow_id: &str,
+    execution_id: &str,
+    answers: &[UpdateResult],
+    waiting_here: impl Fn(&str) -> Option<UpdateRequest>,
+) -> orcher_common::error::OrcherResult<JournaledUpdates> {
+    use orcher_storage::repositories::domains::journal::JournalRepository;
+    use orcher_storage::repositories::domains::workflow_execution::{
+        question_id_is_usable, take_carried_updates_with,
+    };
+    use orcher_storage::schema::types::journal::JournalEntry;
+    let mut seen = std::collections::HashSet::new();
+    let answers: Vec<&UpdateResult> = answers
+        .iter()
+        .filter(|ur| question_id_is_usable(&ur.update_id) && seen.insert(ur.update_id.as_str()))
+        .collect();
+    if answers.is_empty() {
+        return Ok(JournaledUpdates::default());
+    }
+    let ids: Vec<&str> = answers.iter().map(|ur| ur.update_id.as_str()).collect();
+    let mut carried: std::collections::HashMap<String, (String, Vec<u8>)> =
+        take_carried_updates_with(conn, execution_id, &ids)
+            .await?
+            .into_iter()
+            .map(|c| (c.update_id, (c.update_type, c.args)))
+            .collect();
+    let mut done = JournaledUpdates::default();
+    let mut entries = Vec::new();
+    let mut journaled = Vec::new();
+    for ur in answers {
+        let asked = carried.remove(&ur.update_id).or_else(|| {
+            waiting_here(&ur.update_id).map(|request| (request.update_type, request.args))
+        });
+        let Some((update_type, args)) = asked else {
+            done.unknown.push(ur.clone());
+            continue;
+        };
+        let entry = |event_type: &str, payload| {
+            JournalEntry::new(
+                workflow_id.to_string(),
+                execution_id.to_string(),
+                0,
+                event_type.to_string(),
+                payload,
+            )
+        };
+        entries.push(entry(
+            "UpdateAccepted",
+            accepted_payload(&ur.update_id, &update_type, &args),
+        ));
+        entries.push(entry(
+            "UpdateCompleted",
+            completed_payload(ur, &update_type),
+        ));
+        journaled.push(ur.clone());
+    }
+    let event_ids = JournalRepository::append_all_next_on(conn, &entries).await?;
+    done.journaled = journaled
+        .into_iter()
+        .zip(event_ids.chunks(2).map(|pair| pair[pair.len() - 1]))
+        .collect();
+    Ok(done)
+}
+
+/// Hand each answer [`journal_update_answers`] journaled, now committed, to
+/// the callers waiting on it here, if any.
+pub fn deliver_journaled(
+    registry: &PendingUpdateRegistry,
+    execution_id: &str,
+    journaled: Vec<(UpdateResult, i64)>,
+) {
+    for (ur, entry) in journaled {
+        // Kept now it is in the history, before anyone learns the answer and
+        // asks again.
+        registry.record_answered(execution_id, entry);
+        if let Some(answering) = registry.answer(execution_id, &ur.update_id) {
+            answering.deliver(ur);
+        }
+    }
 }
 
 /// The answer to the update `update_id` as its `UpdateCompleted` journal
@@ -145,11 +259,14 @@ pub enum UpdateCarried {
     Kept(UpdateResult),
     /// Answered, and journaled where it was answered: deliver it.
     Answered(UpdateResult),
+    /// Answered, and journaled where it was answered, at this event id:
+    /// deliver it.
+    Journaled(UpdateResult, i64),
     /// Its activation is over, and the update is nowhere answered: it can go
-    /// out again. A completion's answers are kept in the transaction that
-    /// records it completed, so one that left none kept, and none in the
-    /// journal, did not answer it; its handler may still be waiting, and the
-    /// worker matches the update by its id.
+    /// out again. A completion journals the updates it answers in the
+    /// transaction that records it completed, so one that left none in the
+    /// journal, and none kept, did not answer it; its handler may still be
+    /// waiting, and the worker matches the update by its id.
     Again,
 }
 
@@ -196,6 +313,28 @@ pub async fn update_carried_elsewhere(
     let Some(settled) = runs.activation_settled(execution_id, carried).await? else {
         return Ok(UpdateCarried::Out);
     };
+    // The update's record goes in the transaction that journals its answer,
+    // and an activation is over only once its completion, with what it
+    // journaled, is committed. Read after that, a record still there is of
+    // an update not answered.
+    if runs.update_carried(execution_id, update_id).await? {
+        return Ok(if settled.over {
+            UpdateCarried::Again
+        } else {
+            UpdateCarried::Out
+        });
+    }
+    // Answered, wherever it was, or handed back, or never recorded by the
+    // engine that handed it out.
+    if let Some((entry, payload)) = journal
+        .update_completed(workflow_id, execution_id, update_id)
+        .await?
+    {
+        return Ok(UpdateCarried::Journaled(
+            result_from_journal(update_id, &payload),
+            entry,
+        ));
+    }
     if !settled.over {
         return Ok(UpdateCarried::Out);
     }
@@ -204,13 +343,14 @@ pub async fn update_carried_elsewhere(
     if let Some(found) = kept().await? {
         return Ok(found);
     }
-    if let Some(payload) = journal
+    if let Some((entry, payload)) = journal
         .update_completed(workflow_id, execution_id, update_id)
         .await?
     {
-        return Ok(UpdateCarried::Answered(result_from_journal(
-            update_id, &payload,
-        )));
+        return Ok(UpdateCarried::Journaled(
+            result_from_journal(update_id, &payload),
+            entry,
+        ));
     }
     Ok(UpdateCarried::Again)
 }
@@ -228,6 +368,38 @@ fn ran_unanswered(update_id: &str) -> UpdateResult {
                     .to_string(),
             ),
         ),
+    }
+}
+
+/// Deliver the answer to the update `update_id` of the run `execution_id`
+/// (internal id `workflow_id`) waiting here, if the run's journal has one:
+/// carried once by an activation this engine handed out and by none now, it
+/// may have been answered with an activation handed out elsewhere. `true`
+/// when it was.
+pub async fn settle_update_journaled(
+    registry: &PendingUpdateRegistry,
+    journal: &orcher_storage::repositories::domains::journal::JournalRepository,
+    execution_id: &str,
+    workflow_id: &str,
+    update_id: &str,
+) -> bool {
+    match journal
+        .update_completed(workflow_id, execution_id, update_id)
+        .await
+    {
+        Ok(Some((entry, payload))) => {
+            deliver_journaled(
+                registry,
+                execution_id,
+                vec![(result_from_journal(update_id, &payload), entry)],
+            );
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            warn!(update_id = %update_id, error = %e, "Could not look for an update's answer");
+            false
+        }
     }
 }
 
@@ -277,6 +449,10 @@ pub async fn settle_update_carried(
             if let Some(answering) = registry.answer(execution_id, update_id) {
                 answering.deliver(result);
             }
+            Settle::Settled
+        }
+        Ok(UpdateCarried::Journaled(result, entry)) => {
+            deliver_journaled(registry, execution_id, vec![(result, entry)]);
             Settle::Settled
         }
         Ok(UpdateCarried::Again) => Settle::Again,

@@ -1109,6 +1109,12 @@ async fn an_update_handed_back_on_another_engine_goes_out_again() {
         .await
         .expect("handed back on a");
 
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        0,
+        "forgotten as handed back"
+    );
+
     let second = poll(&b_executions, &ours).await;
     assert_eq!(carried(&second), vec!["again"], "goes out again");
     b_executions
@@ -1234,12 +1240,33 @@ async fn an_update_answered_elsewhere_is_not_carried_by_the_next_activation() {
     assert_eq!(journaled_answers(&pool, &ours).await.len(), 1);
 }
 
-/// Answers past what a run may keep are not lost: an update whose answer
-/// could not be kept is recorded as having run, its caller gets an error,
-/// and it is not sent out again.
+/// How many `UpdateAccepted` entries `run`'s journal has.
+async fn journaled_accepted(pool: &PgPool, run: &Run) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'UpdateAccepted'",
+    )
+    .bind(&run.execution_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// How many updates of `run` are recorded as carried.
+async fn recorded_carried(pool: &PgPool, run: &Run) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM carried_updates WHERE execution_id = $1")
+        .bind(&run.execution_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Large answers to updates an activation carried, answered on another
+/// engine, are all journaled there, accepted and completed, and reach their
+/// callers: none is refused for room.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires PostgreSQL"]
-async fn an_update_whose_answer_is_too_large_to_keep_is_not_sent_again() {
+async fn large_answers_to_carried_updates_are_all_journaled() {
     let pool = pool().await;
     let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
     let ours = run(&pool, organization(&pool).await).await;
@@ -1249,7 +1276,8 @@ async fn an_update_whose_answer_is_too_large_to_keep_is_not_sent_again() {
     updates_waiting(&b_workflows, &ours, ids.len()).await;
     let first = poll(&b_executions, &ours).await;
     assert_eq!(carried(&first).len(), ids.len());
-    // 10 MiB of answers: past the 8 MiB a run may keep.
+    assert_eq!(recorded_carried(&pool, &ours).await, ids.len() as i64);
+    // 10 MiB of answers.
     let big = "x".repeat(1 << 20);
     complete_answering(
         &a_executions,
@@ -1258,7 +1286,17 @@ async fn an_update_whose_answer_is_too_large_to_keep_is_not_sent_again() {
         ids.iter().map(|id| answer(id, &big)).collect(),
     )
     .await;
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), ids.len());
+    assert_eq!(journaled_accepted(&pool, &ours).await, ids.len() as i64);
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        0,
+        "taken as journaled"
+    );
 
+    for call in asked {
+        assert_eq!(returned(call).await.len(), big.len());
+    }
     wake(&pool, &ours).await;
     let next = poll(&b_executions, &ours).await;
     assert!(
@@ -1266,27 +1304,97 @@ async fn an_update_whose_answer_is_too_large_to_keep_is_not_sent_again() {
         "sent out again: {:?}",
         carried(&next)
     );
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), ids.len());
+}
 
-    let (mut answered, mut refused) = (0, 0);
-    for call in asked {
-        match tokio::time::timeout(Duration::from_secs(5), call)
-            .await
-            .expect("every caller hears back")
-            .expect("update task")
-        {
-            Ok(response) => match response.into_inner().outcome {
-                Some(update_workflow_response::Outcome::Result(answer)) => {
-                    assert_eq!(answer.len(), big.len());
-                    answered += 1;
-                }
-                _ => refused += 1,
-            },
-            Err(_) => refused += 1,
+/// The completion that answers an update journals it, from the record its
+/// activation made, whether its caller still waits, hung up or timed out:
+/// a replay runs it again.
+async fn journaled_with_caller(how: &str) {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+    match how {
+        "hangs up" => {
+            asked.abort();
+            let _ = asked.await;
         }
+        "times out" => {
+            let left = asked.await.expect("update task").expect_err("timed out");
+            assert_eq!(left.code(), Code::DeadlineExceeded, "{left:?}");
+        }
+        _ => {}
     }
-    assert!(answered >= 1, "some answers were kept");
-    assert!(refused >= 1, "some were past the limit");
-    assert_eq!(answered + refused, ids.len());
+    complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await;
+    assert_eq!(
+        journaled_answers(&pool, &ours).await,
+        vec!["ran"],
+        "caller {how}"
+    );
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1, "caller {how}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_completion_journals_an_update_whose_caller_waits() {
+    journaled_with_caller("waits").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_completion_journals_an_update_whose_caller_hung_up() {
+    journaled_with_caller("hangs up").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_completion_journals_an_update_whose_caller_timed_out() {
+    journaled_with_caller("times out").await;
+}
+
+/// An update one activation carried, answered with a later one that another
+/// engine handed out without it, is journaled there and reaches its caller,
+/// and is not sent out again: its handler may finish in any later
+/// activation of the worker that has it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_answered_in_a_later_activation_handed_out_elsewhere_reaches_its_caller() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&b_workflows, &ours, "slow");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["slow"]);
+    // Its handler waits on: the completion does not answer it. b sees the
+    // activation over and the update carried by none now.
+    complete_answering(&a_executions, &ours, &first, Vec::new()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wake(&pool, &ours).await;
+    // a hands out the next activation, without it, and the handler finishes.
+    let second = poll(&a_executions, &ours).await;
+    assert!(carried(&second).is_empty());
+    complete_answering(
+        &a_executions,
+        &ours,
+        &second,
+        vec![answer("slow", "done later")],
+    )
+    .await;
+    assert_eq!(returned(asked).await, b"done later");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["done later"]);
+    wake(&pool, &ours).await;
+    let third = poll(&b_executions, &ours).await;
+    assert!(
+        carried(&third).is_empty(),
+        "sent out again: {:?}",
+        carried(&third)
+    );
 }
 
 /// Answers nobody took are swept once old.

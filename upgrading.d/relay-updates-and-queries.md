@@ -10,11 +10,13 @@
   on the owner; the owner now hands the run out again when that activation
   completes. While engines briefly disagree on who owns a run, as one
   starts, stops or comes back, a worker's answer can reach an engine other
-  than the one where the question waits. That engine now keeps the answer
-  (migration V133, a new table, `question_answers`; run `orcher-migrate`
-  first), and the engine where the question waits takes it from there. An
+  than the one where the question waits. Each update an activation carries
+  is now recorded with the run as it goes out, and the engine that takes
+  the worker's answer journals the update; a query's answer is kept for
+  the engine where it waits (migration V133, two new tables,
+  `carried_updates` and `question_answers`; run `orcher-migrate` first). An
   update answered elsewhere is never sent to a worker twice. Rolling back
-  leaves the table in place, unused. An `UpdateWorkflow` whose update id is
+  leaves the tables in place, unused. An `UpdateWorkflow` whose update id is
   longer than 1 KiB, or holds a NUL character, is now refused with
   `INVALID_ARGUMENT`.
 - **Waiting queries and updates are limited per organization.** Each

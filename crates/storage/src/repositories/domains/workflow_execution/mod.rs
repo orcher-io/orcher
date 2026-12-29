@@ -40,15 +40,17 @@ pub use logs::{
     WorkflowExecutionLogsRepository,
 };
 pub use repository::{
-    is_start_request_held, is_workflow_id_held, question_id_is_usable, release_claim_to_resume_on,
-    start_dispatch_payload, sweep_kept_answers, ActivationFence, ActivationRefusal,
-    CancelRequestTarget, ClaimFailureReason, ClaimFor, ClaimStateCheck, DeadNode, DeferredResume,
+    is_start_request_held, is_workflow_id_held, keep_answers_with, question_id_is_usable,
+    release_claim_to_resume_on, start_dispatch_payload, sweep_kept_answers,
+    take_carried_updates_with, ActivationFence, ActivationRefusal, CancelRequestTarget,
+    CarriedUpdate, ClaimFailureReason, ClaimFor, ClaimStateCheck, DeadNode, DeferredResume,
     DueStart, HandOut, HandOver, KeptAnswer, ListCursor, ListExecutionsFilters, ListOrder,
     MovePolicies, MovePolicy, MovedRuns, PendingRequeueInfo, PendingRequeueWorkflow, Refusal,
     ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReleasedClaim, Renewal, ReplayJudgement,
     ResetOutcome, Resume, RunRef, StartLookups, VerifyLease, WorkflowExecutionRepository,
-    ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE, CANDIDATE_LIVENESS_SECS, DEFAULT_IN_FLIGHT_BOUND_SECS,
-    DEFAULT_JOURNAL_HOLD, MAX_QUESTION_ID_BYTES, OPEN_RUN_STATUSES, START_REQUEST_INDEX,
+    ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE, CANDIDATE_LIVENESS_SECS, CARRIED_UPDATES_KEPT_FOR,
+    DEFAULT_IN_FLIGHT_BOUND_SECS, DEFAULT_JOURNAL_HOLD, MAX_CARRIED_UPDATES,
+    MAX_CARRIED_UPDATE_BYTES, MAX_QUESTION_ID_BYTES, OPEN_RUN_STATUSES, START_REQUEST_INDEX,
     STILL_LIVE, VERIFY_LEASE_SECS, WORKFLOW_ID_HOLD_INDEX,
 };
 pub use repository::{
