@@ -33,6 +33,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+pub use orcher_storage::repositories::domains::workflow_execution::{
+    question_id_is_usable, ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE, MAX_QUESTION_ID_BYTES,
+};
+
 /// How long a run's last answered update is remembered here. Every
 /// activation claimed since has that update in its history, and the journal
 /// keeps it for questions asked later.
@@ -48,6 +52,14 @@ struct Pending<Q, A> {
     workflow_id: String,
     /// Taken by the first answer; later ones are ignored.
     answered: bool,
+    /// The activation of the run this engine last handed out with it, by
+    /// number.
+    carried_in: Option<i64>,
+    /// Whether an activation this engine handed out carried it, recorded with
+    /// the run ([`recorded`](PendingAnswers::recorded)), once or more: its
+    /// worker may answer it with a later activation, whichever engine hands
+    /// that out.
+    carried_once: bool,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
@@ -63,6 +75,48 @@ pub struct PendingAnswers<Q, A> {
     answered: DashMap<String, (i64, Instant)>,
     /// When `answered` was last swept.
     swept: std::sync::Mutex<Instant>,
+}
+
+/// A question an earlier activation carried; see
+/// [`PendingAnswers::carried_before`].
+pub struct CarriedBefore {
+    /// The question's id.
+    pub id: String,
+    /// The activation that carried it.
+    pub activation: i64,
+    /// The run's internal id.
+    pub workflow_id: String,
+}
+
+/// One caller's wait on a question; see [`PendingAnswers::leaving`].
+pub struct Leaving<'r, Q: Clone, A: Clone> {
+    registry: &'r PendingAnswers<Q, A>,
+    execution_id: String,
+    id: String,
+    /// Whether the caller is counted in, so leaving counts it out.
+    joined: bool,
+}
+
+impl<Q: Clone, A: Clone> Leaving<'_, Q, A> {
+    /// The caller's question was taken back
+    /// ([`PendingAnswers::take_back`]): it no longer counts here, and a
+    /// question of the same id asked here since is another caller's.
+    pub fn taken_back(&mut self) {
+        self.joined = false;
+    }
+
+    /// The caller has joined the question again.
+    pub fn joined_again(&mut self) {
+        self.joined = true;
+    }
+}
+
+impl<Q: Clone, A: Clone> Drop for Leaving<'_, Q, A> {
+    fn drop(&mut self) {
+        if self.joined {
+            self.registry.leave(&self.execution_id, &self.id);
+        }
+    }
 }
 
 /// The right to deliver one question's answer, held by the first answer for it.
@@ -120,6 +174,8 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     request: ask(),
                     workflow_id: workflow_id.to_string(),
                     answered: false,
+                    carried_in: None,
+                    carried_once: false,
                     waiters: 1,
                     answer: Arc::new(answer),
                     asked_after,
@@ -140,6 +196,20 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             if pending.waiters == 0 {
                 entry.remove();
             }
+        }
+    }
+
+    /// What calls [`leave`](Self::leave) for one [`join`](Self::join) when
+    /// it is dropped: take it right after joining, so the caller is counted
+    /// out however its wait ends, by an answer, a timeout, an error, or its
+    /// caller going away and the handler being dropped mid-wait. A question
+    /// whose every caller has gone is forgotten.
+    pub fn leaving(&self, execution_id: &str, id: &str) -> Leaving<'_, Q, A> {
+        Leaving {
+            registry: self,
+            execution_id: execution_id.to_string(),
+            id: id.to_string(),
+            joined: true,
         }
     }
 
@@ -191,6 +261,225 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             }
         }
         (questions, held_back)
+    }
+
+    /// [`questions_for`](Self::questions_for), for activation `activation`
+    /// of the run, which this engine hands out: each question it carries is
+    /// recorded as carried in it. One held back is not, so the activation's
+    /// completion asks for another that can carry it.
+    pub fn carry(
+        &self,
+        execution_id: &str,
+        history_reaches: i64,
+        activation: i64,
+    ) -> (Vec<Q>, bool) {
+        self.carry_except(execution_id, history_reaches, activation, &[])
+    }
+
+    /// [`carry`](Self::carry), leaving out the questions `except` names.
+    pub fn carry_except(
+        &self,
+        execution_id: &str,
+        history_reaches: i64,
+        activation: i64,
+        except: &[String],
+    ) -> (Vec<Q>, bool) {
+        let mut questions = Vec::new();
+        let mut held_back = false;
+        for mut entry in self.entries.iter_mut() {
+            if entry.key().0 != execution_id
+                || entry.value().answered
+                || except.contains(&entry.key().1)
+            {
+                continue;
+            }
+            if entry.value().asked_after > history_reaches {
+                held_back = true;
+            } else {
+                entry.value_mut().carried_in = Some(activation);
+                questions.push(entry.value().request.clone());
+            }
+        }
+        (questions, held_back)
+    }
+
+    /// Whether the run `execution_id` has a question waiting that its
+    /// activation `activation`, just completed, did not carry: none carried
+    /// it, or another did. With clustering on, another engine's sweep may
+    /// hand out the run's activation without the questions waiting here, and
+    /// an activation that carried one may be handed back unrun or lost; this
+    /// engine must then ask for another. `None`, for a completion that names
+    /// no activation, counts only a question none carried.
+    pub fn has_uncarried(&self, execution_id: &str, activation: Option<i64>) -> bool {
+        self.entries.iter().any(|entry| {
+            let pending = entry.value();
+            entry.key().0 == execution_id
+                && !pending.answered
+                && match (pending.carried_in, activation) {
+                    (None, _) => true,
+                    (Some(carried), Some(completed)) => carried != completed,
+                    (Some(_), None) => false,
+                }
+        })
+    }
+
+    /// Count the questions of the run `execution_id` that activation
+    /// `activation` carried as carried by none, now that the activation is
+    /// over and no answer from it to them is kept or journaled anywhere (see
+    /// `update_dispatch::update_carried_elsewhere`). Unanswered, they go out
+    /// with a later activation, or move to the run's owner; answered
+    /// meanwhile, they keep their answer.
+    /// `true` when any was.
+    pub fn uncarry(&self, execution_id: &str, activation: i64) -> bool {
+        let mut any = false;
+        for mut entry in self.entries.iter_mut() {
+            if entry.key().0 == execution_id
+                && !entry.value().answered
+                && entry.value().carried_in == Some(activation)
+            {
+                entry.value_mut().carried_in = None;
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Count `id` of the run `execution_id` as carried by none, if activation
+    /// `activation` carried it: it could not be recorded as carried, so the
+    /// activation goes out without it.
+    pub fn uncarry_one(&self, execution_id: &str, id: &str, activation: i64) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            if !pending.answered && pending.carried_in == Some(activation) {
+                pending.carried_in = None;
+            }
+        }
+    }
+
+    /// The question `id` of the run `execution_id`, while it waits here
+    /// unanswered.
+    pub fn waiting(&self, execution_id: &str, id: &str) -> Option<Q> {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .filter(|pending| !pending.answered)
+            .map(|pending| pending.request.clone())
+    }
+
+    /// The questions of the run `execution_id` waiting here unanswered that
+    /// an activation before `activation` carried, with that activation: about
+    /// to go out again, in `activation`.
+    pub fn carried_before(&self, execution_id: &str, activation: i64) -> Vec<CarriedBefore> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let pending = entry.value();
+                entry.key().0 == execution_id
+                    && !pending.answered
+                    && pending
+                        .carried_in
+                        .is_some_and(|carried| carried < activation)
+            })
+            .filter_map(|entry| {
+                Some(CarriedBefore {
+                    id: entry.key().1.clone(),
+                    activation: entry.value().carried_in?,
+                    workflow_id: entry.value().workflow_id.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The questions of the run `execution_id` waiting here unanswered that
+    /// an activation carried once and none carries now, by id and the run's
+    /// internal id: a worker may have answered one with an activation another
+    /// engine handed out.
+    pub fn carried_once(&self, execution_id: &str) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let pending = entry.value();
+                entry.key().0 == execution_id
+                    && !pending.answered
+                    && pending.carried_once
+                    && pending.carried_in.is_none()
+            })
+            .map(|entry| (entry.key().1.clone(), entry.value().workflow_id.clone()))
+            .collect()
+    }
+
+    /// Whether `id` of the run `execution_id` waits here unanswered, carried
+    /// once by an activation and by none now; see
+    /// [`carried_once`](Self::carried_once).
+    pub fn waits_carried_once(&self, execution_id: &str, id: &str) -> bool {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .is_some_and(|pending| {
+                !pending.answered && pending.carried_once && pending.carried_in.is_none()
+            })
+    }
+
+    /// The activation that carries `id` of the run `execution_id`, while it
+    /// waits here unanswered.
+    pub fn carried_in(&self, execution_id: &str, id: &str) -> Option<i64> {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .filter(|pending| !pending.answered)
+            .and_then(|pending| pending.carried_in)
+    }
+
+    /// Whether `id` of the run `execution_id` waits here, unanswered, with no
+    /// activation carrying it.
+    pub fn waits_uncarried(&self, execution_id: &str, id: &str) -> bool {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .is_some_and(|pending| !pending.answered && pending.carried_in.is_none())
+    }
+
+    /// Stop waiting on `id` of the run `execution_id` here, so that its one
+    /// caller can ask it on the engine that owns the run now. Only a question
+    /// no activation has carried and none has answered can move: no worker
+    /// has it, so it cannot be answered twice. With other callers joined,
+    /// it stays, and its answer comes back here. `true` when it was taken:
+    /// the caller must not [`leave`](Self::leave) it after that.
+    pub fn take_back(&self, execution_id: &str, id: &str) -> bool {
+        match self
+            .entries
+            .entry((execution_id.to_string(), id.to_string()))
+        {
+            Entry::Occupied(entry)
+                if !entry.get().answered
+                    && entry.get().carried_in.is_none()
+                    && entry.get().waiters == 1 =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `id` of the run `execution_id` goes out recorded with the run as
+    /// carried: see [`carried_once`](Self::carried_once).
+    pub fn recorded(&self, execution_id: &str, id: &str) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            pending.carried_once = true;
+        }
+    }
+
+    /// Forget that an activation carried `id` of the run `execution_id`:
+    /// every one that did was handed back unrun, so no worker may run it.
+    pub fn forget_carried(&self, execution_id: &str, id: &str) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            pending.carried_once = false;
+        }
     }
 
     /// Take the right to answer `id` of the run `execution_id`. `None` when
@@ -289,6 +578,38 @@ mod tests {
         assert!(registry.answer("run", "approve").is_none());
     }
 
+    /// A caller that goes away mid-wait is counted out when its handler is
+    /// dropped; the question is forgotten once every caller has gone.
+    #[tokio::test]
+    async fn a_question_is_forgotten_when_its_callers_hang_up() {
+        let registry = Registry::default();
+        let waiter = |registry: &'static Registry| async move {
+            let mut answer = registry.join("run", "approve", "wf", 0, || "q");
+            let _leaving = registry.leaving("run", "approve");
+            let _ = answer.changed().await;
+        };
+        let registry: &'static Registry = Box::leak(Box::new(registry));
+        let first = tokio::spawn(waiter(registry));
+        let second = tokio::spawn(waiter(registry));
+        tokio::task::yield_now().await;
+        while registry.questions_for("run", i64::MAX).0.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        first.abort();
+        let _ = first.await;
+        assert_eq!(
+            registry.questions_for("run", i64::MAX).0.len(),
+            1,
+            "the other caller still waits"
+        );
+        second.abort();
+        let _ = second.await;
+        assert!(
+            registry.questions_for("run", i64::MAX).0.is_empty(),
+            "nobody waits on it any more"
+        );
+    }
+
     #[tokio::test]
     async fn a_question_asked_after_an_answered_update_waits_for_a_history_with_it() {
         let registry = Registry::default();
@@ -314,5 +635,117 @@ mod tests {
             || "mine",
         );
         assert_eq!(registry.questions_for("mine", 0), (vec!["mine"], false));
+    }
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::*;
+
+    /// A question moves to the run's new owner only while no activation has
+    /// carried it, nobody answered it, and no other caller waits on it here.
+    #[test]
+    fn only_an_uncarried_question_with_one_caller_is_taken_back() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _q = pending.join("run", "q", "wf", 0, || "q".to_string());
+        assert!(pending.waits_uncarried("run", "q"));
+        assert!(pending.take_back("run", "q"));
+        assert!(!pending.waits_uncarried("run", "q"));
+        assert!(pending.questions_for("run", i64::MAX).0.is_empty());
+        assert!(!pending.take_back("run", "q"), "gone");
+
+        let _carried = pending.join("run", "c", "wf", 0, || "c".to_string());
+        pending.carry("run", i64::MAX, 1);
+        assert!(!pending.take_back("run", "c"), "a worker has it");
+        // Its activation handed back unrun on another engine: free to move.
+        assert!(!pending.uncarry("run", 2), "another activation");
+        assert!(pending.uncarry("run", 1));
+        assert!(pending.take_back("run", "c"));
+
+        let _first = pending.join("run", "j", "wf", 0, || "j".to_string());
+        let _second = pending.join("run", "j", "wf", 0, || "j".to_string());
+        assert!(!pending.take_back("run", "j"), "another caller waits");
+
+        let _answered = pending.join("other", "a", "wf", 0, || "a".to_string());
+        let answering = pending.answer("other", "a").expect("waits");
+        assert!(!pending.take_back("other", "a"), "answered");
+        answering.deliver("x".to_string());
+    }
+
+    /// A question carried once is told apart until that is forgotten.
+    #[test]
+    fn a_question_carried_once_is_told_apart_until_forgotten() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _r = pending.join("run", "r", "wf", 0, || "r".to_string());
+        assert!(!pending.waits_carried_once("run", "r"));
+        pending.carry("run", i64::MAX, 1);
+        assert!(pending.uncarry("run", 1));
+        assert!(!pending.waits_carried_once("run", "r"), "not recorded");
+        pending.carry("run", i64::MAX, 2);
+        pending.recorded("run", "r");
+        assert!(!pending.waits_carried_once("run", "r"), "carried now");
+        assert!(pending.uncarry("run", 2));
+        assert!(pending.waits_carried_once("run", "r"));
+        pending.forget_carried("run", "r");
+        assert!(!pending.waits_carried_once("run", "r"));
+        assert!(pending.waits_uncarried("run", "r"));
+    }
+
+    /// A question the completed activation did not carry is told apart from
+    /// one it did, and from one answered.
+    #[test]
+    fn a_question_the_completed_activation_did_not_carry_is_told_apart() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _waiting = pending.join("run", "q1", "wf", 0, || "q1".to_string());
+        assert!(pending.has_uncarried("run", Some(1)));
+        assert!(pending.has_uncarried("run", None));
+        assert_eq!(
+            pending.questions_for("run", i64::MAX).0,
+            vec!["q1".to_string()]
+        );
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "looking is not carrying"
+        );
+        assert_eq!(
+            pending.carry("run", i64::MAX, 1),
+            (vec!["q1".to_string()], false)
+        );
+        assert!(!pending.has_uncarried("run", Some(1)));
+        assert!(!pending.has_uncarried("run", None));
+        // Activation 1 handed back unrun, and 2 handed out elsewhere.
+        assert!(
+            pending.has_uncarried("run", Some(2)),
+            "carried by another activation"
+        );
+        let _later = pending.join("run", "q2", "wf", 0, || "q2".to_string());
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "asked after the activation"
+        );
+        pending
+            .answer("run", "q2")
+            .expect("q2 waits")
+            .deliver("a".to_string());
+        assert!(!pending.has_uncarried("run", Some(1)), "answered");
+        assert!(!pending.has_uncarried("another run", Some(1)));
+    }
+
+    /// A question held back for a history that has the update before it is
+    /// not carried, so the activation's completion asks for another.
+    #[test]
+    fn a_held_back_question_is_not_carried() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        pending.record_answered("run", 7);
+        let _waiting = pending.join("run", "q", "wf", pending.last_answered("run"), || {
+            "q".to_string()
+        });
+        assert_eq!(pending.carry("run", 6, 1), (vec![], true));
+        assert!(
+            pending.has_uncarried("run", Some(1)),
+            "held back, not carried"
+        );
+        assert_eq!(pending.carry("run", 7, 2), (vec!["q".to_string()], false));
+        assert!(!pending.has_uncarried("run", Some(2)));
     }
 }

@@ -17,6 +17,12 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
+/// How often answers kept for another engine and never taken are swept.
+const KEPT_ANSWERS_SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// The most answers one statement of the sweep deletes.
+const KEPT_ANSWERS_SWEEP_PASS: i64 = 1000;
+
 pub mod data_retention;
 pub mod metrics_aggregation;
 
@@ -44,6 +50,7 @@ pub async fn start_background_jobs(
     info!("Starting background jobs system");
 
     let mut handles = Vec::new();
+    let answers_scope = retention.clone();
 
     // Job 1: Metrics Aggregation
     // Aggregates workflow execution metrics for analytics and monitoring
@@ -135,6 +142,44 @@ pub async fn start_background_jobs(
         ));
     } else {
         info!("Data retention job disabled");
+    }
+
+    // Job 3: kept answers
+    // Answers to queries and updates kept for the engine where the question
+    // waits (V133) are taken within seconds; any left untaken are deleted
+    // once old, on every database this engine clears. Always on: unlike
+    // retention, nothing is kept here for anyone to read later.
+    {
+        let pool = pool.clone();
+        let retention = answers_scope;
+        let mut shutdown_rx = shutdown.clone();
+        handles.push((
+            "kept answers sweep",
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(KEPT_ANSWERS_SWEEP_EVERY);
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            for (index, db) in retention.databases(&pool).iter().enumerate() {
+                                // In passes of a bounded size, until one finds
+                                // fewer: a run can keep more than one pass takes.
+                                loop {
+                                    match orcher_storage::repositories::domains::workflow_execution::sweep_kept_answers(db, KEPT_ANSWERS_SWEEP_PASS).await {
+                                        Ok(swept) if swept >= KEPT_ANSWERS_SWEEP_PASS as u64 => {}
+                                        Ok(_) => break,
+                                        Err(e) => {
+                                            error!(database = index, "Kept answer sweep failed: {}", e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ = shutdown_rx.changed() => break,
+                    }
+                }
+            }),
+        ));
     }
 
     info!(

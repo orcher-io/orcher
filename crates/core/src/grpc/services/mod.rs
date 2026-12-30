@@ -41,6 +41,8 @@ pub mod query_dispatch;
 
 /// Live update dispatch infrastructure for synchronous workflow mutations.
 pub mod update_dispatch;
+/// How many queries and updates each organization may have waiting at once.
+pub mod waiting_questions;
 
 // Re-export main service types for convenience
 pub use actor::ActorServiceImpl;

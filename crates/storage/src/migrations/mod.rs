@@ -617,6 +617,10 @@ pub mod sql {
         /// V132 — completions saved until they are applied whole.
         pub const V132_UNFINISHED_COMPLETIONS: &str =
             include_str!("sql/postgres/V132__unfinished_completions.sql");
+        /// V133 — answers to a run's questions, kept for the engine where
+        /// the question waits, and the updates its activations carried.
+        pub const V133_QUESTION_ANSWERS: &str =
+            include_str!("sql/postgres/V133__question_answers.sql");
     }
 }
 

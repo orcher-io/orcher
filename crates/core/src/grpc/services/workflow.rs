@@ -131,6 +131,10 @@ use orcher_storage::repositories::domains::journal::JournalRepository;
 /// Default timeout for GetWorkflowResult if not specified (60 seconds)
 const DEFAULT_RESULT_TIMEOUT_SECS: i64 = 60;
 
+/// How often a question that no activation has carried yet checks whether
+/// its run's owner moved to another engine.
+const OWNER_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Default timeout for QueryWorkflow if not specified (10 seconds)
 const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 10;
 
@@ -192,6 +196,14 @@ pub struct WorkflowService {
 
     /// Reads waiting on a run stream for its next chunk.
     run_stream_waiters: RunStreamWaiters,
+
+    /// With clustering on, relays a query or update to the engine that owns
+    /// its run: only that engine hands out the activations that carry it to
+    /// a worker.
+    owner_forwarder: Option<Arc<crate::grpc::forward::OwnerForwarder>>,
+
+    /// How many queries and updates each organization may have waiting here.
+    waiting_questions: Arc<crate::grpc::services::waiting_questions::WaitingQuestions>,
 }
 
 /// A stored chunk as a reader receives it.
@@ -248,7 +260,27 @@ impl WorkflowService {
             child_repository: None,
             payload_limits: PayloadLimits::default(),
             run_stream_waiters: RunStreamWaiters::default(),
+            owner_forwarder: None,
+            waiting_questions: Default::default(),
         }
+    }
+
+    /// Relay queries and updates to the engine that owns their run through
+    /// `forwarder`.
+    pub fn with_owner_forwarder(
+        mut self,
+        forwarder: Arc<crate::grpc::forward::OwnerForwarder>,
+    ) -> Self {
+        self.owner_forwarder = Some(forwarder);
+        self
+    }
+
+    /// Let each organization have at most `max` queries and updates waiting
+    /// on this engine at once.
+    pub fn with_waiting_question_limit(mut self, max: usize) -> Self {
+        self.waiting_questions =
+            Arc::new(crate::grpc::services::waiting_questions::WaitingQuestions::new(max));
+        self
     }
 
     /// How large a workflow input, event payload or update argument may be.
@@ -411,6 +443,28 @@ impl WorkflowService {
                 }
             });
         })
+    }
+
+    /// Have the run `execution` handed out again, so that a question waiting
+    /// for it here goes out: its claim given up for a resume, and a poller
+    /// told it is ready.
+    async fn ask_for_activation(
+        &self,
+        execution: &orcher_storage::schema::types::WorkflowExecution,
+    ) {
+        let _ = self
+            .workflow_execution_repository
+            .release_claim_to_resume(&execution.execution_id)
+            .await;
+        if let Some(ref pm) = self.polling_manager {
+            pm.notify_run_ready(
+                execution.organization_id,
+                &execution.task_queue,
+                &execution.namespace,
+                &execution.execution_id,
+            )
+            .await;
+        }
     }
 
     /// The journal entry of the run's last answered update (its
@@ -2289,9 +2343,10 @@ impl WorkflowServiceTrait for WorkflowService {
         &self,
         request: Request<QueryWorkflowRequest>,
     ) -> Result<Response<QueryWorkflowResponse>, Status> {
+        let received_at = std::time::Instant::now();
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
 
         debug!(
             workflow_id = %req.workflow_id,
@@ -2308,6 +2363,10 @@ impl WorkflowServiceTrait for WorkflowService {
         if req.query_type.is_empty() {
             return Err(Status::invalid_argument("query_type is required"));
         }
+        // Held while the query waits, here or relayed to the run's owner.
+        let _seat = self.waiting_questions.take(caller).map_err(|e| {
+            over_quota(&e).unwrap_or_else(|| Status::resource_exhausted(e.to_string()))
+        })?;
 
         // The target run, if the caller may see it. A query runs a handler
         // inside a live workflow and perturbs its scheduling (the dispatch path
@@ -2325,6 +2384,39 @@ impl WorkflowServiceTrait for WorkflowService {
             warn!(workflow_id = %req.workflow_id, "Target workflow not found for query");
             Status::not_found(format!("Workflow not found: {}", req.workflow_id))
         })?;
+
+        // Asked on the engine that owns the run, the only one that hands out
+        // the activation carrying the query to a worker. A run's shard comes
+        // from its internal id, which may not be the name the client gave.
+        if let Some(forwarder) = &self.owner_forwarder {
+            use crate::grpc::forward::{Relayed, Route};
+            if let Route::Owner { node, address } =
+                forwarder.route(&execution.id.to_string(), &metadata)
+            {
+                debug!(
+                    workflow_id = %req.workflow_id,
+                    owner = %node.as_str(),
+                    peer = %address,
+                    "Relaying a query to the workflow's owner"
+                );
+                match forwarder
+                    .query_workflow(
+                        &node,
+                        &address,
+                        &metadata,
+                        req,
+                        received_at,
+                        std::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS),
+                    )
+                    .await
+                {
+                    Relayed::Answered(answer) => return answer,
+                    // The owner is gone, or does not know the call: asked
+                    // here, as before relaying existed.
+                    Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+                }
+            }
+        }
 
         // Verify workflow is in a queryable state (running, pending, or waiting)
         if execution.status != "running"
@@ -2357,6 +2449,10 @@ impl WorkflowServiceTrait for WorkflowService {
                 query_args: req.query_args.clone(),
             },
         );
+        // Counted out however the wait ends, the caller hanging up included.
+        let mut leaving = self
+            .pending_queries
+            .leaving(&execution.execution_id, &query_id);
 
         debug!(
             query_id = %query_id,
@@ -2382,13 +2478,92 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
         }
 
-        // Wait for the worker to respond (with timeout)
+        // Wait for the worker to respond (with timeout). Until an activation
+        // carries the query, it moves to the engine that owns the run if that
+        // changes: only the owner hands out the activation that carries it.
         let timeout = tokio::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS);
-        let answered = wait_for_answer(&mut answer, timeout).await;
+        let deadline = std::time::Instant::now() + timeout;
+        let answered = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            if let Some(found) = wait_for_answer(&mut answer, left.min(OWNER_RECHECK)).await {
+                break Some(found);
+            }
+            let Some(forwarder) = &self.owner_forwarder else {
+                continue;
+            };
+            if let Some(carried) = self
+                .pending_queries
+                .carried_in(&execution.execution_id, &query_id)
+            {
+                use crate::grpc::services::update_dispatch::Settle;
+                match crate::grpc::services::query_dispatch::settle_query_carried(
+                    &self.pending_queries,
+                    &self.workflow_execution_repository,
+                    &execution.execution_id,
+                    &query_id,
+                    carried,
+                )
+                .await
+                {
+                    Settle::Waiting | Settle::Settled => continue,
+                    Settle::Again | Settle::HandedBack => {
+                        self.pending_queries
+                            .uncarry(&execution.execution_id, carried);
+                    }
+                }
+            }
+            let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
+                // Still the owner, and still not sent out: another engine
+                // that took itself for the owner may have handed out the
+                // activation asked for, without it. Ask for another.
+                if self
+                    .pending_queries
+                    .waits_uncarried(&execution.execution_id, &query_id)
+                {
+                    self.ask_for_activation(&execution).await;
+                }
+                continue;
+            };
+            if !self
+                .pending_queries
+                .take_back(&execution.execution_id, &query_id)
+            {
+                continue;
+            }
+            leaving.taken_back();
+            debug!(
+                query_id = %query_id,
+                owner = %node.as_str(),
+                "The run's owner changed before the query went out; asking it there"
+            );
+            use crate::grpc::forward::Relayed;
+            match forwarder
+                .query_workflow(&node, &address, &metadata, req.clone(), received_at, left)
+                .await
+            {
+                // The seat taken on arrival is held until this call ends.
+                Relayed::Answered(answer) => return answer,
+                Relayed::NotSent(_) | Relayed::Unsupported(_) => {
+                    answer = self.pending_queries.join(
+                        &execution.execution_id,
+                        &query_id,
+                        &execution.id.to_string(),
+                        asked_after,
+                        || QueryRequest {
+                            query_id: query_id.clone(),
+                            query_type: req.query_type.clone(),
+                            query_args: req.query_args.clone(),
+                        },
+                    );
+                    leaving.joined_again();
+                }
+            }
+        };
 
-        // Clean up the pending query entry regardless of outcome
-        self.pending_queries
-            .leave(&execution.execution_id, &query_id);
+        drop(leaving);
 
         let Some(query_result) = answered else {
             warn!(
@@ -2438,8 +2613,9 @@ impl WorkflowServiceTrait for WorkflowService {
         &self,
         request: Request<UpdateWorkflowRequest>,
     ) -> Result<Response<UpdateWorkflowResponse>, Status> {
+        let received_at = std::time::Instant::now();
         let organization_id = crate::grpc::tenant::organization_from_metadata(request.metadata());
-        let req = request.into_inner();
+        let (metadata, _, mut req) = request.into_parts();
 
         debug!(
             workflow_id = %req.workflow_id,
@@ -2456,11 +2632,21 @@ impl WorkflowServiceTrait for WorkflowService {
         if req.update_type.is_empty() {
             return Err(Status::invalid_argument("update_type is required"));
         }
+        if !crate::grpc::services::pending_answers::question_id_is_usable(&req.update_id) {
+            return Err(Status::invalid_argument(format!(
+                "update_id must be at most {} bytes and hold no NUL character",
+                crate::grpc::services::pending_answers::MAX_QUESTION_ID_BYTES
+            )));
+        }
         check_payload(
             &self.payload_limits,
             &format!("the arguments of update {:?}", req.update_type),
             req.args.len(),
         )?;
+        // Held while the update waits, here or relayed to the run's owner.
+        let _seat = self.waiting_questions.take(organization_id).map_err(|e| {
+            over_quota(&e).unwrap_or_else(|| Status::resource_exhausted(e.to_string()))
+        })?;
 
         // The target run, if the caller may see it. An update mutates the
         // target's state through its journal.
@@ -2476,6 +2662,35 @@ impl WorkflowServiceTrait for WorkflowService {
             warn!(workflow_id = %req.workflow_id, "Target workflow not found for update");
             Status::not_found(format!("Workflow not found: {}", req.workflow_id))
         })?;
+
+        // Asked on the engine that owns the run, as a query is.
+        if let Some(forwarder) = &self.owner_forwarder {
+            use crate::grpc::forward::{Relayed, Route};
+            if let Route::Owner { node, address } =
+                forwarder.route(&execution.id.to_string(), &metadata)
+            {
+                debug!(
+                    workflow_id = %req.workflow_id,
+                    owner = %node.as_str(),
+                    peer = %address,
+                    "Relaying an update to the workflow's owner"
+                );
+                match forwarder
+                    .update_workflow(
+                        &node,
+                        &address,
+                        &metadata,
+                        req,
+                        received_at,
+                        std::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS),
+                    )
+                    .await
+                {
+                    Relayed::Answered(answer) => return answer,
+                    Relayed::NotSent(body) | Relayed::Unsupported(body) => req = body,
+                }
+            }
+        }
 
         // Verify workflow is in a mutable state (running, pending, or waiting)
         if execution.status != "running"
@@ -2514,6 +2729,10 @@ impl WorkflowServiceTrait for WorkflowService {
                 args: req.args.clone(),
             },
         );
+        // Counted out however the wait ends, the caller hanging up included.
+        let mut leaving = self
+            .pending_updates
+            .leaving(&execution.execution_id, &update_id);
 
         debug!(
             update_id = %update_id,
@@ -2538,13 +2757,134 @@ impl WorkflowServiceTrait for WorkflowService {
             .await;
         }
 
-        // Wait for the worker to respond (with timeout)
+        // Wait for the worker to respond (with timeout), moving the update to
+        // the run's owner while no activation has carried it, as a query is.
         let timeout = tokio::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS);
-        let answered = wait_for_answer(&mut answer, timeout).await;
+        let deadline = std::time::Instant::now() + timeout;
+        let answered = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            if let Some(found) = wait_for_answer(&mut answer, left.min(OWNER_RECHECK)).await {
+                break Some(found);
+            }
+            let Some(forwarder) = &self.owner_forwarder else {
+                continue;
+            };
+            if let Some((carried, journal)) = self
+                .pending_updates
+                .carried_in(&execution.execution_id, &update_id)
+                .zip(self.journal_repository.as_ref())
+            {
+                use crate::grpc::services::update_dispatch::Settle;
+                match crate::grpc::services::update_dispatch::settle_update_carried(
+                    &self.pending_updates,
+                    &self.workflow_execution_repository,
+                    journal,
+                    &execution.execution_id,
+                    &execution.id.to_string(),
+                    &update_id,
+                    carried,
+                )
+                .await
+                {
+                    Settle::Waiting | Settle::Settled => continue,
+                    Settle::Again => {
+                        self.pending_updates
+                            .uncarry(&execution.execution_id, carried);
+                    }
+                    Settle::HandedBack => {
+                        self.pending_updates
+                            .uncarry(&execution.execution_id, carried);
+                        self.pending_updates
+                            .forget_carried(&execution.execution_id, &update_id);
+                    }
+                }
+            }
+            // Sent out before and by none now: its worker may have answered
+            // it with an activation another engine handed out, or may still.
+            // Told here, after any settling above, and right before it could
+            // move: moved, it could go out again.
+            let mut stays = false;
+            if let Some(journal) = self.journal_repository.as_ref().filter(|_| {
+                self.pending_updates
+                    .waits_carried_once(&execution.execution_id, &update_id)
+            }) {
+                use crate::grpc::services::update_dispatch::CarriedOnce;
+                match crate::grpc::services::update_dispatch::settle_carried_once(
+                    &self.pending_updates,
+                    &self.workflow_execution_repository,
+                    journal,
+                    &execution.execution_id,
+                    &execution.id.to_string(),
+                    &update_id,
+                )
+                .await
+                {
+                    CarriedOnce::Answered => continue,
+                    CarriedOnce::MayRun | CarriedOnce::Unknown => stays = true,
+                    CarriedOnce::Free => self
+                        .pending_updates
+                        .forget_carried(&execution.execution_id, &update_id),
+                }
+            }
+            let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
+                // Still the owner, and still not sent out: another engine
+                // that took itself for the owner may have handed out the
+                // activation asked for, without it. Ask for another.
+                if self
+                    .pending_updates
+                    .waits_uncarried(&execution.execution_id, &update_id)
+                {
+                    self.ask_for_activation(&execution).await;
+                }
+                continue;
+            };
+            if stays {
+                continue;
+            }
+            if !self
+                .pending_updates
+                .take_back(&execution.execution_id, &update_id)
+            {
+                continue;
+            }
+            leaving.taken_back();
+            debug!(
+                update_id = %update_id,
+                owner = %node.as_str(),
+                "The run's owner changed before the update went out; asking it there"
+            );
+            use crate::grpc::forward::Relayed;
+            // Under the same id, so the owner joins a caller that asked it
+            // there meanwhile.
+            let mut moved = req.clone();
+            moved.update_id = update_id.clone();
+            match forwarder
+                .update_workflow(&node, &address, &metadata, moved, received_at, left)
+                .await
+            {
+                // The seat taken on arrival is held until this call ends.
+                Relayed::Answered(answer) => return answer,
+                Relayed::NotSent(_) | Relayed::Unsupported(_) => {
+                    answer = self.pending_updates.join(
+                        &execution.execution_id,
+                        &update_id,
+                        &execution.id.to_string(),
+                        asked_after,
+                        || orcher_proto::orcher::v1::UpdateRequest {
+                            update_id: update_id.clone(),
+                            update_type: req.update_type.clone(),
+                            args: req.args.clone(),
+                        },
+                    );
+                    leaving.joined_again();
+                }
+            }
+        };
 
-        // Clean up the pending update entry regardless of outcome
-        self.pending_updates
-            .leave(&execution.execution_id, &update_id);
+        drop(leaving);
 
         let Some(update_result) = answered else {
             warn!(

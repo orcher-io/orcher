@@ -77,6 +77,7 @@ async-trait = "0.1"
 # that needs it.
 futures = { workspace = true }
 hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "http2"] }
 
 # Collections and utilities
 dashmap = "6.1"

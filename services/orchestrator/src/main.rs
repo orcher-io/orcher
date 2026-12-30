@@ -1847,6 +1847,20 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         ),
     )))
     .with_payload_limits(config.limits.payload_limits());
+    // Each organization may have at most this many queries and updates
+    // waiting on this engine at once.
+    let workflow_service = workflow_service.with_waiting_question_limit(
+        // Checked at start (env_settings): a value that is not a whole
+        // number above 0 refuses to start.
+        env_settings::number::<usize>("ORCHER_MAX_WAITING_QUESTIONS").unwrap_or(
+            orcher_core::grpc::services::waiting_questions::DEFAULT_MAX_WAITING_QUESTIONS,
+        ),
+    );
+    // A query or update is answered by the engine that owns its run.
+    let workflow_service = match owner_forwarder.clone() {
+        Some(forwarder) => workflow_service.with_owner_forwarder(forwarder),
+        None => workflow_service,
+    };
 
     // A client waiting on a run's result here hears of its end on another
     // engine when that engine says so, not at its next look (#280).
