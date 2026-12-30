@@ -2405,3 +2405,93 @@ async fn the_unfinished_completions_sweep_chooses_its_rows_once_whatever_the_pla
     assert!(loops <= 64, "chosen again for each row: {loops} times");
     assert_eq!(left, vec![20000, 20000]);
 }
+
+/// A poll of `run`'s queue by the test's worker, waiting up to `seconds`.
+fn poll_for(
+    engine: &Arc<ExecutionService>,
+    run: &Run,
+    seconds: i64,
+) -> tokio::task::JoinHandle<()> {
+    let engine = engine.clone();
+    let request = as_org(
+        run.organization,
+        orcher_proto::orcher::v1::PollWorkflowExecutionRequest {
+            task_queue: run.task_queue.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity: WORKER.to_string(),
+            poll_timeout: Some(prost_types::Duration { seconds, nanos: 0 }),
+            ..Default::default()
+        },
+    );
+    tokio::spawn(async move {
+        let _ = engine.poll_workflow_execution(request).await;
+    })
+}
+
+/// A worker on `run`'s queue, every permit taken when `full`, with nothing
+/// to hand out.
+async fn worker_with_nothing_to_do(full: bool) -> (Arc<ExecutionService>, Run) {
+    let pool = pool().await;
+    let (engine, _, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET status = 'completed', completed_at = NOW() WHERE id = $1",
+    )
+    .bind(ours.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let permits = engine.capacity_registry().get_or_register(
+        Some(ours.organization),
+        &ours.task_queue,
+        NAMESPACE,
+        WORKER,
+        100,
+    );
+    if full {
+        assert_eq!(permits.try_acquire_many(1000), permits.capacity());
+    }
+    (engine, ours)
+}
+
+/// A poll ends as the engine stops, whether it waits for work or, from a
+/// worker with every permit taken, for a permit to come back.
+async fn a_poll_ends_at_the_stop(full: bool) {
+    let (engine, ours) = worker_with_nothing_to_do(full).await;
+    let polled = poll_for(&engine, &ours, 8);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stop = std::time::Instant::now();
+    engine.poll_stopper()();
+    polled.await.unwrap();
+    assert!(
+        stop.elapsed() < Duration::from_secs(2),
+        "full: {full}: the poll held the stop for {:?}",
+        stop.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_poll_waiting_for_work_ends_at_the_stop() {
+    a_poll_ends_at_the_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_full_workers_poll_ends_at_the_stop() {
+    a_poll_ends_at_the_stop(true).await;
+}
+
+/// A poll that asks to wait a negative time is answered, not left to
+/// overflow its deadline, from an idle worker and from a full one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_poll_asking_a_negative_wait_is_answered() {
+    for full in [false, true] {
+        let (engine, ours) = worker_with_nothing_to_do(full).await;
+        tokio::time::timeout(Duration::from_secs(3), poll_for(&engine, &ours, -1))
+            .await
+            .unwrap_or_else(|_| panic!("full: {full}: still waiting"))
+            .unwrap_or_else(|e| panic!("full: {full}: {e}"));
+    }
+}
