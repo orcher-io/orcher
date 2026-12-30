@@ -2403,3 +2403,106 @@ async fn the_unfinished_completions_sweep_chooses_its_rows_once_whatever_the_pla
     assert!(loops <= 64, "chosen again for each row: {loops} times");
     assert_eq!(left, vec![20000, 20000]);
 }
+
+/// A run's kept answers and records of carried updates go a minute after it
+/// closes, past the longest a question waits, not days later; an open run's,
+/// or one closed a moment ago, stay.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_closed_runs_kept_answers_go_soon_after_it() {
+    use orcher_storage::repositories::domains::workflow_execution::sweep_kept_answers;
+    let pool = pool().await;
+    let org = organization(&pool).await;
+    let (long_closed, just_closed, open) = (
+        run(&pool, org).await,
+        run(&pool, org).await,
+        run(&pool, org).await,
+    );
+    for (closed, ago) in [(&long_closed, "2 minutes"), (&just_closed, "5 seconds")] {
+        sqlx::query(
+            "UPDATE workflow_executions SET status = 'completed', \
+             completed_at = NOW() - $2::interval WHERE id = $1",
+        )
+        .bind(closed.id)
+        .bind(ago)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for ours in [&long_closed, &just_closed, &open] {
+        sqlx::query(
+            "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer) \
+             VALUES ($1, 1, 'q', 1, 'a')",
+        )
+        .bind(&ours.execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args) \
+             VALUES ($1, 'u', 1, 'add', 'x')",
+        )
+        .bind(&ours.execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sweep_kept_answers(&pool, 100000).await.expect("swept");
+    for (ours, left) in [(&long_closed, 0), (&just_closed, 2), (&open, 2)] {
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM question_answers WHERE execution_id = $1) \
+                  + (SELECT COUNT(*) FROM carried_updates WHERE execution_id = $1)",
+        )
+        .bind(&ours.execution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, left, "{}", ours.execution_id);
+    }
+}
+
+/// The sweep of a closed run's kept answers and carried updates chooses its
+/// rows once, with a plan made while those tables were empty, reading each
+/// row's run by its id, and deletes no more than its limit.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_closed_run_sweep_chooses_its_rows_once_whatever_the_plan() {
+    use orcher_storage::repositories::domains::workflow_execution::repository::closed_run_answers_sweep;
+    let pool = pool().await;
+    let runs = format!("plan-{}", Uuid::new_v4().simple());
+    for (table, fill) in [
+        (
+            "carried_updates",
+            "INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args) \
+             SELECT '{runs}-' || g, 'u', 1, 'add', 'x' FROM generate_series(1, 6000) g",
+        ),
+        (
+            "question_answers",
+            "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer) \
+             SELECT '{runs}-' || g, 1, 'q', 1, 'a' FROM generate_series(1, 6000) g",
+        ),
+    ] {
+        // Runs of the main table, every other one closed an hour ago.
+        let fill = format!(
+            "INSERT INTO workflow_executions (execution_id, workflow_name, status, completed_at) \
+             SELECT '{runs}-' || g, 'wf', CASE WHEN g % 2 = 0 THEN 'running' ELSE 'completed' END, \
+                    CASE WHEN g % 2 = 0 THEN NULL ELSE NOW() - interval '1 hour' END \
+             FROM generate_series(1, 6000) g; {}",
+            fill.replace("{runs}", &runs)
+        );
+        let (loops, left) = loops_of_a_plan_made_while_empty(
+            &pool,
+            &[table],
+            &closed_run_answers_sweep(table),
+            "float8, bigint",
+            "60, 1000",
+            &fill,
+        )
+        .await;
+        assert!(
+            loops <= 2000,
+            "{table}: chosen again for each row: {loops} times"
+        );
+        assert_eq!(left, vec![5000], "{table}: past the limit");
+    }
+}
