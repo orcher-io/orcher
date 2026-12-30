@@ -206,13 +206,25 @@ async fn run(pool: &PgPool, organization: Uuid) -> Run {
 }
 
 /// Hand the run to a worker, as a poll does; the activation token it gets.
+///
+/// A question is registered before its asker releases the run to resume, so
+/// a claim made as soon as the question shows can meet the row locked by
+/// that release and skip it (`FOR UPDATE SKIP LOCKED`). A worker's poll is
+/// woken again by the notice that follows the release; this claim tries
+/// again, as that poll would, for up to a few seconds.
 async fn claim(repo: &WorkflowExecutionRepository, run: &Run) -> Vec<u8> {
-    let seq = repo
-        .claim_and_get_next(&run.task_queue, NAMESPACE, WORKER, 300, None, None)
-        .await
-        .expect("claim")
-        .expect("the workflow is claimable")
-        .activation_seq;
+    let mut claimed = None;
+    for _ in 0..200 {
+        claimed = repo
+            .claim_and_get_next(&run.task_queue, NAMESPACE, WORKER, 300, None, None)
+            .await
+            .expect("claim");
+        if claimed.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seq = claimed.expect("the workflow is claimable").activation_seq;
     orcher_core::grpc::activation_token::encode(&run.execution_id, seq).into_bytes()
 }
 
