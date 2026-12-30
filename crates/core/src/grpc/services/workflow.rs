@@ -453,10 +453,11 @@ impl WorkflowService {
     }
 
     /// How long a waiting question waits before it looks again where its
-    /// run's owner is: more often while this engine is stopping, so it moves
-    /// soon after the new owner is known.
-    fn owner_recheck(&self, stop_seen: bool) -> std::time::Duration {
-        if stop_seen {
+    /// run's owner is: more often while this engine is stopping, for one that
+    /// nothing carries (`moving`), so it moves soon after the new owner is
+    /// known.
+    fn owner_recheck(&self, moving: bool) -> std::time::Duration {
+        if moving {
             STOPPING_OWNER_RECHECK
         } else {
             OWNER_RECHECK
@@ -464,7 +465,8 @@ impl WorkflowService {
     }
 
     /// Wait up to `timeout`, and no longer than the next look at where the
-    /// run's owner is, for `answer`, or until this engine starts
+    /// run's owner is (sooner for a question that is `uncarried`), for
+    /// `answer`, or until this engine starts
     /// stopping, which ends the first wait after it (`stop_seen`) early, so
     /// that the caller is told at once rather than at its next recheck.
     async fn wait_or_stop<A: Clone>(
@@ -472,8 +474,9 @@ impl WorkflowService {
         answer: &mut tokio::sync::watch::Receiver<Option<A>>,
         stop_seen: &mut bool,
         timeout: std::time::Duration,
+        uncarried: bool,
     ) -> Option<A> {
-        let timeout = timeout.min(self.owner_recheck(*stop_seen));
+        let timeout = timeout.min(self.owner_recheck(*stop_seen && uncarried));
         if *stop_seen {
             return wait_for_answer(answer, timeout).await;
         }
@@ -2587,7 +2590,15 @@ impl WorkflowServiceTrait for WorkflowService {
             if left.is_zero() {
                 break None;
             }
-            if let Some(found) = self.wait_or_stop(&mut answer, &mut stop_seen, left).await {
+            // Only a question nothing carries looks again sooner when
+            // stopping: one a worker has waits for its answer, not an owner.
+            let uncarried = self
+                .pending_queries
+                .waits_uncarried(&execution.execution_id, &query_id);
+            if let Some(found) = self
+                .wait_or_stop(&mut answer, &mut stop_seen, left, uncarried)
+                .await
+            {
                 break Some(found);
             }
             let Some(forwarder) = &self.owner_forwarder else {
@@ -2842,10 +2853,9 @@ impl WorkflowServiceTrait for WorkflowService {
         // As a query is, when this engine is stopping, unless the id waits
         // here already: it joins that, which a worker may have.
         if self.refuses_uncarried()
-            && self
+            && !self
                 .pending_updates
-                .waiting(&execution.execution_id, &update_id)
-                .is_none()
+                .holds(&execution.execution_id, &update_id)
         {
             return Err(question_on_a_stopping_engine());
         }
@@ -2907,7 +2917,17 @@ impl WorkflowServiceTrait for WorkflowService {
             if left.is_zero() {
                 break None;
             }
-            if let Some(found) = self.wait_or_stop(&mut answer, &mut stop_seen, left).await {
+            // As a query's: an update a worker has, or may have, does not.
+            let uncarried = self
+                .pending_updates
+                .waits_uncarried(&execution.execution_id, &update_id)
+                && !self
+                    .pending_updates
+                    .waits_carried_once(&execution.execution_id, &update_id);
+            if let Some(found) = self
+                .wait_or_stop(&mut answer, &mut stop_seen, left, uncarried)
+                .await
+            {
                 break Some(found);
             }
             let Some(forwarder) = &self.owner_forwarder else {

@@ -65,6 +65,10 @@ struct Pending<Q, A> {
     carries: u64,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
+    /// A caller has stepped out of it ([`step_out`](PendingAnswers::step_out))
+    /// to ask it elsewhere: no activation carries it from then on, so the
+    /// callers left step out too.
+    leaving: bool,
     answer: Arc<watch::Sender<Option<A>>>,
     /// The journal entry of the run's last answered update when this was
     /// asked: the activation that carries it must reach that entry.
@@ -181,6 +185,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     carried_once: false,
                     carries: 0,
                     waiters: 1,
+                    leaving: false,
                     answer: Arc::new(answer),
                     asked_after,
                 });
@@ -293,6 +298,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         for mut entry in self.entries.iter_mut() {
             if entry.key().0 != execution_id
                 || entry.value().answered
+                || entry.value().leaving
                 || except.contains(&entry.key().1)
             {
                 continue;
@@ -468,8 +474,11 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
     /// can ask it elsewhere, while this engine hands out no more activations
     /// (it is stopping): with none carrying it now and none having carried
     /// it, none will, so no worker has it, and each of its callers may go,
-    /// whatever the others do. The last to go takes it. `true` when the
-    /// caller was counted out: it must not [`leave`](Self::leave) it after.
+    /// whatever the others do. The last to go takes it; until then no
+    /// activation carries it, a poll that began before the stop included, so
+    /// that it cannot reach a worker here while a caller asks it elsewhere.
+    /// `true` when the caller was counted out: it must not
+    /// [`leave`](Self::leave) it after.
     pub fn step_out(&self, execution_id: &str, id: &str) -> bool {
         match self
             .entries
@@ -482,6 +491,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             {
                 let pending = entry.get_mut();
                 pending.waiters = pending.waiters.saturating_sub(1);
+                pending.leaving = true;
                 if pending.waiters == 0 {
                     entry.remove();
                 }
@@ -489,6 +499,14 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             }
             _ => false,
         }
+    }
+
+    /// Whether `id` of the run `execution_id` is held here at all, answered
+    /// or not: a caller that asks it again joins it, and is answered with
+    /// its answer if it has one.
+    pub fn holds(&self, execution_id: &str, id: &str) -> bool {
+        self.entries
+            .contains_key(&(execution_id.to_string(), id.to_string()))
     }
 
     /// `id` of the run `execution_id` goes out recorded with the run as
@@ -563,6 +581,32 @@ mod tests {
     use std::time::Duration;
 
     type Registry = PendingAnswers<&'static str, &'static str>;
+
+    #[test]
+    fn a_question_a_caller_stepped_out_of_goes_out_with_no_activation() {
+        let registry = Registry::default();
+        let _a = registry.join("run", "u", "wf", 0, || "update");
+        let _b = registry.join("run", "u", "wf", 0, || "update");
+        assert!(registry.step_out("run", "u"));
+        assert!(
+            registry.carry("run", i64::MAX, 7).0.is_empty(),
+            "went out after a caller was told it had not"
+        );
+        assert!(registry.step_out("run", "u"), "the other steps out too");
+        assert!(!registry.holds("run", "u"));
+    }
+
+    #[test]
+    fn an_answered_question_still_held_is_held() {
+        let registry = Registry::default();
+        let _a = registry.join("run", "u", "wf", 0, || "update");
+        registry.answer("run", "u").unwrap().deliver("done");
+        assert!(registry.waiting("run", "u").is_none());
+        assert!(
+            registry.holds("run", "u"),
+            "asked again, it would be refused"
+        );
+    }
 
     #[test]
     fn each_caller_steps_out_of_a_question_no_activation_had() {
