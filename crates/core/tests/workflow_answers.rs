@@ -238,13 +238,25 @@ async fn run_with_id(pool: &PgPool, organization: Uuid, id: Uuid, workflow_id: &
 }
 
 /// Hand the run to a worker, as a poll does; the activation token it gets.
+///
+/// A question is registered before its asker releases the run to resume, so
+/// a claim made as soon as the question shows can meet the row locked by
+/// that release and skip it (`FOR UPDATE SKIP LOCKED`). A worker's poll is
+/// woken again by the notice that follows the release; this claim tries
+/// again, as that poll would, for up to a few seconds.
 async fn claim(repo: &WorkflowExecutionRepository, run: &Run) -> Vec<u8> {
-    let seq = repo
-        .claim_and_get_next(&run.task_queue, NAMESPACE, WORKER, 300, None, None)
-        .await
-        .expect("claim")
-        .expect("the workflow is claimable")
-        .activation_seq;
+    let mut claimed = None;
+    for _ in 0..200 {
+        claimed = repo
+            .claim_and_get_next(&run.task_queue, NAMESPACE, WORKER, 300, None, None)
+            .await
+            .expect("claim");
+        if claimed.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seq = claimed.expect("the workflow is claimable").activation_seq;
     orcher_core::grpc::activation_token::encode(&run.execution_id, seq).into_bytes()
 }
 
@@ -2040,4 +2052,109 @@ async fn a_failed_journal_read_keeps_an_update_where_it_is() {
             .waits_carried_once(&ours.execution_id, "unread"),
         "still counted as carried once, so it does not move"
     );
+}
+
+/// A completion of more than one command whose update answer could not be
+/// journaled is saved, not lost: the sweep applies it whole once the journal
+/// takes writes again, and the update is journaled once and answered.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_saved_completion_whose_answer_failed_is_applied_whole_later() {
+    use orcher_proto::orcher::v1::{
+        command, Command, CommandType, RecordStepResultCommandAttributes, StepType,
+    };
+    let value = |step: &str| Command {
+        command_type: CommandType::RecordStepResult as i32,
+        attributes: Some(command::Attributes::RecordStepResult(
+            RecordStepResultCommandAttributes {
+                step_name: step.to_string(),
+                step_type: StepType::Closure as i32,
+                result: b"1".to_vec(),
+                failure: None,
+                execution_attempt: 1,
+            },
+        )),
+    };
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+
+    let name = format!("refuse_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.execution_id = '{}' AND NEW.event_type = 'UpdateAccepted' \
+         THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER {name} BEFORE INSERT ON workflow_execution_journal \
+         FOR EACH ROW EXECUTE FUNCTION {name}()",
+        ours.execution_id
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = executions
+        .complete_workflow_execution(as_org(
+            ours.organization,
+            CompleteWorkflowExecutionRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                stream_entry_id: first.stream_entry_id.clone(),
+                task_token: first.stream_entry_id.clone().into_bytes(),
+                commands: vec![value("value-0"), value("value-1")],
+                update_results: vec![answer("u1", "ran")],
+                ..Default::default()
+            },
+        ))
+        .await;
+    let saved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unfinished_completions WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON workflow_execution_journal; DROP FUNCTION {name}()"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE unfinished_completions SET saved_at = NOW() - interval '1 minute', \
+         next_attempt_at = NOW() WHERE execution_id = $1",
+    )
+    .bind(&ours.execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let applied = executions.finish_unfinished_completions().await;
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unfinished_completions WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let values: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'StepCompleted'",
+    )
+    .bind(&ours.execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let refused = refused.expect_err("the answer could not be journaled");
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    assert_eq!(saved, 1, "the completion was saved");
+    assert_eq!(applied, 1, "the sweep applied it");
+    assert_eq!(left, 0, "and forgot it");
+    assert_eq!(values, 2, "both commands, once each");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
+    assert_eq!(returned(asked).await, b"ran");
 }
