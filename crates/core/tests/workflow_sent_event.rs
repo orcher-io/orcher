@@ -1098,3 +1098,174 @@ async fn runs_held_for_saved_completions_do_not_block_the_runs_behind_them() {
         "and so does a single claim"
     );
 }
+
+/// The claim time and claimant of the run `execution_id`.
+async fn claim_of(db: &PgPool, execution_id: &str) -> (bool, Option<String>) {
+    sqlx::query_as(
+        "SELECT claimed_at IS NOT NULL, claimed_by FROM workflow_executions WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(db)
+    .await
+    .expect("read the claim")
+}
+
+/// A run held for a saved completion that is released, by its claim timing
+/// out or by any release, keeps its claim time with no claimant, so that it
+/// is no claim's candidate and holds no worker's place; once the completion
+/// is applied or forgotten it is a candidate again.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_held_run_released_stays_out_of_claims_until_its_completion_goes() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let queue = format!("held-{}", Uuid::new_v4().simple());
+    let run = waiting(&pool, &queue, 60).await;
+    let claimed = engine
+        .executions
+        .claim_execution_by_id(&run.1, WORKER, 300, None, None)
+        .await
+        .expect("claim it");
+    assert!(claimed.is_some());
+    let save = "INSERT INTO unfinished_completions (execution_id, activation_seq, request) \
+                VALUES ($1, 1, '\\x00')";
+    sqlx::query(save)
+        .bind(&run.1)
+        .execute(&pool)
+        .await
+        .expect("save a completion for it");
+
+    engine
+        .executions
+        .release_claim(&run.1)
+        .await
+        .expect("release it");
+    let released = claim_of(&pool, &run.1).await;
+    let reclaimed = engine
+        .executions
+        .reclaim_expired()
+        .await
+        .expect("reclaim expired claims");
+    let claimed_while_held = engine
+        .executions
+        .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
+        .await
+        .expect("try to claim");
+
+    sqlx::query("DELETE FROM unfinished_completions WHERE execution_id = $1")
+        .bind(&run.1)
+        .execute(&pool)
+        .await
+        .expect("the completion is applied");
+    let freed = claim_of(&pool, &run.1).await;
+    let claimed_after = engine
+        .executions
+        .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
+        .await
+        .expect("claim it again");
+
+    // A completion saved for a run nobody has claimed holds it too.
+    let unclaimed = waiting(&pool, &queue, 30).await;
+    sqlx::query(save)
+        .bind(&unclaimed.1)
+        .execute(&pool)
+        .await
+        .expect("save a completion for an unclaimed run");
+    let held_unclaimed = claim_of(&pool, &unclaimed.1).await;
+    sqlx::query("DELETE FROM unfinished_completions WHERE execution_id = $1")
+        .bind(&unclaimed.1)
+        .execute(&pool)
+        .await
+        .expect("forget it");
+    let freed_unclaimed = claim_of(&pool, &unclaimed.1).await;
+
+    cleanup(&pool, &[(run.0, &run.1), (unclaimed.0, &unclaimed.1)]).await;
+    assert_eq!(
+        released,
+        (true, None),
+        "released, it keeps its claim time only"
+    );
+    assert!(!reclaimed.contains(&run.1), "nor is it reclaimed");
+    assert!(claimed_while_held.is_none(), "it is no candidate");
+    assert_eq!(freed, (false, None), "its completion gone, it is free");
+    assert_eq!(
+        claimed_after.map(|run| run.execution_id),
+        Some(run.1.clone()),
+        "and claimed again"
+    );
+    assert_eq!(held_unclaimed, (true, None));
+    assert_eq!(freed_unclaimed, (false, None));
+}
+
+/// Bench, not a check: claims, on connections whose plans were made while no
+/// run was held, with `BENCH_HELD` runs held in front of the queue.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL; run by hand with BENCH_HELD set
+async fn bench_claims_with_held_runs() {
+    let Ok(held) = std::env::var("BENCH_HELD") else {
+        return;
+    };
+    let held: i64 = held.parse().expect("BENCH_HELD");
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET plan_cache_mode = force_generic_plan")
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect");
+    let executions = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
+    let queue = format!("bench-{}", Uuid::new_v4().simple());
+    // Plans made while nothing is held.
+    for _ in 0..8 {
+        waiting(&pool, &queue, 1).await;
+        executions
+            .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
+            .await
+            .expect("claim")
+            .expect("one to claim");
+    }
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO workflow_executions (id, execution_id, workflow_id, workflow_name, workflow_type, \
+             workflow_version, namespace, task_queue, status, parameters, context, environment, progress, \
+             total_steps, completed_steps, failed_steps, retried_steps, submitted_at) \
+         SELECT gen_random_uuid(), '{queue}-held-' || g, '{queue}-held-' || g, 'b', 'b', '1.0.0', '{NAMESPACE}', \
+                '{queue}', 'pending', '{{}}', '{{}}', '{{}}', '{{}}', 0, 0, 0, 0, NOW() - interval '1 hour' \
+         FROM generate_series(1, {held}) g; \
+         INSERT INTO unfinished_completions (execution_id, activation_seq, request) \
+         SELECT '{queue}-held-' || g, 1, '\\x00' FROM generate_series(1, {held}) g;"
+    )))
+    .execute(&pool)
+    .await
+    .expect("hold runs");
+    let mut times = Vec::new();
+    for _ in 0..21 {
+        waiting(&pool, &queue, 1).await;
+        let started = std::time::Instant::now();
+        let claimed = executions
+            .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
+            .await
+            .expect("claim");
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert!(claimed.is_some(), "a run behind the held ones is claimed");
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "BENCH held {held}: claim p50 {:.2} ms, max {:.2} ms",
+        times[times.len() / 2],
+        times[times.len() - 1]
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM unfinished_completions WHERE execution_id LIKE '{queue}-%'; \
+         DELETE FROM workflow_executions WHERE task_queue = '{queue}';"
+    )))
+    .execute(&pool)
+    .await
+    .expect("clean up");
+}
