@@ -17,6 +17,10 @@
 //! the whole request is relayed there and the owner's answer is returned
 //! unchanged; otherwise it is handled here.
 //!
+//! A query or update a client asks of a run is relayed to the run's owner
+//! too: only the owner hands out the run's activations, which carry the
+//! question to a worker, so asked anywhere else it waited unanswered.
+//!
 //! An actor operation's completion is relayed the same way, to the node that
 //! admitted the operation: its invoker waits there, and its operation id names
 //! that node.
@@ -71,15 +75,17 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use orcher_cluster::{Membership, NodeId, PeerDirectory, ShardMap, ShardOwnership};
 use orcher_proto::orcher::v1::actor_service_client::ActorServiceClient;
 use orcher_proto::orcher::v1::execution_service_client::ExecutionServiceClient;
+use orcher_proto::orcher::v1::workflow_service_client::WorkflowServiceClient;
 use orcher_proto::orcher::v1::{
     AppendRunStreamRequest, AppendRunStreamResponse, CheckpointWorkflowExecutionRequest,
     CheckpointWorkflowExecutionResponse, CompleteActorOperationRequest,
     CompleteActorOperationResponse, CompleteWorkflowExecutionRequest,
     CompleteWorkflowExecutionResponse, DeleteStateRequest, DeleteStateResponse,
     InvokeOperationRequest, InvokeOperationResponse, PollWorkflowExecutionRequest,
-    PollWorkflowExecutionResponse, ReadActorStreamRequest, ReadActorStreamResponse,
-    ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse, SetStateRequest,
-    SetStateResponse,
+    PollWorkflowExecutionResponse, QueryWorkflowRequest, QueryWorkflowResponse,
+    ReadActorStreamRequest, ReadActorStreamResponse, ReleaseWorkflowExecutionRequest,
+    ReleaseWorkflowExecutionResponse, SetStateRequest, SetStateResponse, UpdateWorkflowRequest,
+    UpdateWorkflowResponse,
 };
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -121,6 +127,21 @@ const RPC_DELETE_STATE: &str = "DeleteState";
 const RPC_APPEND_ACTOR_STREAM: &str = "AppendRunStream";
 const RPC_READ_ACTOR_STREAM: &str = "ReadActorStream";
 const RPC_POLL_WORKFLOW_EXECUTION: &str = "PollWorkflowExecution";
+const RPC_QUERY_WORKFLOW: &str = "QueryWorkflow";
+const RPC_UPDATE_WORKFLOW: &str = "UpdateWorkflow";
+
+/// Beyond a relayed query's or update's own wait for its answer, for the
+/// owner to answer at its end.
+const QUESTION_RELAY_MARGIN: Duration = Duration::from_secs(5);
+
+/// Which connection to a peer a relayed call goes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Answered at once.
+    Prompt,
+    /// Waits for its answer: a poll, a query or update, an actor call.
+    Waits,
+}
 
 /// Beyond a relayed poll's own wait, for the owner to answer at its end.
 const POLL_RELAY_MARGIN: Duration = Duration::from_secs(5);
@@ -313,7 +334,15 @@ pub struct OwnerForwarder {
     config: ForwardConfig,
     /// One channel per peer address, opened on first use and reused; a channel
     /// multiplexes every concurrent relay to that peer over one connection.
+    /// For the calls that are answered at once: completions, releases,
+    /// checkpoints, state writes.
     channels: DashMap<String, Slot>,
+    /// The same, for the calls that wait for their answer (polls, queries,
+    /// updates, actor calls, stream reads), each holding a stream of the
+    /// connection while it waits. On a connection of their own, a peer's
+    /// limit on concurrent streams filled by them cannot hold up the calls
+    /// that are answered at once.
+    waiting_channels: DashMap<String, Slot>,
     /// When cached channels were last checked against the live membership.
     last_prune: std::sync::Mutex<Instant>,
 }
@@ -336,6 +365,7 @@ impl OwnerForwarder {
             ownership: None,
             config,
             channels: DashMap::new(),
+            waiting_channels: DashMap::new(),
             last_prune: std::sync::Mutex::new(Instant::now()),
         }
     }
@@ -366,6 +396,22 @@ impl OwnerForwarder {
     /// owner has no address that can be dialed. Otherwise on the owner.
     pub fn route(&self, workflow_id: &str, metadata: &MetadataMap) -> Route {
         self.route_key(&canonical_workflow_id(workflow_id), metadata)
+    }
+
+    /// The node that owns `workflow_id` now, and where to dial it, when that
+    /// is another node, whether or not the request in hand was relayed. For a
+    /// question waiting here that no activation has carried yet: ownership
+    /// can move while it waits, as engines start, stop and come back, and
+    /// the new owner hands out the activation that carries the question.
+    pub fn owner_elsewhere(&self, workflow_id: &str) -> Option<(NodeId, String)> {
+        let owner = self
+            .directory
+            .owner_of_key(&canonical_workflow_id(workflow_id))?;
+        if &owner == self.directory.this_node() {
+            return None;
+        }
+        let address = self.peers.address_of(&owner)?;
+        Some((owner, address))
     }
 
     /// Where the request acting on `key`, carrying `metadata`, is handled, by
@@ -462,6 +508,7 @@ impl OwnerForwarder {
     ) -> Relayed<CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionResponse> {
         self.relay(
             RPC_COMPLETE_WORKFLOW_EXECUTION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -496,6 +543,7 @@ impl OwnerForwarder {
             .unwrap_or_default();
         self.relay(
             RPC_POLL_WORKFLOW_EXECUTION,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -505,6 +553,66 @@ impl OwnerForwarder {
             |channel, limit, request| async move {
                 execution_client(channel, limit)
                     .poll_workflow_execution(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay a `QueryWorkflow` to `owner` at `address`, the node that hands
+    /// out the run's activations, one of which carries the query to a worker.
+    /// `waits` is how long the owner waits for the answer; the relay may take
+    /// that long, and a little more.
+    pub async fn query_workflow(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: QueryWorkflowRequest,
+        received_at: Instant,
+        waits: Duration,
+    ) -> Relayed<QueryWorkflowRequest, QueryWorkflowResponse> {
+        self.relay(
+            RPC_QUERY_WORKFLOW,
+            Lane::Waits,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            waits + QUESTION_RELAY_MARGIN,
+            |channel, limit, request| async move {
+                workflow_client(channel, limit)
+                    .query_workflow(request)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Relay an `UpdateWorkflow` to `owner` at `address`, as
+    /// [`query_workflow`](Self::query_workflow) does a query.
+    pub async fn update_workflow(
+        &self,
+        owner: &NodeId,
+        address: &str,
+        metadata: &MetadataMap,
+        body: UpdateWorkflowRequest,
+        received_at: Instant,
+        waits: Duration,
+    ) -> Relayed<UpdateWorkflowRequest, UpdateWorkflowResponse> {
+        self.relay(
+            RPC_UPDATE_WORKFLOW,
+            Lane::Waits,
+            owner,
+            address,
+            metadata,
+            body,
+            received_at,
+            waits + QUESTION_RELAY_MARGIN,
+            |channel, limit, request| async move {
+                workflow_client(channel, limit)
+                    .update_workflow(request)
                     .await
             },
         )
@@ -525,6 +633,7 @@ impl OwnerForwarder {
     ) -> Relayed<ReleaseWorkflowExecutionRequest, ReleaseWorkflowExecutionResponse> {
         self.relay(
             RPC_RELEASE_WORKFLOW_EXECUTION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -553,6 +662,7 @@ impl OwnerForwarder {
     ) -> Relayed<CheckpointWorkflowExecutionRequest, CheckpointWorkflowExecutionResponse> {
         self.relay(
             RPC_CHECKPOINT_WORKFLOW_EXECUTION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -587,6 +697,7 @@ impl OwnerForwarder {
     ) -> Relayed<InvokeOperationRequest, InvokeOperationResponse> {
         self.relay(
             RPC_INVOKE_OPERATION,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -612,6 +723,7 @@ impl OwnerForwarder {
     ) -> Relayed<SetStateRequest, SetStateResponse> {
         self.relay(
             RPC_SET_STATE,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -637,6 +749,7 @@ impl OwnerForwarder {
     ) -> Relayed<DeleteStateRequest, DeleteStateResponse> {
         self.relay(
             RPC_DELETE_STATE,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -662,6 +775,7 @@ impl OwnerForwarder {
     ) -> Relayed<CompleteActorOperationRequest, CompleteActorOperationResponse> {
         self.relay(
             RPC_COMPLETE_ACTOR_OPERATION,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -690,6 +804,7 @@ impl OwnerForwarder {
     ) -> Relayed<AppendRunStreamRequest, AppendRunStreamResponse> {
         self.relay(
             RPC_APPEND_ACTOR_STREAM,
+            Lane::Prompt,
             owner,
             address,
             metadata,
@@ -719,6 +834,7 @@ impl OwnerForwarder {
     ) -> Relayed<ReadActorStreamRequest, ReadActorStreamResponse> {
         self.relay(
             RPC_READ_ACTOR_STREAM,
+            Lane::Waits,
             owner,
             address,
             metadata,
@@ -742,6 +858,7 @@ impl OwnerForwarder {
     async fn relay<Req, Resp, Call, Answer>(
         &self,
         rpc: &'static str,
+        lane: Lane,
         owner: &NodeId,
         address: &str,
         metadata: &MetadataMap,
@@ -756,7 +873,7 @@ impl OwnerForwarder {
         Answer: std::future::Future<Output = Result<tonic::Response<Resp>, Status>>,
     {
         use orcher_monitoring::metrics::sharding::record_forwarded_request as record;
-        let channel = match self.channel(address).await {
+        let channel = match self.channel(address, lane).await {
             Ok(channel) => channel,
             Err(failure) if failure.refused => {
                 self.peers.mark_unreachable(owner);
@@ -809,7 +926,7 @@ impl OwnerForwarder {
             Err(_) => {
                 // A hung owner: drop the channel so the next relay reconnects
                 // rather than queueing on the same connection.
-                self.channels.remove(address);
+                self.channels_for(lane).remove(address);
                 record(rpc, "timeout");
                 warn!(peer = %address, ?timeout, "the owner did not answer in time");
                 return Relayed::Answered(Err(Status::unavailable(format!(
@@ -824,7 +941,7 @@ impl OwnerForwarder {
                 Relayed::Answered(Ok(response))
             }
             Err(status) if is_connection_refused(&status) => {
-                self.channels.remove(address);
+                self.channels_for(lane).remove(address);
                 self.peers.mark_unreachable(owner);
                 record(rpc, "unreachable");
                 warn!(
@@ -833,10 +950,21 @@ impl OwnerForwarder {
                 );
                 Relayed::NotSent(fallback)
             }
+            Err(status) if is_never_sent(&status) => {
+                // The connection closed before the request left: the owner is
+                // stopping, and nothing was sent, so it is handled here.
+                self.channels_for(lane).remove(address);
+                record(rpc, "not_sent");
+                warn!(
+                    peer = %address,
+                    "the connection to the owner closed before the request was sent; handling it here"
+                );
+                Relayed::NotSent(fallback)
+            }
             Err(status) if is_transport_failure(&status) => {
                 // The connection broke under the call. Whether the owner applied
                 // it is unknown, so it is not repeated here; the caller retries.
-                self.channels.remove(address);
+                self.channels_for(lane).remove(address);
                 record(rpc, "failed");
                 warn!(peer = %address, error = %status, "relay to the owner failed");
                 Relayed::Answered(Err(Status::unavailable(format!(
@@ -863,14 +991,23 @@ impl OwnerForwarder {
         }
     }
 
+    /// The channels of `lane`.
+    fn channels_for(&self, lane: Lane) -> &DashMap<String, Slot> {
+        match lane {
+            Lane::Prompt => &self.channels,
+            Lane::Waits => &self.waiting_channels,
+        }
+    }
+
     /// The channel to `address`, opening one if there is none, or joining the
     /// attempt already under way.
-    async fn channel(&self, address: &str) -> Result<Channel, ConnectFailure> {
+    async fn channel(&self, address: &str, lane: Lane) -> Result<Channel, ConnectFailure> {
         self.prune_if_due();
+        let channels = self.channels_for(lane);
         // The map guard is released before any await: a DashMap shard lock held
         // across one blocks every other relay hashing to that shard.
         let connecting = {
-            let slot = self.channels.get(address).map(|slot| slot.clone());
+            let slot = channels.get(address).map(|slot| slot.clone());
             match slot {
                 Some(Slot::Ready(channel)) => return Ok(channel),
                 Some(Slot::Connecting(connecting)) => connecting,
@@ -884,8 +1021,7 @@ impl OwnerForwarder {
                         .shared();
                     // Another relay may have started one in the meantime; join
                     // whichever is in the map.
-                    let slot = self
-                        .channels
+                    let slot = channels
                         .entry(address.to_string())
                         .or_insert(Slot::Connecting(connecting))
                         .clone();
@@ -899,17 +1035,16 @@ impl OwnerForwarder {
 
         let result = connecting.clone().await;
         // Settle the slot, unless a later attempt already replaced this one.
-        let current = self.channels.get(address).map(|slot| slot.clone());
+        let current = channels.get(address).map(|slot| slot.clone());
         if let Some(Slot::Connecting(in_map)) = current {
             if in_map.ptr_eq(&connecting) {
                 match &result {
                     Ok(channel) => {
                         debug!(peer = %address, "connected to peer for owner forwarding");
-                        self.channels
-                            .insert(address.to_string(), Slot::Ready(channel.clone()));
+                        channels.insert(address.to_string(), Slot::Ready(channel.clone()));
                     }
                     Err(_) => {
-                        self.channels.remove(address);
+                        channels.remove(address);
                     }
                 }
             }
@@ -939,6 +1074,8 @@ impl OwnerForwarder {
             .filter_map(|node| self.directory.address_of(node))
             .collect();
         self.channels.retain(|address, _| live.contains(address));
+        self.waiting_channels
+            .retain(|address, _| live.contains(address));
     }
 
     fn endpoint(&self, address: &str) -> Result<Endpoint, tonic::transport::Error> {
@@ -965,6 +1102,13 @@ impl OwnerForwarder {
 /// An `ExecutionService` client on `channel`, passing messages up to `limit`.
 fn execution_client(channel: Channel, limit: usize) -> ExecutionServiceClient<Channel> {
     ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit)
+}
+
+/// A `WorkflowService` client on `channel`, passing messages up to `limit`.
+fn workflow_client(channel: Channel, limit: usize) -> WorkflowServiceClient<Channel> {
+    WorkflowServiceClient::new(channel)
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit)
 }
@@ -1085,6 +1229,25 @@ fn is_transport_failure(status: &Status) -> bool {
     false
 }
 
+/// Whether the request was never sent: the HTTP/2 client gave it up while it
+/// waited for the connection, which closed first, as an owner's does when it
+/// starts to stop. hyper says so as "canceled", and only for a request it had
+/// not handed to the connection; one cut off after it went out is a transport
+/// failure, which the owner may have applied.
+fn is_never_sent(status: &Status) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_canceled)
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// Whether the transport failure was a connection refused: the owner's process
 /// is gone, and nothing was sent.
 fn is_connection_refused(status: &Status) -> bool {
@@ -1121,6 +1284,86 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 mod tests {
     use super::*;
     use orcher_cluster::{ShardId, StaticCluster};
+
+    /// A client connection to an HTTP/2 server over an in-memory pipe, and
+    /// the server's end, for the server to run or drop.
+    async fn http2_client() -> (
+        hyper::client::conn::http2::SendRequest<String>,
+        hyper::client::conn::http2::Connection<
+            hyper_util::rt::TokioIo<tokio::io::DuplexStream>,
+            String,
+            hyper_util::rt::TokioExecutor,
+        >,
+        tokio::io::DuplexStream,
+    ) {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let handshake = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(client),
+        );
+        // The server's preface must come back for the handshake to finish.
+        let serve = tokio::spawn(async move {
+            let mut server = server;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Empty SETTINGS frame.
+            server
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut buf = [0u8; 24];
+            let _ = server.read_exact(&mut buf).await;
+            server
+        });
+        let (sender, connection) = handshake.await.expect("handshake");
+        (sender, connection, serve.await.unwrap())
+    }
+
+    fn request() -> http::Request<String> {
+        http::Request::builder()
+            .uri("http://owner/orcher.v1.WorkflowService/UpdateWorkflow")
+            .body(String::new())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_the_closing_connection_never_sent_counts_as_not_sent() {
+        let (mut sender, connection, _server) = http2_client().await;
+        // The connection ends before it takes the request.
+        drop(connection);
+        let error = sender
+            .send_request(request())
+            .await
+            .expect_err("the connection is gone");
+        assert!(error.is_canceled(), "{error}");
+        let status = Status::from_error(Box::new(error));
+        assert!(is_never_sent(&status), "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_off_after_it_was_sent_is_not_counted_as_not_sent() {
+        let (mut sender, connection, server) = http2_client().await;
+        tokio::spawn(connection);
+        let mut server = server;
+        let call = tokio::spawn(async move { sender.send_request(request()).await });
+        // Read frames until the request's HEADERS frame arrives, then cut
+        // the connection.
+        use tokio::io::AsyncReadExt;
+        loop {
+            let mut header = [0u8; 9];
+            server.read_exact(&mut header).await.expect("a frame");
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut payload = vec![0u8; length];
+            server.read_exact(&mut payload).await.expect("its payload");
+            if header[3] == 1 {
+                break;
+            }
+        }
+        drop(server);
+        let error = call.await.unwrap().expect_err("the connection was cut");
+        assert!(!error.is_canceled(), "{error}");
+        let status = Status::from_error(Box::new(error));
+        assert!(!is_never_sent(&status), "{status:?}");
+    }
 
     /// A fixed cluster whose peers answer at `<name>:50051`, except those
     /// listed as having registered a bind address.
@@ -1539,13 +1782,34 @@ mod tests {
             .map(|_| {
                 let f = f.clone();
                 let address = address.clone();
-                tokio::spawn(async move { f.channel(&address).await.is_ok() })
+                tokio::spawn(async move { f.channel(&address, Lane::Prompt).await.is_ok() })
             })
             .collect();
         for attempt in attempts {
             let _ = attempt.await;
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1, "one attempt, shared");
+    }
+
+    /// Calls that wait for their answer go over a connection of their own,
+    /// apart from those answered at once, so streams held by the first
+    /// cannot keep the second from the peer.
+    #[tokio::test]
+    async fn waiting_calls_and_prompt_calls_use_separate_connections() {
+        use std::sync::atomic::Ordering;
+        let (address, accepted) = peer(None).await;
+        let f = forwarder_with(ForwardConfig {
+            connect_timeout: Duration::from_millis(500),
+            tls: Some(ClientTlsConfig::new().domain_name("peer.test")),
+            ..ForwardConfig::default()
+        });
+        let _ = f.channel(&address, Lane::Waits).await;
+        let _ = f.channel(&address, Lane::Prompt).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "one connection per lane"
+        );
     }
 
     #[test]
