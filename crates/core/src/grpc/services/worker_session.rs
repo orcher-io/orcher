@@ -1752,6 +1752,7 @@ impl Shared {
                 }
             };
             let poll = self.activation_poll(&task_queue, wait, state);
+            let asked_at = tokio::time::Instant::now();
             // Asked in a task of its own, which holds the place until the
             // request is over and hands back a run that no one is left to
             // take: this engine began to stop (its sessions drain only when
@@ -1783,7 +1784,19 @@ impl Shared {
                 }
                 Some(Ok(_)) => {
                     busy.send_replace(false);
-                    Ok(true)
+                    // A request that waits and comes back empty long before
+                    // its wait was up: that engine could not wait for it (a
+                    // database of its own down, a relay cut short). Asked
+                    // again at once, it was asked hundreds of thousands of
+                    // times in an outage, and the engine asked stopped
+                    // answering anything else.
+                    if waits && asked_at.elapsed() < self.settings.poll_wait / 2 {
+                        Err(Status::unavailable(
+                            "the engine came back with nothing before its wait was up",
+                        ))
+                    } else {
+                        Ok(true)
+                    }
                 }
                 Some(Err(status)) => Err(status),
                 // It cannot be asked now (stopping, or not reachable): asked
