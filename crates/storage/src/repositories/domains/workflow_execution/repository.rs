@@ -1760,6 +1760,23 @@ impl ActivationFence {
     }
 }
 
+/// That the run `alias` has no completion saved and not yet applied whole
+/// (V132). [`fence_free`] refuses such a run as well, but a claim's choice
+/// of candidates, ordered and limited, must leave it out first: otherwise
+/// the runs held this way, oldest first, fill every batch and are then
+/// refused, and the runs behind them are never reached, as while a
+/// database is down and many completions wait for it.
+fn not_held_for_a_saved_completion(alias: &str) -> String {
+    // One lookup by key for each candidate looked at. `OFFSET 0` keeps the
+    // planner from turning it into a join that may change how the claim
+    // reads the runs; a `NOT IN` list would be read whole for every
+    // candidate once the saved completions outgrow `work_mem`.
+    format!(
+        "NOT EXISTS (SELECT 1 FROM unfinished_completions u \
+                     WHERE u.execution_id = {alias}.execution_id OFFSET 0)"
+    )
+}
+
 /// SQL predicate on `{alias}.execution_id`: no completion of the execution is
 /// being applied right now — its activation fence (the advisory lock
 /// [`WorkflowExecutionRepository::enter_activation`] holds) can be taken on
@@ -1776,18 +1793,6 @@ impl ActivationFence {
 /// the engine applying it stopped, or a write failed, part way. The sweep
 /// applies the rest first (see
 /// [`WorkflowExecutionRepository::take_unfinished_completions`]).
-/// That the run `alias` has no completion saved and not yet applied whole
-/// (V132). [`fence_free`] refuses such a run as well, but a claim's choice
-/// of candidates, ordered and limited, must leave it out first: otherwise
-/// the runs held this way, oldest first, fill every batch and are then
-/// refused, and the runs behind them are never reached, as while a
-/// database is down and many completions wait for it.
-fn not_held_for_a_saved_completion(alias: &str) -> String {
-    // A hashed filter, read once per statement, rather than a join the
-    // planner may choose to drive the claim's own reading of the runs.
-    format!("{alias}.execution_id NOT IN (SELECT u.execution_id FROM unfinished_completions u)")
-}
-
 fn fence_free(alias: &str) -> String {
     format!(
         "(NOT EXISTS (SELECT 1 FROM unfinished_completions u \
