@@ -4101,24 +4101,32 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // Check if worker has available capacity before polling
         // This prevents over-saturation of workers
-        if worker_permits.is_saturated() {
-            debug!(
-                identity = %req.identity,
-                task_queue = %req.task_queue,
-                used = worker_permits.used(),
-                capacity = worker_permits.capacity(),
-                "Worker at capacity, returning empty response"
-            );
-            poll_guard.timeout();
-            return Ok(Response::new(PollWorkflowExecutionResponse::default()));
-        }
-
         // Poll timeout: how long to wait for work (long-polling)
         let poll_timeout_secs = if let Some(timeout) = &req.poll_timeout {
             timeout.seconds as u64
         } else {
             DEFAULT_POLL_TIMEOUT_SECS as u64
         };
+
+        // A worker with every permit taken waits for one to come back, as a
+        // poll waits for work, and is answered empty only when its wait is
+        // up: answered at once, it asked again at once, millions of times
+        // while its activations waited on a database that was down.
+        if worker_permits.is_saturated()
+            && !worker_permits
+                .wait_for_free(std::time::Duration::from_secs(poll_timeout_secs))
+                .await
+        {
+            debug!(
+                identity = %req.identity,
+                task_queue = %req.task_queue,
+                used = worker_permits.used(),
+                capacity = worker_permits.capacity(),
+                "Worker at capacity for the whole poll, returning empty response"
+            );
+            poll_guard.timeout();
+            return Ok(Response::new(PollWorkflowExecutionResponse::default()));
+        }
 
         debug!(
             task_queue = %req.task_queue,
