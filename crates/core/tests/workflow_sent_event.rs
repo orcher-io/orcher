@@ -1225,11 +1225,13 @@ async fn bench_claims_with_held_runs() {
     // Plans made while nothing is held.
     for _ in 0..8 {
         waiting(&pool, &queue, 1).await;
-        executions
+        match executions
             .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
             .await
-            .expect("claim")
-            .expect("one to claim");
+        {
+            Ok(claimed) => assert!(claimed.is_some(), "one to claim"),
+            Err(e) => panic!("BENCH warm-up claim failed: {e:?}"),
+        }
     }
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO workflow_executions (id, execution_id, workflow_id, workflow_name, workflow_type, \
@@ -1248,10 +1250,13 @@ async fn bench_claims_with_held_runs() {
     for _ in 0..21 {
         waiting(&pool, &queue, 1).await;
         let started = std::time::Instant::now();
-        let claimed = executions
+        let claimed = match executions
             .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
             .await
-            .expect("claim");
+        {
+            Ok(claimed) => claimed,
+            Err(e) => panic!("BENCH claim failed: {e:?}"),
+        };
         times.push(started.elapsed().as_secs_f64() * 1000.0);
         assert!(claimed.is_some(), "a run behind the held ones is claimed");
     }
@@ -1268,4 +1273,85 @@ async fn bench_claims_with_held_runs() {
     .execute(&pool)
     .await
     .expect("clean up");
+}
+
+/// Rolled back to the release before V134, with V134 in place: that
+/// release's own statements, a release of a held run, its claim's choice of
+/// candidates and its sweep's forgetting of the saved completion, still
+/// leave a held run out of claims and free it after.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_release_before_v134_still_keeps_a_held_run_out_and_frees_it() {
+    let pool = pool().await;
+    let queue = format!("rolled-back-{}", Uuid::new_v4().simple());
+    let run = waiting(&pool, &queue, 60).await;
+    // That release's claim's choice of candidates.
+    let candidates = |db: PgPool, queue: String| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT execution_id FROM workflow_executions \
+             WHERE task_queue = $1 AND namespace = $2 \
+               AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
+               AND claimed_at IS NULL AND cancelled_at IS NULL \
+               AND workflow_executions.execution_id NOT IN \
+                   (SELECT u.execution_id FROM unfinished_completions u) \
+             ORDER BY priority DESC, submitted_at LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(queue)
+        .bind(NAMESPACE)
+        .fetch_all(&db)
+        .await
+        .expect("choose candidates")
+    };
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_by = $2, claimed_at = NOW(), \
+         claim_timeout_at = NOW() + interval '5 minutes', activation_seq = activation_seq + 1 \
+         WHERE execution_id = $1",
+    )
+    .bind(&run.1)
+    .bind(WORKER)
+    .execute(&pool)
+    .await
+    .expect("claim it");
+    sqlx::query(
+        "INSERT INTO unfinished_completions (execution_id, activation_seq, request) \
+         VALUES ($1, 1, '\\x00')",
+    )
+    .bind(&run.1)
+    .execute(&pool)
+    .await
+    .expect("save a completion for it");
+    // That release's abandon.
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_by = NULL, claimed_at = NULL, \
+         claim_timeout_at = NULL, claim_renewed_at = NULL, claimed_on_node = NULL, \
+         pending_requeue = FALSE, pending_requeue_at = NULL, updated_at = NOW() \
+         WHERE execution_id = $1 AND claimed_by IS NOT NULL",
+    )
+    .bind(&run.1)
+    .execute(&pool)
+    .await
+    .expect("abandon it");
+    let held = claim_of(&pool, &run.1).await;
+    let while_held = candidates(pool.clone(), queue.clone()).await;
+    // That release's sweep, forgetting it.
+    sqlx::query(
+        "DELETE FROM unfinished_completions WHERE execution_id = $1 AND activation_seq = $2",
+    )
+    .bind(&run.1)
+    .bind(1_i64)
+    .execute(&pool)
+    .await
+    .expect("forget it");
+    let freed = claim_of(&pool, &run.1).await;
+    let after = candidates(pool.clone(), queue.clone()).await;
+
+    cleanup(&pool, &[(run.0, &run.1)]).await;
+    assert_eq!(
+        held,
+        (true, None),
+        "released while held, it keeps its claim time"
+    );
+    assert!(while_held.is_empty(), "no candidate: {while_held:?}");
+    assert_eq!(freed, (false, None));
+    assert_eq!(after, vec![run.1.clone()], "a candidate again");
 }
