@@ -2456,11 +2456,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // cluster, and an invoke yet another, so with clustering on they are kept
     // in the database every engine reads; one engine alone keeps them in
     // memory.
-    let actor_registry: Arc<dyn orcher_core::actor::HandlerDirectory> = if cluster_node.is_some() {
-        info!("Actor handler registrations kept in the database, shared by the cluster");
-        Arc::new(orcher_core::actor::DbHandlerDirectory::new(pool.clone()))
-    } else {
-        Arc::new(ServiceRegistry::new())
+    // One engine alone also tells from it when a worker that took
+    // operations has gone.
+    let memory_registry = cluster_node
+        .is_none()
+        .then(|| Arc::new(ServiceRegistry::new()));
+    let actor_registry: Arc<dyn orcher_core::actor::HandlerDirectory> = match &memory_registry {
+        Some(registry) => registry.clone(),
+        None => {
+            info!("Actor handler registrations kept in the database, shared by the cluster");
+            Arc::new(orcher_core::actor::DbHandlerDirectory::new(pool.clone()))
+        }
     };
 
     // Where admitted actor operations wait for a worker. A worker polls
@@ -2489,9 +2495,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     // Initialize actor router (fair readers–writer scheduling per actor key:
     // exclusive ops serialize, shared ops run concurrently between barriers)
-    let actor_router = match &actor_ready {
-        Some(ready) => ActorRouter::new().with_ready_operations(ready.clone()),
-        None => ActorRouter::new(),
+    // One engine alone keeps them in memory, and tells from its own
+    // registrations when a worker that took one has gone.
+    let actor_router = match (&actor_ready, &memory_registry) {
+        (Some(ready), _) => ActorRouter::new().with_ready_operations(ready.clone()),
+        (None, Some(registry)) => ActorRouter::new().with_ready_operations(Arc::new(
+            orcher_core::actor::InMemoryReadyOperations::new().with_registry(registry.clone()),
+        )),
+        (None, None) => ActorRouter::new(),
     };
     // How many actor operations, and how many bytes of them, one
     // organization may have waiting or running on this engine.
@@ -2519,7 +2530,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // poll again within the disconnect grace, is taken for gone at once
     // rather than once its heartbeats stop: what this engine's polls took
     // for it is recorded lost, for the engine waiting on each to fail it.
-    if actor_ready.is_some() {
+    if actor_ready.is_some() || memory_registry.is_some() {
         let router = actor_router.clone();
         let worker_gone_after = ServiceRegistry::new()
             .heartbeat_timeout()
