@@ -2268,3 +2268,140 @@ async fn one_value_and_an_answer_that_fails_are_applied_together_later() {
 async fn a_hand_back_after_a_saved_completion_keeps_its_updates_for_the_sweep() {
     an_answer_that_fails_part_way(2, true).await;
 }
+
+/// The most times any step of `sql`'s plan ran, made generic while
+/// `tables` were empty and kept, then run once `fill` has filled them, on
+/// copies of the tables of a schema of its own; with the rows of each table
+/// left after. Nothing is kept.
+async fn loops_of_a_plan_made_while_empty(
+    pool: &PgPool,
+    tables: &[&str],
+    sql: &str,
+    types: &str,
+    args: &str,
+    fill: &str,
+) -> (u64, Vec<i64>) {
+    fn most_loops(plan: &serde_json::Value) -> u64 {
+        let here = plan["Actual Loops"].as_u64().unwrap_or(0);
+        plan["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(most_loops)
+            .fold(here, u64::max)
+    }
+    // One transaction, rolled back at the end: nothing is kept.
+    let mut conn = pool.begin().await.unwrap();
+    let schema = format!("plan_{}", Uuid::new_v4().simple());
+    let mut setup = format!("CREATE SCHEMA {schema};");
+    for table in tables {
+        setup += &format!(
+            "CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL); \
+             ANALYZE {schema}.{table};"
+        );
+    }
+    setup += &format!(
+        "SET LOCAL search_path = {schema}, public; \
+         SET LOCAL plan_cache_mode = force_generic_plan; \
+         PREPARE planned({types}) AS {sql}; \
+         EXECUTE planned({args}); EXECUTE planned({args}); EXECUTE planned({args});"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
+        .execute(&mut *conn)
+        .await
+        .expect("prepared while empty");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(fill.to_string()))
+        .execute(&mut *conn)
+        .await
+        .expect("filled");
+    let explained: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE planned({args})"
+    )))
+    .fetch_one(&mut *conn)
+    .await
+    .expect("explained");
+    let mut left = Vec::new();
+    for table in tables {
+        left.push(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {schema}.{table}"
+            )))
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
+        );
+    }
+    sqlx::raw_sql("DEALLOCATE planned")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    conn.rollback().await.unwrap();
+    (most_loops(&explained[0]["Plan"]), left)
+}
+
+/// The age sweeps of kept answers and carried updates choose their rows
+/// once, with a plan made while their tables were empty, as a plan kept from
+/// an engine's first minutes is, and delete no more than their limit.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_kept_answers_sweeps_choose_their_rows_once_whatever_the_plan() {
+    use orcher_storage::repositories::domains::workflow_execution::repository::{
+        CARRIED_UPDATES_SWEEP, KEPT_ANSWERS_SWEEP,
+    };
+    let pool = pool().await;
+    let (loops, left) = loops_of_a_plan_made_while_empty(
+        &pool,
+        &["carried_updates"],
+        CARRIED_UPDATES_SWEEP,
+        "float8, bigint",
+        "60, 1000",
+        "INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args, carried_at) \
+         SELECT 'run-' || (g % 200), 'u-' || g, 1, 'add', 'x', \
+                NOW() - CASE WHEN g % 4 = 0 THEN interval '1 hour' ELSE interval '0' END \
+         FROM generate_series(1, 6000) g",
+    )
+    .await;
+    assert_eq!(loops, 1, "carried updates: chosen more than once");
+    assert_eq!(left, vec![5000], "carried updates: past the limit");
+
+    let (loops, left) = loops_of_a_plan_made_while_empty(
+        &pool,
+        &["question_answers"],
+        KEPT_ANSWERS_SWEEP,
+        "float8, bigint",
+        "60, 1000",
+        "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer, saved_at) \
+         SELECT 'run-' || (g % 200), 1, 'q-' || g, 1, 'a', \
+                NOW() - CASE WHEN g % 4 = 0 THEN interval '1 hour' ELSE interval '0' END \
+         FROM generate_series(1, 6000) g",
+    )
+    .await;
+    assert_eq!(loops, 1, "kept answers: chosen more than once");
+    assert_eq!(left, vec![5000], "kept answers: past the limit");
+}
+
+/// The sweep that takes saved completions due to be applied again chooses
+/// them once, with a plan made while its tables were empty: its steps run
+/// at most once for each completion taken, however many are saved.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_unfinished_completions_sweep_chooses_its_rows_once_whatever_the_plan() {
+    use orcher_storage::repositories::domains::workflow_execution::repository::take_unfinished_completions_sql;
+    let pool = pool().await;
+    let (loops, left) = loops_of_a_plan_made_while_empty(
+        &pool,
+        &["workflow_executions", "unfinished_completions"],
+        &take_unfinished_completions_sql(),
+        "bigint, float8, int[], int[], int, int",
+        "64, 5, NULL, NULL, NULL, NULL",
+        "INSERT INTO workflow_executions (execution_id, workflow_name, status) \
+         SELECT 'run-' || g, 'wf', 'running' FROM generate_series(1, 20000) g; \
+         INSERT INTO unfinished_completions (execution_id, activation_seq, request, saved_at, next_attempt_at) \
+         SELECT 'run-' || g, 1, 'r', NOW() - interval '1 hour', \
+                NOW() + CASE WHEN g % 100 = 0 THEN interval '0' ELSE interval '1 hour' END \
+         FROM generate_series(1, 20000) g",
+    )
+    .await;
+    assert!(loops <= 64, "chosen again for each row: {loops} times");
+    assert_eq!(left, vec![20000, 20000]);
+}
