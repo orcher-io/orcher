@@ -55,13 +55,11 @@ struct Pending<Q, A> {
     /// The activation of the run this engine last handed out with it, by
     /// number.
     carried_in: Option<i64>,
-    /// Whether an activation this engine handed out carried it, once or
-    /// more: its worker may answer it with a later activation, whichever
-    /// engine hands that out.
+    /// Whether an activation this engine handed out carried it, recorded with
+    /// the run ([`recorded`](PendingAnswers::recorded)), once or more: its
+    /// worker may answer it with a later activation, whichever engine hands
+    /// that out.
     carried_once: bool,
-    /// How many activations this engine handed out with it may run it: all
-    /// that carried it but those handed back unrun.
-    may_run: u32,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
@@ -178,7 +176,6 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     answered: false,
                     carried_in: None,
                     carried_once: false,
-                    may_run: 0,
                     waiters: 1,
                     answer: Arc::new(answer),
                     asked_after,
@@ -300,8 +297,6 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                 held_back = true;
             } else {
                 entry.value_mut().carried_in = Some(activation);
-                entry.value_mut().carried_once = true;
-                entry.value_mut().may_run += 1;
                 questions.push(entry.value().request.clone());
             }
         }
@@ -465,48 +460,25 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         }
     }
 
-    /// [`take_back`](Self::take_back), for an update: only one no
-    /// activation has carried, or whose every activation was handed back
-    /// unrun ([`uncarry_unrun`](Self::uncarry_unrun)). A worker may still run
-    /// one carried before, and answer it with a later activation: its answer
-    /// is journaled wherever that completes, and moved, it could go out
-    /// again.
-    pub fn take_back_never_run(&self, execution_id: &str, id: &str) -> bool {
-        let may_run = self
-            .entries
-            .get(&(execution_id.to_string(), id.to_string()))
-            .is_some_and(|pending| pending.may_run > 0);
-        !may_run && self.take_back(execution_id, id)
-    }
-
-    /// [`uncarry`](Self::uncarry) the questions activation `activation`
-    /// carried, handed back unrun: that activation's worker does not run
-    /// them.
-    pub fn uncarry_unrun(&self, execution_id: &str, activation: i64) -> bool {
-        let mut any = false;
-        for mut entry in self.entries.iter_mut() {
-            if entry.key().0 == execution_id
-                && !entry.value().answered
-                && entry.value().carried_in == Some(activation)
-            {
-                let pending = entry.value_mut();
-                pending.carried_in = None;
-                pending.may_run = pending.may_run.saturating_sub(1);
-                any = true;
-            }
-        }
-        any
-    }
-
-    /// The activation that last carried `id` of the run `execution_id` was
-    /// handed back unrun: its worker does not run it. It stays counted as
-    /// carried by that activation until a later one carries it.
-    pub fn handed_back(&self, execution_id: &str, id: &str) {
+    /// `id` of the run `execution_id` goes out recorded with the run as
+    /// carried: see [`carried_once`](Self::carried_once).
+    pub fn recorded(&self, execution_id: &str, id: &str) {
         if let Some(mut pending) = self
             .entries
             .get_mut(&(execution_id.to_string(), id.to_string()))
         {
-            pending.may_run = pending.may_run.saturating_sub(1);
+            pending.carried_once = true;
+        }
+    }
+
+    /// Forget that an activation carried `id` of the run `execution_id`:
+    /// every one that did was handed back unrun, so no worker may run it.
+    pub fn forget_carried(&self, execution_id: &str, id: &str) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            pending.carried_once = false;
         }
     }
 
@@ -700,36 +672,23 @@ mod carried_tests {
         answering.deliver("x".to_string());
     }
 
-    /// An update carried once does not move, once no activation carries it,
-    /// unless every activation that carried it was handed back unrun.
+    /// A question carried once is told apart until that is forgotten.
     #[test]
-    fn an_update_carried_once_moves_only_if_it_never_ran() {
+    fn a_question_carried_once_is_told_apart_until_forgotten() {
         let pending: PendingAnswers<String, String> = PendingAnswers::default();
-        let _u = pending.join("run", "u", "wf", 0, || "u".to_string());
-        assert!(pending.take_back_never_run("run", "u"), "never carried");
-
-        let _ran = pending.join("run", "r", "wf", 0, || "r".to_string());
+        let _r = pending.join("run", "r", "wf", 0, || "r".to_string());
+        assert!(!pending.waits_carried_once("run", "r"));
         pending.carry("run", i64::MAX, 1);
-        // Completed without answering it: its handler may still finish.
         assert!(pending.uncarry("run", 1));
-        assert!(pending.waits_carried_once("run", "r"));
-        assert!(
-            !pending.take_back_never_run("run", "r"),
-            "a worker may run it"
-        );
-
+        assert!(!pending.waits_carried_once("run", "r"), "not recorded");
         pending.carry("run", i64::MAX, 2);
-        // Handed back unrun; the first activation may still run it.
-        assert!(pending.uncarry_unrun("run", 2));
-        assert!(
-            !pending.take_back_never_run("run", "r"),
-            "the first may run it"
-        );
-
-        let _back = pending.join("run", "b", "wf", 0, || "b".to_string());
-        pending.carry("run", i64::MAX, 3);
-        assert!(pending.uncarry_unrun("run", 3));
-        assert!(pending.take_back_never_run("run", "b"), "only handed back");
+        pending.recorded("run", "r");
+        assert!(!pending.waits_carried_once("run", "r"), "carried now");
+        assert!(pending.uncarry("run", 2));
+        assert!(pending.waits_carried_once("run", "r"));
+        pending.forget_carried("run", "r");
+        assert!(!pending.waits_carried_once("run", "r"));
+        assert!(pending.waits_uncarried("run", "r"));
     }
 
     /// A question the completed activation did not carry is told apart from

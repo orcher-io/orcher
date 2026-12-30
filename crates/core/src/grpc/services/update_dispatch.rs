@@ -384,11 +384,19 @@ fn ran_unanswered(update_id: &str) -> UpdateResult {
 /// when it was.
 pub async fn settle_update_journaled(
     registry: &PendingUpdateRegistry,
+    runs: &orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository,
     journal: &orcher_storage::repositories::domains::journal::JournalRepository,
     execution_id: &str,
     workflow_id: &str,
     update_id: &str,
 ) -> bool {
+    // Its record goes as its answer is journaled: still there, it is not.
+    if !matches!(
+        runs.update_carried(execution_id, update_id).await,
+        Ok(false)
+    ) {
+        return false;
+    }
     match journal
         .update_completed(workflow_id, execution_id, update_id)
         .await

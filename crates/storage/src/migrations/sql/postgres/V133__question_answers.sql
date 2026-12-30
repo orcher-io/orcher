@@ -36,13 +36,20 @@ CREATE INDEX IF NOT EXISTS idx_question_answers_saved_at ON question_answers (sa
 -- UpdateCompleted) from this, in the transaction that records the
 -- activation completed, whether or not a caller still waits for it and on
 -- whichever engine: a worker that ran an update has it in the run's history
--- for replay. A row goes when its update is answered, when its activation is
--- handed back unrun, with its run, and once old. A run keeps a bounded
--- number and size; an update past them waits for a later activation.
+-- for replay.
+--
+-- activation: the last activation that carried it, NULL once that one was
+-- handed back unrun. earlier_may_run: an earlier activation that carried it
+-- was not handed back (it completed, or was taken from its worker), so its
+-- worker may still run it. A hand-back of the last carrier deletes the row
+-- unless an earlier one may run it; the row also goes when its update is
+-- answered, with its run, and once old. A run keeps a bounded number and
+-- size; an update past them waits for a later activation.
 CREATE TABLE IF NOT EXISTS carried_updates (
     execution_id TEXT NOT NULL,
     update_id TEXT NOT NULL,
-    activation BIGINT NOT NULL,
+    activation BIGINT,
+    earlier_may_run BOOLEAN NOT NULL DEFAULT FALSE,
     update_type TEXT NOT NULL,
     args BYTEA NOT NULL,
     carried_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
