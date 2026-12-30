@@ -46,7 +46,7 @@ pub use repository::{
     ListExecutionsFilters, ListOrder, MovePolicies, MovePolicy, MovedRuns, PendingRequeueInfo,
     PendingRequeueWorkflow, Refusal, ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted,
     ReleasedClaim, Renewal, ReplayJudgement, ResetOutcome, Resume, RunRef, StartLookups,
-    VerifyLease, WorkflowExecutionRepository, CANDIDATE_LIVENESS_SECS,
+    UnfinishedCompletion, VerifyLease, WorkflowExecutionRepository, CANDIDATE_LIVENESS_SECS,
     DEFAULT_IN_FLIGHT_BOUND_SECS, DEFAULT_JOURNAL_HOLD, OPEN_RUN_STATUSES, START_REQUEST_INDEX,
     STILL_LIVE, VERIFY_LEASE_SECS, WORKFLOW_ID_HOLD_INDEX,
 };
