@@ -1755,3 +1755,192 @@ async fn an_update_asked_again_under_its_id_goes_out_as_first_asked() {
         "the history says what was sent"
     );
 }
+
+/// Hand `activation` of `run` back unrun, on `engine`.
+async fn hand_back(
+    engine: &ExecutionService,
+    run: &Run,
+    activation: &orcher_proto::orcher::v1::PollWorkflowExecutionResponse,
+) {
+    engine
+        .release_workflow_execution(as_org(
+            run.organization,
+            orcher_proto::orcher::v1::ReleaseWorkflowExecutionRequest {
+                workflow_id: run.id.to_string(),
+                execution_id: run.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                task_token: activation.stream_entry_id.clone().into_bytes(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("handed back");
+}
+
+/// An update one activation carried and left running, carried again by a
+/// second that was handed back unrun, is journaled when the first one's
+/// handler answers it in a third, though its caller has gone: the hand-back
+/// of the second does not forget what the first may still run.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_a_hand_back_carried_again_is_journaled_when_answered_later() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "long");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["long"]);
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    wake(&pool, &ours).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["long"]);
+    hand_back(&executions, &ours, &second).await;
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        1,
+        "the first may run it"
+    );
+    asked.abort();
+    let _ = asked.await;
+
+    let third = poll(&executions, &ours).await;
+    complete_answering(&executions, &ours, &third, vec![answer("long", "at last")]).await;
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["at last"]);
+}
+
+/// The same hand-back twice changes nothing the first did not: an update
+/// whose only activation was handed back goes out once more, and one an
+/// earlier activation may run keeps its record.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_same_hand_back_twice_changes_nothing_more() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "twice");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    hand_back(&executions, &ours, &first).await;
+    hand_back(&executions, &ours, &first).await;
+    assert_eq!(recorded_carried(&pool, &ours).await, 0);
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["twice"]);
+    complete_answering(&executions, &ours, &second, Vec::new()).await;
+    wake(&pool, &ours).await;
+    let third = poll(&executions, &ours).await;
+    assert_eq!(carried(&third), vec!["twice"]);
+    hand_back(&executions, &ours, &third).await;
+    hand_back(&executions, &ours, &third).await;
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        1,
+        "the second may run it"
+    );
+    let fourth = poll(&executions, &ours).await;
+    complete_answering(&executions, &ours, &fourth, vec![answer("twice", "ran")]).await;
+    assert_eq!(returned(asked).await, b"ran");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+}
+
+/// An activation taken from its worker, its claim run out, may still have
+/// run the update: a hand-back of the one after it does not forget it, and
+/// the first worker's late answer is journaled, though the caller has gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_late_answer_after_a_claim_timeout_is_journaled() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "late");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["late"]);
+    // Its claim runs out, and the run is handed out again.
+    wake(&pool, &ours).await;
+    let second = poll(&executions, &ours).await;
+    hand_back(&executions, &ours, &second).await;
+    asked.abort();
+    let _ = asked.await;
+    executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(
+                first.stream_entry_id.as_bytes(),
+                vec![answer("late", "ran")],
+            ),
+        ))
+        .await
+        .expect("the first worker answers late");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+}
+
+/// An update whose activation was handed back unrun on the engine where it
+/// waits moves to the run's new owner when ownership moves, and is answered
+/// there: no worker has it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_handed_back_update_moves_to_the_runs_new_owner() {
+    let pool = pool().await;
+    let ((a_executions, a_workflows, _), (b_executions, b_workflows, b_repo), view) =
+        engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&a_workflows, &ours, "moves");
+    updates_waiting(&a_workflows, &ours, 1).await;
+    let first = poll(&a_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["moves"]);
+    hand_back(&a_executions, &ours, &first).await;
+    view.b_owns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..300 {
+        if !b_workflows
+            .pending_updates()
+            .questions_for(&ours.execution_id, i64::MAX)
+            .0
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let token = claim(&b_repo, &ours).await;
+    b_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("moves", "moved")]),
+        ))
+        .await
+        .expect("the new owner's worker answers");
+    assert_eq!(returned(asked).await, b"moved");
+}
+
+/// A hand-back on another engine, seen both by the next poll where the
+/// update waits and by its caller's check there, lets the update go out
+/// once more, and once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_hand_back_seen_by_both_paths_sends_the_update_once_more() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&b_workflows, &ours, "both");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["both"]);
+    hand_back(&a_executions, &ours, &first).await;
+    // The caller's check sees it, as the next poll does.
+    let (second, _) = tokio::join!(
+        poll(&b_executions, &ours),
+        tokio::time::sleep(Duration::from_millis(1100))
+    );
+    assert_eq!(carried(&second), vec!["both"], "once more");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    complete_answering(&b_executions, &ours, &second, vec![answer("both", "ran")]).await;
+    assert_eq!(returned(asked).await, b"ran");
+    wake(&pool, &ours).await;
+    let third = poll(&b_executions, &ours).await;
+    assert!(carried(&third).is_empty(), "sent out again");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+}

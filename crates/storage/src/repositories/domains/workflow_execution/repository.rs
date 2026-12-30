@@ -984,7 +984,10 @@ async fn carry_updates_on(
          SELECT $1, given.id, $2, given.update_type, given.args FROM given, have \
          WHERE have.n + given.nth <= $6 AND have.bytes + given.bytes_so_far <= $7 \
          ON CONFLICT (execution_id, update_id) DO UPDATE \
-         SET activation = EXCLUDED.activation, carried_at = NOW() \
+         SET earlier_may_run = carried_updates.earlier_may_run \
+                 OR (carried_updates.activation IS NOT NULL \
+                     AND carried_updates.activation <> EXCLUDED.activation), \
+             activation = EXCLUDED.activation, carried_at = NOW() \
          RETURNING update_id, update_type, args",
     )
     .bind(execution_id)
@@ -1867,19 +1870,30 @@ impl ActivationFence {
             .map_err(|e| OrcherError::internal(format!("Failed to begin a savepoint: {e}")))
     }
 
-    /// Forget the updates activation `activation` carried, as it is handed
-    /// back unrun ([`abandon`](Self::abandon), [`refused`](Self::refused)),
-    /// in the transaction that hands it back: they go out again with a later
-    /// activation, recorded again then.
+    /// Take activation `activation`, handed back unrun
+    /// ([`abandon`](Self::abandon), [`refused`](Self::refused)), off the
+    /// records of the updates it carried, in the transaction that hands it
+    /// back. A record no other activation that may run its update is on is
+    /// deleted: no worker has the update, and it goes out again with a later
+    /// activation, recorded again then. One an earlier activation may run
+    /// (it completed, or was taken from its worker) is kept. Done twice, the
+    /// second changes nothing.
     pub async fn forget_carried_updates(&mut self, activation: i64) -> OrcherResult<()> {
         let execution_id = self.execution_id.clone();
         let mut savepoint = self.savepoint().await?;
-        sqlx::query("DELETE FROM carried_updates WHERE execution_id = $1 AND activation = $2")
-            .bind(&execution_id)
-            .bind(activation)
-            .execute(&mut *savepoint)
-            .await
-            .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))?;
+        sqlx::query(
+            "WITH kept AS ( \
+                 UPDATE carried_updates SET activation = NULL \
+                 WHERE execution_id = $1 AND activation = $2 AND earlier_may_run \
+                 RETURNING 1) \
+             DELETE FROM carried_updates \
+             WHERE execution_id = $1 AND activation = $2 AND NOT earlier_may_run",
+        )
+        .bind(&execution_id)
+        .bind(activation)
+        .execute(&mut *savepoint)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))?;
         savepoint
             .commit()
             .await
@@ -6867,23 +6881,6 @@ impl WorkflowExecutionRepository {
             }
         }
         Ok(None)
-    }
-
-    /// Forget the updates activation `activation` of the run `execution_id`
-    /// carried, now that it was handed back unrun: they go out again with a
-    /// later one, recorded again then.
-    pub async fn uncarry_updates(&self, execution_id: &str, activation: i64) -> OrcherResult<()> {
-        for pool in self.pools_for_execution(execution_id) {
-            sqlx::query("DELETE FROM carried_updates WHERE execution_id = $1 AND activation = $2")
-                .bind(execution_id)
-                .bind(activation)
-                .execute(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!("Failed to forget carried updates: {e}"))
-                })?;
-        }
-        Ok(())
     }
 
     /// Where activation `activation` of the run `execution_id` stands; see

@@ -2796,7 +2796,9 @@ impl WorkflowServiceTrait for WorkflowService {
                     }
                     Settle::HandedBack => {
                         self.pending_updates
-                            .uncarry_unrun(&execution.execution_id, carried);
+                            .uncarry(&execution.execution_id, carried);
+                        self.pending_updates
+                            .forget_carried(&execution.execution_id, &update_id);
                     }
                 }
             } else if let Some(journal) = self.journal_repository.as_ref().filter(|_| {
@@ -2807,6 +2809,7 @@ impl WorkflowServiceTrait for WorkflowService {
                 // it with an activation another engine handed out.
                 if crate::grpc::services::update_dispatch::settle_update_journaled(
                     &self.pending_updates,
+                    &self.workflow_execution_repository,
                     journal,
                     &execution.execution_id,
                     &execution.id.to_string(),
@@ -2829,9 +2832,27 @@ impl WorkflowServiceTrait for WorkflowService {
                 }
                 continue;
             };
+            // Carried once: it moves only if no activation that may run it
+            // is on its record, which a hand-back of the last of them
+            // removes. Moved, it could go out again.
+            if self
+                .pending_updates
+                .waits_carried_once(&execution.execution_id, &update_id)
+            {
+                match self
+                    .workflow_execution_repository
+                    .update_carried(&execution.execution_id, &update_id)
+                    .await
+                {
+                    Ok(false) => self
+                        .pending_updates
+                        .forget_carried(&execution.execution_id, &update_id),
+                    _ => continue,
+                }
+            }
             if !self
                 .pending_updates
-                .take_back_never_run(&execution.execution_id, &update_id)
+                .take_back(&execution.execution_id, &update_id)
             {
                 continue;
             }

@@ -7909,6 +7909,9 @@ impl ExecutionService {
             Some((update_type, args)) => {
                 update.update_type = update_type;
                 update.args = args;
+                if let Some(registry) = &self.pending_updates {
+                    registry.recorded(execution_id, &update.update_id);
+                }
                 true
             }
             None => {
@@ -7957,6 +7960,7 @@ impl ExecutionService {
         for (id, workflow_id) in registry.carried_once(execution_id) {
             if crate::grpc::services::update_dispatch::settle_update_journaled(
                 registry,
+                &self.workflow_execution_repository,
                 &self.journal_repository,
                 execution_id,
                 &workflow_id,
@@ -7980,7 +7984,7 @@ impl ExecutionService {
             .await
             {
                 Settle::Again => {}
-                Settle::HandedBack => registry.handed_back(execution_id, &carried.id),
+                Settle::HandedBack => registry.forget_carried(execution_id, &carried.id),
                 Settle::Waiting | Settle::Settled => not_again.push(carried.id),
             }
         }
