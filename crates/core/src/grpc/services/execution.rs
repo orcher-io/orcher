@@ -1150,6 +1150,53 @@ impl ExecutionService {
         self
     }
 
+    /// The other engines of the cluster, by node id: none when this one
+    /// relays nothing.
+    pub(crate) fn other_engines(&self) -> Vec<String> {
+        self.owner_forwarder
+            .as_ref()
+            .map(|forwarder| {
+                forwarder
+                    .other_nodes()
+                    .into_iter()
+                    .map(|node| node.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `request`, sent as it is to the engine `node`, which claims from its
+    /// own shards for it. `None` when it cannot be sent there: this engine
+    /// relays nothing, `node` is this one or cannot be reached now, or it
+    /// does not know the call.
+    pub(crate) async fn poll_workflow_execution_on(
+        &self,
+        node: &str,
+        request: Request<PollWorkflowExecutionRequest>,
+    ) -> Option<Result<Response<PollWorkflowExecutionResponse>, Status>> {
+        use crate::grpc::forward::{Relayed, Route};
+        let forwarder = self.owner_forwarder.as_ref()?;
+        let (metadata, _, body) = request.into_parts();
+        let Route::Owner { node, address } =
+            forwarder.route_to_node(orcher_cluster::NodeId::new(node), &metadata)
+        else {
+            return None;
+        };
+        match forwarder
+            .poll_workflow_execution_for_session(
+                &node,
+                &address,
+                &metadata,
+                body,
+                std::time::Instant::now(),
+            )
+            .await
+        {
+            Relayed::Answered(answer) => Some(answer),
+            Relayed::NotSent(_) | Relayed::Unsupported(_) => None,
+        }
+    }
+
     /// Relay the rest of the poll `req`, `wait` long, to the engine `node`,
     /// which owns shards with ready runs this one cannot claim (#283). The
     /// owner's answer, or `None` when it could not be relayed: the poll then
