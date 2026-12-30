@@ -2299,9 +2299,10 @@ async fn loops_of_a_plan_made_while_empty(
             .map(|step| most_loops(step, whole))
             .fold(here, u64::max)
     }
-    let mut conn = pool.acquire().await.unwrap();
+    // One transaction, rolled back at the end: nothing is kept.
+    let mut conn = pool.begin().await.unwrap();
     let schema = format!("plan_{}", Uuid::new_v4().simple());
-    let mut setup = format!("BEGIN; CREATE SCHEMA {schema};");
+    let mut setup = format!("CREATE SCHEMA {schema};");
     for table in tables {
         setup += &format!(
             "CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL); \
@@ -2339,10 +2340,11 @@ async fn loops_of_a_plan_made_while_empty(
             .unwrap(),
         );
     }
-    sqlx::raw_sql("DEALLOCATE planned; ROLLBACK")
+    sqlx::raw_sql("DEALLOCATE planned")
         .execute(&mut *conn)
         .await
         .unwrap();
+    conn.rollback().await.unwrap();
     let plan = &explained[0]["Plan"];
     (most_loops(plan, false), most_loops(plan, true), left)
 }
