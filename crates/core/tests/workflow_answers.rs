@@ -1944,3 +1944,100 @@ async fn a_hand_back_seen_by_both_paths_sends_the_update_once_more() {
     assert!(carried(&third).is_empty(), "sent out again");
     assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
 }
+
+/// An answer committed between the two reads that tell what became of an
+/// update carried once is found: its record, seen there, keeps it where it
+/// is; once the answer is committed the record is gone and the journal read
+/// after has the answer. The update neither moves nor goes out again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_answer_committed_between_the_two_reads_is_found() {
+    use orcher_core::grpc::services::update_dispatch::{
+        settle_carried_once, settle_record_gone, CarriedOnce,
+    };
+    let pool = pool().await;
+    let (executions, workflows, repo) = engine(&pool).await;
+    let journal = JournalRepository::new(pool.clone());
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "between");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    let registry = workflows.pending_updates();
+    registry.uncarry(&ours.execution_id, 1);
+    let internal = ours.id.to_string();
+    let read = || {
+        settle_carried_once(
+            &registry,
+            &repo,
+            &journal,
+            &ours.execution_id,
+            &internal,
+            "between",
+        )
+    };
+    assert_eq!(read().await, CarriedOnce::MayRun, "its record is there");
+
+    // Answered meanwhile, with an activation the waiter knows nothing of.
+    wake(&pool, &ours).await;
+    let token = claim(&repo, &ours).await;
+    let journaled = executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("between", "found")]),
+        ))
+        .await;
+    journaled.expect("answered");
+    assert_eq!(
+        settle_record_gone(
+            &registry,
+            &journal,
+            &ours.execution_id,
+            &ours.id.to_string(),
+            "between",
+        )
+        .await,
+        CarriedOnce::Answered
+    );
+    assert_eq!(returned(asked).await, b"found");
+}
+
+/// A journal read that fails, once an update's record is gone, tells
+/// nothing: the update neither moves nor goes out again until a read tells.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_failed_journal_read_keeps_an_update_where_it_is() {
+    use orcher_core::grpc::services::update_dispatch::{settle_carried_once, CarriedOnce};
+    let pool = pool().await;
+    let (executions, workflows, repo) = engine(&pool).await;
+    let broken = JournalRepository::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgresql://postgres@127.0.0.1:1/none")
+            .unwrap(),
+    );
+    let ours = run(&pool, organization(&pool).await).await;
+    let _asked = ask(&workflows, &ours, "unread");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    hand_back(&executions, &ours, &first).await;
+    assert_eq!(recorded_carried(&pool, &ours).await, 0);
+    assert_eq!(
+        settle_carried_once(
+            &workflows.pending_updates(),
+            &repo,
+            &broken,
+            &ours.execution_id,
+            &ours.id.to_string(),
+            "unread",
+        )
+        .await,
+        CarriedOnce::Unknown
+    );
+    assert!(
+        workflows
+            .pending_updates()
+            .waits_carried_once(&ours.execution_id, "unread"),
+        "still counted as carried once, so it does not move"
+    );
+}

@@ -7958,7 +7958,8 @@ impl ExecutionService {
         // Sent out before and by none now: answered, maybe, with an
         // activation another engine handed out.
         for (id, workflow_id) in registry.carried_once(execution_id) {
-            if crate::grpc::services::update_dispatch::settle_update_journaled(
+            use crate::grpc::services::update_dispatch::CarriedOnce;
+            match crate::grpc::services::update_dispatch::settle_carried_once(
                 registry,
                 &self.workflow_execution_repository,
                 &self.journal_repository,
@@ -7968,7 +7969,10 @@ impl ExecutionService {
             )
             .await
             {
-                not_again.push(id);
+                // Answered, or not known: not sent again.
+                CarriedOnce::Answered | CarriedOnce::Unknown => not_again.push(id),
+                CarriedOnce::MayRun => {}
+                CarriedOnce::Free => registry.forget_carried(execution_id, &id),
             }
         }
         for carried in registry.carried_before(execution_id, activation) {
