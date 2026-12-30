@@ -3957,18 +3957,29 @@ impl WorkflowExecutionRepository {
         execution_id: &str,
         activation: i64,
     ) -> OrcherResult<()> {
+        let failed = |e: sqlx::Error| {
+            OrcherError::internal(format!("Failed to forget a saved completion: {e}"))
+        };
         for pool in self.pools_for_execution(execution_id) {
+            // The run first, then its saved completion, the order applying a
+            // completion takes them in: the removal's trigger locks the run
+            // too, and taken the other way round the two can deadlock.
+            let mut tx = pool.begin().await.map_err(failed)?;
+            sqlx::query("SELECT 1 FROM workflow_executions WHERE execution_id = $1 FOR UPDATE")
+                .bind(execution_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
             sqlx::query(
                 "DELETE FROM unfinished_completions \
                  WHERE execution_id = $1 AND activation_seq = $2",
             )
             .bind(execution_id)
             .bind(activation)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| {
-                OrcherError::internal(format!("Failed to forget a saved completion: {e}"))
-            })?;
+            .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
         }
         Ok(())
     }
