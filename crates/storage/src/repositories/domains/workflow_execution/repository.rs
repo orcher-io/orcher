@@ -1944,9 +1944,25 @@ impl ActivationFence {
     /// activation, recorded again then. One an earlier activation may run
     /// (it completed, or was taken from its worker) is kept. Done twice, the
     /// second changes nothing.
-    pub async fn forget_carried_updates(&mut self, activation: i64) -> OrcherResult<()> {
+    ///
+    /// An activation whose completion is saved and not yet applied whole
+    /// (V132) was run, whatever its worker says after: its records are kept
+    /// for the sweep that applies the completion, and `Ok(true)` says so.
+    pub async fn forget_carried_updates(&mut self, activation: i64) -> OrcherResult<bool> {
         let execution_id = self.execution_id.clone();
         let mut savepoint = self.savepoint().await?;
+        let ran: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM unfinished_completions \
+                            WHERE execution_id = $1 AND activation_seq = $2)",
+        )
+        .bind(&execution_id)
+        .bind(activation)
+        .fetch_one(&mut *savepoint)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))?;
+        if ran {
+            return Ok(true);
+        }
         sqlx::query(
             "WITH kept AS ( \
                  UPDATE carried_updates SET activation = NULL \
@@ -1963,7 +1979,8 @@ impl ActivationFence {
         savepoint
             .commit()
             .await
-            .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))
+            .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))?;
+        Ok(false)
     }
 
     /// Record that the completion of `activation` has been applied, and let

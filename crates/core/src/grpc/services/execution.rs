@@ -2212,14 +2212,20 @@ impl ExecutionService {
             } => {
                 let task_queue = fence.task_queue().to_string();
                 let mut fence = fence;
-                if let Err(e) = fence.forget_carried_updates(activation).await {
-                    // Left for the sweep; recorded again as they go out again.
-                    warn!(
-                        execution_id = %execution_id,
-                        error = %e,
-                        "Could not forget the updates a handed-back activation carried"
-                    );
-                }
+                // Its completion saved, the activation ran: what it carried
+                // stays carried, for the sweep that applies the completion.
+                let ran = match fence.forget_carried_updates(activation).await {
+                    Ok(ran) => ran,
+                    Err(e) => {
+                        // Left for the sweep; recorded again as they go out again.
+                        warn!(
+                            execution_id = %execution_id,
+                            error = %e,
+                            "Could not forget the updates a handed-back activation carried"
+                        );
+                        false
+                    }
+                };
                 let released = match &refusal {
                     // Recorded with the release, so the run shows as blocked
                     // for as long as workers refuse it.
@@ -2270,11 +2276,13 @@ impl ExecutionService {
                 // Questions this engine sent out in it, still unanswered, can
                 // go out again: handed back unrun, it carries them to no
                 // worker, and the next activation may be handed out elsewhere.
-                if let Some(queries) = &self.pending_queries {
-                    queries.uncarry(execution_id, activation);
-                }
-                if let Some(updates) = &self.pending_updates {
-                    updates.uncarry(execution_id, activation);
+                if !ran {
+                    if let Some(queries) = &self.pending_queries {
+                        queries.uncarry(execution_id, activation);
+                    }
+                    if let Some(updates) = &self.pending_updates {
+                        updates.uncarry(execution_id, activation);
+                    }
                 }
                 self.give_back_permit(
                     organization_id,
@@ -3298,11 +3306,19 @@ impl ExecutionService {
         // event never sent, a task never scheduled. Until the completion is
         // applied whole the run is not handed out, and a sweep applies it
         // again, as the worker sent it (`finish_unfinished_completions`).
+        // So is one command with answers to updates: they are journaled
+        // after it, and a value without the update its handler ran would
+        // be the same loss.
         let unsaved = match (fence.as_ref(), activation) {
-            (Some(fence), Some(activation)) if req.commands.len() > 1 => fence
-                .save_unfinished(activation, caller, &prost::Message::encode_to_vec(&req))
-                .await
-                .err(),
+            (Some(fence), Some(activation))
+                if req.commands.len() > 1
+                    || (!req.commands.is_empty() && !req.update_results.is_empty()) =>
+            {
+                fence
+                    .save_unfinished(activation, caller, &prost::Message::encode_to_vec(&req))
+                    .await
+                    .err()
+            }
             _ => None,
         };
         if let Some(e) = unsaved {
