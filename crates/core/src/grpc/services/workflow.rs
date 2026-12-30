@@ -235,6 +235,13 @@ fn check_payload(limits: &PayloadLimits, what: &str, size: usize) -> Result<(), 
     limits.check(what, size).map_err(Status::invalid_argument)
 }
 
+/// The answer to a query or update asked of, or waiting on, an engine that
+/// is stopping, with no activation to carry it: UNAVAILABLE, which the SDKs
+/// retry, so it reaches another engine.
+fn question_on_a_stopping_engine() -> Status {
+    Status::unavailable("this engine is stopping; ask again")
+}
+
 impl WorkflowService {
     /// Create a new WorkflowService
     ///
@@ -398,6 +405,34 @@ impl WorkflowService {
     /// Get the shared workflow completion notifier for wiring to ExecutionService
     pub fn completion_notifier(&self) -> WorkflowCompletionNotifier {
         self.workflow_completion_notifier.clone()
+    }
+
+    /// Whether this engine is stopping; see
+    /// [`result_waits_stopper`](Self::result_waits_stopper).
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Wait up to `timeout` for `answer`, or until this engine starts
+    /// stopping, which ends the first wait after it (`stop_seen`) early, so
+    /// that the caller is told at once rather than at its next recheck.
+    async fn wait_or_stop<A: Clone>(
+        &self,
+        answer: &mut tokio::sync::watch::Receiver<Option<A>>,
+        stop_seen: &mut bool,
+        timeout: std::time::Duration,
+    ) -> Option<A> {
+        if *stop_seen {
+            return wait_for_answer(answer, timeout).await;
+        }
+        let mut stopping = self.stopping.subscribe();
+        tokio::select! {
+            found = wait_for_answer(answer, timeout) => found,
+            _ = stopping.wait_for(|stopping| *stopping) => {
+                *stop_seen = true;
+                None
+            }
+        }
     }
 
     /// Called when this engine is stopping: every client waiting here on a
@@ -2429,6 +2464,13 @@ impl WorkflowServiceTrait for WorkflowService {
             )));
         }
 
+        // Stopping, this engine hands out no more activations, so nothing it
+        // keeps waiting would be carried: asked again, the client reaches
+        // another engine.
+        if self.is_stopping() {
+            return Err(question_on_a_stopping_engine());
+        }
+
         // Generate unique query ID
         let query_id = uuid::Uuid::new_v4().to_string();
 
@@ -2483,15 +2525,31 @@ impl WorkflowServiceTrait for WorkflowService {
         // changes: only the owner hands out the activation that carries it.
         let timeout = tokio::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS);
         let deadline = std::time::Instant::now() + timeout;
+        let mut stop_seen = false;
         let answered = loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break None;
             }
-            if let Some(found) = wait_for_answer(&mut answer, left.min(OWNER_RECHECK)).await {
+            if let Some(found) = self
+                .wait_or_stop(&mut answer, &mut stop_seen, left.min(OWNER_RECHECK))
+                .await
+            {
                 break Some(found);
             }
             let Some(forwarder) = &self.owner_forwarder else {
+                // One engine, stopping: no activation will carry it.
+                if stop_seen
+                    && self
+                        .pending_queries
+                        .waits_uncarried(&execution.execution_id, &query_id)
+                    && self
+                        .pending_queries
+                        .take_back(&execution.execution_id, &query_id)
+                {
+                    leaving.taken_back();
+                    return Err(question_on_a_stopping_engine());
+                }
                 continue;
             };
             if let Some(carried) = self
@@ -2523,6 +2581,16 @@ impl WorkflowServiceTrait for WorkflowService {
                     .pending_queries
                     .waits_uncarried(&execution.execution_id, &query_id)
                 {
+                    // Stopping, it would wait for an activation this engine
+                    // no longer hands out: asked again, it reaches another.
+                    if stop_seen
+                        && self
+                            .pending_queries
+                            .take_back(&execution.execution_id, &query_id)
+                    {
+                        leaving.taken_back();
+                        return Err(question_on_a_stopping_engine());
+                    }
                     self.ask_for_activation(&execution).await;
                 }
                 continue;
@@ -2703,6 +2771,11 @@ impl WorkflowServiceTrait for WorkflowService {
             )));
         }
 
+        // As a query is, when this engine is stopping.
+        if self.is_stopping() {
+            return Err(question_on_a_stopping_engine());
+        }
+
         // Generate update_id (use client-provided for idempotency, or generate)
         let update_id = if req.update_id.is_empty() {
             uuid::Uuid::new_v4().to_string()
@@ -2761,15 +2834,35 @@ impl WorkflowServiceTrait for WorkflowService {
         // the run's owner while no activation has carried it, as a query is.
         let timeout = tokio::time::Duration::from_secs(DEFAULT_UPDATE_TIMEOUT_SECS);
         let deadline = std::time::Instant::now() + timeout;
+        let mut stop_seen = false;
         let answered = loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break None;
             }
-            if let Some(found) = wait_for_answer(&mut answer, left.min(OWNER_RECHECK)).await {
+            if let Some(found) = self
+                .wait_or_stop(&mut answer, &mut stop_seen, left.min(OWNER_RECHECK))
+                .await
+            {
                 break Some(found);
             }
             let Some(forwarder) = &self.owner_forwarder else {
+                // One engine, stopping: no activation will carry it, unless
+                // one did, whose worker may still answer it.
+                if stop_seen
+                    && self
+                        .pending_updates
+                        .waits_uncarried(&execution.execution_id, &update_id)
+                    && !self
+                        .pending_updates
+                        .waits_carried_once(&execution.execution_id, &update_id)
+                    && self
+                        .pending_updates
+                        .take_back(&execution.execution_id, &update_id)
+                {
+                    leaving.taken_back();
+                    return Err(question_on_a_stopping_engine());
+                }
                 continue;
             };
             if let Some((carried, journal)) = self
@@ -2837,6 +2930,20 @@ impl WorkflowServiceTrait for WorkflowService {
                     .pending_updates
                     .waits_uncarried(&execution.execution_id, &update_id)
                 {
+                    // Stopping, as a query is, but only an update no worker
+                    // may run: one that may still be answered waits for it.
+                    if stop_seen
+                        && !stays
+                        && !self
+                            .pending_updates
+                            .waits_carried_once(&execution.execution_id, &update_id)
+                        && self
+                            .pending_updates
+                            .take_back(&execution.execution_id, &update_id)
+                    {
+                        leaving.taken_back();
+                        return Err(question_on_a_stopping_engine());
+                    }
                     self.ask_for_activation(&execution).await;
                 }
                 continue;
