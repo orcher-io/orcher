@@ -1,0 +1,20 @@
+apiVersion: v2
+name: orcher
+description: The Orcher workflow engine, clustered, on an external PostgreSQL.
+type: application
+# The chart's own version. It is 0.x until engine 1.0: until then a value
+# may still be renamed in a minor version, and UPGRADING says so.
+version: 0.1.0
+# The engine version the chart installs by default. The release PR moves it
+# (the marker below, release-please's generic updater).
+appVersion: "0.7.23" # x-release-please-version
+home: https://github.com/orcher-io/orcher
+sources:
+  - https://github.com/orcher-io/orcher/tree/main/charts/orcher
+keywords:
+  - workflow
+  - orchestration
+  - durable-execution
+maintainers:
+  - name: Orcher
+    url: https://github.com/orcher-io

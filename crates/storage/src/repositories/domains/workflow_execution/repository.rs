@@ -806,16 +806,276 @@ pub enum ResetOutcome {
 }
 
 /// The most answers [`WorkflowExecutionRepository::save_answers`] keeps for
-/// one run at once. An answer past it, or past [`MAX_SAVED_ANSWER_BYTES`], is
-/// not kept, and its question times out, as one the worker did not answer.
-pub const MAX_SAVED_ANSWERS: i64 = 64;
+/// one run at once: as many questions as may wait on an engine. An answer
+/// past it, or past [`MAX_SAVED_ANSWER_BYTES`], is not kept. An update's is
+/// kept without its answer, as a record that the update ran
+/// ([`KeptAnswer::Ran`]), so that it is not sent out again.
+pub const MAX_SAVED_ANSWERS: i64 = 256;
 
 /// The most bytes of answers kept for one run at once.
 pub const MAX_SAVED_ANSWER_BYTES: i64 = 8 << 20;
 
+/// The most rows kept for one run at once, records of updates that ran
+/// without their answer included. Past it, nothing more is kept.
+pub const MAX_SAVED_ANSWER_ROWS: i64 = 4 * MAX_SAVED_ANSWERS;
+
 /// How long an answer kept for another engine is kept untaken. A question
 /// waits at most 30 seconds.
 pub const SAVED_ANSWERS_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The kind of a query's answer kept for another engine.
+pub const ANSWER_KIND_QUERY: i16 = 1;
+/// The kind of an update's answer kept for another engine.
+pub const ANSWER_KIND_UPDATE: i16 = 2;
+
+/// An answer kept for the engine where its question waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptAnswer {
+    /// The worker's answer, encoded.
+    Answer(Vec<u8>),
+    /// The update ran, but its answer was past what a run may keep.
+    Ran,
+}
+
+/// The longest question id an engine takes, in bytes. A caller chooses an
+/// update's id; one past this, or with a NUL character, which a database
+/// text cannot hold, is refused before it is asked, so no answer can be for
+/// it.
+pub const MAX_QUESTION_ID_BYTES: usize = 1024;
+
+/// Whether `id` can name a question: at most [`MAX_QUESTION_ID_BYTES`], and
+/// no NUL character.
+pub fn question_id_is_usable(id: &str) -> bool {
+    id.len() <= MAX_QUESTION_ID_BYTES && !id.contains('\0')
+}
+
+/// Keep `answers` of `kind` to questions of the run `execution_id`, from
+/// activation `activation`, through `executor`, in one statement; see
+/// [`WorkflowExecutionRepository::save_answers`]. An answer whose id no
+/// question can have ([`question_id_is_usable`]) is left out: nothing waits
+/// for it.
+async fn keep_answers_on(
+    executor: &mut sqlx::PgConnection,
+    execution_id: &str,
+    activation: i64,
+    kind: i16,
+    answers: &[(String, Vec<u8>)],
+) -> OrcherResult<()> {
+    // No more than a run may keep rows of are looked at.
+    let (ids, encoded): (Vec<&str>, Vec<&[u8]>) = answers
+        .iter()
+        .filter(|(id, _)| question_id_is_usable(id))
+        .take(MAX_SAVED_ANSWER_ROWS as usize)
+        .map(|(id, answer)| (id.as_str(), answer.as_slice()))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer) \
+         SELECT $1, $2, given.id, $4, \
+                CASE WHEN kept.n + given.nth <= $6 \
+                      AND kept.bytes + given.bytes_so_far <= $7 THEN given.answer END \
+         FROM (SELECT COUNT(*) FILTER (WHERE answer IS NOT NULL) AS n, COUNT(*) AS rows, \
+                      COALESCE(SUM(octet_length(answer)), 0) AS bytes \
+               FROM question_answers WHERE execution_id = $1) kept, \
+              (SELECT id, answer, nth, \
+                      SUM(octet_length(answer)) OVER (ORDER BY nth) AS bytes_so_far \
+               FROM UNNEST($3::text[], $5::bytea[]) WITH ORDINALITY AS a(id, answer, nth)) given \
+         WHERE kept.rows + given.nth <= $8 \
+           AND ($2 = $9 OR (kept.n + given.nth <= $6 \
+                            AND kept.bytes + given.bytes_so_far <= $7)) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(execution_id)
+    .bind(kind)
+    .bind(&ids)
+    .bind(activation)
+    .bind(&encoded)
+    .bind(MAX_SAVED_ANSWERS)
+    .bind(MAX_SAVED_ANSWER_BYTES)
+    .bind(MAX_SAVED_ANSWER_ROWS)
+    .bind(ANSWER_KIND_UPDATE)
+    .execute(&mut *executor)
+    .await
+    .map_err(|e| OrcherError::internal(format!("Failed to keep answers: {e}")))?;
+    Ok(())
+}
+
+/// Keep `answers` of `kind` of the run `execution_id` through `conn`, in a
+/// caller's transaction, as [`WorkflowExecutionRepository::save_answers`]
+/// does.
+pub async fn keep_answers_with(
+    conn: &mut sqlx::PgConnection,
+    execution_id: &str,
+    activation: i64,
+    kind: i16,
+    answers: &[(String, Vec<u8>)],
+) -> OrcherResult<()> {
+    keep_answers_on(conn, execution_id, activation, kind, answers).await
+}
+
+/// The most updates a run keeps records of as carried at once
+/// ([`WorkflowExecutionRepository::carry_updates`]): four times as many as
+/// may wait on an engine for one organization by default.
+pub const MAX_CARRIED_UPDATES: i64 = 1024;
+
+/// The most bytes of arguments of updates a run keeps records of as carried
+/// at once: twice the largest message an engine takes, so that any one
+/// update fits once the run's others are answered.
+pub const MAX_CARRIED_UPDATE_BYTES: i64 = 64 << 20;
+
+/// How long the record of an update carried and not answered is kept: past
+/// the longest an activation may run (a day, by default), and its handler's
+/// caller long gone.
+pub const CARRIED_UPDATES_KEPT_FOR: std::time::Duration =
+    std::time::Duration::from_secs(2 * 24 * 3600);
+
+/// An update as an activation carried it, recorded when it went out: what
+/// its `UpdateAccepted` journal entry needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedUpdate {
+    /// The update's id.
+    pub update_id: String,
+    /// Its type.
+    pub update_type: String,
+    /// Its arguments.
+    pub args: Vec<u8>,
+}
+
+/// Record through `conn` that activation `activation` of the run
+/// `execution_id` carries `updates`, `(id, type, args)`, in one statement.
+/// The run's records are bounded by [`MAX_CARRIED_UPDATES`] and
+/// [`MAX_CARRIED_UPDATE_BYTES`]; an update past them is not recorded. One
+/// recorded already, carried again, is recorded as carried by `activation`
+/// and keeps its first type and arguments: one update id is one update.
+/// Returns the updates recorded, as recorded, which are what the activation
+/// must carry.
+async fn carry_updates_on(
+    conn: &mut sqlx::PgConnection,
+    execution_id: &str,
+    activation: i64,
+    updates: &[(&str, &str, &[u8])],
+) -> OrcherResult<Vec<CarriedUpdate>> {
+    let mut ids = Vec::with_capacity(updates.len());
+    let mut types = Vec::with_capacity(updates.len());
+    let mut args = Vec::with_capacity(updates.len());
+    for (id, update_type, update_args) in updates {
+        if question_id_is_usable(id) && !ids.contains(id) {
+            ids.push(*id);
+            types.push(*update_type);
+            args.push(*update_args);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let recorded: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "WITH have AS ( \
+             SELECT COUNT(*) AS n, COALESCE(SUM(octet_length(args)), 0) AS bytes \
+             FROM carried_updates \
+             WHERE execution_id = $1 AND NOT (update_id = ANY($3::text[]))), \
+         given AS ( \
+             SELECT id, update_type, args, nth, \
+                    SUM(octet_length(args)) OVER (ORDER BY nth) AS bytes_so_far \
+             FROM UNNEST($3::text[], $4::text[], $5::bytea[]) WITH ORDINALITY \
+                  AS g(id, update_type, args, nth)) \
+         INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args) \
+         SELECT $1, given.id, $2, given.update_type, given.args FROM given, have \
+         WHERE have.n + given.nth <= $6 AND have.bytes + given.bytes_so_far <= $7 \
+         ON CONFLICT (execution_id, update_id) DO UPDATE \
+         SET earlier_may_run = carried_updates.earlier_may_run \
+                 OR (carried_updates.activation IS NOT NULL \
+                     AND carried_updates.activation <> EXCLUDED.activation), \
+             activation = EXCLUDED.activation, carried_at = NOW() \
+         RETURNING update_id, update_type, args",
+    )
+    .bind(execution_id)
+    .bind(activation)
+    .bind(&ids)
+    .bind(&types)
+    .bind(&args)
+    .bind(MAX_CARRIED_UPDATES)
+    .bind(MAX_CARRIED_UPDATE_BYTES)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| OrcherError::internal(format!("Failed to record carried updates: {e}")))?;
+    Ok(recorded
+        .into_iter()
+        .map(|(update_id, update_type, args)| CarriedUpdate {
+            update_id,
+            update_type,
+            args,
+        })
+        .collect())
+}
+
+/// Take through `conn`, in a caller's transaction, the records of the
+/// updates `ids` of the run `execution_id` carried by an activation: removed
+/// as taken, so that an update is journaled as answered once.
+pub async fn take_carried_updates_with(
+    conn: &mut sqlx::PgConnection,
+    execution_id: &str,
+    ids: &[&str],
+) -> OrcherResult<Vec<CarriedUpdate>> {
+    let ids: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| question_id_is_usable(id))
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let taken: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "DELETE FROM carried_updates \
+         WHERE execution_id = $1 AND update_id = ANY($2::text[]) \
+         RETURNING update_id, update_type, args",
+    )
+    .bind(execution_id)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| OrcherError::internal(format!("Failed to read carried updates: {e}")))?;
+    Ok(taken
+        .into_iter()
+        .map(|(update_id, update_type, args)| CarriedUpdate {
+            update_id,
+            update_type,
+            args,
+        })
+        .collect())
+}
+
+/// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], and
+/// records of carried updates past [`CARRIED_UPDATES_KEPT_FOR`], at most
+/// `limit` of each; rows another statement holds are left for the next
+/// sweep. Returns the most deleted of either.
+pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> {
+    let carried = sqlx::query(
+        "DELETE FROM carried_updates WHERE ctid IN \
+         (SELECT ctid FROM carried_updates \
+          WHERE carried_at < NOW() - make_interval(secs => $1) \
+          LIMIT $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(CARRIED_UPDATES_KEPT_FOR.as_secs_f64())
+    .bind(limit)
+    .execute(pool)
+    .await
+    .map_err(|e| OrcherError::internal(format!("Failed to sweep carried updates: {e}")))?
+    .rows_affected();
+    let swept = sqlx::query(
+        "DELETE FROM question_answers WHERE ctid IN \
+         (SELECT ctid FROM question_answers \
+          WHERE saved_at < NOW() - make_interval(secs => $1) \
+          LIMIT $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(SAVED_ANSWERS_KEPT_FOR.as_secs_f64())
+    .bind(limit)
+    .execute(pool)
+    .await
+    .map_err(|e| OrcherError::internal(format!("Failed to sweep kept answers: {e}")))?;
+    Ok(swept.rows_affected().max(carried))
+}
 
 /// Where an activation of a run stands, for a question it carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1225,8 +1485,33 @@ pub struct ActivationFence {
     namespace: String,
     cancel_requested_at: Option<Timestamptz>,
     workflow_id: Option<String>,
+    /// The database the fence was entered on, the execution's own.
+    pool: PgPool,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
+
+/// A completion saved before it was applied and not applied whole (V132);
+/// see [`WorkflowExecutionRepository::take_unfinished_completions`].
+#[derive(Debug, Clone)]
+pub struct UnfinishedCompletion {
+    /// The run it completes.
+    pub execution_id: String,
+    /// The activation it completes.
+    pub activation: i64,
+    /// The organization that sent it.
+    pub organization_id: Option<Uuid>,
+    /// The completion as the worker sent it, encoded.
+    pub request: Vec<u8>,
+    /// How often a sweep has taken it, this time included.
+    pub attempts: i32,
+    /// Whether its run is still open. A run that has ended since (cancelled,
+    /// terminated, or deleted) takes no more of its completions.
+    pub run_live: bool,
+}
+
+/// A row of `unfinished_completions` as a sweep takes it: run, activation,
+/// organization, request, attempts, and whether the run is still open.
+type UnfinishedCompletionRow = (String, i64, Option<Uuid>, Vec<u8>, i32, bool);
 
 /// What renewing an activation's claim did; see [`ActivationFence::renewed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1344,6 +1629,47 @@ pub struct ClaimFor<'a> {
 }
 
 impl ActivationFence {
+    /// Save the completion of `activation`, as `request` encodes it, before
+    /// any of it is applied (V132). Committed at once, outside the fence's
+    /// transaction, so it outlives an engine that stops part way; removed by
+    /// [`applied`](Self::applied), in the transaction that records the
+    /// activation applied. Until then the execution is neither claimed nor
+    /// released (see `fence_free`), and
+    /// [`WorkflowExecutionRepository::take_unfinished_completions`] hands it
+    /// to a sweep that applies it again. Saved again for the same activation,
+    /// as the sweep or a worker's retry does, it keeps its attempts and
+    /// backoff; for another, it replaces the one before.
+    pub async fn save_unfinished(
+        &self,
+        activation: i64,
+        organization_id: Option<Uuid>,
+        request: &[u8],
+    ) -> OrcherResult<()> {
+        sqlx::query(
+            "INSERT INTO unfinished_completions \
+               (execution_id, activation_seq, organization_id, request) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (execution_id) DO UPDATE \
+             SET activation_seq = EXCLUDED.activation_seq, \
+                 organization_id = EXCLUDED.organization_id, \
+                 request = EXCLUDED.request, \
+                 attempts = CASE WHEN unfinished_completions.activation_seq = EXCLUDED.activation_seq \
+                     THEN unfinished_completions.attempts ELSE 0 END, \
+                 saved_at = CASE WHEN unfinished_completions.activation_seq = EXCLUDED.activation_seq \
+                     THEN unfinished_completions.saved_at ELSE NOW() END, \
+                 next_attempt_at = CASE WHEN unfinished_completions.activation_seq = EXCLUDED.activation_seq \
+                     THEN unfinished_completions.next_attempt_at ELSE NOW() END",
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .bind(organization_id)
+        .bind(request)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to save the completion: {e}")))?;
+        Ok(())
+    }
+
     /// The number of the activation most recently handed out.
     pub fn current(&self) -> i64 {
         self.current
@@ -1600,6 +1926,63 @@ impl ActivationFence {
         Ok(renewal)
     }
 
+    /// A savepoint in the transaction that [`applied`](Self::applied)
+    /// commits: what is written through it is kept if and only if the
+    /// activation is recorded as completed. Not committed, it is rolled back,
+    /// and the fence can still [`abandon`](Self::abandon) the activation.
+    pub async fn savepoint(&mut self) -> OrcherResult<sqlx::Transaction<'_, sqlx::Postgres>> {
+        sqlx::Connection::begin(&mut *self.tx)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to begin a savepoint: {e}")))
+    }
+
+    /// Take activation `activation`, handed back unrun
+    /// ([`abandon`](Self::abandon), [`refused`](Self::refused)), off the
+    /// records of the updates it carried, in the transaction that hands it
+    /// back. A record no other activation that may run its update is on is
+    /// deleted: no worker has the update, and it goes out again with a later
+    /// activation, recorded again then. One an earlier activation may run
+    /// (it completed, or was taken from its worker) is kept. Done twice, the
+    /// second changes nothing.
+    ///
+    /// An activation whose completion is saved and not yet applied whole
+    /// (V132) was run, whatever its worker says after: its records are kept
+    /// for the sweep that applies the completion, and `Ok(true)` says so.
+    pub async fn forget_carried_updates(&mut self, activation: i64) -> OrcherResult<bool> {
+        let execution_id = self.execution_id.clone();
+        let mut savepoint = self.savepoint().await?;
+        let ran: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM unfinished_completions \
+                            WHERE execution_id = $1 AND activation_seq = $2)",
+        )
+        .bind(&execution_id)
+        .bind(activation)
+        .fetch_one(&mut *savepoint)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))?;
+        if ran {
+            return Ok(true);
+        }
+        sqlx::query(
+            "WITH kept AS ( \
+                 UPDATE carried_updates SET activation = NULL \
+                 WHERE execution_id = $1 AND activation = $2 AND earlier_may_run \
+                 RETURNING 1) \
+             DELETE FROM carried_updates \
+             WHERE execution_id = $1 AND activation = $2 AND NOT earlier_may_run",
+        )
+        .bind(&execution_id)
+        .bind(activation)
+        .execute(&mut *savepoint)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))?;
+        savepoint
+            .commit()
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to forget carried updates: {e}")))?;
+        Ok(false)
+    }
+
     /// Record that the completion of `activation` has been applied, and let
     /// the next completion of this execution in.
     ///
@@ -1691,6 +2074,19 @@ impl ActivationFence {
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record the activation: {e}")))?;
+        // Applied whole: the saved completion is done with, in the same
+        // transaction (V132).
+        sqlx::query(
+            "DELETE FROM unfinished_completions \
+             WHERE execution_id = $1 AND activation_seq <= $2",
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to forget the saved completion: {e}"))
+        })?;
         self.tx
             .commit()
             .await
@@ -1716,9 +2112,28 @@ impl ActivationFence {
 /// completed only at the end; an execution claimed or released in between
 /// would be handed out again and replay a journal only partly written. A row
 /// found fenced is skipped; the next poll or sweep finds it again.
+///
+/// Nor is one whose completion was saved and not yet applied whole (V132):
+/// the engine applying it stopped, or a write failed, part way. The sweep
+/// applies the rest first (see
+/// [`WorkflowExecutionRepository::take_unfinished_completions`]).
+/// That the run `alias` has no completion saved and not yet applied whole
+/// (V132). [`fence_free`] refuses such a run as well, but a claim's choice
+/// of candidates, ordered and limited, must leave it out first: otherwise
+/// the runs held this way, oldest first, fill every batch and are then
+/// refused, and the runs behind them are never reached, as while a
+/// database is down and many completions wait for it.
+fn not_held_for_a_saved_completion(alias: &str) -> String {
+    // A hashed filter, read once per statement, rather than a join the
+    // planner may choose to drive the claim's own reading of the runs.
+    format!("{alias}.execution_id NOT IN (SELECT u.execution_id FROM unfinished_completions u)")
+}
+
 fn fence_free(alias: &str) -> String {
     format!(
-        "pg_try_advisory_xact_lock(hashtextextended('orcher.activation:' || {alias}.execution_id, 0))"
+        "(NOT EXISTS (SELECT 1 FROM unfinished_completions u \
+                      WHERE u.execution_id = {alias}.execution_id) \
+          AND pg_try_advisory_xact_lock(hashtextextended('orcher.activation:' || {alias}.execution_id, 0)))"
     )
 }
 
@@ -3475,6 +3890,127 @@ impl WorkflowExecutionRepository {
         Ok(released)
     }
 
+    /// Completions saved and not applied whole (V132) whose run is on this
+    /// node's shards, due to be applied again: at most `limit`, saved at
+    /// least `settle_secs` ago, so one still being applied is left to the
+    /// engine applying it. Each one taken is put off by a backoff that
+    /// doubles with its attempts, up to a minute, so a sweep that fails on it
+    /// tries again later and two sweeps do not take it at once. One whose run
+    /// no longer exists is taken too, to be forgotten.
+    pub async fn take_unfinished_completions(
+        &self,
+        limit: i64,
+        settle_secs: f64,
+    ) -> OrcherResult<Vec<UnfinishedCompletion>> {
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        let sql = format!(
+            r#"
+            UPDATE unfinished_completions u
+            SET attempts = u.attempts + 1,
+                next_attempt_at = NOW() + make_interval(secs => LEAST(60, power(2, u.attempts)))
+            FROM (
+                SELECT c.execution_id, COALESCE({live}, FALSE) AS run_live
+                FROM unfinished_completions c
+                LEFT JOIN workflow_executions w ON w.execution_id = c.execution_id
+                WHERE c.next_attempt_at <= NOW()
+                  AND c.saved_at <= NOW() - make_interval(secs => $2)
+                  AND {shard}
+                ORDER BY c.next_attempt_at
+                LIMIT $1
+                FOR UPDATE OF c SKIP LOCKED
+            ) AS due
+            WHERE u.execution_id = due.execution_id
+            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts,
+                      due.run_live
+            "#,
+            shard = shard_predicate("w", 3),
+            live = STILL_LIVE,
+        );
+        let mut taken = Vec::new();
+        for &pool in &pools {
+            let rows: Vec<UnfinishedCompletionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                .bind(limit)
+                .bind(settle_secs)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to take unfinished completions: {e}"))
+                })?;
+            taken.extend(rows.into_iter().map(
+                |(execution_id, activation, organization_id, request, attempts, run_live)| {
+                    UnfinishedCompletion {
+                        execution_id,
+                        activation,
+                        organization_id,
+                        request,
+                        attempts,
+                        run_live,
+                    }
+                },
+            ));
+        }
+        Ok(taken)
+    }
+
+    /// Forget the saved completion of `activation` of `execution_id`, if it
+    /// is still the one saved: it has been applied, or can no longer be (its
+    /// run has ended or is gone).
+    pub async fn forget_unfinished_completion(
+        &self,
+        execution_id: &str,
+        activation: i64,
+    ) -> OrcherResult<()> {
+        for pool in self.pools_for_execution(execution_id) {
+            sqlx::query(
+                "DELETE FROM unfinished_completions \
+                 WHERE execution_id = $1 AND activation_seq = $2",
+            )
+            .bind(execution_id)
+            .bind(activation)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to forget a saved completion: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Try the saved completion of `activation` of `execution_id` again in
+    /// `after_secs`, without counting the try just made: it failed because a
+    /// database does not answer, which says nothing of the completion.
+    pub async fn postpone_unfinished_completion(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        after_secs: f64,
+    ) -> OrcherResult<()> {
+        for pool in self.pools_for_execution(execution_id) {
+            sqlx::query(
+                "UPDATE unfinished_completions \
+                 SET attempts = GREATEST(attempts - 1, 0), \
+                     next_attempt_at = NOW() + make_interval(secs => $3) \
+                 WHERE execution_id = $1 AND activation_seq = $2",
+            )
+            .bind(execution_id)
+            .bind(activation)
+            .bind(after_secs)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to postpone a saved completion: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// When the next delayed run on this node's shards is due, if any is
     /// waiting: what [`release_due_starts`](Self::release_due_starts) sleeps
     /// until.
@@ -4242,6 +4778,7 @@ impl WorkflowExecutionRepository {
                     namespace,
                     cancel_requested_at,
                     workflow_id,
+                    pool: pool.clone(),
                     _slot: slot,
                 }
             },
@@ -5916,6 +6453,7 @@ impl WorkflowExecutionRepository {
                   AND {holder}
                   AND {shard}
                   AND {key_filter}
+                  AND {unsaved}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 LIMIT 1
@@ -5980,6 +6518,7 @@ impl WorkflowExecutionRepository {
             "#
                     ),
                     shard = shard_predicate("workflow_executions", 5),
+                    unsaved = not_held_for_a_saved_completion("workflow_executions"),
                     due = START_DUE,
                     release = release_predicate("$9", "$4", "$3", sql_bool(candidates)),
                     moving_to = moving_to("$9", "we."),
@@ -6464,13 +7003,14 @@ impl WorkflowExecutionRepository {
 
     /// Keep a worker's `answers` to questions of the run `execution_id` that
     /// do not wait on this engine, for the engine where they wait to take
-    /// with [`saved_answer`](Self::saved_answer). `kind` tells queries (1)
-    /// from updates (2); each answer is `(question id, encoded result)`, from
-    /// activation `activation`. Kept before the activation counts as
-    /// completed, so that an engine that sees it completed and finds no
-    /// answer knows none came. A run keeps at most [`MAX_SAVED_ANSWERS`]
-    /// ([`MAX_SAVED_ANSWER_BYTES`]);
-    /// an answer kept already is not replaced, and old ones are swept.
+    /// with [`take_saved_answer`](Self::take_saved_answer). `kind` is
+    /// [`ANSWER_KIND_QUERY`] or [`ANSWER_KIND_UPDATE`]; each answer is
+    /// `(question id, encoded result)`, from activation `activation`. A
+    /// completion keeps them with [`ActivationFence::keep_answers`] instead,
+    /// in the transaction that records it completed. A run keeps at most
+    /// [`MAX_SAVED_ANSWERS`] and [`MAX_SAVED_ANSWER_BYTES`]; an update's
+    /// answer past them is kept as [`KeptAnswer::Ran`], a query's not at
+    /// all. An answer kept already is not replaced.
     pub async fn save_answers(
         &self,
         execution_id: &str,
@@ -6481,53 +7021,26 @@ impl WorkflowExecutionRepository {
         let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
             return Ok(());
         };
-        let failed = |e: sqlx::Error| OrcherError::internal(format!("Failed to keep answers: {e}"));
-        sqlx::query(
-            "DELETE FROM question_answers WHERE ctid IN \
-             (SELECT ctid FROM question_answers \
-              WHERE saved_at < NOW() - make_interval(secs => $1) LIMIT 100)",
-        )
-        .bind(SAVED_ANSWERS_KEPT_FOR.as_secs_f64())
-        .execute(pool)
-        .await
-        .map_err(failed)?;
-        for (question_id, answer) in answers {
-            sqlx::query(
-                "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer) \
-                 SELECT $1, $2, $3, $4, $5 \
-                 FROM (SELECT COUNT(*) AS n, COALESCE(SUM(octet_length(answer)), 0) AS bytes \
-                       FROM question_answers WHERE execution_id = $1) kept \
-                 WHERE kept.n < $6 AND kept.bytes + octet_length($5) <= $7 \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(execution_id)
-            .bind(kind)
-            .bind(question_id)
-            .bind(activation)
-            .bind(answer)
-            .bind(MAX_SAVED_ANSWERS)
-            .bind(MAX_SAVED_ANSWER_BYTES)
-            .execute(pool)
+        let mut conn = pool
+            .acquire()
             .await
-            .map_err(failed)?;
-        }
-        Ok(())
+            .map_err(|e| OrcherError::internal(format!("Failed to keep answers: {e}")))?;
+        keep_answers_on(&mut conn, execution_id, activation, kind, answers).await
     }
 
-    /// Take the answer kept by [`save_answers`](Self::save_answers) for the
-    /// question `question_id` of `kind` of the run `execution_id`: the
-    /// activation it came from, and the encoded result. Removed as taken.
+    /// Take the answer kept for the question `question_id` of `kind` of the
+    /// run `execution_id`. Removed as taken.
     pub async fn take_saved_answer(
         &self,
         execution_id: &str,
         kind: i16,
         question_id: &str,
-    ) -> OrcherResult<Option<(i64, Vec<u8>)>> {
+    ) -> OrcherResult<Option<KeptAnswer>> {
         for pool in self.pools_for_execution(execution_id) {
-            let taken: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            let taken: Option<Option<Vec<u8>>> = sqlx::query_scalar(
                 "DELETE FROM question_answers \
                  WHERE execution_id = $1 AND kind = $2 AND question_id = $3 \
-                 RETURNING activation, answer",
+                 RETURNING answer",
             )
             .bind(execution_id)
             .bind(kind)
@@ -6535,8 +7048,75 @@ impl WorkflowExecutionRepository {
             .fetch_optional(pool)
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to read a kept answer: {e}")))?;
-            if taken.is_some() {
-                return Ok(taken);
+            if let Some(answer) = taken {
+                return Ok(Some(answer.map_or(KeptAnswer::Ran, KeptAnswer::Answer)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Record that activation `activation` of the run `execution_id`, about
+    /// to go out, carries `updates`, `(id, type, args)`, so that whichever
+    /// engine takes the worker's answer journals the update; see
+    /// [`carry_updates_on`]. Returns the updates recorded, as recorded: an
+    /// update not among them must not go out with the activation, and one
+    /// among them goes out as recorded.
+    pub async fn carry_updates(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        updates: &[(&str, &str, &[u8])],
+    ) -> OrcherResult<Vec<CarriedUpdate>> {
+        let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to record carried updates: {e}")))?;
+        carry_updates_on(&mut conn, execution_id, activation, updates).await
+    }
+
+    /// Whether the update `update_id` of the run `execution_id` is recorded
+    /// as carried by an activation, and not answered: its record goes in the
+    /// transaction that journals its answer.
+    pub async fn update_carried(&self, execution_id: &str, update_id: &str) -> OrcherResult<bool> {
+        for pool in self.pools_for_execution(execution_id) {
+            let found: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM carried_updates WHERE execution_id = $1 AND update_id = $2",
+            )
+            .bind(execution_id)
+            .bind(update_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to read carried updates: {e}")))?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A transaction on the database of the run `execution_id`, with the
+    /// run's internal workflow id; `None` when the run is not found.
+    pub async fn begin_on_run(
+        &self,
+        execution_id: &str,
+    ) -> OrcherResult<Option<(sqlx::Transaction<'static, sqlx::Postgres>, String)>> {
+        for pool in self.pools_for_execution(execution_id) {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| OrcherError::internal(format!("Failed to begin: {e}")))?;
+            let workflow_id: Option<String> = sqlx::query_scalar(
+                "SELECT id::text FROM workflow_executions WHERE execution_id = $1",
+            )
+            .bind(execution_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to read a run: {e}")))?;
+            if let Some(workflow_id) = workflow_id {
+                return Ok(Some((tx, workflow_id)));
             }
         }
         Ok(None)
@@ -7453,6 +8033,7 @@ impl WorkflowExecutionRepository {
                   AND {holder}
                   AND {open_key} <> ALL($11::text[])
                   AND {shard}
+                  AND {unsaved}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 OFFSET $6
@@ -7524,6 +8105,7 @@ impl WorkflowExecutionRepository {
                 fence_free = fence_free("we"),
                 organization = organization_predicate(organization_id, "$16"),
                 shard = shard_predicate("workflow_executions", 12),
+                unsaved = not_held_for_a_saved_completion("workflow_executions"),
                 open_key = crate::repositories::handout_gate::effective_key_sql(""),
                 holder = holder_predicate("workflow_executions", "NULL::text"),
                 tier = starvation_tier(oldest_tier_only),
@@ -7820,8 +8402,10 @@ impl WorkflowExecutionRepository {
                   SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key)) \
               AND {release} \
               AND {step_ids} \
-              AND {holder}",
+              AND {holder} \
+              AND {unsaved}",
             due = START_DUE,
+            unsaved = not_held_for_a_saved_completion("workflow_executions"),
             // Not a run of a key whose cap or rate is spent: it stays on its
             // queue and waits its turn there.
             open_key = crate::repositories::handout_gate::effective_key_sql(""),

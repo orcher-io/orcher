@@ -4,8 +4,9 @@ What changes for an existing deployment or client when you move to a release,
 beyond the bug fixes listed in [CHANGELOG.md](CHANGELOG.md). Read the section
 for every release between the one you run and the one you are moving to.
 
-A change adds its note under `## Unreleased` at the top (add the heading if it
-is missing). The release pull request names that section with its version.
+A change adds its note as a file of its own in [`upgrading.d/`](upgrading.d/),
+which says how. The release pull request moves those notes here, under its
+version.
 
 ## Unreleased
 
@@ -37,28 +38,6 @@ is missing). The release pull request names that section with its version.
   run without it. Migration V130 adds a small index for this (built
   without blocking writes); run `orcher-migrate` first. An engine without
   it still works, but each query and update reads its run's whole journal.
-- **Clusters: queries and updates reach the run's engine.** With
-  clustering on, a query or update asked of an engine that did not own the
-  run waited there until it timed out, because only the owner hands out the
-  activations that carry it to a worker. Behind a balancer with two engines
-  about half of them failed. The engine that receives one now relays it to
-  the owner, with the caller's credentials, as it does completions and actor
-  calls. An owner that cannot be reached is asked nothing, and the question
-  is asked where it arrived, as before. An engine's occasional sweep of
-  every shard can hand out a run's activation without the questions waiting
-  on the owner; the owner now hands the run out again when that activation
-  completes. While engines briefly disagree on who owns a run, as one
-  starts, stops or comes back, a worker's answer can reach an engine other
-  than the one where the question waits. That engine now keeps the answer
-  (migration V133, a new table, `question_answers`; run `orcher-migrate`
-  first), and the engine where the question waits takes it from there. An
-  update answered elsewhere is never sent to a worker twice. Rolling back
-  leaves the table in place, unused.
-- **Waiting queries and updates are limited per organization.** Each
-  organization may have at most 256 queries and updates waiting on one
-  engine at once (`ORCHER_MAX_WAITING_QUESTIONS`, a whole number above 0; any other value
-  refuses to start). One more is refused at
-  once with `RESOURCE_EXHAUSTED` and a `retry-after` of 1 second.
 
 - **Shard databases: a long outage no longer stalls the others.** A run on a
   healthy database whose completion needs the one that does not answer (to
@@ -135,6 +114,16 @@ is missing). The release pull request names that section with its version.
 - **The `--coordination-mode` flag is removed.** It only logged its value.
   An engine started with it refuses the unknown flag: drop it. The
   `COORDINATION_MODE` environment variable is ignored with a warning.
+- **Actor operations are limited per organization.** Each organization may
+  have at most 10,000 actor operations, of 256 MiB in all, waiting or running
+  on one engine. Set the limits with `ORCHER_ACTOR_MAX_OPERATIONS` and
+  `ORCHER_ACTOR_MAX_OPERATION_BYTES` (a whole number above 0; any other
+  value refuses to start). A call past either limit is refused
+  with `RESOURCE_EXHAUSTED` and a `retry-after` of 1 second; an engine that is
+  stopping still answers `UNAVAILABLE`. A namespace, actor name, key or
+  operation name longer than 1 KiB is refused with `INVALID_ARGUMENT`, both
+  on a call and when a worker registers handlers.
+
 - An actor call's `timeout_ms` is honoured. Before, the engine ignored it:
   a call waited until a worker answered, or for the engine's completion
   timeout (300 seconds). Now a call is answered with status `TIMEOUT` and
@@ -145,6 +134,11 @@ is missing). The release pull request names that section with its version.
   A call whose caller hangs up is handled the same way, and a call queued
   behind its instance's earlier operations is dropped when its turn comes
   if its caller no longer waits. Before, it ran anyway.
+- **A Helm chart.** `charts/orcher` installs a cluster of engines on your own
+  PostgreSQL, with the migration as a hook, a network policy on by default,
+  and checks that refuse an install whose connections, drain time or
+  authentication would not work. See its README. The kustomize bundle in
+  `infra/k8s/deploy` stays as it is for now.
 
 ## 0.7.23
 

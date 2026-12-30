@@ -238,13 +238,25 @@ async fn run_with_id(pool: &PgPool, organization: Uuid, id: Uuid, workflow_id: &
 }
 
 /// Hand the run to a worker, as a poll does; the activation token it gets.
+///
+/// A question is registered before its asker releases the run to resume, so
+/// a claim made as soon as the question shows can meet the row locked by
+/// that release and skip it (`FOR UPDATE SKIP LOCKED`). A worker's poll is
+/// woken again by the notice that follows the release; this claim tries
+/// again, as that poll would, for up to a few seconds.
 async fn claim(repo: &WorkflowExecutionRepository, run: &Run) -> Vec<u8> {
-    let seq = repo
-        .claim_and_get_next(&run.task_queue, NAMESPACE, WORKER, 300, None, None)
-        .await
-        .expect("claim")
-        .expect("the workflow is claimable")
-        .activation_seq;
+    let mut claimed = None;
+    for _ in 0..200 {
+        claimed = repo
+            .claim_and_get_next(&run.task_queue, NAMESPACE, WORKER, 300, None, None)
+            .await
+            .expect("claim");
+        if claimed.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seq = claimed.expect("the workflow is claimable").activation_seq;
     orcher_core::grpc::activation_token::encode(&run.execution_id, seq).into_bytes()
 }
 
@@ -1109,6 +1121,12 @@ async fn an_update_handed_back_on_another_engine_goes_out_again() {
         .await
         .expect("handed back on a");
 
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        0,
+        "forgotten as handed back"
+    );
+
     let second = poll(&b_executions, &ours).await;
     assert_eq!(carried(&second), vec!["again"], "goes out again");
     b_executions
@@ -1165,4 +1183,1088 @@ async fn an_update_not_sent_out_yet_moves_to_the_runs_new_owner() {
         .await
         .expect("the new owner's worker answers");
     assert_eq!(returned(asked).await, b"moved");
+}
+
+/// Complete `activation` of `run` on `engine`, answering `updates`.
+async fn complete_answering(
+    engine: &ExecutionService,
+    run: &Run,
+    activation: &orcher_proto::orcher::v1::PollWorkflowExecutionResponse,
+    updates: Vec<UpdateResult>,
+) {
+    engine
+        .complete_workflow_execution(as_org(
+            run.organization,
+            CompleteWorkflowExecutionRequest {
+                workflow_id: run.id.to_string(),
+                execution_id: run.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                stream_entry_id: activation.stream_entry_id.clone(),
+                task_token: activation.stream_entry_id.clone().into_bytes(),
+                update_results: updates,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("completion applied");
+}
+
+/// Make `run` claimable again, as a wake-up does once its activation
+/// completed.
+async fn wake(pool: &PgPool, run: &Run) {
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_by = NULL, claimed_at = NULL, \
+         claim_timeout_at = NULL WHERE execution_id = $1",
+    )
+    .bind(&run.execution_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// An update whose activation completed on another engine is not carried by
+/// the run's next activation, however soon that is handed out: its answer
+/// is looked for first. Woken 50 ms after the completion, the next
+/// activation carried it again, though its answer was kept.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_answered_elsewhere_is_not_carried_by_the_next_activation() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&b_workflows, &ours, "once");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["once"]);
+    complete_answering(&a_executions, &ours, &first, vec![answer("once", "ran")]).await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    wake(&pool, &ours).await;
+    let next = poll(&b_executions, &ours).await;
+    assert!(
+        carried(&next).is_empty(),
+        "carried again: {:?}",
+        carried(&next)
+    );
+    assert_eq!(returned(asked).await, b"ran");
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), 1);
+}
+
+/// How many `UpdateAccepted` entries `run`'s journal has.
+async fn journaled_accepted(pool: &PgPool, run: &Run) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'UpdateAccepted'",
+    )
+    .bind(&run.execution_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// How many updates of `run` are recorded as carried.
+async fn recorded_carried(pool: &PgPool, run: &Run) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM carried_updates WHERE execution_id = $1")
+        .bind(&run.execution_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Large answers to updates an activation carried, answered on another
+/// engine, are all journaled there, accepted and completed, and reach their
+/// callers: none is refused for room.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn large_answers_to_carried_updates_are_all_journaled() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let ids: Vec<String> = (0..10).map(|i| format!("big-{i}")).collect();
+    let asked: Vec<_> = ids.iter().map(|id| ask(&b_workflows, &ours, id)).collect();
+    updates_waiting(&b_workflows, &ours, ids.len()).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first).len(), ids.len());
+    assert_eq!(recorded_carried(&pool, &ours).await, ids.len() as i64);
+    // 10 MiB of answers.
+    let big = "x".repeat(1 << 20);
+    complete_answering(
+        &a_executions,
+        &ours,
+        &first,
+        ids.iter().map(|id| answer(id, &big)).collect(),
+    )
+    .await;
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), ids.len());
+    assert_eq!(journaled_accepted(&pool, &ours).await, ids.len() as i64);
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        0,
+        "taken as journaled"
+    );
+
+    for call in asked {
+        assert_eq!(returned(call).await.len(), big.len());
+    }
+    wake(&pool, &ours).await;
+    let next = poll(&b_executions, &ours).await;
+    assert!(
+        carried(&next).is_empty(),
+        "sent out again: {:?}",
+        carried(&next)
+    );
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), ids.len());
+}
+
+/// The completion that answers an update journals it, from the record its
+/// activation made, whether its caller still waits, hung up or timed out:
+/// a replay runs it again.
+async fn journaled_with_caller(how: &str) {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+    match how {
+        "hangs up" => {
+            asked.abort();
+            let _ = asked.await;
+        }
+        "times out" => {
+            let left = asked.await.expect("update task").expect_err("timed out");
+            assert_eq!(left.code(), Code::DeadlineExceeded, "{left:?}");
+        }
+        _ => {}
+    }
+    complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await;
+    assert_eq!(
+        journaled_answers(&pool, &ours).await,
+        vec!["ran"],
+        "caller {how}"
+    );
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1, "caller {how}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_completion_journals_an_update_whose_caller_waits() {
+    journaled_with_caller("waits").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_completion_journals_an_update_whose_caller_hung_up() {
+    journaled_with_caller("hangs up").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_completion_journals_an_update_whose_caller_timed_out() {
+    journaled_with_caller("times out").await;
+}
+
+/// An update one activation carried, answered with a later one that another
+/// engine handed out without it, is journaled there and reaches its caller,
+/// and is not sent out again: its handler may finish in any later
+/// activation of the worker that has it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_answered_in_a_later_activation_handed_out_elsewhere_reaches_its_caller() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&b_workflows, &ours, "slow");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["slow"]);
+    // Its handler waits on: the completion does not answer it. b sees the
+    // activation over and the update carried by none now.
+    complete_answering(&a_executions, &ours, &first, Vec::new()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wake(&pool, &ours).await;
+    // a hands out the next activation, without it, and the handler finishes.
+    let second = poll(&a_executions, &ours).await;
+    assert!(carried(&second).is_empty());
+    complete_answering(
+        &a_executions,
+        &ours,
+        &second,
+        vec![answer("slow", "done later")],
+    )
+    .await;
+    assert_eq!(returned(asked).await, b"done later");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["done later"]);
+    wake(&pool, &ours).await;
+    let third = poll(&b_executions, &ours).await;
+    assert!(
+        carried(&third).is_empty(),
+        "sent out again: {:?}",
+        carried(&third)
+    );
+}
+
+/// Answers nobody took are swept once old.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn kept_answers_nobody_takes_are_swept() {
+    use orcher_storage::repositories::domains::workflow_execution::sweep_kept_answers;
+    let pool = pool().await;
+    let execution_id = format!("swept-{}", Uuid::new_v4());
+    for (id, age) in [("old", "1 hour"), ("new", "1 second")] {
+        sqlx::query(
+            "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer, saved_at) \
+             VALUES ($1, 2, $2, 1, 'a', NOW() - $3::interval)",
+        )
+        .bind(&execution_id)
+        .bind(id)
+        .bind(age)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sweep_kept_answers(&pool, 100000).await.expect("swept");
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT question_id FROM question_answers WHERE execution_id = $1")
+            .bind(&execution_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, vec!["new"]);
+}
+
+/// An update whose activation completed without answering it goes out again
+/// with a later activation, which answers it: its handler may wait across
+/// activations, and a worker whose cache was evicted or that restarted has
+/// nothing else to answer it from.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_a_completion_left_unanswered_is_answered_by_a_later_activation() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&b_workflows, &ours, "later");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["later"]);
+    // Completed on a, without an answer to it.
+    complete_answering(&a_executions, &ours, &first, Vec::new()).await;
+
+    wake(&pool, &ours).await;
+    let second = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&second), vec!["later"], "goes out again");
+    complete_answering(
+        &a_executions,
+        &ours,
+        &second,
+        vec![answer("later", "at last")],
+    )
+    .await;
+    assert_eq!(returned(asked).await, b"at last");
+    assert_eq!(journaled_answers(&pool, &ours).await.len(), 1);
+}
+
+/// An update id no answer could be kept for is refused before anything is
+/// asked: past 1 KiB it does not fit the kept answers' key, and a NUL is no
+/// database text. Asked, its kept answer failed the completion, and every
+/// retry of it, for good.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_id_no_answer_can_be_kept_for_is_refused() {
+    let pool = pool().await;
+    let (_, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    for id in ["x".repeat(1025), "a\0b".to_string()] {
+        let refused = tokio::time::timeout(Duration::from_secs(5), ask(&workflows, &ours, &id))
+            .await
+            .expect("answered at once")
+            .expect("update task")
+            .expect_err("refused");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    }
+    updates_waiting(&workflows, &ours, 0).await;
+    // 1 KiB is taken.
+    let _asked = ask(&workflows, &ours, &"x".repeat(1024));
+    updates_waiting(&workflows, &ours, 1).await;
+}
+
+/// A completion's answers whose ids no question can have are left out of
+/// those kept: nothing waits for them, and keeping them failed the
+/// completion.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn answers_for_ids_no_question_can_have_do_not_fail_the_completion() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let _asked = ask(&workflows, &ours, "real");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    complete_answering(
+        &executions,
+        &ours,
+        &first,
+        vec![
+            answer(&"y".repeat(6400), "long"),
+            answer("a\0b", "nul"),
+            answer("stray", "kept"),
+        ],
+    )
+    .await;
+    let kept: Vec<String> =
+        sqlx::query_scalar("SELECT question_id FROM question_answers WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, vec!["stray"]);
+}
+
+/// Many answers nobody asked for are kept in one statement, no more than a
+/// run may keep, without holding the completion.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn many_stray_answers_are_kept_up_to_the_runs_limit_at_once() {
+    let pool = pool().await;
+    let (executions, _, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let first = poll(&executions, &ours).await;
+    let started = std::time::Instant::now();
+    complete_answering(
+        &executions,
+        &ours,
+        &first,
+        (0..5000)
+            .map(|i| answer(&format!("stray-{i}"), "a"))
+            .collect(),
+    )
+    .await;
+    let took = started.elapsed();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM question_answers WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1024, "the most rows a run keeps");
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+}
+
+/// An update an activation carried stays where it was asked when the run's
+/// owner moves, once no activation carries it: its worker may still run
+/// it, and moved, it could go out again. Its answer, journaled wherever
+/// the completion lands, reaches its caller there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_carried_once_stays_when_the_owner_moves() {
+    let pool = pool().await;
+    let ((a_executions, a_workflows, _), (b_executions, b_workflows, b_repo), view) =
+        engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+
+    let asked = ask(&a_workflows, &ours, "stays");
+    updates_waiting(&a_workflows, &ours, 1).await;
+    let first = poll(&a_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["stays"]);
+    // Its handler waits on: the completion does not answer it.
+    complete_answering(&a_executions, &ours, &first, Vec::new()).await;
+    view.b_owns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    updates_waiting(&a_workflows, &ours, 1).await;
+    updates_waiting(&b_workflows, &ours, 0).await;
+
+    // The new owner's worker finishes it.
+    wake(&pool, &ours).await;
+    let token = claim(&b_repo, &ours).await;
+    b_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("stays", "finished")]),
+        ))
+        .await
+        .expect("the new owner's worker answers");
+    assert_eq!(returned(asked).await, b"finished");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["finished"]);
+}
+
+/// Make recording `run`'s carried updates fail, until the returned name is
+/// dropped with [`allow_records`].
+async fn refuse_records(pool: &PgPool, run: &Run) -> String {
+    let name = format!("refuse_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.execution_id = '{}' THEN RAISE EXCEPTION 'refused'; END IF; \
+         RETURN NEW; END $$",
+        run.execution_id
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {name} BEFORE INSERT ON carried_updates \
+         FOR EACH ROW EXECUTE FUNCTION {name}()"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    name
+}
+
+async fn allow_records(pool: &PgPool, name: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON carried_updates"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP FUNCTION {name}()")))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An update that could not be recorded as carried is left out of the
+/// activation, not carried without a record, and goes out with a later one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_not_recorded_does_not_go_out() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let refusing = refuse_records(&pool, &ours).await;
+
+    let asked = ask(&workflows, &ours, "unrecorded");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    allow_records(&pool, &refusing).await;
+    assert!(carried(&first).is_empty(), "carried without a record");
+    assert!(workflows
+        .pending_updates()
+        .waits_uncarried(&ours.execution_id, "unrecorded"));
+    assert_eq!(recorded_carried(&pool, &ours).await, 0);
+
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["unrecorded"], "goes out later");
+    complete_answering(
+        &executions,
+        &ours,
+        &second,
+        vec![answer("unrecorded", "ran")],
+    )
+    .await;
+    assert_eq!(returned(asked).await, b"ran");
+}
+
+/// An update past what a run keeps records of waits for a later activation,
+/// and goes out once the run's other records are gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_past_the_records_a_run_keeps_waits() {
+    use orcher_storage::repositories::domains::workflow_execution::MAX_CARRIED_UPDATES;
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    sqlx::query(
+        "INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args) \
+         SELECT $1, 'other-' || n, 0, 'approve', '' FROM generate_series(1, $2) AS n",
+    )
+    .bind(&ours.execution_id)
+    .bind(MAX_CARRIED_UPDATES)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let asked = ask(&workflows, &ours, "over");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert!(carried(&first).is_empty(), "past the records a run keeps");
+
+    sqlx::query("DELETE FROM carried_updates WHERE execution_id = $1")
+        .bind(&ours.execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["over"]);
+    complete_answering(&executions, &ours, &second, vec![answer("over", "ran")]).await;
+    assert_eq!(returned(asked).await, b"ran");
+}
+
+/// An update asked again under the id of one an activation carried goes out
+/// as first recorded, and its history entry says what the worker was sent:
+/// one update id is one update. Sent with the new arguments while the
+/// history kept the first, a fresh worker's replay differed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_asked_again_under_its_id_goes_out_as_first_asked() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let ask_with = |args: &str| {
+        let workflows = workflows.clone();
+        let request = as_org(
+            ours.organization,
+            UpdateWorkflowRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                update_type: "approve".into(),
+                update_id: "u1".into(),
+                args: args.as_bytes().to_vec(),
+            },
+        );
+        tokio::spawn(async move { workflows.update_workflow(request).await })
+    };
+    let one = ask_with("FIRST");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    one.abort();
+    let _ = one.await;
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+
+    let two = ask_with("SECOND");
+    updates_waiting(&workflows, &ours, 1).await;
+    wake(&pool, &ours).await;
+    let second = poll(&executions, &ours).await;
+    let sent: Vec<&[u8]> = second.updates.iter().map(|u| u.args.as_slice()).collect();
+    assert_eq!(
+        sent,
+        vec![b"FIRST".as_slice()],
+        "goes out as first recorded"
+    );
+    complete_answering(&executions, &ours, &second, vec![answer("u1", "ok")]).await;
+    assert_eq!(returned(two).await, b"ok");
+    let accepted: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'UpdateAccepted'",
+    )
+    .bind(&ours.execution_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let journaled: Vec<Vec<u8>> = accepted
+        .iter()
+        .map(|p| {
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                p["args"].as_str().unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        journaled,
+        vec![b"FIRST".to_vec()],
+        "the history says what was sent"
+    );
+}
+
+/// Hand `activation` of `run` back unrun, on `engine`.
+async fn hand_back(
+    engine: &ExecutionService,
+    run: &Run,
+    activation: &orcher_proto::orcher::v1::PollWorkflowExecutionResponse,
+) {
+    engine
+        .release_workflow_execution(as_org(
+            run.organization,
+            orcher_proto::orcher::v1::ReleaseWorkflowExecutionRequest {
+                workflow_id: run.id.to_string(),
+                execution_id: run.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                task_token: activation.stream_entry_id.clone().into_bytes(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("handed back");
+}
+
+/// An update one activation carried and left running, carried again by a
+/// second that was handed back unrun, is journaled when the first one's
+/// handler answers it in a third, though its caller has gone: the hand-back
+/// of the second does not forget what the first may still run.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_a_hand_back_carried_again_is_journaled_when_answered_later() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "long");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["long"]);
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    wake(&pool, &ours).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["long"]);
+    hand_back(&executions, &ours, &second).await;
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        1,
+        "the first may run it"
+    );
+    asked.abort();
+    let _ = asked.await;
+
+    let third = poll(&executions, &ours).await;
+    complete_answering(&executions, &ours, &third, vec![answer("long", "at last")]).await;
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["at last"]);
+}
+
+/// The same hand-back twice changes nothing the first did not: an update
+/// whose only activation was handed back goes out once more, and one an
+/// earlier activation may run keeps its record.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn the_same_hand_back_twice_changes_nothing_more() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "twice");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    hand_back(&executions, &ours, &first).await;
+    hand_back(&executions, &ours, &first).await;
+    assert_eq!(recorded_carried(&pool, &ours).await, 0);
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["twice"]);
+    complete_answering(&executions, &ours, &second, Vec::new()).await;
+    wake(&pool, &ours).await;
+    let third = poll(&executions, &ours).await;
+    assert_eq!(carried(&third), vec!["twice"]);
+    hand_back(&executions, &ours, &third).await;
+    hand_back(&executions, &ours, &third).await;
+    assert_eq!(
+        recorded_carried(&pool, &ours).await,
+        1,
+        "the second may run it"
+    );
+    let fourth = poll(&executions, &ours).await;
+    complete_answering(&executions, &ours, &fourth, vec![answer("twice", "ran")]).await;
+    assert_eq!(returned(asked).await, b"ran");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+}
+
+/// An activation taken from its worker, its claim run out, may still have
+/// run the update: a hand-back of the one after it does not forget it, and
+/// the first worker's late answer is journaled, though the caller has gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_late_answer_after_a_claim_timeout_is_journaled() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "late");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["late"]);
+    // Its claim runs out, and the run is handed out again.
+    wake(&pool, &ours).await;
+    let second = poll(&executions, &ours).await;
+    hand_back(&executions, &ours, &second).await;
+    asked.abort();
+    let _ = asked.await;
+    executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(
+                first.stream_entry_id.as_bytes(),
+                vec![answer("late", "ran")],
+            ),
+        ))
+        .await
+        .expect("the first worker answers late");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+}
+
+/// An update whose activation was handed back unrun on the engine where it
+/// waits moves to the run's new owner when ownership moves, and is answered
+/// there: no worker has it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_handed_back_update_moves_to_the_runs_new_owner() {
+    let pool = pool().await;
+    let ((a_executions, a_workflows, _), (b_executions, b_workflows, b_repo), view) =
+        engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&a_workflows, &ours, "moves");
+    updates_waiting(&a_workflows, &ours, 1).await;
+    let first = poll(&a_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["moves"]);
+    hand_back(&a_executions, &ours, &first).await;
+    view.b_owns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..300 {
+        if !b_workflows
+            .pending_updates()
+            .questions_for(&ours.execution_id, i64::MAX)
+            .0
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let token = claim(&b_repo, &ours).await;
+    b_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("moves", "moved")]),
+        ))
+        .await
+        .expect("the new owner's worker answers");
+    assert_eq!(returned(asked).await, b"moved");
+}
+
+/// A hand-back on another engine, seen both by the next poll where the
+/// update waits and by its caller's check there, lets the update go out
+/// once more, and once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_hand_back_seen_by_both_paths_sends_the_update_once_more() {
+    let pool = pool().await;
+    let ((a_executions, _), (b_executions, b_workflows)) = engines_that_disagree(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&b_workflows, &ours, "both");
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let first = poll(&b_executions, &ours).await;
+    assert_eq!(carried(&first), vec!["both"]);
+    hand_back(&a_executions, &ours, &first).await;
+    // The caller's check sees it, as the next poll does.
+    let (second, _) = tokio::join!(
+        poll(&b_executions, &ours),
+        tokio::time::sleep(Duration::from_millis(1100))
+    );
+    assert_eq!(carried(&second), vec!["both"], "once more");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    complete_answering(&b_executions, &ours, &second, vec![answer("both", "ran")]).await;
+    assert_eq!(returned(asked).await, b"ran");
+    wake(&pool, &ours).await;
+    let third = poll(&b_executions, &ours).await;
+    assert!(carried(&third).is_empty(), "sent out again");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+}
+
+/// An answer committed between the two reads that tell what became of an
+/// update carried once is found: its record, seen there, keeps it where it
+/// is; once the answer is committed the record is gone and the journal read
+/// after has the answer. The update neither moves nor goes out again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_answer_committed_between_the_two_reads_is_found() {
+    use orcher_core::grpc::services::update_dispatch::{
+        settle_carried_once, settle_record_gone, CarriedOnce,
+    };
+    let pool = pool().await;
+    let (executions, workflows, repo) = engine(&pool).await;
+    let journal = JournalRepository::new(pool.clone());
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "between");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+    let registry = workflows.pending_updates();
+    registry.uncarry(&ours.execution_id, 1);
+    let internal = ours.id.to_string();
+    let read = || {
+        settle_carried_once(
+            &registry,
+            &repo,
+            &journal,
+            &ours.execution_id,
+            &internal,
+            "between",
+        )
+    };
+    assert_eq!(read().await, CarriedOnce::MayRun, "its record is there");
+
+    // Answered meanwhile, with an activation the waiter knows nothing of.
+    wake(&pool, &ours).await;
+    let token = claim(&repo, &ours).await;
+    let journaled = executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("between", "found")]),
+        ))
+        .await;
+    journaled.expect("answered");
+    assert_eq!(
+        settle_record_gone(
+            &registry,
+            &journal,
+            &ours.execution_id,
+            &ours.id.to_string(),
+            "between",
+        )
+        .await,
+        CarriedOnce::Answered
+    );
+    assert_eq!(returned(asked).await, b"found");
+}
+
+/// A journal read that fails, once an update's record is gone, tells
+/// nothing: the update neither moves nor goes out again until a read tells.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_failed_journal_read_keeps_an_update_where_it_is() {
+    use orcher_core::grpc::services::update_dispatch::{settle_carried_once, CarriedOnce};
+    let pool = pool().await;
+    let (executions, workflows, repo) = engine(&pool).await;
+    let broken = JournalRepository::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgresql://postgres@127.0.0.1:1/none")
+            .unwrap(),
+    );
+    let ours = run(&pool, organization(&pool).await).await;
+    let _asked = ask(&workflows, &ours, "unread");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    hand_back(&executions, &ours, &first).await;
+    assert_eq!(recorded_carried(&pool, &ours).await, 0);
+    assert_eq!(
+        settle_carried_once(
+            &workflows.pending_updates(),
+            &repo,
+            &broken,
+            &ours.execution_id,
+            &ours.id.to_string(),
+            "unread",
+        )
+        .await,
+        CarriedOnce::Unknown
+    );
+    assert!(
+        workflows
+            .pending_updates()
+            .waits_carried_once(&ours.execution_id, "unread"),
+        "still counted as carried once, so it does not move"
+    );
+}
+
+/// A completion of more than one command whose update answer could not be
+/// journaled is saved, not lost: the sweep applies it whole once the journal
+/// takes writes again, and the update is journaled once and answered.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_saved_completion_whose_answer_failed_is_applied_whole_later() {
+    use orcher_proto::orcher::v1::{
+        command, Command, CommandType, RecordStepResultCommandAttributes, StepType,
+    };
+    let value = |step: &str| Command {
+        command_type: CommandType::RecordStepResult as i32,
+        attributes: Some(command::Attributes::RecordStepResult(
+            RecordStepResultCommandAttributes {
+                step_name: step.to_string(),
+                step_type: StepType::Closure as i32,
+                result: b"1".to_vec(),
+                failure: None,
+                execution_attempt: 1,
+            },
+        )),
+    };
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+
+    let name = format!("refuse_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.execution_id = '{}' AND NEW.event_type = 'UpdateAccepted' \
+         THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER {name} BEFORE INSERT ON workflow_execution_journal \
+         FOR EACH ROW EXECUTE FUNCTION {name}()",
+        ours.execution_id
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = executions
+        .complete_workflow_execution(as_org(
+            ours.organization,
+            CompleteWorkflowExecutionRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                stream_entry_id: first.stream_entry_id.clone(),
+                task_token: first.stream_entry_id.clone().into_bytes(),
+                commands: vec![value("value-0"), value("value-1")],
+                update_results: vec![answer("u1", "ran")],
+                ..Default::default()
+            },
+        ))
+        .await;
+    let saved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unfinished_completions WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON workflow_execution_journal; DROP FUNCTION {name}()"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE unfinished_completions SET saved_at = NOW() - interval '1 minute', \
+         next_attempt_at = NOW() WHERE execution_id = $1",
+    )
+    .bind(&ours.execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let applied = executions.finish_unfinished_completions().await;
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unfinished_completions WHERE execution_id = $1")
+            .bind(&ours.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let values: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'StepCompleted'",
+    )
+    .bind(&ours.execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let refused = refused.expect_err("the answer could not be journaled");
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    assert_eq!(saved, 1, "the completion was saved");
+    assert_eq!(applied, 1, "the sweep applied it");
+    assert_eq!(left, 0, "and forgot it");
+    assert_eq!(values, 2, "both commands, once each");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"]);
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
+    assert_eq!(returned(asked).await, b"ran");
+}
+
+/// The caller has gone, and the completion's update answer cannot be
+/// journaled the first time: the completion, of `values` recorded values
+/// and the answer, fails, and its worker hands the activation back when
+/// `handed_back`. The sweep applies it whole: every value once, and the
+/// update journaled once.
+async fn an_answer_that_fails_part_way(values: usize, handed_back: bool) {
+    use orcher_proto::orcher::v1::{
+        command, Command, CommandType, RecordStepResultCommandAttributes, StepType,
+    };
+    let value = |step: String| Command {
+        command_type: CommandType::RecordStepResult as i32,
+        attributes: Some(command::Attributes::RecordStepResult(
+            RecordStepResultCommandAttributes {
+                step_name: step,
+                step_type: StepType::Closure as i32,
+                result: b"1".to_vec(),
+                failure: None,
+                execution_attempt: 1,
+            },
+        )),
+    };
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+    asked.abort();
+    let _ = asked.await;
+
+    let name = format!("refuse_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.execution_id = '{}' AND NEW.event_type = 'UpdateAccepted' \
+         THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER {name} BEFORE INSERT ON workflow_execution_journal \
+         FOR EACH ROW EXECUTE FUNCTION {name}()",
+        ours.execution_id
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = executions
+        .complete_workflow_execution(as_org(
+            ours.organization,
+            CompleteWorkflowExecutionRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                stream_entry_id: first.stream_entry_id.clone(),
+                task_token: first.stream_entry_id.clone().into_bytes(),
+                commands: (0..values).map(|i| value(format!("value-{i}"))).collect(),
+                update_results: vec![answer("u1", "ran")],
+                ..Default::default()
+            },
+        ))
+        .await;
+    if handed_back {
+        hand_back(&executions, &ours, &first).await;
+    }
+    let records = recorded_carried(&pool, &ours).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON workflow_execution_journal; DROP FUNCTION {name}()"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE unfinished_completions SET saved_at = NOW() - interval '1 minute', \
+         next_attempt_at = NOW() WHERE execution_id = $1",
+    )
+    .bind(&ours.execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let applied = executions.finish_unfinished_completions().await;
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'StepCompleted'",
+    )
+    .bind(&ours.execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let case = format!("{values} values, handed back: {handed_back}");
+    let refused = refused.expect_err("the answer could not be journaled");
+    assert_eq!(refused.code(), Code::Unavailable, "{case}: {refused:?}");
+    assert_eq!(records, 1, "{case}: the update's record is kept");
+    assert_eq!(applied, 1, "{case}: the sweep applied the completion");
+    assert_eq!(recorded, values as i64, "{case}: every value, once each");
+    assert_eq!(journaled_answers(&pool, &ours).await, vec!["ran"], "{case}");
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1, "{case}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn one_value_and_an_answer_that_fails_are_applied_together_later() {
+    an_answer_that_fails_part_way(1, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_hand_back_after_a_saved_completion_keeps_its_updates_for_the_sweep() {
+    an_answer_that_fails_part_way(2, true).await;
 }

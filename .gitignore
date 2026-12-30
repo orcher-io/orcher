@@ -208,3 +208,6 @@ $RECYCLE.BIN/
 
 # Logs
 test_logs
+
+# Python bytecode, from running the release scripts or their tests.
+__pycache__/

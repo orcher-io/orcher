@@ -34,7 +34,8 @@ use orcher_core::workflows::{
 use orcher_events::bus::EventBusConfig;
 use orcher_proto::orcher::v1::execution_service_server::ExecutionService as ExecutionServiceTrait;
 use orcher_proto::orcher::v1::{
-    command, Command, CommandType, CompleteWorkflowExecutionRequest, SendEventCommandAttributes,
+    command, Command, CommandType, CompleteWorkflowExecutionRequest,
+    RecordStepResultCommandAttributes, SendEventCommandAttributes, StepType,
 };
 use orcher_storage::repositories::domains::{
     child_workflow::ChildWorkflowRepository, coordination::OutboxRepository,
@@ -790,4 +791,310 @@ async fn a_later_send_waits_for_an_earlier_one_still_owed() {
         "the target gets them in the order they were sent"
     );
     assert_eq!(owed_after, 0, "nothing is left owed");
+}
+
+/// A value the worker records, as the kernel wraps a send in one.
+fn value(step: &str, result: &str) -> Command {
+    Command {
+        command_type: CommandType::RecordStepResult as i32,
+        attributes: Some(command::Attributes::RecordStepResult(
+            RecordStepResultCommandAttributes {
+                step_name: step.to_string(),
+                step_type: StepType::Closure as i32,
+                result: result.as_bytes().to_vec(),
+                failure: None,
+                execution_attempt: 1,
+            },
+        )),
+    }
+}
+
+/// The results the run's journal holds, as recorded.
+async fn recorded_values(pool: &PgPool, run: &Run) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(payload->>'result', '') FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'StepCompleted' ORDER BY id",
+    )
+    .bind(&run.execution)
+    .fetch_all(pool)
+    .await
+    .expect("read recorded values")
+}
+
+async fn saved_completions(pool: &PgPool, run: &Run) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM unfinished_completions WHERE execution_id = $1")
+        .bind(&run.execution)
+        .fetch_one(pool)
+        .await
+        .expect("count saved completions")
+}
+
+/// Refuse every send `run` makes, as an engine stopping between its value
+/// and its send leaves it; returns what drops the refusal.
+async fn refuse_sends_of(pool: &PgPool, run: &Run) -> String {
+    let function = format!("refuse_send_{}", run.id.simple());
+    // Both names are made from the run's id, a UUID.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.sender_execution_id = '{}' THEN \
+         RAISE EXCEPTION 'the engine stopped'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER {function} BEFORE INSERT ON event_sends \
+         FOR EACH ROW EXECUTE FUNCTION {function}();",
+        run.execution
+    )))
+    .execute(pool)
+    .await
+    .expect("refuse the send");
+    format!("DROP TRIGGER {function} ON event_sends; DROP FUNCTION {function}();")
+}
+
+/// A completion records a value and then sends an event, and the send does
+/// not commit, as when the engine stops between the two. The run is not
+/// handed out with the value and without the send: the worker would take
+/// the code as run and never send it. The sweep applies the rest of the
+/// completion, as the worker sent it, so the event arrives once and the
+/// value is the one the worker made, not one made again.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_applied_part_way_is_finished_as_the_worker_sent_it() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    let commands = vec![
+        value("value-0", "\"first\""),
+        send_step(&b.workflow_id, "send-1"),
+    ];
+
+    let allow = refuse_sends_of(&pool, &a).await;
+    let refused = complete(&engine, a.id, &a.execution, &a.token, commands).await;
+    let values_part_way = recorded_values(&pool, &a).await;
+    let handed_out_part_way = engine
+        .executions
+        .claim_execution_by_id(&a.execution, WORKER, 300, None, None)
+        .await
+        .expect("try to claim the sender");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(allow))
+        .execute(&pool)
+        .await
+        .expect("allow sends again");
+
+    // The sweep finds it once it has settled.
+    sqlx::query("UPDATE unfinished_completions SET saved_at = NOW() - interval '1 minute' WHERE execution_id = $1")
+        .bind(&a.execution)
+        .execute(&pool)
+        .await
+        .expect("let the saved completion settle");
+    let applied = engine.service.finish_unfinished_completions().await;
+    let left = saved_completions(&pool, &a).await;
+    let handed_out_after = engine
+        .executions
+        .claim_execution_by_id(&a.execution, WORKER, 300, None, None)
+        .await
+        .expect("claim the sender");
+    let events = received(&engine, &b).await;
+    let values = recorded_values(&pool, &a).await;
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert!(refused.is_err(), "the refused send fails the completion");
+    assert_eq!(values_part_way, vec!["first".to_string()]);
+    assert!(
+        handed_out_part_way.is_none(),
+        "a run whose completion was applied part way is not handed out"
+    );
+    assert_eq!(applied, 1, "the sweep applies the rest");
+    assert_eq!(left, 0, "and forgets it");
+    assert!(handed_out_after.is_some(), "the run is handed out again");
+    assert_eq!(events, vec![(EVENT.to_string(), PAYLOAD.to_vec())]);
+    assert_eq!(values, vec!["first".to_string()], "one value, the first");
+}
+
+/// A completion applied whole leaves nothing saved, and one of a single
+/// command is not saved at all, even when it fails.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_applied_whole_leaves_nothing_saved() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    complete(
+        &engine,
+        a.id,
+        &a.execution,
+        &a.token,
+        vec![value("value-0", "1"), send_step(&b.workflow_id, "send-1")],
+    )
+    .await
+    .expect("the completion is applied");
+    let left = saved_completions(&pool, &a).await;
+    let events = received(&engine, &b).await;
+
+    // A completion of one command is applied whole or not at all by its own
+    // transaction, so it is not saved: refused, it leaves nothing behind.
+    let (c, d) = sender_and_target(&engine, &pool).await;
+    let allow = refuse_sends_of(&pool, &c).await;
+    let refused = complete(
+        &engine,
+        c.id,
+        &c.execution,
+        &c.token,
+        vec![send_step(&d.workflow_id, "send-1")],
+    )
+    .await;
+    let left_single = saved_completions(&pool, &c).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(allow))
+        .execute(&pool)
+        .await
+        .expect("allow sends again");
+    cleanup(&pool, &[(c.id, &c.execution), (d.id, &d.execution)]).await;
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert_eq!(left, 0);
+    assert_eq!(events, vec![(EVENT.to_string(), PAYLOAD.to_vec())]);
+    assert!(refused.is_err(), "the refused send fails the completion");
+    assert_eq!(left_single, 0, "a completion of one command is not saved");
+}
+
+/// A saved completion that keeps failing is never given up: handing its
+/// run out would lose what it has not applied. Terminating the run lets it go.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_that_keeps_failing_holds_its_run_until_the_run_ends() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let (a, b) = sender_and_target(&engine, &pool).await;
+    let allow = refuse_sends_of(&pool, &a).await;
+    let refused = complete(
+        &engine,
+        a.id,
+        &a.execution,
+        &a.token,
+        vec![value("value-0", "1"), send_step(&b.workflow_id, "send-1")],
+    )
+    .await;
+    // Long past the tries after which it used to be given up.
+    let due = "UPDATE unfinished_completions SET saved_at = NOW() - interval '1 hour', \
+               next_attempt_at = NOW(), attempts = 25 WHERE execution_id = $1";
+    sqlx::query(due)
+        .bind(&a.execution)
+        .execute(&pool)
+        .await
+        .expect("make it due");
+    let applied = engine.service.finish_unfinished_completions().await;
+    let left = saved_completions(&pool, &a).await;
+    let handed_out = engine
+        .executions
+        .claim_execution_by_id(&a.execution, WORKER, 300, None, None)
+        .await
+        .expect("try to claim the sender");
+
+    let ended = engine
+        .executions
+        .terminate(&a.execution)
+        .await
+        .expect("terminate the sender");
+    sqlx::query(due)
+        .bind(&a.execution)
+        .execute(&pool)
+        .await
+        .expect("make it due again");
+    engine.service.finish_unfinished_completions().await;
+    let left_after_end = saved_completions(&pool, &a).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(allow))
+        .execute(&pool)
+        .await
+        .expect("allow sends again");
+
+    cleanup(&pool, &[(a.id, &a.execution), (b.id, &b.execution)]).await;
+    assert!(refused.is_err());
+    assert_eq!(applied, 0, "it still fails");
+    assert_eq!(left, 1, "and stays saved");
+    assert!(handed_out.is_none(), "its run is not handed out");
+    assert!(ended, "the run can still be ended");
+    assert_eq!(left_after_end, 0, "and then the completion is let go");
+}
+
+/// A run of `queue` waiting to be claimed, submitted `age_secs` ago.
+async fn waiting(db: &PgPool, queue: &str, age_secs: i64) -> (Uuid, String) {
+    let (id, execution_id) = (Uuid::new_v4(), Uuid::new_v4().to_string());
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_executions (
+            id, execution_id, workflow_id, workflow_name, workflow_type, workflow_version,
+            namespace, task_queue, status, parameters, context, environment, progress,
+            total_steps, completed_steps, failed_steps, retried_steps, submitted_at
+        )
+        VALUES ($1, $2, $3, 'sent-event', 'sent-event', '1.0.0', $4, $5, 'pending',
+                '{}', '{}', '{}', '{}', 0, 0, 0, 0, NOW() - make_interval(secs => $6))
+        "#,
+    )
+    .bind(id)
+    .bind(&execution_id)
+    .bind(format!("waiting-{id}"))
+    .bind(NAMESPACE)
+    .bind(queue)
+    .bind(age_secs as f64)
+    .execute(db)
+    .await
+    .expect("insert a waiting run");
+    (id, execution_id)
+}
+
+/// Runs held for a saved completion are left out of a claim's candidates,
+/// not picked and then refused: older ones in front of a queue, as while a
+/// database is down and their completions wait for it, must not keep the
+/// claim from the runs behind them.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn runs_held_for_saved_completions_do_not_block_the_runs_behind_them() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let queue = format!("held-{}", Uuid::new_v4().simple());
+    let mut runs = Vec::new();
+    for age in [300, 200, 100] {
+        let held = waiting(&pool, &queue, age).await;
+        sqlx::query(
+            "INSERT INTO unfinished_completions (execution_id, activation_seq, request) \
+             VALUES ($1, 1, '\\x00')",
+        )
+        .bind(&held.1)
+        .execute(&pool)
+        .await
+        .expect("save a completion for it");
+        runs.push(held);
+    }
+    let first = waiting(&pool, &queue, 10).await;
+    let second = waiting(&pool, &queue, 5).await;
+
+    let batch = engine
+        .executions
+        .claim_batch(&queue, NAMESPACE, WORKER, 300, 1, None, None)
+        .await
+        .expect("claim a batch");
+    let single = engine
+        .executions
+        .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
+        .await
+        .expect("claim one");
+
+    for (_, execution_id) in &runs {
+        let _ = sqlx::query("DELETE FROM unfinished_completions WHERE execution_id = $1")
+            .bind(execution_id)
+            .execute(&pool)
+            .await;
+    }
+    runs.push(first.clone());
+    runs.push(second.clone());
+    let all: Vec<(Uuid, &str)> = runs.iter().map(|(id, e)| (*id, e.as_str())).collect();
+    cleanup(&pool, &all).await;
+    let batch: Vec<String> = batch.into_iter().map(|run| run.execution_id).collect();
+    assert_eq!(
+        batch,
+        vec![first.1],
+        "a batch reaches the run behind the held ones"
+    );
+    assert_eq!(
+        single.map(|run| run.execution_id),
+        Some(second.1),
+        "and so does a single claim"
+    );
 }

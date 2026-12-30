@@ -128,6 +128,10 @@ pub(crate) fn takes_operations_of(registered: Option<Uuid>, caller: Option<Uuid>
 /// A service is named by its organization, its namespace and its id.
 type ServiceKey = (Option<Uuid>, String, String);
 
+/// A registration ended for a worker that finishes what it holds: the
+/// service's key and the registration's id.
+type DrainingKey = (Option<Uuid>, String, String, String);
+
 /// Service registry for tracking active services and their handlers
 ///
 /// In Orcher terminology:
@@ -144,6 +148,11 @@ pub struct ServiceRegistry {
 
     /// Map of registration_id → service
     registrations: Arc<DashMap<String, ServiceKey>>,
+
+    /// Registrations ended for a worker still finishing the operations it
+    /// was handed, and when the worker was last heard from. Its heartbeats
+    /// keep those operations from being taken for lost while it does.
+    draining: Arc<DashMap<DrainingKey, Timestamptz>>,
 
     /// Heartbeat timeout duration (default: 30 seconds)
     heartbeat_timeout: SignedDuration,
@@ -165,6 +174,7 @@ impl ServiceRegistry {
             services: Arc::new(DashMap::new()),
             handlers: Arc::new(DashMap::new()),
             registrations: Arc::new(DashMap::new()),
+            draining: Arc::new(DashMap::new()),
             heartbeat_timeout,
             round_robin_counter: Arc::new(AtomicUsize::new(0)),
         }
@@ -315,6 +325,28 @@ impl ServiceRegistry {
         service_id: &str,
         registration_id: &str,
     ) -> OrcherResult<bool> {
+        self.end_registration(
+            organization_id,
+            namespace,
+            service_id,
+            registration_id,
+            false,
+        )
+        .await
+    }
+
+    /// [`unregister_registration`](Self::unregister_registration); with
+    /// `draining`, the worker goes on finishing what it holds, and its
+    /// heartbeats are still counted for that registration until it stops
+    /// sending them.
+    pub async fn end_registration(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        registration_id: &str,
+        draining: bool,
+    ) -> OrcherResult<bool> {
         let key: ServiceKey = (
             organization_id,
             namespace.to_string(),
@@ -327,8 +359,69 @@ impl ServiceRegistry {
         if !current {
             return Ok(false);
         }
-        self.unregister_for(organization_id, namespace, service_id)
-            .await
+        let ended = self
+            .unregister_for(organization_id, namespace, service_id)
+            .await?;
+        if ended && draining {
+            self.draining.insert(
+                (
+                    organization_id,
+                    namespace.to_string(),
+                    service_id.to_string(),
+                    registration_id.to_string(),
+                ),
+                Timestamptz::now(),
+            );
+        }
+        Ok(ended)
+    }
+
+    /// Whether the service `service_id` of `organization_id` heartbeated
+    /// within `within` under a current registration: `registration_id`, or
+    /// any when `None`.
+    pub fn heard_from(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: Option<&str>,
+        within: SignedDuration,
+    ) -> bool {
+        let now = Timestamptz::now();
+        let recent = |key: &ServiceKey| {
+            self.services
+                .get(key)
+                .is_some_and(|service| now - service.last_heartbeat < within)
+        };
+        match registration_id {
+            Some(registration_id) => self.registrations.get(registration_id).is_some_and(|key| {
+                key.0 == organization_id && key.2 == service_id && recent(key.value())
+            }),
+            None => self.services.iter().any(|entry| {
+                entry.key().0 == organization_id
+                    && entry.key().2 == service_id
+                    && now - entry.value().last_heartbeat < within
+            }),
+        }
+    }
+
+    /// Whether the service `service_id` of `organization_id` is finishing
+    /// what it holds after ending a registration: `registration_id`, or any
+    /// when `None`; and, with `within`, heartbeated within it.
+    pub fn draining_heard_from(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: Option<&str>,
+        within: Option<SignedDuration>,
+    ) -> bool {
+        let now = Timestamptz::now();
+        self.draining.iter().any(|entry| {
+            let (registered, _, id, registration) = entry.key();
+            *registered == organization_id
+                && id == service_id
+                && registration_id.is_none_or(|r| r == registration)
+                && within.is_none_or(|within| now - *entry.value() < within)
+        })
     }
 
     /// Get a service that named no organization
@@ -464,6 +557,23 @@ impl ServiceRegistry {
         )) {
             Some(s) => s,
             None => {
+                // A worker that ended its registration to stop, finishing
+                // what it holds: heard from, and not asked to register again.
+                let mut draining = false;
+                for mut entry in self.draining.iter_mut() {
+                    let (registered, in_namespace, id, _) = entry.key();
+                    if *registered == organization_id
+                        && in_namespace == namespace
+                        && id == service_id
+                    {
+                        *entry.value_mut() = Timestamptz::now();
+                        draining = true;
+                    }
+                }
+                if draining {
+                    debug!("Heartbeat from a stopping service: id={}", service_id);
+                    return Ok(true);
+                }
                 warn!(
                     "Heartbeat received from unregistered service: id={}",
                     service_id
@@ -517,6 +627,8 @@ impl ServiceRegistry {
     pub async fn cleanup_stale_services(&self) -> usize {
         let now = Timestamptz::now();
         let mut removed = 0;
+        self.draining
+            .retain(|_, last_heartbeat| now - *last_heartbeat <= self.heartbeat_timeout * 2);
 
         let stale_services: Vec<ServiceKey> = self
             .services

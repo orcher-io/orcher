@@ -49,7 +49,7 @@ use orcher_storage::schema::types::execution::WorkflowExecution;
 use orcher_storage::repositories::domains::journal::JournalRepository;
 use orcher_storage::repositories::domains::worker::PollKind;
 use orcher_storage::repositories::domains::workflow_execution::{
-    Refusal, WorkflowExecutionRepository,
+    Refusal, UnfinishedCompletion, WorkflowExecutionRepository,
 };
 
 // Import PollingManager for efficient long-polling
@@ -111,6 +111,40 @@ const DEFAULT_CLAIM_TIMEOUT_SECS: i64 = 300; // 5 minutes
 /// (and the reclaimer's next pass), not thousands of times a minute.
 const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a saved completion is left to the engine applying it before a
+/// sweep takes it as unfinished (V132). Longer than a completion takes, so
+/// the sweep does not wait on one still being applied.
+pub const UNFINISHED_COMPLETION_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// After how many tries a saved completion that still fails is logged as an
+/// error, and again every as many tries after (about every 10 minutes, at
+/// one try a minute). It is never given up: handing its run out with the
+/// completion applied only in part would lose what it had not applied.
+pub const UNFINISHED_COMPLETION_ATTEMPTS: i32 = 10;
+
+/// What a sweep does with a saved completion that failed again.
+#[derive(Debug, PartialEq, Eq)]
+enum UnfinishedFailed {
+    /// A database does not answer: tried again once it may, without
+    /// counting the try, however long the outage lasts.
+    WaitForTheDatabase,
+    /// Tried again after its backoff; logged as an error when `loud`.
+    TryAgain { loud: bool },
+}
+
+impl UnfinishedFailed {
+    fn after(attempts: i32, database_down: bool) -> Self {
+        if database_down {
+            Self::WaitForTheDatabase
+        } else {
+            Self::TryAgain {
+                loud: attempts >= UNFINISHED_COMPLETION_ATTEMPTS
+                    && attempts % UNFINISHED_COMPLETION_ATTEMPTS == 0,
+            }
+        }
+    }
+}
+
 /// Marks a worker's task report — a completion, failure or cancellation —
 /// as already running on a task of its own.
 ///
@@ -123,6 +157,55 @@ const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::
 /// not anyone still waits for the answer, as a workflow completion is.
 #[derive(Clone, Copy)]
 struct AppliedApart;
+
+/// `queries` and `updates`, encoded by kind, for keeping; kinds with none
+/// left out.
+fn encoded_answers(
+    queries: &[orcher_proto::orcher::v1::QueryResult],
+    updates: &[orcher_proto::orcher::v1::UpdateResult],
+) -> Vec<(i16, Vec<(String, Vec<u8>)>)> {
+    use orcher_storage::repositories::domains::workflow_execution::{
+        ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE,
+    };
+    use prost::Message;
+    [
+        (
+            ANSWER_KIND_QUERY,
+            queries
+                .iter()
+                .map(|q| (q.query_id.clone(), q.encode_to_vec()))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            ANSWER_KIND_UPDATE,
+            updates
+                .iter()
+                .map(|u| (u.update_id.clone(), u.encode_to_vec()))
+                .collect(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, answers)| !answers.is_empty())
+    .collect()
+}
+
+/// Keep answers that no question waits for here through `conn`, in the
+/// caller's transaction: a completion's, in its activation's fence, so that
+/// they are kept with the record that the activation completed; see
+/// `ExecutionService::keep_answers_for_elsewhere`.
+async fn keep_answers_with_all(
+    conn: &mut sqlx::PgConnection,
+    execution_id: &str,
+    activation: i64,
+    queries: &[orcher_proto::orcher::v1::QueryResult],
+    updates: &[orcher_proto::orcher::v1::UpdateResult],
+) -> orcher_common::error::OrcherResult<()> {
+    use orcher_storage::repositories::domains::workflow_execution::keep_answers_with;
+    for (kind, answers) in encoded_answers(queries, updates) {
+        keep_answers_with(conn, execution_id, activation, kind, &answers).await?;
+    }
+    Ok(())
+}
 
 /// ExecutionService gRPC implementation
 ///
@@ -2175,6 +2258,21 @@ impl ExecutionService {
                 ..
             } => {
                 let task_queue = fence.task_queue().to_string();
+                let mut fence = fence;
+                // Its completion saved, the activation ran: what it carried
+                // stays carried, for the sweep that applies the completion.
+                let ran = match fence.forget_carried_updates(activation).await {
+                    Ok(ran) => ran,
+                    Err(e) => {
+                        // Left for the sweep; recorded again as they go out again.
+                        warn!(
+                            execution_id = %execution_id,
+                            error = %e,
+                            "Could not forget the updates a handed-back activation carried"
+                        );
+                        false
+                    }
+                };
                 let released = match &refusal {
                     // Recorded with the release, so the run shows as blocked
                     // for as long as workers refuse it.
@@ -2225,11 +2323,13 @@ impl ExecutionService {
                 // Questions this engine sent out in it, still unanswered, can
                 // go out again: handed back unrun, it carries them to no
                 // worker, and the next activation may be handed out elsewhere.
-                if let Some(queries) = &self.pending_queries {
-                    queries.uncarry(execution_id, activation);
-                }
-                if let Some(updates) = &self.pending_updates {
-                    updates.uncarry(execution_id, activation);
+                if !ran {
+                    if let Some(queries) = &self.pending_queries {
+                        queries.uncarry(execution_id, activation);
+                    }
+                    if let Some(updates) = &self.pending_updates {
+                        updates.uncarry(execution_id, activation);
+                    }
                 }
                 self.give_back_permit(
                     organization_id,
@@ -2491,6 +2591,161 @@ impl ExecutionService {
                 .await;
         }
         Ok(released.len())
+    }
+
+    /// Apply again the completions saved and not applied whole (V132): the
+    /// engine applying one stopped, or a write failed, part way. Each is
+    /// applied as its worker sent it, under the activation it completes,
+    /// which no claim has replaced since: a run with one is neither claimed
+    /// nor released. Returns how many were applied.
+    ///
+    /// One applied, refused as no longer current, or whose run is gone is
+    /// forgotten. One that fails is tried again after a backoff of up to a
+    /// minute, and never given up, so its run is not handed out with part
+    /// of the completion missing; one that fails because a database does
+    /// not answer is tried again soon after, without counting the try.
+    /// Terminating the run lets it go. A cancel request waits until it is
+    /// applied, or until the cancel's cleanup timeout ends the run.
+    pub async fn finish_unfinished_completions(&self) -> usize {
+        let taken = match self
+            .workflow_execution_repository
+            .take_unfinished_completions(64, UNFINISHED_COMPLETION_SETTLE.as_secs_f64())
+            .await
+        {
+            Ok(taken) => taken,
+            Err(e) => {
+                debug!(error = %e, "Could not look for unfinished completions");
+                return 0;
+            }
+        };
+        let mut applied = 0;
+        for unfinished in taken {
+            if !unfinished.run_live {
+                info!(
+                    execution_id = %unfinished.execution_id,
+                    activation = unfinished.activation,
+                    "Forgetting a completion applied only in part: its run has ended"
+                );
+                self.forget_unfinished(&unfinished).await;
+                continue;
+            }
+            let mut req = match <CompleteWorkflowExecutionRequest as prost::Message>::decode(
+                unfinished.request.as_slice(),
+            ) {
+                Ok(req) => req,
+                Err(e) => {
+                    error!(
+                        execution_id = %unfinished.execution_id,
+                        error = %e,
+                        "A saved completion could not be read; forgetting it"
+                    );
+                    self.forget_unfinished(&unfinished).await;
+                    continue;
+                }
+            };
+            // Nobody waits for tasks handed back with the answer.
+            req.eager_task_slots = 0;
+            req.eager_task_capabilities = None;
+            let receive_limit = self
+                .payload_limits
+                .receive_limit(&tonic::metadata::MetadataMap::new());
+            let outcome = self
+                .apply_workflow_completion(
+                    req,
+                    None,
+                    unfinished.organization_id,
+                    receive_limit,
+                    std::time::Instant::now(),
+                )
+                .await;
+            match outcome {
+                Ok(_) => {
+                    info!(
+                        execution_id = %unfinished.execution_id,
+                        activation = unfinished.activation,
+                        "Applied a completion that an earlier attempt applied only in part"
+                    );
+                    applied += 1;
+                    self.forget_unfinished(&unfinished).await;
+                }
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    self.forget_unfinished(&unfinished).await;
+                }
+                Err(status) => match UnfinishedFailed::after(
+                    unfinished.attempts,
+                    orcher_storage::sharding::database_health::count_if_down(status.message()),
+                ) {
+                    UnfinishedFailed::WaitForTheDatabase => {
+                        if let Err(e) = self
+                            .workflow_execution_repository
+                            .postpone_unfinished_completion(
+                                &unfinished.execution_id,
+                                unfinished.activation,
+                                HOLD_WHILE_A_DATABASE_IS_DOWN.as_secs_f64(),
+                            )
+                            .await
+                        {
+                            debug!(
+                                execution_id = %unfinished.execution_id,
+                                error = %e,
+                                "Could not postpone a saved completion; it is tried again"
+                            );
+                        }
+                    }
+                    UnfinishedFailed::TryAgain { loud: true } => {
+                        error!(
+                            execution_id = %unfinished.execution_id,
+                            activation = unfinished.activation,
+                            attempts = unfinished.attempts,
+                            error = %status.message(),
+                            "A completion applied only in part still fails; its run is held \
+                             until it applies, or until the run is ended"
+                        );
+                    }
+                    UnfinishedFailed::TryAgain { loud: false } => {
+                        debug!(
+                            execution_id = %unfinished.execution_id,
+                            activation = unfinished.activation,
+                            attempts = unfinished.attempts,
+                            error = %status.message(),
+                            "A completion applied only in part failed again; tried again later"
+                        );
+                    }
+                },
+            }
+        }
+        applied
+    }
+
+    async fn forget_unfinished(&self, unfinished: &UnfinishedCompletion) {
+        if let Err(e) = self
+            .workflow_execution_repository
+            .forget_unfinished_completion(&unfinished.execution_id, unfinished.activation)
+            .await
+        {
+            warn!(
+                execution_id = %unfinished.execution_id,
+                error = %e,
+                "Could not forget a saved completion; it is tried again"
+            );
+        }
+    }
+
+    /// Run [`finish_unfinished_completions`](Self::finish_unfinished_completions)
+    /// every second for as long as the service is served.
+    pub fn spawn_unfinished_completions_sweep(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
+                service.finish_unfinished_completions().await;
+            }
+        })
     }
 
     /// This service, shared: to serve it and also hand it to another
@@ -3089,6 +3344,37 @@ impl ExecutionService {
             req.commands = vec![older_worker_cancellation()];
         }
 
+        // A completion of more than one command is saved before any of it is
+        // applied, and forgotten when its activation is recorded applied
+        // (V132). Each command commits on its own, so an engine that stops
+        // part way, or a write that fails, leaves only some applied. A value
+        // among them tells the worker, on replay, that its code has run, and
+        // what that code asked for but was not applied would be lost: an
+        // event never sent, a task never scheduled. Until the completion is
+        // applied whole the run is not handed out, and a sweep applies it
+        // again, as the worker sent it (`finish_unfinished_completions`).
+        // So is one command with answers to updates: they are journaled
+        // after it, and a value without the update its handler ran would
+        // be the same loss.
+        let unsaved = match (fence.as_ref(), activation) {
+            (Some(fence), Some(activation))
+                if req.commands.len() > 1
+                    || (!req.commands.is_empty() && !req.update_results.is_empty()) =>
+            {
+                fence
+                    .save_unfinished(activation, caller, &prost::Message::encode_to_vec(&req))
+                    .await
+                    .err()
+            }
+            _ => None,
+        };
+        if let Some(e) = unsaved {
+            let message = format!("Failed to save the completion: {e}");
+            self.abandon_activation(&req.execution_id, fence, activation, &message)
+                .await;
+            return Err(Status::unavailable(message));
+        }
+
         // Capture command count before moving req.commands
         let commands_count = req.commands.len();
 
@@ -3176,24 +3462,73 @@ impl ExecutionService {
             }
         };
 
-        // Answers to queries and updates that came with the completion. Those
-        // that wait here are delivered; the rest wait on another engine, which
-        // handed out the activation while engines disagreed on who owns the
-        // run, and are kept for it. Kept before the activation counts as
-        // completed, so the engine where a question waits, seeing it completed
-        // and no answer kept, knows the worker sent none.
+        // Answers to queries and updates that came with the completion, in
+        // the transaction that records the activation completed. Each update
+        // answered is journaled here, whether its caller waits here, on
+        // another engine or nowhere any more: the worker ran it, and a replay
+        // must too. A query's answer that waits here is delivered; the rest
+        // wait on another engine, which handed out the activation while
+        // engines disagreed on who owns the run, and are kept for it. Not
+        // journaled or kept, an update would be lost or sent out again, so
+        // the completion fails instead and its worker sends it again.
+        let mut fence = fence;
+        let mut journaled = Vec::new();
         if !req.query_results.is_empty() || !req.update_results.is_empty() {
             let queries = self.resolve_query_results(&req.execution_id, &req.query_results);
-            let updates = self
-                .resolve_update_results(&req.execution_id, &req.update_results)
-                .await;
-            self.keep_answers_for_elsewhere(
-                &req.execution_id,
-                activation.unwrap_or_default(),
-                &queries,
-                &updates,
-            )
-            .await;
+            let answered = match (fence.as_mut(), activation) {
+                (Some(fence), Some(activation)) => {
+                    async {
+                        let mut savepoint = fence.savepoint().await?;
+                        let updates = self
+                            .journal_updates_with(
+                                &mut savepoint,
+                                &req.workflow_id,
+                                &req.execution_id,
+                                &req.update_results,
+                            )
+                            .await?;
+                        keep_answers_with_all(
+                            &mut savepoint,
+                            &req.execution_id,
+                            activation,
+                            &queries,
+                            &updates.unknown,
+                        )
+                        .await?;
+                        savepoint.commit().await.map_err(|e| {
+                            orcher_common::error::OrcherError::internal(format!(
+                                "Failed to keep answers: {e}"
+                            ))
+                        })?;
+                        Ok::<_, orcher_common::error::OrcherError>(updates.journaled)
+                    }
+                    .await
+                }
+                _ => {
+                    self.answer_alone(
+                        &req.execution_id,
+                        activation.unwrap_or_default(),
+                        &queries,
+                        &req.update_results,
+                    )
+                    .await
+                }
+            };
+            match answered {
+                Ok(answered) => journaled = answered,
+                Err(e) => {
+                    let message = format!("Failed to journal or keep answers: {e}");
+                    warn!(
+                        workflow_id = %req.workflow_id,
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Completion given up: its answers could not be journaled or kept"
+                    );
+                    self.abandon_activation(&req.execution_id, fence, activation, &message)
+                        .await;
+                    return Err(Status::unavailable(message));
+                }
+            }
             debug!(
                 workflow_id = %req.workflow_id,
                 execution_id = %req.execution_id,
@@ -3211,6 +3546,20 @@ impl ExecutionService {
         let deferred_resume = match (fence, activation) {
             (Some(fence), Some(activation)) => match fence.applied(activation).await {
                 Ok(deferred) => deferred,
+                // Updates journaled in it are not: the worker sends the
+                // completion again, and its commands are applied again,
+                // against handlers that tolerate it.
+                Err(e) if !journaled.is_empty() => {
+                    warn!(
+                        workflow_id = %req.workflow_id,
+                        execution_id = %req.execution_id,
+                        error = %e,
+                        "Completion applied, but the updates it answered were not journaled"
+                    );
+                    return Err(Status::unavailable(format!(
+                        "Failed to record the completion: {e}"
+                    )));
+                }
                 // Not failed on: the commands are in. What is lost is only the
                 // recognition of this completion if it is sent again, which is
                 // then applied again, against handlers that tolerate it.
@@ -3226,6 +3575,13 @@ impl ExecutionService {
             },
             _ => None,
         };
+        if let Some(registry) = &self.pending_updates {
+            crate::grpc::services::update_dispatch::deliver_journaled(
+                registry,
+                &req.execution_id,
+                journaled,
+            );
+        }
 
         // Extract result flags
         let has_complete_command = processing_result.workflow_completed;
@@ -4112,11 +4468,30 @@ impl ExecutionServiceTrait for ExecutionService {
             history_reaches,
             poll_response.activation_seq,
         );
-        let (updates, updates_held) = self.collect_pending_updates(
+        let not_again = self
+            .settle_updates_carried_before(
+                &poll_response.execution_id,
+                poll_response.activation_seq,
+            )
+            .await;
+        let (mut updates, updates_held) = self.collect_pending_updates(
             &poll_response.execution_id,
             history_reaches,
             poll_response.activation_seq,
+            &not_again,
         );
+        // Recorded with the run before they go out, so that whichever engine
+        // takes the worker's answer journals them. One not recorded waits for
+        // the run's next activation, which the completion of this one asks
+        // for: no worker has it.
+        if !updates.is_empty() {
+            self.record_carried_updates(
+                &poll_response.execution_id,
+                poll_response.activation_seq,
+                &mut updates,
+            )
+            .await;
+        }
         if queries_held || updates_held {
             // Asked after an update this history may not have: they go with
             // the run's next activation, which this asks for once this one
@@ -6470,7 +6845,8 @@ impl ExecutionServiceTrait for ExecutionService {
         // Resolve pending queries — delivers results to waiting clients
         let unmatched = self.resolve_query_results(&execution_id, &req.query_results);
         self.keep_answers_for_elsewhere(&execution_id, 0, &unmatched, &[])
-            .await;
+            .await
+            .map_err(|e| Status::unavailable(format!("Failed to keep answers: {e}")))?;
 
         info!(
             query_count = req.query_results.len(),
@@ -6519,12 +6895,19 @@ impl ExecutionServiceTrait for ExecutionService {
             .run_answered_for(&req.task_token, caller, &req.namespace)
             .await?;
 
-        // Resolve pending updates — journals results and delivers to waiting clients
-        let unmatched = self
-            .resolve_update_results(&execution_id, &req.update_results)
-            .await;
-        self.keep_answers_for_elsewhere(&execution_id, 0, &[], &unmatched)
-            .await;
+        // Journaled, whether a caller waits for them or not, and delivered to
+        // those waiting here.
+        let journaled = self
+            .answer_alone(&execution_id, 0, &[], &req.update_results)
+            .await
+            .map_err(|e| Status::unavailable(format!("Failed to journal answers: {e}")))?;
+        if let Some(registry) = &self.pending_updates {
+            crate::grpc::services::update_dispatch::deliver_journaled(
+                registry,
+                &execution_id,
+                journaled,
+            );
+        }
 
         info!(
             update_count = req.update_results.len(),
@@ -7729,12 +8112,14 @@ impl ExecutionService {
         execution_id: &str,
         history_reaches: i64,
         activation: i64,
+        except: &[String],
     ) -> (Vec<orcher_proto::orcher::v1::UpdateRequest>, bool) {
         let Some(ref registry) = self.pending_updates else {
             return (vec![], false);
         };
 
-        let (updates, held_back) = registry.carry(execution_id, history_reaches, activation);
+        let (updates, held_back) =
+            registry.carry_except(execution_id, history_reaches, activation, except);
 
         if !updates.is_empty() {
             debug!(
@@ -7747,98 +8132,227 @@ impl ExecutionService {
         (updates, held_back)
     }
 
-    /// Resolve pending updates of the run `execution_id` with a worker's results.
-    ///
-    /// Called by both `respond_update_task` and `complete_workflow_execution`
-    /// when update_results are returned, once each has shown that the caller
-    /// acts for that run: a result reaches only that run's updates. Unlike
-    /// queries, updates are journaled for replay durability before notifying
-    /// the waiting client.
-    async fn resolve_update_results(
+    /// Record that activation `activation` of the run `execution_id` carries
+    /// `updates`; those that could not be recorded are left out of them and
+    /// counted as carried by none.
+    async fn record_carried_updates(
         &self,
         execution_id: &str,
-        update_results: &[orcher_proto::orcher::v1::UpdateResult],
-    ) -> Vec<orcher_proto::orcher::v1::UpdateResult> {
+        activation: i64,
+        updates: &mut Vec<orcher_proto::orcher::v1::UpdateRequest>,
+    ) {
+        let asked: Vec<(&str, &str, &[u8])> = updates
+            .iter()
+            .map(|u| {
+                (
+                    u.update_id.as_str(),
+                    u.update_type.as_str(),
+                    u.args.as_slice(),
+                )
+            })
+            .collect();
+        let mut recorded: std::collections::HashMap<String, (String, Vec<u8>)> = match self
+            .workflow_execution_repository
+            .carry_updates(execution_id, activation, &asked)
+            .await
+        {
+            Ok(recorded) => recorded
+                .into_iter()
+                .map(|c| (c.update_id, (c.update_type, c.args)))
+                .collect(),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    execution_id = %execution_id,
+                    "Updates held for the next activation: they could not be recorded as carried"
+                );
+                return self.hold_updates(execution_id, activation, updates);
+            }
+        };
+        if recorded.len() < updates.len() {
+            warn!(
+                execution_id = %execution_id,
+                held = updates.len() - recorded.len(),
+                "Updates held for a later activation: the run keeps the most records of \
+                 updates carried and not answered, which go as they are answered or after \
+                 two days"
+            );
+        }
+        updates.retain_mut(|update| match recorded.remove(&update.update_id) {
+            // As first recorded: one update id is one update, and its
+            // history entry is written from the record.
+            Some((update_type, args)) => {
+                update.update_type = update_type;
+                update.args = args;
+                if let Some(registry) = &self.pending_updates {
+                    registry.recorded(execution_id, &update.update_id);
+                }
+                true
+            }
+            None => {
+                if let Some(registry) = &self.pending_updates {
+                    registry.uncarry_one(execution_id, &update.update_id, activation);
+                }
+                false
+            }
+        });
+    }
+
+    /// Leave `updates` out of activation `activation`, counted as carried by
+    /// none.
+    fn hold_updates(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        updates: &mut Vec<orcher_proto::orcher::v1::UpdateRequest>,
+    ) {
+        if let Some(registry) = &self.pending_updates {
+            for update in updates.iter() {
+                registry.uncarry_one(execution_id, &update.update_id, activation);
+            }
+        }
+        updates.clear();
+    }
+
+    /// Before activation `activation` of the run `execution_id` carries
+    /// again the updates an earlier activation carried, find out what became
+    /// of that one: its completion, on another engine, may have answered
+    /// them, or its worker may have run them. Each is answered, held as
+    /// having run, or let go out again; the ids of those that must not go out
+    /// with this activation are returned.
+    async fn settle_updates_carried_before(
+        &self,
+        execution_id: &str,
+        activation: i64,
+    ) -> Vec<String> {
+        use crate::grpc::services::update_dispatch::{settle_update_carried, Settle};
         let Some(ref registry) = self.pending_updates else {
             return Vec::new();
         };
-        let mut unmatched = Vec::new();
-
-        let journal_service = JournalService::new(self.journal_repository.clone());
-
-        for ur in update_results {
-            if let Some(pending) = registry.answer(execution_id, &ur.update_id) {
-                crate::grpc::services::update_dispatch::journal_and_deliver(
-                    &journal_service,
-                    registry,
-                    execution_id,
-                    pending,
-                    ur,
-                )
-                .await;
-            } else {
-                debug!(
-                    execution_id = %execution_id,
-                    update_id = %ur.update_id,
-                    "Received an update result for no update of this run waiting here"
-                );
-                unmatched.push(ur.clone());
+        let mut not_again = Vec::new();
+        // Sent out before and by none now: answered, maybe, with an
+        // activation another engine handed out.
+        for (id, workflow_id) in registry.carried_once(execution_id) {
+            use crate::grpc::services::update_dispatch::CarriedOnce;
+            match crate::grpc::services::update_dispatch::settle_carried_once(
+                registry,
+                &self.workflow_execution_repository,
+                &self.journal_repository,
+                execution_id,
+                &workflow_id,
+                &id,
+            )
+            .await
+            {
+                // Answered, or not known: not sent again.
+                CarriedOnce::Answered | CarriedOnce::Unknown => not_again.push(id),
+                CarriedOnce::MayRun => {}
+                CarriedOnce::Free => registry.forget_carried(execution_id, &id),
             }
         }
-        unmatched
+        for carried in registry.carried_before(execution_id, activation) {
+            match settle_update_carried(
+                registry,
+                &self.workflow_execution_repository,
+                &self.journal_repository,
+                execution_id,
+                &carried.workflow_id,
+                &carried.id,
+                carried.activation,
+            )
+            .await
+            {
+                Settle::Again => {}
+                Settle::HandedBack => registry.forget_carried(execution_id, &carried.id),
+                Settle::Waiting | Settle::Settled => not_again.push(carried.id),
+            }
+        }
+        not_again
+    }
+
+    /// Journal a worker's answers to updates of the run `execution_id`
+    /// through `conn`; see `update_dispatch::journal_update_answers`.
+    async fn journal_updates_with(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        workflow_id: &str,
+        execution_id: &str,
+        answers: &[orcher_proto::orcher::v1::UpdateResult],
+    ) -> orcher_common::error::OrcherResult<crate::grpc::services::update_dispatch::JournaledUpdates>
+    {
+        crate::grpc::services::update_dispatch::journal_update_answers(
+            conn,
+            workflow_id,
+            execution_id,
+            answers,
+            |id| {
+                self.pending_updates
+                    .as_ref()
+                    .and_then(|registry| registry.waiting(execution_id, id))
+            },
+        )
+        .await
+    }
+
+    /// Journal the worker's answers to updates, and keep answers to queries
+    /// that wait elsewhere, of the run `execution_id`, in a transaction of
+    /// their own: for answers that come with no activation's fence. Returns
+    /// the updates journaled, to deliver once this returns.
+    async fn answer_alone(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        queries: &[orcher_proto::orcher::v1::QueryResult],
+        updates: &[orcher_proto::orcher::v1::UpdateResult],
+    ) -> orcher_common::error::OrcherResult<Vec<(orcher_proto::orcher::v1::UpdateResult, i64)>>
+    {
+        let Some((mut tx, workflow_id)) = self
+            .workflow_execution_repository
+            .begin_on_run(execution_id)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let answered = self
+            .journal_updates_with(&mut tx, &workflow_id, execution_id, updates)
+            .await?;
+        keep_answers_with_all(
+            &mut tx,
+            execution_id,
+            activation,
+            queries,
+            &answered.unknown,
+        )
+        .await?;
+        tx.commit().await.map_err(|e| {
+            orcher_common::error::OrcherError::internal(format!("Failed to journal answers: {e}"))
+        })?;
+        Ok(answered.journaled)
     }
 
     /// Keep the answers no question waits for here, for the engine where
     /// they wait.
     ///
     /// A question waits on the engine that handed out the activation carrying
-    /// it, and the worker's completion goes to the engine that owns the run.
-    /// The two are one engine, except for the moment engines disagree on
-    /// who owns the run, as one starts, stops or comes back; the answer then
+    /// it, and the worker's answer goes to the engine that owns the run. The
+    /// two are one engine, except for the moment engines disagree on who
+    /// owns the run, as one starts, stops or comes back; the answer then
     /// reaches an engine with nothing waiting for it. It is kept with the
-    /// run, and the engine where the question waits takes it from there. On
-    /// failure it is lost and the question times out, as when the worker
-    /// does not answer.
+    /// run, and the engine where the question waits takes it from there. A
+    /// completion keeps its answers with [`keep_answers_with_all`] instead.
     async fn keep_answers_for_elsewhere(
         &self,
         execution_id: &str,
         activation: i64,
         queries: &[orcher_proto::orcher::v1::QueryResult],
         updates: &[orcher_proto::orcher::v1::UpdateResult],
-    ) {
-        use prost::Message;
-        for (kind, answers) in [
-            (
-                crate::grpc::services::pending_answers::ANSWER_KIND_QUERY,
-                queries
-                    .iter()
-                    .map(|q| (q.query_id.clone(), q.encode_to_vec()))
-                    .collect::<Vec<_>>(),
-            ),
-            (
-                crate::grpc::services::pending_answers::ANSWER_KIND_UPDATE,
-                updates
-                    .iter()
-                    .map(|u| (u.update_id.clone(), u.encode_to_vec()))
-                    .collect(),
-            ),
-        ] {
-            if answers.is_empty() {
-                continue;
-            }
-            if let Err(e) = self
-                .workflow_execution_repository
+    ) -> orcher_common::error::OrcherResult<()> {
+        for (kind, answers) in encoded_answers(queries, updates) {
+            self.workflow_execution_repository
                 .save_answers(execution_id, activation, kind, &answers)
-                .await
-            {
-                warn!(
-                    execution_id = %execution_id,
-                    answers = answers.len(),
-                    error = %e,
-                    "Failed to keep answers for another engine"
-                );
-            }
+                .await?;
         }
+        Ok(())
     }
 
     /// Re-queue workflow execution for continuation after task completion
@@ -8281,6 +8795,31 @@ impl ExecutionService {
 
 #[cfg(test)]
 mod tests {
+    use super::{UnfinishedFailed, UNFINISHED_COMPLETION_ATTEMPTS};
+
+    #[test]
+    fn a_saved_completion_is_never_given_up_and_an_outage_is_not_counted() {
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS * 100, true),
+            UnfinishedFailed::WaitForTheDatabase
+        );
+        assert_eq!(
+            UnfinishedFailed::after(1, false),
+            UnfinishedFailed::TryAgain { loud: false }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS, false),
+            UnfinishedFailed::TryAgain { loud: true }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS + 1, false),
+            UnfinishedFailed::TryAgain { loud: false }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS * 3, false),
+            UnfinishedFailed::TryAgain { loud: true }
+        );
+    }
 
     /// An activation with entries of `entry_bytes` each, `count` of them.
     fn activation_of(

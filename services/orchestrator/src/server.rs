@@ -230,6 +230,11 @@ impl GrpcServerManager {
             .map(|exec| exec.worker_liveness());
 
         let execution = self.execution_service.map(ExecutionService::into_shared);
+        // Completions an engine applied only in part, finished from what the
+        // worker sent (V132).
+        let _unfinished_sweep = execution
+            .as_ref()
+            .map(ExecutionService::spawn_unfinished_completions_sweep);
         if let Some(exec) = &execution {
             routes_builder.add_service(sized!(
                 orcher_proto::orcher::v1::execution_service_server::ExecutionServiceServer::from_arc(
