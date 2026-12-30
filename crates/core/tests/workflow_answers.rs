@@ -2271,8 +2271,9 @@ async fn a_hand_back_after_a_saved_completion_keeps_its_updates_for_the_sweep() 
 
 /// The most times any step of `sql`'s plan ran, made generic while
 /// `tables` were empty and kept, then run once `fill` has filled them, on
-/// copies of the tables of a schema of its own; with the rows of each table
-/// left after. Nothing is kept.
+/// copies of the tables of a schema of its own; the most times a step that
+/// reads a whole table or set of rows (a sequential, subquery or CTE scan)
+/// ran; and the rows of each table left after. Nothing is kept.
 async fn loops_of_a_plan_made_while_empty(
     pool: &PgPool,
     tables: &[&str],
@@ -2280,14 +2281,22 @@ async fn loops_of_a_plan_made_while_empty(
     types: &str,
     args: &str,
     fill: &str,
-) -> (u64, Vec<i64>) {
-    fn most_loops(plan: &serde_json::Value) -> u64 {
-        let here = plan["Actual Loops"].as_u64().unwrap_or(0);
+) -> (u64, u64, Vec<i64>) {
+    fn most_loops(plan: &serde_json::Value, whole: bool) -> u64 {
+        let reads_whole = matches!(
+            plan["Node Type"].as_str(),
+            Some("Seq Scan" | "Subquery Scan" | "CTE Scan")
+        );
+        let here = if whole && !reads_whole {
+            0
+        } else {
+            plan["Actual Loops"].as_u64().unwrap_or(0)
+        };
         plan["Plans"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(most_loops)
+            .map(|step| most_loops(step, whole))
             .fold(here, u64::max)
     }
     let mut conn = pool.acquire().await.unwrap();
@@ -2334,7 +2343,8 @@ async fn loops_of_a_plan_made_while_empty(
         .execute(&mut *conn)
         .await
         .unwrap();
-    (most_loops(&explained[0]["Plan"]), left)
+    let plan = &explained[0]["Plan"];
+    (most_loops(plan, false), most_loops(plan, true), left)
 }
 
 /// The age sweeps of kept answers and carried updates choose their rows
@@ -2347,7 +2357,7 @@ async fn the_kept_answers_sweeps_choose_their_rows_once_whatever_the_plan() {
         CARRIED_UPDATES_SWEEP, KEPT_ANSWERS_SWEEP,
     };
     let pool = pool().await;
-    let (loops, left) = loops_of_a_plan_made_while_empty(
+    let (loops, _, left) = loops_of_a_plan_made_while_empty(
         &pool,
         &["carried_updates"],
         CARRIED_UPDATES_SWEEP,
@@ -2362,7 +2372,7 @@ async fn the_kept_answers_sweeps_choose_their_rows_once_whatever_the_plan() {
     assert_eq!(loops, 1, "carried updates: chosen more than once");
     assert_eq!(left, vec![5000], "carried updates: past the limit");
 
-    let (loops, left) = loops_of_a_plan_made_while_empty(
+    let (loops, _, left) = loops_of_a_plan_made_while_empty(
         &pool,
         &["question_answers"],
         KEPT_ANSWERS_SWEEP,
@@ -2386,7 +2396,7 @@ async fn the_kept_answers_sweeps_choose_their_rows_once_whatever_the_plan() {
 async fn the_unfinished_completions_sweep_chooses_its_rows_once_whatever_the_plan() {
     use orcher_storage::repositories::domains::workflow_execution::repository::take_unfinished_completions_sql;
     let pool = pool().await;
-    let (loops, left) = loops_of_a_plan_made_while_empty(
+    let (loops, _, left) = loops_of_a_plan_made_while_empty(
         &pool,
         &["workflow_executions", "unfinished_completions"],
         &take_unfinished_completions_sql(),
@@ -2490,7 +2500,7 @@ async fn the_closed_run_sweep_chooses_its_rows_once_whatever_the_plan() {
              FROM generate_series(1, 6000) g; {}",
             fill.replace("{runs}", &runs)
         );
-        let (loops, left) = loops_of_a_plan_made_while_empty(
+        let (_, whole, left) = loops_of_a_plan_made_while_empty(
             &pool,
             &[table],
             &closed_run_answers_sweep(table),
@@ -2500,9 +2510,71 @@ async fn the_closed_run_sweep_chooses_its_rows_once_whatever_the_plan() {
         )
         .await;
         assert!(
-            loops <= 2000,
-            "{table}: chosen again for each row: {loops} times"
+            whole <= 1,
+            "{table}: a table read again for each row: {whole} times"
         );
         assert_eq!(left, vec![5000], "{table}: past the limit");
+    }
+}
+
+/// Kept answers and carried updates of a run no longer there, as retention
+/// deletes runs, are swept too, a minute after they were written, chosen
+/// once with a plan made while those tables were empty; an open run's stay.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn kept_answers_of_a_deleted_run_are_swept_whatever_the_plan() {
+    use orcher_storage::repositories::domains::workflow_execution::repository::gone_run_answers_sweep;
+    let pool = pool().await;
+    let runs = format!("gone-{}", Uuid::new_v4().simple());
+    for (table, written, fill) in [
+        (
+            "carried_updates",
+            "carried_at",
+            "INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args, carried_at) \
+             SELECT '{runs}-' || g, 'u', 1, 'add', 'x', \
+                    NOW() - CASE WHEN g % 6 = 3 THEN interval '0' ELSE interval '2 minutes' END \
+             FROM generate_series(1, 6000) g",
+        ),
+        (
+            "question_answers",
+            "saved_at",
+            "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer, saved_at) \
+             SELECT '{runs}-' || g, 1, 'q', 1, 'a', \
+                    NOW() - CASE WHEN g % 6 = 3 THEN interval '0' ELSE interval '2 minutes' END \
+             FROM generate_series(1, 6000) g",
+        ),
+    ] {
+        // Every other run is there, open.
+        let fill = format!(
+            "INSERT INTO workflow_executions (execution_id, workflow_name, status) \
+             SELECT '{runs}-' || g, 'wf', 'running' FROM generate_series(2, 6000, 2) g; {}",
+            fill.replace("{runs}", &runs)
+        );
+        let (_, whole, left) = loops_of_a_plan_made_while_empty(
+            &pool,
+            &[table],
+            &gone_run_answers_sweep(table, written),
+            "float8, bigint",
+            "60, 1000",
+            &fill,
+        )
+        .await;
+        assert!(
+            whole <= 1,
+            "{table}: a table read again for each row: {whole} times"
+        );
+        assert_eq!(left, vec![5000], "{table}: past the limit");
+
+        let (_, _, left) = loops_of_a_plan_made_while_empty(
+            &pool,
+            &[table],
+            &gone_run_answers_sweep(table, written),
+            "float8, bigint",
+            "60, 100000",
+            &fill,
+        )
+        .await;
+        // 3000 of runs not there, of which 1000 written a moment ago.
+        assert_eq!(left, vec![4000], "{table}: an open run's, or a new one's, went");
     }
 }

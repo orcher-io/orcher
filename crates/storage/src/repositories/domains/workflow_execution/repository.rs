@@ -1084,17 +1084,43 @@ pub fn closed_run_answers_sweep(table: &str) -> String {
     )
 }
 
+/// The sweep of `table`'s rows (`carried_updates` or `question_answers`)
+/// whose run is no longer there, as retention deletes runs, written more than
+/// `$1` seconds ago (`written`, the table's column for when), at most `$2` of
+/// them, chosen as [`closed_run_answers_sweep`]'s are.
+pub fn gone_run_answers_sweep(table: &str, written: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE ctid = ANY(ARRAY( \
+         SELECT kept.ctid FROM {table} kept \
+         WHERE kept.{written} < NOW() - make_interval(secs => $1) \
+           AND NOT EXISTS (SELECT 1 FROM workflow_executions we \
+                           WHERE we.execution_id = kept.execution_id) \
+         LIMIT $2 FOR UPDATE OF kept SKIP LOCKED))"
+    )
+}
+
 /// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], records of
 /// carried updates past [`CARRIED_UPDATES_KEPT_FOR`], and both of runs
-/// closed [`CLOSED_RUN_ANSWERS_KEPT_FOR`] ago, at most `limit` of each; rows
-/// another statement holds are left for the next sweep. Returns the most
-/// deleted of any.
+/// closed [`CLOSED_RUN_ANSWERS_KEPT_FOR`] ago or no longer there, at most
+/// `limit` of each; rows another statement holds are left for the next
+/// sweep. Returns the most deleted of any.
 pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> {
     let mut closed = 0;
-    for (table, what) in [
-        ("carried_updates", "carried updates"),
-        ("question_answers", "kept answers"),
+    for (table, written, what) in [
+        ("carried_updates", "carried_at", "carried updates"),
+        ("question_answers", "saved_at", "kept answers"),
     ] {
+        closed = closed.max(
+            sqlx::query(sqlx::AssertSqlSafe(gone_run_answers_sweep(table, written)))
+                .bind(CLOSED_RUN_ANSWERS_KEPT_FOR.as_secs_f64())
+                .bind(limit)
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to sweep {what} of deleted runs: {e}"))
+                })?
+                .rows_affected(),
+        );
         closed = closed.max(
             sqlx::query(sqlx::AssertSqlSafe(closed_run_answers_sweep(table)))
                 .bind(CLOSED_RUN_ANSWERS_KEPT_FOR.as_secs_f64())
