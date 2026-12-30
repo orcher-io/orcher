@@ -1485,8 +1485,33 @@ pub struct ActivationFence {
     namespace: String,
     cancel_requested_at: Option<Timestamptz>,
     workflow_id: Option<String>,
+    /// The database the fence was entered on, the execution's own.
+    pool: PgPool,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
+
+/// A completion saved before it was applied and not applied whole (V132);
+/// see [`WorkflowExecutionRepository::take_unfinished_completions`].
+#[derive(Debug, Clone)]
+pub struct UnfinishedCompletion {
+    /// The run it completes.
+    pub execution_id: String,
+    /// The activation it completes.
+    pub activation: i64,
+    /// The organization that sent it.
+    pub organization_id: Option<Uuid>,
+    /// The completion as the worker sent it, encoded.
+    pub request: Vec<u8>,
+    /// How often a sweep has taken it, this time included.
+    pub attempts: i32,
+    /// Whether its run is still open. A run that has ended since (cancelled,
+    /// terminated, or deleted) takes no more of its completions.
+    pub run_live: bool,
+}
+
+/// A row of `unfinished_completions` as a sweep takes it: run, activation,
+/// organization, request, attempts, and whether the run is still open.
+type UnfinishedCompletionRow = (String, i64, Option<Uuid>, Vec<u8>, i32, bool);
 
 /// What renewing an activation's claim did; see [`ActivationFence::renewed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1604,6 +1629,47 @@ pub struct ClaimFor<'a> {
 }
 
 impl ActivationFence {
+    /// Save the completion of `activation`, as `request` encodes it, before
+    /// any of it is applied (V132). Committed at once, outside the fence's
+    /// transaction, so it outlives an engine that stops part way; removed by
+    /// [`applied`](Self::applied), in the transaction that records the
+    /// activation applied. Until then the execution is neither claimed nor
+    /// released (see `fence_free`), and
+    /// [`WorkflowExecutionRepository::take_unfinished_completions`] hands it
+    /// to a sweep that applies it again. Saved again for the same activation,
+    /// as the sweep or a worker's retry does, it keeps its attempts and
+    /// backoff; for another, it replaces the one before.
+    pub async fn save_unfinished(
+        &self,
+        activation: i64,
+        organization_id: Option<Uuid>,
+        request: &[u8],
+    ) -> OrcherResult<()> {
+        sqlx::query(
+            "INSERT INTO unfinished_completions \
+               (execution_id, activation_seq, organization_id, request) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (execution_id) DO UPDATE \
+             SET activation_seq = EXCLUDED.activation_seq, \
+                 organization_id = EXCLUDED.organization_id, \
+                 request = EXCLUDED.request, \
+                 attempts = CASE WHEN unfinished_completions.activation_seq = EXCLUDED.activation_seq \
+                     THEN unfinished_completions.attempts ELSE 0 END, \
+                 saved_at = CASE WHEN unfinished_completions.activation_seq = EXCLUDED.activation_seq \
+                     THEN unfinished_completions.saved_at ELSE NOW() END, \
+                 next_attempt_at = CASE WHEN unfinished_completions.activation_seq = EXCLUDED.activation_seq \
+                     THEN unfinished_completions.next_attempt_at ELSE NOW() END",
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .bind(organization_id)
+        .bind(request)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to save the completion: {e}")))?;
+        Ok(())
+    }
+
     /// The number of the activation most recently handed out.
     pub fn current(&self) -> i64 {
         self.current
@@ -1991,6 +2057,19 @@ impl ActivationFence {
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to record the activation: {e}")))?;
+        // Applied whole: the saved completion is done with, in the same
+        // transaction (V132).
+        sqlx::query(
+            "DELETE FROM unfinished_completions \
+             WHERE execution_id = $1 AND activation_seq <= $2",
+        )
+        .bind(&self.execution_id)
+        .bind(activation)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to forget the saved completion: {e}"))
+        })?;
         self.tx
             .commit()
             .await
@@ -2016,9 +2095,28 @@ impl ActivationFence {
 /// completed only at the end; an execution claimed or released in between
 /// would be handed out again and replay a journal only partly written. A row
 /// found fenced is skipped; the next poll or sweep finds it again.
+///
+/// Nor is one whose completion was saved and not yet applied whole (V132):
+/// the engine applying it stopped, or a write failed, part way. The sweep
+/// applies the rest first (see
+/// [`WorkflowExecutionRepository::take_unfinished_completions`]).
+/// That the run `alias` has no completion saved and not yet applied whole
+/// (V132). [`fence_free`] refuses such a run as well, but a claim's choice
+/// of candidates, ordered and limited, must leave it out first: otherwise
+/// the runs held this way, oldest first, fill every batch and are then
+/// refused, and the runs behind them are never reached, as while a
+/// database is down and many completions wait for it.
+fn not_held_for_a_saved_completion(alias: &str) -> String {
+    // A hashed filter, read once per statement, rather than a join the
+    // planner may choose to drive the claim's own reading of the runs.
+    format!("{alias}.execution_id NOT IN (SELECT u.execution_id FROM unfinished_completions u)")
+}
+
 fn fence_free(alias: &str) -> String {
     format!(
-        "pg_try_advisory_xact_lock(hashtextextended('orcher.activation:' || {alias}.execution_id, 0))"
+        "(NOT EXISTS (SELECT 1 FROM unfinished_completions u \
+                      WHERE u.execution_id = {alias}.execution_id) \
+          AND pg_try_advisory_xact_lock(hashtextextended('orcher.activation:' || {alias}.execution_id, 0)))"
     )
 }
 
@@ -3775,6 +3873,127 @@ impl WorkflowExecutionRepository {
         Ok(released)
     }
 
+    /// Completions saved and not applied whole (V132) whose run is on this
+    /// node's shards, due to be applied again: at most `limit`, saved at
+    /// least `settle_secs` ago, so one still being applied is left to the
+    /// engine applying it. Each one taken is put off by a backoff that
+    /// doubles with its attempts, up to a minute, so a sweep that fails on it
+    /// tries again later and two sweeps do not take it at once. One whose run
+    /// no longer exists is taken too, to be forgotten.
+    pub async fn take_unfinished_completions(
+        &self,
+        limit: i64,
+        settle_secs: f64,
+    ) -> OrcherResult<Vec<UnfinishedCompletion>> {
+        let ScopedPools {
+            params: (los, his, min, max),
+            pools,
+        } = self.owned_scope();
+        let sql = format!(
+            r#"
+            UPDATE unfinished_completions u
+            SET attempts = u.attempts + 1,
+                next_attempt_at = NOW() + make_interval(secs => LEAST(60, power(2, u.attempts)))
+            FROM (
+                SELECT c.execution_id, COALESCE({live}, FALSE) AS run_live
+                FROM unfinished_completions c
+                LEFT JOIN workflow_executions w ON w.execution_id = c.execution_id
+                WHERE c.next_attempt_at <= NOW()
+                  AND c.saved_at <= NOW() - make_interval(secs => $2)
+                  AND {shard}
+                ORDER BY c.next_attempt_at
+                LIMIT $1
+                FOR UPDATE OF c SKIP LOCKED
+            ) AS due
+            WHERE u.execution_id = due.execution_id
+            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts,
+                      due.run_live
+            "#,
+            shard = shard_predicate("w", 3),
+            live = STILL_LIVE,
+        );
+        let mut taken = Vec::new();
+        for &pool in &pools {
+            let rows: Vec<UnfinishedCompletionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                .bind(limit)
+                .bind(settle_secs)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to take unfinished completions: {e}"))
+                })?;
+            taken.extend(rows.into_iter().map(
+                |(execution_id, activation, organization_id, request, attempts, run_live)| {
+                    UnfinishedCompletion {
+                        execution_id,
+                        activation,
+                        organization_id,
+                        request,
+                        attempts,
+                        run_live,
+                    }
+                },
+            ));
+        }
+        Ok(taken)
+    }
+
+    /// Forget the saved completion of `activation` of `execution_id`, if it
+    /// is still the one saved: it has been applied, or can no longer be (its
+    /// run has ended or is gone).
+    pub async fn forget_unfinished_completion(
+        &self,
+        execution_id: &str,
+        activation: i64,
+    ) -> OrcherResult<()> {
+        for pool in self.pools_for_execution(execution_id) {
+            sqlx::query(
+                "DELETE FROM unfinished_completions \
+                 WHERE execution_id = $1 AND activation_seq = $2",
+            )
+            .bind(execution_id)
+            .bind(activation)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to forget a saved completion: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Try the saved completion of `activation` of `execution_id` again in
+    /// `after_secs`, without counting the try just made: it failed because a
+    /// database does not answer, which says nothing of the completion.
+    pub async fn postpone_unfinished_completion(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        after_secs: f64,
+    ) -> OrcherResult<()> {
+        for pool in self.pools_for_execution(execution_id) {
+            sqlx::query(
+                "UPDATE unfinished_completions \
+                 SET attempts = GREATEST(attempts - 1, 0), \
+                     next_attempt_at = NOW() + make_interval(secs => $3) \
+                 WHERE execution_id = $1 AND activation_seq = $2",
+            )
+            .bind(execution_id)
+            .bind(activation)
+            .bind(after_secs)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to postpone a saved completion: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// When the next delayed run on this node's shards is due, if any is
     /// waiting: what [`release_due_starts`](Self::release_due_starts) sleeps
     /// until.
@@ -4542,6 +4761,7 @@ impl WorkflowExecutionRepository {
                     namespace,
                     cancel_requested_at,
                     workflow_id,
+                    pool: pool.clone(),
                     _slot: slot,
                 }
             },
@@ -6216,6 +6436,7 @@ impl WorkflowExecutionRepository {
                   AND {holder}
                   AND {shard}
                   AND {key_filter}
+                  AND {unsaved}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 LIMIT 1
@@ -6280,6 +6501,7 @@ impl WorkflowExecutionRepository {
             "#
                     ),
                     shard = shard_predicate("workflow_executions", 5),
+                    unsaved = not_held_for_a_saved_completion("workflow_executions"),
                     due = START_DUE,
                     release = release_predicate("$9", "$4", "$3", sql_bool(candidates)),
                     moving_to = moving_to("$9", "we."),
@@ -7794,6 +8016,7 @@ impl WorkflowExecutionRepository {
                   AND {holder}
                   AND {open_key} <> ALL($11::text[])
                   AND {shard}
+                  AND {unsaved}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 OFFSET $6
@@ -7865,6 +8088,7 @@ impl WorkflowExecutionRepository {
                 fence_free = fence_free("we"),
                 organization = organization_predicate(organization_id, "$16"),
                 shard = shard_predicate("workflow_executions", 12),
+                unsaved = not_held_for_a_saved_completion("workflow_executions"),
                 open_key = crate::repositories::handout_gate::effective_key_sql(""),
                 holder = holder_predicate("workflow_executions", "NULL::text"),
                 tier = starvation_tier(oldest_tier_only),
@@ -8161,8 +8385,10 @@ impl WorkflowExecutionRepository {
                   SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key)) \
               AND {release} \
               AND {step_ids} \
-              AND {holder}",
+              AND {holder} \
+              AND {unsaved}",
             due = START_DUE,
+            unsaved = not_held_for_a_saved_completion("workflow_executions"),
             // Not a run of a key whose cap or rate is spent: it stays on its
             // queue and waits its turn there.
             open_key = crate::repositories::handout_gate::effective_key_sql(""),

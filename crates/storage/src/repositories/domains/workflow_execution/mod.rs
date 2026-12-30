@@ -47,11 +47,11 @@ pub use repository::{
     DueStart, HandOut, HandOver, KeptAnswer, ListCursor, ListExecutionsFilters, ListOrder,
     MovePolicies, MovePolicy, MovedRuns, PendingRequeueInfo, PendingRequeueWorkflow, Refusal,
     ReleaseCheck, ReleaseCheckRun, ReleaseCheckStarted, ReleasedClaim, Renewal, ReplayJudgement,
-    ResetOutcome, Resume, RunRef, StartLookups, VerifyLease, WorkflowExecutionRepository,
-    ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE, CANDIDATE_LIVENESS_SECS, CARRIED_UPDATES_KEPT_FOR,
-    DEFAULT_IN_FLIGHT_BOUND_SECS, DEFAULT_JOURNAL_HOLD, MAX_CARRIED_UPDATES,
-    MAX_CARRIED_UPDATE_BYTES, MAX_QUESTION_ID_BYTES, OPEN_RUN_STATUSES, START_REQUEST_INDEX,
-    STILL_LIVE, VERIFY_LEASE_SECS, WORKFLOW_ID_HOLD_INDEX,
+    ResetOutcome, Resume, RunRef, StartLookups, UnfinishedCompletion, VerifyLease,
+    WorkflowExecutionRepository, ANSWER_KIND_QUERY, ANSWER_KIND_UPDATE, CANDIDATE_LIVENESS_SECS,
+    CARRIED_UPDATES_KEPT_FOR, DEFAULT_IN_FLIGHT_BOUND_SECS, DEFAULT_JOURNAL_HOLD,
+    MAX_CARRIED_UPDATES, MAX_CARRIED_UPDATE_BYTES, MAX_QUESTION_ID_BYTES, OPEN_RUN_STATUSES,
+    START_REQUEST_INDEX, STILL_LIVE, VERIFY_LEASE_SECS, WORKFLOW_ID_HOLD_INDEX,
 };
 pub use repository::{
     AppendOutcome, StreamAppend, StreamChunk, StreamRead, StreamWriter, RUN_STREAM_CHANNEL,

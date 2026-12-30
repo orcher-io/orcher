@@ -49,7 +49,7 @@ use orcher_storage::schema::types::execution::WorkflowExecution;
 use orcher_storage::repositories::domains::journal::JournalRepository;
 use orcher_storage::repositories::domains::worker::PollKind;
 use orcher_storage::repositories::domains::workflow_execution::{
-    Refusal, WorkflowExecutionRepository,
+    Refusal, UnfinishedCompletion, WorkflowExecutionRepository,
 };
 
 // Import PollingManager for efficient long-polling
@@ -110,6 +110,40 @@ const DEFAULT_CLAIM_TIMEOUT_SECS: i64 = 300; // 5 minutes
 /// answers, and a run whose worker gave up is handed out again after this
 /// (and the reclaimer's next pass), not thousands of times a minute.
 const HOLD_WHILE_A_DATABASE_IS_DOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a saved completion is left to the engine applying it before a
+/// sweep takes it as unfinished (V132). Longer than a completion takes, so
+/// the sweep does not wait on one still being applied.
+pub const UNFINISHED_COMPLETION_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// After how many tries a saved completion that still fails is logged as an
+/// error, and again every as many tries after (about every 10 minutes, at
+/// one try a minute). It is never given up: handing its run out with the
+/// completion applied only in part would lose what it had not applied.
+pub const UNFINISHED_COMPLETION_ATTEMPTS: i32 = 10;
+
+/// What a sweep does with a saved completion that failed again.
+#[derive(Debug, PartialEq, Eq)]
+enum UnfinishedFailed {
+    /// A database does not answer: tried again once it may, without
+    /// counting the try, however long the outage lasts.
+    WaitForTheDatabase,
+    /// Tried again after its backoff; logged as an error when `loud`.
+    TryAgain { loud: bool },
+}
+
+impl UnfinishedFailed {
+    fn after(attempts: i32, database_down: bool) -> Self {
+        if database_down {
+            Self::WaitForTheDatabase
+        } else {
+            Self::TryAgain {
+                loud: attempts >= UNFINISHED_COMPLETION_ATTEMPTS
+                    && attempts % UNFINISHED_COMPLETION_ATTEMPTS == 0,
+            }
+        }
+    }
+}
 
 /// Marks a worker's task report — a completion, failure or cancellation —
 /// as already running on a task of its own.
@@ -2504,6 +2538,161 @@ impl ExecutionService {
         Ok(released.len())
     }
 
+    /// Apply again the completions saved and not applied whole (V132): the
+    /// engine applying one stopped, or a write failed, part way. Each is
+    /// applied as its worker sent it, under the activation it completes,
+    /// which no claim has replaced since: a run with one is neither claimed
+    /// nor released. Returns how many were applied.
+    ///
+    /// One applied, refused as no longer current, or whose run is gone is
+    /// forgotten. One that fails is tried again after a backoff of up to a
+    /// minute, and never given up, so its run is not handed out with part
+    /// of the completion missing; one that fails because a database does
+    /// not answer is tried again soon after, without counting the try.
+    /// Terminating the run lets it go. A cancel request waits until it is
+    /// applied, or until the cancel's cleanup timeout ends the run.
+    pub async fn finish_unfinished_completions(&self) -> usize {
+        let taken = match self
+            .workflow_execution_repository
+            .take_unfinished_completions(64, UNFINISHED_COMPLETION_SETTLE.as_secs_f64())
+            .await
+        {
+            Ok(taken) => taken,
+            Err(e) => {
+                debug!(error = %e, "Could not look for unfinished completions");
+                return 0;
+            }
+        };
+        let mut applied = 0;
+        for unfinished in taken {
+            if !unfinished.run_live {
+                info!(
+                    execution_id = %unfinished.execution_id,
+                    activation = unfinished.activation,
+                    "Forgetting a completion applied only in part: its run has ended"
+                );
+                self.forget_unfinished(&unfinished).await;
+                continue;
+            }
+            let mut req = match <CompleteWorkflowExecutionRequest as prost::Message>::decode(
+                unfinished.request.as_slice(),
+            ) {
+                Ok(req) => req,
+                Err(e) => {
+                    error!(
+                        execution_id = %unfinished.execution_id,
+                        error = %e,
+                        "A saved completion could not be read; forgetting it"
+                    );
+                    self.forget_unfinished(&unfinished).await;
+                    continue;
+                }
+            };
+            // Nobody waits for tasks handed back with the answer.
+            req.eager_task_slots = 0;
+            req.eager_task_capabilities = None;
+            let receive_limit = self
+                .payload_limits
+                .receive_limit(&tonic::metadata::MetadataMap::new());
+            let outcome = self
+                .apply_workflow_completion(
+                    req,
+                    None,
+                    unfinished.organization_id,
+                    receive_limit,
+                    std::time::Instant::now(),
+                )
+                .await;
+            match outcome {
+                Ok(_) => {
+                    info!(
+                        execution_id = %unfinished.execution_id,
+                        activation = unfinished.activation,
+                        "Applied a completion that an earlier attempt applied only in part"
+                    );
+                    applied += 1;
+                    self.forget_unfinished(&unfinished).await;
+                }
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    self.forget_unfinished(&unfinished).await;
+                }
+                Err(status) => match UnfinishedFailed::after(
+                    unfinished.attempts,
+                    orcher_storage::sharding::database_health::count_if_down(status.message()),
+                ) {
+                    UnfinishedFailed::WaitForTheDatabase => {
+                        if let Err(e) = self
+                            .workflow_execution_repository
+                            .postpone_unfinished_completion(
+                                &unfinished.execution_id,
+                                unfinished.activation,
+                                HOLD_WHILE_A_DATABASE_IS_DOWN.as_secs_f64(),
+                            )
+                            .await
+                        {
+                            debug!(
+                                execution_id = %unfinished.execution_id,
+                                error = %e,
+                                "Could not postpone a saved completion; it is tried again"
+                            );
+                        }
+                    }
+                    UnfinishedFailed::TryAgain { loud: true } => {
+                        error!(
+                            execution_id = %unfinished.execution_id,
+                            activation = unfinished.activation,
+                            attempts = unfinished.attempts,
+                            error = %status.message(),
+                            "A completion applied only in part still fails; its run is held \
+                             until it applies, or until the run is ended"
+                        );
+                    }
+                    UnfinishedFailed::TryAgain { loud: false } => {
+                        debug!(
+                            execution_id = %unfinished.execution_id,
+                            activation = unfinished.activation,
+                            attempts = unfinished.attempts,
+                            error = %status.message(),
+                            "A completion applied only in part failed again; tried again later"
+                        );
+                    }
+                },
+            }
+        }
+        applied
+    }
+
+    async fn forget_unfinished(&self, unfinished: &UnfinishedCompletion) {
+        if let Err(e) = self
+            .workflow_execution_repository
+            .forget_unfinished_completion(&unfinished.execution_id, unfinished.activation)
+            .await
+        {
+            warn!(
+                execution_id = %unfinished.execution_id,
+                error = %e,
+                "Could not forget a saved completion; it is tried again"
+            );
+        }
+    }
+
+    /// Run [`finish_unfinished_completions`](Self::finish_unfinished_completions)
+    /// every second for as long as the service is served.
+    pub fn spawn_unfinished_completions_sweep(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
+                service.finish_unfinished_completions().await;
+            }
+        })
+    }
+
     /// This service, shared: to serve it and also hand it to another
     /// service that calls it, as worker sessions do.
     pub fn into_shared(self) -> Arc<Self> {
@@ -3098,6 +3287,29 @@ impl ExecutionService {
                 "Worker does not handle cancellation requests; cancelling the run"
             );
             req.commands = vec![older_worker_cancellation()];
+        }
+
+        // A completion of more than one command is saved before any of it is
+        // applied, and forgotten when its activation is recorded applied
+        // (V132). Each command commits on its own, so an engine that stops
+        // part way, or a write that fails, leaves only some applied. A value
+        // among them tells the worker, on replay, that its code has run, and
+        // what that code asked for but was not applied would be lost: an
+        // event never sent, a task never scheduled. Until the completion is
+        // applied whole the run is not handed out, and a sweep applies it
+        // again, as the worker sent it (`finish_unfinished_completions`).
+        let unsaved = match (fence.as_ref(), activation) {
+            (Some(fence), Some(activation)) if req.commands.len() > 1 => fence
+                .save_unfinished(activation, caller, &prost::Message::encode_to_vec(&req))
+                .await
+                .err(),
+            _ => None,
+        };
+        if let Some(e) = unsaved {
+            let message = format!("Failed to save the completion: {e}");
+            self.abandon_activation(&req.execution_id, fence, activation, &message)
+                .await;
+            return Err(Status::unavailable(message));
         }
 
         // Capture command count before moving req.commands
@@ -8520,6 +8732,31 @@ impl ExecutionService {
 
 #[cfg(test)]
 mod tests {
+    use super::{UnfinishedFailed, UNFINISHED_COMPLETION_ATTEMPTS};
+
+    #[test]
+    fn a_saved_completion_is_never_given_up_and_an_outage_is_not_counted() {
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS * 100, true),
+            UnfinishedFailed::WaitForTheDatabase
+        );
+        assert_eq!(
+            UnfinishedFailed::after(1, false),
+            UnfinishedFailed::TryAgain { loud: false }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS, false),
+            UnfinishedFailed::TryAgain { loud: true }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS + 1, false),
+            UnfinishedFailed::TryAgain { loud: false }
+        );
+        assert_eq!(
+            UnfinishedFailed::after(UNFINISHED_COMPLETION_ATTEMPTS * 3, false),
+            UnfinishedFailed::TryAgain { loud: true }
+        );
+    }
 
     /// An activation with entries of `entry_bytes` each, `count` of them.
     fn activation_of(
