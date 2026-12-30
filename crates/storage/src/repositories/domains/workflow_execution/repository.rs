@@ -947,14 +947,16 @@ pub struct CarriedUpdate {
 /// `execution_id` carries `updates`, `(id, type, args)`, in one statement.
 /// The run's records are bounded by [`MAX_CARRIED_UPDATES`] and
 /// [`MAX_CARRIED_UPDATE_BYTES`]; an update past them is not recorded. One
-/// recorded already, carried again, is recorded as carried by `activation`.
-/// Returns the ids recorded.
+/// recorded already, carried again, is recorded as carried by `activation`
+/// and keeps its first type and arguments: one update id is one update.
+/// Returns the updates recorded, as recorded, which are what the activation
+/// must carry.
 async fn carry_updates_on(
     conn: &mut sqlx::PgConnection,
     execution_id: &str,
     activation: i64,
     updates: &[(&str, &str, &[u8])],
-) -> OrcherResult<Vec<String>> {
+) -> OrcherResult<Vec<CarriedUpdate>> {
     let mut ids = Vec::with_capacity(updates.len());
     let mut types = Vec::with_capacity(updates.len());
     let mut args = Vec::with_capacity(updates.len());
@@ -968,7 +970,7 @@ async fn carry_updates_on(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let recorded: Vec<String> = sqlx::query_scalar(
+    let recorded: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
         "WITH have AS ( \
              SELECT COUNT(*) AS n, COALESCE(SUM(octet_length(args)), 0) AS bytes \
              FROM carried_updates \
@@ -983,7 +985,7 @@ async fn carry_updates_on(
          WHERE have.n + given.nth <= $6 AND have.bytes + given.bytes_so_far <= $7 \
          ON CONFLICT (execution_id, update_id) DO UPDATE \
          SET activation = EXCLUDED.activation, carried_at = NOW() \
-         RETURNING update_id",
+         RETURNING update_id, update_type, args",
     )
     .bind(execution_id)
     .bind(activation)
@@ -995,7 +997,14 @@ async fn carry_updates_on(
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| OrcherError::internal(format!("Failed to record carried updates: {e}")))?;
-    Ok(recorded)
+    Ok(recorded
+        .into_iter()
+        .map(|(update_id, update_type, args)| CarriedUpdate {
+            update_id,
+            update_type,
+            args,
+        })
+        .collect())
 }
 
 /// Take through `conn`, in a caller's transaction, the records of the
@@ -6796,14 +6805,15 @@ impl WorkflowExecutionRepository {
     /// Record that activation `activation` of the run `execution_id`, about
     /// to go out, carries `updates`, `(id, type, args)`, so that whichever
     /// engine takes the worker's answer journals the update; see
-    /// [`carry_updates_on`]. Returns the ids recorded: an update not among
-    /// them must not go out with the activation.
+    /// [`carry_updates_on`]. Returns the updates recorded, as recorded: an
+    /// update not among them must not go out with the activation, and one
+    /// among them goes out as recorded.
     pub async fn carry_updates(
         &self,
         execution_id: &str,
         activation: i64,
         updates: &[(&str, &str, &[u8])],
-    ) -> OrcherResult<Vec<String>> {
+    ) -> OrcherResult<Vec<CarriedUpdate>> {
         let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
             return Ok(Vec::new());
         };

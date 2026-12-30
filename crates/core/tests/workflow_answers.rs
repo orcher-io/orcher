@@ -1686,3 +1686,72 @@ async fn an_update_past_the_records_a_run_keeps_waits() {
     complete_answering(&executions, &ours, &second, vec![answer("over", "ran")]).await;
     assert_eq!(returned(asked).await, b"ran");
 }
+
+/// An update asked again under the id of one an activation carried goes out
+/// as first recorded, and its history entry says what the worker was sent:
+/// one update id is one update. Sent with the new arguments while the
+/// history kept the first, a fresh worker's replay differed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_asked_again_under_its_id_goes_out_as_first_asked() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let ask_with = |args: &str| {
+        let workflows = workflows.clone();
+        let request = as_org(
+            ours.organization,
+            UpdateWorkflowRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                update_type: "approve".into(),
+                update_id: "u1".into(),
+                args: args.as_bytes().to_vec(),
+            },
+        );
+        tokio::spawn(async move { workflows.update_workflow(request).await })
+    };
+    let one = ask_with("FIRST");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    one.abort();
+    let _ = one.await;
+    complete_answering(&executions, &ours, &first, Vec::new()).await;
+
+    let two = ask_with("SECOND");
+    updates_waiting(&workflows, &ours, 1).await;
+    wake(&pool, &ours).await;
+    let second = poll(&executions, &ours).await;
+    let sent: Vec<&[u8]> = second.updates.iter().map(|u| u.args.as_slice()).collect();
+    assert_eq!(
+        sent,
+        vec![b"FIRST".as_slice()],
+        "goes out as first recorded"
+    );
+    complete_answering(&executions, &ours, &second, vec![answer("u1", "ok")]).await;
+    assert_eq!(returned(two).await, b"ok");
+    let accepted: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'UpdateAccepted'",
+    )
+    .bind(&ours.execution_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let journaled: Vec<Vec<u8>> = accepted
+        .iter()
+        .map(|p| {
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                p["args"].as_str().unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        journaled,
+        vec![b"FIRST".to_vec()],
+        "the history says what was sent"
+    );
+}

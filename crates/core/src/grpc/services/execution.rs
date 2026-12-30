@@ -7876,33 +7876,64 @@ impl ExecutionService {
                 )
             })
             .collect();
-        let recorded: std::collections::HashSet<String> = match self
+        let mut recorded: std::collections::HashMap<String, (String, Vec<u8>)> = match self
             .workflow_execution_repository
             .carry_updates(execution_id, activation, &asked)
             .await
         {
-            Ok(recorded) => recorded.into_iter().collect(),
+            Ok(recorded) => recorded
+                .into_iter()
+                .map(|c| (c.update_id, (c.update_type, c.args)))
+                .collect(),
             Err(e) => {
                 warn!(
                     error = %e,
                     execution_id = %execution_id,
                     "Updates held for the next activation: they could not be recorded as carried"
                 );
-                std::collections::HashSet::new()
+                return self.hold_updates(execution_id, activation, updates);
             }
         };
-        if recorded.len() == updates.len() {
-            return;
+        if recorded.len() < updates.len() {
+            warn!(
+                execution_id = %execution_id,
+                held = updates.len() - recorded.len(),
+                "Updates held for a later activation: the run keeps the most records of \
+                 updates carried and not answered, which go as they are answered or after \
+                 two days"
+            );
         }
-        updates.retain(|update| {
-            let keep = recorded.contains(&update.update_id);
-            if !keep {
+        updates.retain_mut(|update| match recorded.remove(&update.update_id) {
+            // As first recorded: one update id is one update, and its
+            // history entry is written from the record.
+            Some((update_type, args)) => {
+                update.update_type = update_type;
+                update.args = args;
+                true
+            }
+            None => {
                 if let Some(registry) = &self.pending_updates {
                     registry.uncarry_one(execution_id, &update.update_id, activation);
                 }
+                false
             }
-            keep
         });
+    }
+
+    /// Leave `updates` out of activation `activation`, counted as carried by
+    /// none.
+    fn hold_updates(
+        &self,
+        execution_id: &str,
+        activation: i64,
+        updates: &mut Vec<orcher_proto::orcher::v1::UpdateRequest>,
+    ) {
+        if let Some(registry) = &self.pending_updates {
+            for update in updates.iter() {
+                registry.uncarry_one(execution_id, &update.update_id, activation);
+            }
+        }
+        updates.clear();
     }
 
     /// Before activation `activation` of the run `execution_id` carries
