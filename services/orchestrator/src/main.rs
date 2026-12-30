@@ -511,11 +511,21 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .unwrap_or_default();
 
     let mut shard_pools: Vec<Arc<sqlx::PgPool>> = Vec::with_capacity(shard_database_urls.len());
+    // For each shard database, the checks it missed because it did not answer
+    // when the engine started, passed before it is first used.
+    let mut shard_admissions: Vec<Option<orcher_storage::sharding::database_health::Admission>> =
+        Vec::with_capacity(shard_database_urls.len());
+    // For each of those, the identity the recorded list of databases gives
+    // it, set once the lists are read: the database that answers later must
+    // be that one.
+    let mut shard_expected: Vec<Option<Arc<std::sync::OnceLock<uuid::Uuid>>>> =
+        Vec::with_capacity(shard_database_urls.len());
     for url in &shard_database_urls {
         let opts = url
             .parse::<sqlx::postgres::PgConnectOptions>()
             .map_err(|e| anyhow::anyhow!("Failed to parse shard database URL: {}", e))?
             .statement_cache_capacity(256);
+        let label = format!("shard database {}", shard_pools.len() + 1);
         // Its idle connections are not handed out while it does not answer.
         let shard_pool = orcher_storage::sharding::database_health::pool_options(
             orcher_storage::backends::postgres::engine_pool_options(
@@ -527,14 +537,56 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .min_connections(pg_min_connections)
         .acquire_timeout(Duration::from_secs(30))
         .idle_timeout(Duration::from_secs(600))
-        .connect_with(opts)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to connect to shard PostgreSQL: {}", e))?;
-        sqlx::query("SELECT 1")
-            .fetch_one(&shard_pool)
-            .await
-            .map_err(|e| anyhow::anyhow!("Shard database health check failed: {}", e))?;
-        let label = format!("shard database {}", shard_pools.len() + 1);
+        .connect_lazy_with(opts);
+        // One that does not answer is not a reason to refuse to start: a
+        // running engine goes on without it, and so does one started now.
+        // One that answers and refuses (a wrong password, a database that
+        // does not exist) is a mistake in the configuration, and is.
+        match shard_answers(&shard_pool).await {
+            Ok(()) => {
+                shard_admissions.push(None);
+                shard_expected.push(None);
+            }
+            Err(ShardStart::Refused(e)) => {
+                return Err(anyhow::anyhow!("Shard database health check failed: {}", e));
+            }
+            Err(ShardStart::DoesNotAnswer(e)) => {
+                warn!(
+                    database = %label,
+                    error = %e,
+                    "database does not answer at start: the engine starts without it, its runs \
+                     wait, and it is checked and used once it answers"
+                );
+                orcher_storage::sharding::database_health::start_down(&shard_pool);
+                let checked = label.clone();
+                let expected = Arc::new(std::sync::OnceLock::new());
+                shard_expected.push(Some(expected.clone()));
+                shard_admissions.push(Some(Box::new(move |pool: sqlx::PgPool| {
+                    let label = checked.clone();
+                    let expected = expected.get().copied();
+                    Box::pin(async move {
+                        use orcher_storage::sharding::database_layouts::DatabaseLayouts;
+                        if let Some(expected) = expected {
+                            let found = DatabaseLayouts::identity(&pool)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if found != expected {
+                                return Err(format!(
+                                    "{label} is not the database engines ran with at its place \
+                                     in ORCHER_SHARD_DATABASE_URLS: its identity is {found}, \
+                                     where {expected} was recorded"
+                                ));
+                            }
+                        }
+                        orcher_storage::setup::ensure_schemas_current(&[(&label, &pool)])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        orcher_storage::notifications::ensure_notifications_heard(&label, &pool)
+                            .await
+                    })
+                })));
+            }
+        }
         orcher_storage::backends::postgres::connection_limit::watch(
             label,
             (*shard_pool.connect_options()).clone(),
@@ -548,7 +600,8 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         );
         // Each shard database holds workflows of its own, so each is held to
         // the same schema check as the primary, named by position in the
-        // list rather than by URL.
+        // list rather than by URL. One that did not answer is checked when it
+        // does, before it is used.
         let labels: Vec<String> = (1..=shard_pools.len())
             .map(|i| format!("shard database {i}"))
             .collect();
@@ -556,6 +609,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .iter()
             .map(String::as_str)
             .zip(shard_pools.iter().map(|p| &**p))
+            .zip(&shard_admissions)
+            .filter(|(_, admission)| admission.is_none())
+            .map(|(shard, _)| shard)
             .collect();
         orcher_storage::setup::ensure_schemas_current(&shards)
             .await
@@ -569,6 +625,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("{}", e))?;
     for (i, shard) in shard_pools.iter().enumerate() {
+        if shard_admissions[i].is_some() {
+            continue;
+        }
         orcher_storage::notifications::ensure_notifications_heard(
             &format!("shard database {}", i + 1),
             shard,
@@ -1077,10 +1136,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             }
             // Claims and sweeps pass over a database these checks find
             // down, so one database's outage stops only its own runs.
-            orcher_storage::sharding::database_health::watch(
+            orcher_storage::sharding::database_health::watch_admitting(
                 std::iter::once("database".to_string())
                     .chain((1..pools.len()).map(|i| format!("shard database {i}")))
                     .zip(pools.iter().cloned())
+                    .zip(std::iter::once(None).chain(shard_admissions))
+                    .map(|((label, pool), admission)| (label, pool, admission))
                     .collect(),
             );
             std::sync::Arc::new(orcher_cluster::NamespacePlacement::new(pools))
@@ -1104,6 +1165,11 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{}", e))?
         {
             let layouts = std::sync::Arc::new(recorded.layouts);
+            for (at, expected) in shard_expected.iter().enumerate() {
+                if let (Some(expected), Some(id)) = (expected, layouts.identity_at(at + 1)) {
+                    let _ = expected.set(id);
+                }
+            }
             if recorded.new {
                 // New runs keep the list in use until every running engine
                 // has this one.
@@ -3430,6 +3496,43 @@ async fn warn_of_unscoped_keys(pool: &sqlx::PgPool) {
         ),
         Ok(_) => {}
         Err(e) => debug!(error = %e, "Could not check for API keys without an organization"),
+    }
+}
+
+/// How long a shard database may take to answer when the engine starts
+/// before it is started without, counted down.
+const SHARD_ANSWERS_AT_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why a shard database could not be used when the engine started.
+enum ShardStart {
+    /// It answered and refused: a mistake in the configuration.
+    Refused(sqlx::Error),
+    /// It did not answer, or is starting or stopping.
+    DoesNotAnswer(String),
+}
+
+/// Whether the shard database behind `pool` answers, within
+/// [`SHARD_ANSWERS_AT_START_WITHIN`].
+async fn shard_answers(pool: &sqlx::PgPool) -> Result<(), ShardStart> {
+    let asked = tokio::time::timeout(
+        SHARD_ANSWERS_AT_START_WITHIN,
+        sqlx::query("SELECT 1").fetch_one(pool),
+    )
+    .await;
+    match asked {
+        Ok(Ok(_)) => Ok(()),
+        // Starting up, shutting down or in recovery (class 57): it will answer.
+        Ok(Err(sqlx::Error::Database(e)))
+            if e.code().is_some_and(|code| code.starts_with("57")) =>
+        {
+            Err(ShardStart::DoesNotAnswer(e.to_string()))
+        }
+        Ok(Err(e @ sqlx::Error::Database(_))) => Err(ShardStart::Refused(e)),
+        Ok(Err(e)) => Err(ShardStart::DoesNotAnswer(e.to_string())),
+        Err(_) => Err(ShardStart::DoesNotAnswer(format!(
+            "no answer within {} s",
+            SHARD_ANSWERS_AT_START_WITHIN.as_secs()
+        ))),
     }
 }
 
