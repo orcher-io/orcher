@@ -377,26 +377,63 @@ fn ran_unanswered(update_id: &str) -> UpdateResult {
     }
 }
 
-/// Deliver the answer to the update `update_id` of the run `execution_id`
-/// (internal id `workflow_id`) waiting here, if the run's journal has one:
-/// carried once by an activation this engine handed out and by none now, it
-/// may have been answered with an activation handed out elsewhere. `true`
-/// when it was.
-pub async fn settle_update_journaled(
+/// What became of an update waiting here that an activation this engine
+/// handed out carried once, and none carries now; see
+/// [`settle_carried_once`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarriedOnce {
+    /// Answered, with an activation handed out wherever: its answer is
+    /// delivered. It goes out no more.
+    Answered,
+    /// Its record is there: an activation that carried it may still run
+    /// it. It must not move to another engine; it may go out again from
+    /// here.
+    MayRun,
+    /// A read failed: it stays, and goes out with no activation, until a
+    /// read tells.
+    Unknown,
+    /// Its record is gone and nothing is journaled for it: every activation
+    /// that carried it was handed back unrun, and no worker has it. It may
+    /// go out again, or move.
+    Free,
+}
+
+/// Find out what became of the update `update_id` of the run `execution_id`
+/// (internal id `workflow_id`) waiting here, carried once by an activation
+/// this engine handed out and by none now, and deliver its answer if it was
+/// answered. Its record first, then the journal: the record is deleted in
+/// the transaction that journals the answer, so a record seen gone has its
+/// answer, if any, in the journal read after. Read the other way round, an
+/// answer committed between the two reads was missed.
+pub async fn settle_carried_once(
     registry: &PendingUpdateRegistry,
     runs: &orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository,
     journal: &orcher_storage::repositories::domains::journal::JournalRepository,
     execution_id: &str,
     workflow_id: &str,
     update_id: &str,
-) -> bool {
-    // Its record goes as its answer is journaled: still there, it is not.
-    if !matches!(
-        runs.update_carried(execution_id, update_id).await,
-        Ok(false)
-    ) {
-        return false;
+) -> CarriedOnce {
+    match runs.update_carried(execution_id, update_id).await {
+        Ok(true) => CarriedOnce::MayRun,
+        Ok(false) => {
+            settle_record_gone(registry, journal, execution_id, workflow_id, update_id).await
+        }
+        Err(e) => {
+            warn!(update_id = %update_id, error = %e, "Could not read an update's record");
+            CarriedOnce::Unknown
+        }
     }
+}
+
+/// The second read of [`settle_carried_once`], once the update's record is
+/// seen gone: the journal.
+pub async fn settle_record_gone(
+    registry: &PendingUpdateRegistry,
+    journal: &orcher_storage::repositories::domains::journal::JournalRepository,
+    execution_id: &str,
+    workflow_id: &str,
+    update_id: &str,
+) -> CarriedOnce {
     match journal
         .update_completed(workflow_id, execution_id, update_id)
         .await
@@ -407,12 +444,12 @@ pub async fn settle_update_journaled(
                 execution_id,
                 vec![(result_from_journal(update_id, &payload), entry)],
             );
-            true
+            CarriedOnce::Answered
         }
-        Ok(None) => false,
+        Ok(None) => CarriedOnce::Free,
         Err(e) => {
             warn!(update_id = %update_id, error = %e, "Could not look for an update's answer");
-            false
+            CarriedOnce::Unknown
         }
     }
 }

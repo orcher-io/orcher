@@ -2801,13 +2801,18 @@ impl WorkflowServiceTrait for WorkflowService {
                             .forget_carried(&execution.execution_id, &update_id);
                     }
                 }
-            } else if let Some(journal) = self.journal_repository.as_ref().filter(|_| {
+            }
+            // Sent out before and by none now: its worker may have answered
+            // it with an activation another engine handed out, or may still.
+            // Told here, after any settling above, and right before it could
+            // move: moved, it could go out again.
+            let mut stays = false;
+            if let Some(journal) = self.journal_repository.as_ref().filter(|_| {
                 self.pending_updates
                     .waits_carried_once(&execution.execution_id, &update_id)
             }) {
-                // Sent out before and not now: its worker may have answered
-                // it with an activation another engine handed out.
-                if crate::grpc::services::update_dispatch::settle_update_journaled(
+                use crate::grpc::services::update_dispatch::CarriedOnce;
+                match crate::grpc::services::update_dispatch::settle_carried_once(
                     &self.pending_updates,
                     &self.workflow_execution_repository,
                     journal,
@@ -2817,7 +2822,11 @@ impl WorkflowServiceTrait for WorkflowService {
                 )
                 .await
                 {
-                    continue;
+                    CarriedOnce::Answered => continue,
+                    CarriedOnce::MayRun | CarriedOnce::Unknown => stays = true,
+                    CarriedOnce::Free => self
+                        .pending_updates
+                        .forget_carried(&execution.execution_id, &update_id),
                 }
             }
             let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {
@@ -2832,23 +2841,8 @@ impl WorkflowServiceTrait for WorkflowService {
                 }
                 continue;
             };
-            // Carried once: it moves only if no activation that may run it
-            // is on its record, which a hand-back of the last of them
-            // removes. Moved, it could go out again.
-            if self
-                .pending_updates
-                .waits_carried_once(&execution.execution_id, &update_id)
-            {
-                match self
-                    .workflow_execution_repository
-                    .update_carried(&execution.execution_id, &update_id)
-                    .await
-                {
-                    Ok(false) => self
-                        .pending_updates
-                        .forget_carried(&execution.execution_id, &update_id),
-                    _ => continue,
-                }
+            if stays {
+                continue;
             }
             if !self
                 .pending_updates
