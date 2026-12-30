@@ -7103,7 +7103,7 @@ impl WorkflowExecutionRepository {
         kind: i16,
         answers: &[(String, Vec<u8>)],
     ) -> OrcherResult<()> {
-        let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
+        let Some(pool) = self.pool_holding_run(execution_id).await? else {
             return Ok(());
         };
         let mut conn = pool
@@ -7152,7 +7152,7 @@ impl WorkflowExecutionRepository {
         activation: i64,
         updates: &[(&str, &str, &[u8])],
     ) -> OrcherResult<Vec<CarriedUpdate>> {
-        let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
+        let Some(pool) = self.pool_holding_run(execution_id).await? else {
             return Ok(Vec::new());
         };
         let mut conn = pool
@@ -7160,6 +7160,34 @@ impl WorkflowExecutionRepository {
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to record carried updates: {e}")))?;
         carry_updates_on(&mut conn, execution_id, activation, updates).await
+    }
+
+    /// The database that holds the run `execution_id`, where its records go:
+    /// the completion that takes them reads them in its fence, on that
+    /// database, and the sweep of rows whose run is not there would delete
+    /// them anywhere else. The first database
+    /// [`pools_for_execution`](Self::pools_for_execution) names is the run's
+    /// own but for a run made before runs were routed by their execution id,
+    /// or one whose execution id isn't a UUID; with one database, it is the
+    /// one. `None` when no database holds the run.
+    async fn pool_holding_run(&self, execution_id: &str) -> OrcherResult<Option<&PgPool>> {
+        let pools = self.pools_for_execution(execution_id);
+        if pools.len() < 2 {
+            return Ok(pools.into_iter().next());
+        }
+        for pool in pools {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE execution_id = $1)",
+            )
+            .bind(execution_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to look for a run: {e}")))?;
+            if held {
+                return Ok(Some(pool));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the update `update_id` of the run `execution_id` is recorded
