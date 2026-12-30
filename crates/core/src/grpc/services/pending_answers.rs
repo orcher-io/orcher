@@ -464,6 +464,33 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         }
     }
 
+    /// Count one caller of `id` of the run `execution_id` out, so that it
+    /// can ask it elsewhere, while this engine hands out no more activations
+    /// (it is stopping): with none carrying it now and none having carried
+    /// it, none will, so no worker has it, and each of its callers may go,
+    /// whatever the others do. The last to go takes it. `true` when the
+    /// caller was counted out: it must not [`leave`](Self::leave) it after.
+    pub fn step_out(&self, execution_id: &str, id: &str) -> bool {
+        match self
+            .entries
+            .entry((execution_id.to_string(), id.to_string()))
+        {
+            Entry::Occupied(mut entry)
+                if !entry.get().answered
+                    && entry.get().carried_in.is_none()
+                    && !entry.get().carried_once =>
+            {
+                let pending = entry.get_mut();
+                pending.waiters = pending.waiters.saturating_sub(1);
+                if pending.waiters == 0 {
+                    entry.remove();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `id` of the run `execution_id` goes out recorded with the run as
     /// carried: see [`carried_once`](Self::carried_once).
     pub fn recorded(&self, execution_id: &str, id: &str) {
@@ -536,6 +563,28 @@ mod tests {
     use std::time::Duration;
 
     type Registry = PendingAnswers<&'static str, &'static str>;
+
+    #[test]
+    fn each_caller_steps_out_of_a_question_no_activation_had() {
+        let registry = Registry::default();
+        let _a = registry.join("run", "q", "wf", 0, || "question");
+        let _b = registry.join("run", "q", "wf", 0, || "question");
+        assert!(!registry.take_back("run", "q"), "two callers");
+        assert!(registry.step_out("run", "q"));
+        assert!(registry.waiting("run", "q").is_some(), "one caller left");
+        assert!(registry.step_out("run", "q"));
+        assert!(registry.waiting("run", "q").is_none(), "the last took it");
+
+        let _c = registry.join("run", "u", "wf", 0, || "update");
+        registry.carry("run", i64::MAX, 7);
+        registry.recorded("run", "u");
+        assert!(!registry.step_out("run", "u"), "carried now");
+        registry.uncarry("run", 7);
+        assert!(
+            !registry.step_out("run", "u"),
+            "carried once: a worker may run it"
+        );
+    }
 
     #[tokio::test]
     async fn an_answer_reaches_only_the_run_it_is_for() {

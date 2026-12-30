@@ -3105,7 +3105,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 .saturating_sub(SESSION_CLOSE_MARGIN)
                 .max(SESSION_CLOSE_MARGIN),
     );
-    stop_result_waits();
+    stop_result_waits(
+        std::time::Instant::now()
+            + drain
+                .saturating_sub(SESSION_CLOSE_MARGIN)
+                .max(SESSION_CLOSE_MARGIN),
+    );
 
     // Still served, this engine finishes the actor operations it admitted
     // and admits no more: their workers answer them here or through another
