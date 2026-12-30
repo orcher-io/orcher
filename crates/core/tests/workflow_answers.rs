@@ -2377,3 +2377,29 @@ async fn the_kept_answers_sweeps_choose_their_rows_once_whatever_the_plan() {
     assert_eq!(loops, 1, "kept answers: chosen more than once");
     assert_eq!(left, vec![5000], "kept answers: past the limit");
 }
+
+/// The sweep that takes saved completions due to be applied again chooses
+/// them once, with a plan made while its tables were empty: its steps run
+/// at most once for each completion taken, however many are saved.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_unfinished_completions_sweep_chooses_its_rows_once_whatever_the_plan() {
+    use orcher_storage::repositories::domains::workflow_execution::repository::take_unfinished_completions_sql;
+    let pool = pool().await;
+    let (loops, left) = loops_of_a_plan_made_while_empty(
+        &pool,
+        &["workflow_executions", "unfinished_completions"],
+        &take_unfinished_completions_sql(),
+        "bigint, float8, int[], int[], int, int",
+        "64, 5, NULL, NULL, NULL, NULL",
+        "INSERT INTO workflow_executions (execution_id, workflow_name, status) \
+         SELECT 'run-' || g, 'wf', 'running' FROM generate_series(1, 20000) g; \
+         INSERT INTO unfinished_completions (execution_id, activation_seq, request, saved_at, next_attempt_at) \
+         SELECT 'run-' || g, 1, 'r', NOW() - interval '1 hour', \
+                NOW() + CASE WHEN g % 100 = 0 THEN interval '0' ELSE interval '1 hour' END \
+         FROM generate_series(1, 20000) g",
+    )
+    .await;
+    assert!(loops <= 64, "chosen again for each row: {loops} times");
+    assert_eq!(left, vec![20000, 20000]);
+}

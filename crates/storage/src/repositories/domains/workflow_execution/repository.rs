@@ -1084,6 +1084,41 @@ pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> 
     Ok(swept.rows_affected().max(carried))
 }
 
+/// The statement that takes completions saved and not applied whole (V132)
+/// due to be applied again; see
+/// [`WorkflowExecutionRepository::take_unfinished_completions`]. Bound: the
+/// limit, the seconds one is left to settle, and the shard scope.
+pub fn take_unfinished_completions_sql() -> String {
+    format!(
+        r#"
+            -- Chosen once, and the rows taken found by where they are: joined
+            -- to the table, a plan made while it was empty, and kept, chose
+            -- them again for every row in it.
+            WITH due AS MATERIALIZED (
+                SELECT c.ctid AS row, COALESCE({live}, FALSE) AS run_live
+                FROM unfinished_completions c
+                LEFT JOIN workflow_executions w ON w.execution_id = c.execution_id
+                WHERE c.next_attempt_at <= NOW()
+                  AND c.saved_at <= NOW() - make_interval(secs => $2)
+                  AND {shard}
+                ORDER BY c.next_attempt_at
+                LIMIT $1
+                FOR UPDATE OF c SKIP LOCKED
+            )
+            UPDATE unfinished_completions u
+            SET attempts = u.attempts + 1,
+                next_attempt_at = NOW() + make_interval(secs => LEAST(60, power(2, u.attempts)))
+            FROM due
+            WHERE u.ctid = ANY(ARRAY(SELECT row FROM due))
+              AND u.ctid = due.row
+            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts,
+                      due.run_live
+            "#,
+        shard = shard_predicate("w", 3),
+        live = STILL_LIVE,
+    )
+}
+
 /// Where an activation of a run stands, for a question it carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivationSettled {
@@ -3913,29 +3948,7 @@ impl WorkflowExecutionRepository {
             params: (los, his, min, max),
             pools,
         } = self.owned_scope();
-        let sql = format!(
-            r#"
-            UPDATE unfinished_completions u
-            SET attempts = u.attempts + 1,
-                next_attempt_at = NOW() + make_interval(secs => LEAST(60, power(2, u.attempts)))
-            FROM (
-                SELECT c.execution_id, COALESCE({live}, FALSE) AS run_live
-                FROM unfinished_completions c
-                LEFT JOIN workflow_executions w ON w.execution_id = c.execution_id
-                WHERE c.next_attempt_at <= NOW()
-                  AND c.saved_at <= NOW() - make_interval(secs => $2)
-                  AND {shard}
-                ORDER BY c.next_attempt_at
-                LIMIT $1
-                FOR UPDATE OF c SKIP LOCKED
-            ) AS due
-            WHERE u.execution_id = due.execution_id
-            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts,
-                      due.run_live
-            "#,
-            shard = shard_predicate("w", 3),
-            live = STILL_LIVE,
-        );
+        let sql = take_unfinished_completions_sql();
         let mut taken = Vec::new();
         for &pool in &pools {
             let rows: Vec<UnfinishedCompletionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
