@@ -1046,11 +1046,42 @@ pub async fn take_carried_updates_with(
         .collect())
 }
 
-/// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], and
-/// records of carried updates past [`CARRIED_UPDATES_KEPT_FOR`], at most
-/// `limit` of each; rows another statement holds are left for the next
-/// sweep. Returns the most deleted of either.
+/// How long a run's kept answers and records of carried updates outlive the
+/// run: past the longest a question waits for its answer (30 seconds), after
+/// which nothing reads them. A closed run hands out no more activations, so
+/// nothing new is carried for it.
+pub const CLOSED_RUN_ANSWERS_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], records of
+/// carried updates past [`CARRIED_UPDATES_KEPT_FOR`], and both of runs
+/// closed [`CLOSED_RUN_ANSWERS_KEPT_FOR`] ago, at most `limit` of each; rows
+/// another statement holds are left for the next sweep. Returns the most
+/// deleted of any.
 pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> {
+    let mut closed = 0;
+    for (table, what) in [
+        ("carried_updates", "carried updates"),
+        ("question_answers", "kept answers"),
+    ] {
+        closed = closed.max(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE ctid IN \
+                 (SELECT kept.ctid FROM {table} kept \
+                  JOIN workflow_executions we ON we.execution_id = kept.execution_id \
+                  WHERE we.completed_at < NOW() - make_interval(secs => $1) \
+                    AND NOT {STILL_LIVE} \
+                  LIMIT $2 FOR UPDATE OF kept SKIP LOCKED)"
+            )))
+            .bind(CLOSED_RUN_ANSWERS_KEPT_FOR.as_secs_f64())
+            .bind(limit)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to sweep {what} of closed runs: {e}"))
+            })?
+            .rows_affected(),
+        );
+    }
     let carried = sqlx::query(
         "DELETE FROM carried_updates WHERE ctid IN \
          (SELECT ctid FROM carried_updates \
@@ -1074,7 +1105,7 @@ pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> 
     .execute(pool)
     .await
     .map_err(|e| OrcherError::internal(format!("Failed to sweep kept answers: {e}")))?;
-    Ok(swept.rows_affected().max(carried))
+    Ok(swept.rows_affected().max(carried).max(closed))
 }
 
 /// Where an activation of a run stands, for a question it carried.
