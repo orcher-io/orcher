@@ -2268,3 +2268,82 @@ async fn one_value_and_an_answer_that_fails_are_applied_together_later() {
 async fn a_hand_back_after_a_saved_completion_keeps_its_updates_for_the_sweep() {
     an_answer_that_fails_part_way(2, true).await;
 }
+
+/// What `asked` ended with, within `within`.
+async fn ended_with(
+    asked: tokio::task::JoinHandle<Result<tonic::Response<impl Sized>, Status>>,
+    within: Duration,
+) -> Result<(), Code> {
+    tokio::time::timeout(within, asked)
+        .await
+        .expect("the caller hears back in time")
+        .expect("task")
+        .map(|_| ())
+        .map_err(|status| status.code())
+}
+
+/// A query or update waiting on an engine that starts stopping, carried by
+/// no activation, is answered UNAVAILABLE at once, so the client asks
+/// another engine: stopping, this engine hands out no more activations.
+/// One asked of it while it stops is answered so too. Before, they waited
+/// out their timeout, or until the engine exited under them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn questions_waiting_on_a_stopping_engine_are_told_to_ask_again() {
+    let pool = pool().await;
+    let (_, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let query = {
+        let workflows = workflows.clone();
+        let request = as_org(
+            ours.organization,
+            QueryWorkflowRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                query_type: "state".to_string(),
+                ..Default::default()
+            },
+        );
+        tokio::spawn(async move { workflows.query_workflow(request).await })
+    };
+    let update = ask(&workflows, &ours, "waiting");
+    updates_waiting(&workflows, &ours, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    workflows.result_waits_stopper()();
+    assert_eq!(
+        ended_with(query, Duration::from_secs(3)).await,
+        Err(Code::Unavailable)
+    );
+    assert_eq!(
+        ended_with(update, Duration::from_secs(3)).await,
+        Err(Code::Unavailable)
+    );
+    updates_waiting(&workflows, &ours, 0).await;
+    assert_eq!(
+        ended_with(ask(&workflows, &ours, "late"), Duration::from_secs(3)).await,
+        Err(Code::Unavailable),
+        "asked while it stops"
+    );
+}
+
+/// An update an activation carried, which its worker may still run, keeps
+/// waiting on a stopping engine for that answer, and gets it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_a_worker_may_run_waits_on_a_stopping_engine_for_its_answer() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "running");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["running"]);
+
+    workflows.result_waits_stopper()();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!asked.is_finished(), "still waiting for its worker");
+    complete_answering(&executions, &ours, &first, vec![answer("running", "done")]).await;
+    assert_eq!(returned(asked).await, b"done");
+}
