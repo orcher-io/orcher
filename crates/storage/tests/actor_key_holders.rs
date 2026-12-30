@@ -251,7 +251,16 @@ async fn an_operation_whose_engine_or_worker_is_gone_is_lost() {
     expected.sort();
     assert_eq!(lost, expected);
 
-    // Each is reported once, and what is no longer waited for is forgotten.
+    // Each is reported once, and what is no longer waited for is forgotten
+    // once it was taken long enough ago to have been in the list.
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' \
+         WHERE operation_id LIKE $1",
+    )
+    .bind(format!("{owner}.%"))
+    .execute(&pool)
+    .await
+    .expect("age the takers");
     let lost = repo
         .lost(&owner, std::slice::from_ref(&running), &live, 60.0)
         .await
@@ -266,6 +275,32 @@ async fn an_operation_whose_engine_or_worker_is_gone_is_lost() {
     .expect("read");
     assert_eq!(left, vec![running]);
     let _ = finished;
+}
+
+/// A taker missing from the list of operations waited for is kept while it
+/// is young: the operation may have been taken after the engine read that
+/// list. Forgotten, a worker that died holding it would never be seen gone.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_just_taken_operation_missing_from_the_list_keeps_its_taker() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("taken-{}", Uuid::new_v4().simple());
+    let owner = format!("owner-{}", Uuid::new_v4().simple());
+    let dead = format!("dead-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &dead, 120.0).await;
+    let live = vec![owner.clone(), "node-a".to_string()];
+
+    let just_taken = take_for(&repo, &actor, &owner, &dead, "node-a").await;
+    // The engine's list was read before it was taken.
+    let lost = repo.lost(&owner, &[], &live, 60.0).await.expect("lost");
+    assert!(lost.is_empty(), "{lost:?}");
+    // Now listed: its worker is gone, so it is lost.
+    let lost = repo
+        .lost(&owner, std::slice::from_ref(&just_taken), &live, 60.0)
+        .await
+        .expect("lost");
+    assert_eq!(lost, vec![just_taken]);
 }
 
 /// A worker the engine its poll reached saw go has its operations lost at
