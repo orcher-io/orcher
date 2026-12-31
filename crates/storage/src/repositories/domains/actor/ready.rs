@@ -348,7 +348,9 @@ impl ActorReadyOperationRepository {
         // The turns move on for what was taken, once it is.
         if organization_id.is_none() {
             for key in &served {
-                self.turns.served(None, namespace, &turns_of, key, None);
+                let organization = Uuid::parse_str(key).ok();
+                self.turns
+                    .served(None, namespace, &turns_of, organization, key, None);
             }
         }
         // RETURNING keeps no order.
@@ -465,13 +467,21 @@ impl ActorReadyOperationRepository {
                     .collect(),
             );
         }
-        Ok(self.turns.shares(
-            None,
-            namespace,
-            turns_of,
-            &[],
-            usize::try_from(limit).unwrap_or(0),
-        ))
+        Ok(self
+            .turns
+            .shares(
+                None,
+                namespace,
+                turns_of,
+                &[],
+                usize::try_from(limit).unwrap_or(0),
+            )
+            .map(|shares| {
+                shares
+                    .into_iter()
+                    .map(|((_, key), n, priority)| (key, n, priority))
+                    .collect()
+            }))
     }
 
     /// Claim, by `pick`, up to `limit` of the operations `claim` may take.

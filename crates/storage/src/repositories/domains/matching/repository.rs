@@ -685,7 +685,7 @@ impl PgMatchingStore {
         lease: Duration,
         organization_id: Option<Uuid>,
         oldest_tier_only: bool,
-        key: Option<&str>,
+        key: Option<&crate::repositories::fair_turns::Turn>,
     ) -> OrcherResult<Option<MatchTask>> {
         // Claim the partition's ready task of the highest priority, the oldest of
         // them (V098), atomically leasing it. The
@@ -719,10 +719,14 @@ impl PgMatchingStore {
         } else {
             String::new()
         };
-        // On a key's turn, that key's tasks alone; otherwise any key's but
-        // the blocked ones.
+        // On a turn, the tasks of that key of that organization alone, bound
+        // as `[key, organization]` (the organization as text, empty for
+        // none); otherwise any key's but the blocked ones.
         let key_filter = match key {
-            Some(_) => format!("{MATCH_KEY} = ($7::text[])[1]"),
+            Some(_) => format!(
+                "COALESCE(mp.organization_id::text, '') = ($7::text[])[2] \
+                 AND {MATCH_KEY} = ($7::text[])[1]"
+            ),
             None => format!("{MATCH_KEY} <> ALL($7::text[])"),
         };
         let sql = format!(
@@ -756,7 +760,10 @@ impl PgMatchingStore {
             // The keys whose in-flight cap or handout rate is spent: their
             // tasks wait their turn. Empty when nothing is capped.
             let keys = match key {
-                Some(key) => vec![key.to_string()],
+                Some((organization, key)) => vec![
+                    key.clone(),
+                    organization.map(|o| o.to_string()).unwrap_or_default(),
+                ],
                 None => self.handout_gate.blocked(organization_id, namespace),
             };
             // The rate-limit keys whose limit is spent or paused: their tasks
@@ -856,12 +863,12 @@ impl PgMatchingStore {
                 task.organization_id,
             );
             let weight = fairness_weight(&task.payload);
-            self.fair_turns.served_of(
+            self.fair_turns.served(
                 organization_id,
                 namespace,
                 task_queue,
+                task.organization_id,
                 &key,
-                Some(task.organization_id),
                 weight,
             );
         }
@@ -876,7 +883,7 @@ impl PgMatchingStore {
         namespace: &str,
         task_queue: &str,
         organization_id: Option<Uuid>,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<crate::repositories::fair_turns::Turn>> {
         if self
             .fair_turns
             .stale(organization_id, namespace, task_queue)
@@ -897,15 +904,23 @@ impl PgMatchingStore {
                 }
             }
         }
-        let blocked = self.handout_gate.blocked(organization_id, namespace);
+        // The gate's blocked keys are those of the poll's organization.
+        let blocked: Vec<_> = self
+            .handout_gate
+            .blocked(organization_id, namespace)
+            .into_iter()
+            .map(|key| (organization_id, key))
+            .collect();
         self.fair_turns
             .order(organization_id, namespace, task_queue, &blocked)
     }
 
-    /// The fairness keys with ready tasks on this queue, with the highest
-    /// priority each has ready and the organization of that task: a walk of `idx_matching_ready_by_key`
-    /// (V109) that reads one row per key, not the backlog. A poll for an
-    /// organization sees its own tasks' keys only.
+    /// The fairness keys with ready tasks on this queue, each with the
+    /// highest priority it has ready and its organization: a walk of
+    /// `idx_matching_ready_by_organization_key` (V138) that reads one row per
+    /// organization, up to [`MAX_KEYS`](crate::repositories::fair_turns::MAX_KEYS),
+    /// then each one's keys, up to its even part of that many, not the
+    /// backlog. A poll for an organization sees its own tasks' keys only.
     pub async fn ready_keys(
         &self,
         namespace: &str,
@@ -918,32 +933,50 @@ impl PgMatchingStore {
         };
         let ready = "mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'";
         let priority = "COALESCE((mp.payload->>'priority')::integer, 0)";
+        let of = "COALESCE(mp.organization_id::text, '')";
         let sql = format!(
             r#"
-            WITH RECURSIVE keys(key) AS (
-                (SELECT {MATCH_KEY} FROM matching_partitions mp
+            WITH RECURSIVE organizations(o) AS (
+                (SELECT {of} FROM matching_partitions mp
                  WHERE {ready} {organization}
-                 ORDER BY {MATCH_KEY} LIMIT 1)
+                 ORDER BY {of} LIMIT 1)
                 UNION ALL
-                SELECT (SELECT {MATCH_KEY} FROM matching_partitions mp
-                        WHERE {ready} {organization} AND {MATCH_KEY} > keys.key
-                        ORDER BY {MATCH_KEY} LIMIT 1)
-                FROM keys WHERE keys.key IS NOT NULL
+                SELECT (SELECT {of} FROM matching_partitions mp
+                        WHERE {ready} {organization} AND {of} > organizations.o
+                        ORDER BY {of} LIMIT 1)
+                FROM organizations WHERE organizations.o IS NOT NULL
+            ),
+            listed AS (
+                SELECT o FROM organizations WHERE o IS NOT NULL LIMIT $4
+            ),
+            part AS (
+                SELECT GREATEST(1, $4 / GREATEST(count(*), 1)) AS n FROM listed
             )
-            SELECT k.key, top.priority, top.organization_id
-            FROM keys k
+            SELECT k.key, top.priority, NULLIF(l.o, '')::uuid
+            FROM listed l
+            CROSS JOIN part
+            CROSS JOIN LATERAL (
+                WITH RECURSIVE keys(key) AS (
+                    (SELECT {MATCH_KEY} FROM matching_partitions mp
+                     WHERE {ready} AND {of} = l.o
+                     ORDER BY {MATCH_KEY} LIMIT 1)
+                    UNION ALL
+                    SELECT (SELECT {MATCH_KEY} FROM matching_partitions mp
+                            WHERE {ready} AND {of} = l.o AND {MATCH_KEY} > keys.key
+                            ORDER BY {MATCH_KEY} LIMIT 1)
+                    FROM keys WHERE keys.key IS NOT NULL
+                )
+                SELECT key FROM keys WHERE key IS NOT NULL LIMIT part.n
+            ) k
             LEFT JOIN LATERAL (
-                SELECT {priority} AS priority, mp.organization_id
-                FROM matching_partitions mp
-                WHERE {ready} {organization} AND {MATCH_KEY} = k.key
+                SELECT {priority} AS priority FROM matching_partitions mp
+                WHERE {ready} AND {of} = l.o AND {MATCH_KEY} = k.key
                 ORDER BY {priority} DESC LIMIT 1
             ) top ON true
-            WHERE k.key IS NOT NULL
-            LIMIT $4
             "#
         );
-        // Each database's keys, merged: a key's highest priority anywhere.
-        let mut keys: std::collections::BTreeMap<String, (i32, Option<Uuid>)> = Default::default();
+        // Each database's keys, merged: a turn's highest priority anywhere.
+        let mut keys: std::collections::BTreeMap<(Option<Uuid>, String), i32> = Default::default();
         for pool in self.pools() {
             let rows: Vec<(String, Option<i32>, Option<Uuid>)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
@@ -961,19 +994,14 @@ impl PgMatchingStore {
                     })?;
             for (key, priority, organization) in rows {
                 let priority = priority.unwrap_or(0);
-                keys.entry(key)
-                    .and_modify(|p| {
-                        if priority > p.0 {
-                            *p = (priority, organization);
-                        }
-                    })
-                    .or_insert((priority, organization));
+                keys.entry((organization, key))
+                    .and_modify(|p| *p = (*p).max(priority))
+                    .or_insert(priority);
             }
         }
         Ok(keys
             .into_iter()
-            .take(crate::repositories::fair_turns::MAX_KEYS as usize)
-            .map(|(key, (priority, organization))| (key, priority, organization))
+            .map(|((organization, key), priority)| (key, priority, organization))
             .collect())
     }
 }

@@ -1,5 +1,6 @@
-//! Weighted turns between fairness keys on a queue with a backlog (#12,
-//! fairness step 3), and between the organizations they belong to.
+//! Weighted turns on a queue with a backlog (#12, fairness step 3): between
+//! the organizations with work waiting, and between each one's fairness
+//! keys.
 //!
 //! A claim used to take a queue's ready work highest priority first, then
 //! oldest first, so one key's burst was served whole before a key that
@@ -8,21 +9,21 @@
 //! its highest priority, through an index that leads with the key: no claim
 //! reads past another key's rows.
 //!
-//! Whose turn it is follows virtual time, as in weighted fair queueing: each
-//! handout moves its key's clock on by `1 / weight`, and the key with the
-//! lowest clock goes next, so over a backlog each key is served in proportion
-//! to its weight. A key that has had no ready work restarts at the lowest
-//! clock among the keys that have, so it can't bank credit while idle.
+//! A turn is a key of one organization: two organizations naming their keys
+//! alike take their turns apart. A claim for a worker serving every
+//! organization takes the organization whose turn it is first, and only then
+//! one of that organization's keys. Priority and weight order work within an
+//! organization: its keys whose highest ready priority is higher go first,
+//! and its keys share its turns by their weights. Neither orders work across
+//! organizations, which take their turns one piece of work at a time. A
+//! claim for one organization, or on a queue whose work is all of one, takes
+//! turns between keys alone, priority first, as before.
 //!
-//! Keys belong to organizations. A claim for a worker serving every
-//! organization takes turns between the organizations first, by a clock of
-//! each organization's own moved on the same way (#403), and only then
-//! between that organization's keys. Priority orders work within an
-//! organization: its keys whose highest ready priority is higher go before
-//! its keys whose is lower. It never orders work across organizations, so
-//! no tenant's choice of priority puts its work ahead of another tenant's.
-//! A claim for one organization, or on a queue whose keys all belong to one,
-//! takes turns between keys alone, priority first, as before.
+//! Whose turn it is follows virtual time, as in weighted fair queueing: each
+//! handout moves its key's clock on by `1 / weight`, and its organization's
+//! by 1, and the lowest clock goes next. A key or an organization that has
+//! had no ready work restarts at the lowest clock among those that have, so
+//! it can't bank credit while idle.
 //!
 //! The clocks are kept by each engine for its own claims, and the keys with
 //! ready work on a queue are read from the database at most every
@@ -31,7 +32,7 @@
 //! until then the claim falls back to the queue's plain order, so its work
 //! is never stranded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -44,19 +45,33 @@ pub const KEYS_EVERY: Duration = Duration::from_millis(250);
 /// queue's plain order. Each try is one indexed read of one key.
 pub const MAX_TRIES: usize = 4;
 
-/// The most keys read for one queue. A queue with more keys than this
-/// takes turns among the first ones, by key order, and serves the rest in
-/// its plain order.
+/// The most keys read for one queue. Each organization with ready work is
+/// read first, up to this many; then each one's keys, up to its even part
+/// of this many (at least one). An organization with more keys than its
+/// part takes turns among its first ones, by key order, and serves the
+/// rest in its plain order.
 pub const MAX_KEYS: i64 = 256;
+
+/// How many keys of each organization a queue's list holds, with
+/// `organizations` organizations in it.
+pub fn keys_per_organization(organizations: usize) -> i64 {
+    (MAX_KEYS / i64::try_from(organizations.max(1)).unwrap_or(MAX_KEYS)).max(1)
+}
 
 /// How long the turns of a queue no claim reads are kept: past this, its
 /// workers are gone, and a queue's turns start afresh, at level clocks, when
 /// one comes back.
 pub const QUEUE_IDLE: Duration = Duration::from_secs(300);
 
+/// How often queues idle past [`QUEUE_IDLE`] are looked for.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 /// A key with ready work: its name, the highest priority it has ready, and
 /// the organization it belongs to (`None` for work of none).
 pub type ReadyKey = (String, i32, Option<Uuid>);
+
+/// A turn: a key of one organization.
+pub type Turn = (Option<Uuid>, String);
 
 /// A queue's keys with ready work.
 #[derive(Debug, Default)]
@@ -65,10 +80,10 @@ struct Queue {
     read_at: Option<Instant>,
 }
 
-/// Each key's and each organization's virtual clock on one queue.
+/// Each turn's and each organization's virtual clock on one queue.
 #[derive(Debug, Default)]
 struct Clocks {
-    by_key: HashMap<String, f64>,
+    by_key: HashMap<Turn, f64>,
     by_organization: HashMap<Option<Uuid>, f64>,
 }
 
@@ -88,14 +103,11 @@ pub struct FairTurns {
     swept: Mutex<Option<Instant>>,
 }
 
-/// How often queues idle past [`QUEUE_IDLE`] are looked for.
-const SWEEP_EVERY: Duration = Duration::from_secs(60);
-
 /// A queue as a claim sees it: the organization the poll is scoped to
 /// (`None` for any), its namespace and its name.
 type QueueId = (Option<Uuid>, String, String);
 
-/// A key as turns are chosen: its name, ready priority, organization, and
+/// A turn as turns are chosen: its key, ready priority, organization, and
 /// the key's and organization's clocks.
 #[derive(Clone)]
 struct Candidate {
@@ -106,19 +118,24 @@ struct Candidate {
     organization_clock: f64,
 }
 
+impl Candidate {
+    fn turn(&self) -> Turn {
+        (self.organization, self.key.clone())
+    }
+}
+
 /// The candidates in turn order. With one organization among them, highest
 /// priority first, then lowest clock, then by name so that engines agree on
 /// ties. With several, the organizations take turns by their clocks, each
 /// offering its own keys in that order: its first key, then the next
 /// organization's first, and so on.
 fn in_turn_order(mut keys: Vec<Candidate>) -> Vec<Candidate> {
-    let within = |a: &Candidate, b: &Candidate| {
+    keys.sort_by(|a, b| {
         b.priority
             .cmp(&a.priority)
             .then(a.clock.total_cmp(&b.clock))
             .then_with(|| a.key.cmp(&b.key))
-    };
-    keys.sort_by(within);
+    });
     let mut organizations: Vec<(Option<Uuid>, f64)> = Vec::new();
     for key in &keys {
         if !organizations.iter().any(|(o, _)| *o == key.organization) {
@@ -129,7 +146,7 @@ fn in_turn_order(mut keys: Vec<Candidate>) -> Vec<Candidate> {
         return keys;
     }
     organizations.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let mut by_organization: Vec<std::collections::VecDeque<Candidate>> = organizations
+    let mut by_organization: Vec<VecDeque<Candidate>> = organizations
         .iter()
         .map(|(o, _)| {
             keys.iter()
@@ -185,7 +202,7 @@ impl FairTurns {
     }
 
     /// The keys with ready work on this queue, as just read, each with the
-    /// highest priority it has ready and its organization. A key or an
+    /// highest priority it has ready and its organization. A turn or an
     /// organization new to the list starts at the lowest clock among those
     /// in it; one no longer in it is forgotten.
     pub fn set_ready_keys(
@@ -215,20 +232,19 @@ impl FairTurns {
                 task_queue.to_string(),
             ))
             .or_default();
-        let key_floor = floor(&clocks.by_key, keys.iter().map(|(k, _, _)| k.clone()));
+        let turns: Vec<Turn> = keys.iter().map(|(k, _, o)| (*o, k.clone())).collect();
+        let key_floor = floor(&clocks.by_key, turns.iter().cloned());
         let organization_floor = floor(&clocks.by_organization, keys.iter().map(|(_, _, o)| *o));
-        clocks
-            .by_key
-            .retain(|key, _| keys.iter().any(|(k, _, _)| k == key));
+        clocks.by_key.retain(|turn, _| turns.contains(turn));
         clocks
             .by_organization
             .retain(|organization, _| keys.iter().any(|(_, _, o)| o == organization));
-        for (key, _, organization) in &keys {
-            clocks.by_key.entry(key.clone()).or_insert(key_floor);
+        for turn in turns {
             clocks
                 .by_organization
-                .entry(*organization)
+                .entry(turn.0)
                 .or_insert(organization_floor);
+            clocks.by_key.entry(turn).or_insert(key_floor);
         }
         queue.keys = keys;
         queue.read_at = Some(Instant::now());
@@ -241,7 +257,7 @@ impl FairTurns {
         organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
-        blocked: &[String],
+        blocked: &[Turn],
     ) -> Option<Vec<Candidate>> {
         let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
         let (queue, clocks) = queues.get(&(
@@ -256,12 +272,18 @@ impl FairTurns {
             queue
                 .keys
                 .iter()
-                .filter(|(key, _, _)| !blocked.contains(key))
+                .filter(|(key, _, organization)| {
+                    !blocked.iter().any(|(o, k)| o == organization && k == key)
+                })
                 .map(|(key, priority, organization)| Candidate {
                     key: key.clone(),
                     priority: *priority,
                     organization: *organization,
-                    clock: clocks.by_key.get(key).copied().unwrap_or(0.0),
+                    clock: clocks
+                        .by_key
+                        .get(&(*organization, key.clone()))
+                        .copied()
+                        .unwrap_or(0.0),
                     organization_clock: clocks
                         .by_organization
                         .get(organization)
@@ -272,7 +294,7 @@ impl FairTurns {
         )
     }
 
-    /// The keys to try, in turn order, leaving out `blocked`: the
+    /// The turns to try, in turn order, leaving out `blocked`: the
     /// organization whose turn it is first, and within an organization its
     /// highest ready priority first, then lowest clock, then by name so that
     /// engines agree on ties. `None` when fewer than two keys have ready
@@ -282,23 +304,23 @@ impl FairTurns {
         organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
-        blocked: &[String],
-    ) -> Option<Vec<String>> {
+        blocked: &[Turn],
+    ) -> Option<Vec<Turn>> {
         let keys = self.candidates(organization_id, namespace, task_queue, blocked)?;
         Some(
             in_turn_order(keys)
-                .into_iter()
+                .iter()
                 .take(MAX_TRIES)
-                .map(|key| key.key)
+                .map(Candidate::turn)
                 .collect(),
         )
     }
 
-    /// How a claim of up to `n` pieces at once splits them between the keys,
-    /// as `n` claims of one piece each would take their turns: each piece
-    /// goes to the key [`order`](Self::order) would name first, whose clock
-    /// and organization's clock then move on by 1, at weight 1. A key given
-    /// no piece is left out; at most [`MAX_TRIES`] are given any.
+    /// How a claim of up to `n` pieces at once splits them between the
+    /// turns, as `n` claims of one piece each would take them: each piece
+    /// goes to the turn [`order`](Self::order) would name first, whose clock
+    /// and organization's clock then move on by 1. A turn given no piece is
+    /// left out; at most [`MAX_TRIES`] are given any.
     ///
     /// Each comes with the lowest priority it should take: the priority that
     /// won it its turns where it took them from other keys of its own
@@ -312,111 +334,87 @@ impl FairTurns {
         organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
-        blocked: &[String],
+        blocked: &[Turn],
         n: usize,
-    ) -> Option<Vec<(String, usize, i32)>> {
-        let mut keys = self.candidates(organization_id, namespace, task_queue, blocked)?;
-        let mut given: HashMap<String, usize> = HashMap::new();
+    ) -> Option<Vec<(Turn, usize, i32)>> {
+        let start = self.candidates(organization_id, namespace, task_queue, blocked)?;
+        let mut keys = start.clone();
+        let mut given: HashMap<Turn, usize> = HashMap::new();
         for _ in 0..n {
             let ordered = in_turn_order(keys.clone());
             let Some(next) = ordered.first() else {
                 break;
             };
-            if !given.contains_key(&next.key) && given.len() >= MAX_TRIES {
+            let turn = next.turn();
+            if !given.contains_key(&turn) && given.len() >= MAX_TRIES {
                 break;
             }
-            *given.entry(next.key.clone()).or_default() += 1;
-            let (key, organization) = (next.key.clone(), next.organization);
+            *given.entry(turn.clone()).or_default() += 1;
             for candidate in &mut keys {
-                if candidate.key == key {
+                if candidate.turn() == turn {
                     candidate.clock += 1.0;
                 }
-                if candidate.organization == organization {
+                if candidate.organization == turn.0 {
                     candidate.organization_clock += 1.0;
                 }
             }
         }
-        let organizations = {
-            let mut seen: Vec<Option<Uuid>> = Vec::new();
-            for key in &keys {
-                if !seen.contains(&key.organization) {
-                    seen.push(key.organization);
-                }
+        let mut organizations: Vec<Option<Uuid>> = Vec::new();
+        for key in &keys {
+            if !organizations.contains(&key.organization) {
+                organizations.push(key.organization);
             }
-            seen.len()
-        };
-        let mut shares: Vec<(String, usize, i32)> = Vec::new();
-        for key in
-            in_turn_order(self.candidates(organization_id, namespace, task_queue, blocked)?)
-        {
-            if let Some(n) = given.get(&key.key) {
+        }
+        let mut shares = Vec::new();
+        for key in in_turn_order(start) {
+            let turn = key.turn();
+            if let Some(n) = given.get(&turn) {
                 let own_keys = keys
                     .iter()
                     .filter(|k| k.organization == key.organization)
                     .count();
-                let lowest = if organizations > 1 && own_keys == 1 {
+                let lowest = if organizations.len() > 1 && own_keys == 1 {
                     i32::MIN
                 } else {
                     key.priority
                 };
-                shares.push((key.key, *n, lowest));
+                shares.push((turn, *n, lowest));
             }
         }
         Some(shares)
     }
 
-    /// One piece of `key`'s work, at `weight`, was handed out from this
-    /// queue: its clock, and the clock of the organization it belongs to,
-    /// move on by `1 / weight`. A key whose last ready piece this was keeps
-    /// its place until the list is read again.
+    /// One piece of `key`'s work of `organization`, at `weight`, was handed
+    /// out from this queue: the turn's clock moves on by `1 / weight`, and
+    /// the organization's by 1, since weight orders only an organization's
+    /// own keys. A turn whose last ready piece this was keeps its place
+    /// until the list is read again.
     pub fn served(
         &self,
         organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
+        organization: Option<Uuid>,
         key: &str,
-        weight: Option<f32>,
-    ) {
-        self.served_of(organization_id, namespace, task_queue, key, None, weight);
-    }
-
-    /// [`served`](Self::served), for a piece of work of `organization`: two
-    /// organizations may name their work's keys alike, and the turn is of
-    /// the one whose work was taken. `None` for the organization the list
-    /// gave the key.
-    pub fn served_of(
-        &self,
-        organization_id: Option<Uuid>,
-        namespace: &str,
-        task_queue: &str,
-        key: &str,
-        organization: Option<Option<Uuid>>,
         weight: Option<f32>,
     ) {
         let weight = f64::from(weight.filter(|w| *w > 0.0).unwrap_or(1.0));
         let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((queue, clocks)) = queues.get_mut(&(
+        if let Some((_, clocks)) = queues.get_mut(&(
             organization_id,
             namespace.to_string(),
             task_queue.to_string(),
         )) {
-            if let Some(clock) = clocks.by_key.get_mut(key) {
+            if let Some(clock) = clocks.by_key.get_mut(&(organization, key.to_string())) {
                 *clock += 1.0 / weight;
             }
-            let organization = organization.or_else(|| {
-                queue
-                    .keys
-                    .iter()
-                    .find(|(k, _, _)| k == key)
-                    .map(|(_, _, o)| *o)
-            });
-            if let Some(clock) = organization.and_then(|o| clocks.by_organization.get_mut(&o)) {
-                *clock += 1.0 / weight;
+            if let Some(clock) = clocks.by_organization.get_mut(&organization) {
+                *clock += 1.0;
             }
         }
     }
 
-    /// A claim through `key` found nothing: its work is gone, claimed
+    /// A claim through a turn found nothing: its work is gone, claimed
     /// elsewhere, or not yet due. It is dropped from the list until the list
     /// is read again, so the next claims don't try it first.
     pub fn found_none(
@@ -424,7 +422,7 @@ impl FairTurns {
         organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
-        key: &str,
+        turn: &Turn,
     ) {
         let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((queue, _)) = queues.get_mut(&(
@@ -432,7 +430,9 @@ impl FairTurns {
             namespace.to_string(),
             task_queue.to_string(),
         )) {
-            queue.keys.retain(|(k, _, _)| k != key);
+            queue
+                .keys
+                .retain(|(k, _, o)| !(*o == turn.0 && *k == turn.1));
         }
     }
 }
@@ -443,6 +443,33 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<(String, i32)> {
         names.iter().map(|k| (k.to_string(), 0)).collect()
+    }
+
+    /// A turn of no organization's.
+    fn t(key: &str) -> Turn {
+        (None, key.to_string())
+    }
+
+    /// A turn of organization `o`.
+    fn of(o: u128, key: &str) -> Turn {
+        (Some(Uuid::from_u128(o)), key.to_string())
+    }
+
+    fn owned(keys: &[(&str, i32, u128)]) -> Vec<ReadyKey> {
+        keys.iter()
+            .map(|(k, p, o)| (k.to_string(), *p, Some(Uuid::from_u128(*o))))
+            .collect()
+    }
+
+    fn serve(turns: &FairTurns, turn: &Turn, weight: Option<f32>) {
+        turns.served(None, "ns", "q", turn.0, &turn.1, weight);
+    }
+
+    /// Takes the next turn, as a claim of one piece would.
+    fn take(turns: &FairTurns) -> Turn {
+        let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
+        serve(turns, &next, None);
+        next
     }
 
     #[test]
@@ -458,19 +485,19 @@ mod tests {
         turns.set_keys(None, "ns", "q", keys(&["a", "b"]));
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 5),
-            Some(vec![("a".to_string(), 3, 0), ("b".to_string(), 2, 0)])
+            Some(vec![(t("a"), 3, 0), (t("b"), 2, 0)])
         );
         // b was served less: it catches up first.
-        turns.served(None, "ns", "q", "a", None);
-        turns.served(None, "ns", "q", "a", None);
+        serve(&turns, &t("a"), None);
+        serve(&turns, &t("a"), None);
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 2),
-            Some(vec![("b".to_string(), 2, 0)])
+            Some(vec![(t("b"), 2, 0)])
         );
         // A blocked key is given none.
         assert_eq!(
-            turns.shares(None, "ns", "q", &["b".to_string()], 2),
-            Some(vec![("a".to_string(), 2, 0)])
+            turns.shares(None, "ns", "q", &[t("b")], 2),
+            Some(vec![(t("a"), 2, 0)])
         );
     }
 
@@ -485,7 +512,7 @@ mod tests {
         );
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 4),
-            Some(vec![("high".to_string(), 4, 5)])
+            Some(vec![(t("high"), 4, 5)])
         );
     }
 
@@ -493,13 +520,8 @@ mod tests {
     fn keys_alternate_at_equal_weight() {
         let turns = FairTurns::default();
         turns.set_keys(None, "ns", "q", keys(&["a", "b"]));
-        let mut served = Vec::new();
-        for _ in 0..6 {
-            let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
-            turns.served(None, "ns", "q", &next, None);
-            served.push(next);
-        }
-        assert_eq!(served, ["a", "b", "a", "b", "a", "b"]);
+        let served: Vec<Turn> = (0..6).map(|_| take(&turns)).collect();
+        assert_eq!(served, [t("a"), t("b"), t("a"), t("b"), t("a"), t("b")]);
     }
 
     #[test]
@@ -509,9 +531,9 @@ mod tests {
         let mut heavy = 0;
         for _ in 0..300 {
             let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
-            let weight = if next == "heavy" { 2.0 } else { 1.0 };
-            turns.served(None, "ns", "q", &next, Some(weight));
-            heavy += usize::from(next == "heavy");
+            let weight = if next == t("heavy") { 2.0 } else { 1.0 };
+            serve(&turns, &next, Some(weight));
+            heavy += usize::from(next == t("heavy"));
         }
         assert_eq!(heavy, 200);
     }
@@ -521,18 +543,12 @@ mod tests {
         let turns = FairTurns::default();
         turns.set_keys(None, "ns", "q", keys(&["a", "b"]));
         for _ in 0..100 {
-            let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
-            turns.served(None, "ns", "q", &next, None);
+            take(&turns);
         }
         turns.set_keys(None, "ns", "q", keys(&["a", "b", "c"]));
-        let mut served = Vec::new();
-        for _ in 0..6 {
-            let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
-            turns.served(None, "ns", "q", &next, None);
-            served.push(next);
-        }
+        let served: Vec<Turn> = (0..6).map(|_| take(&turns)).collect();
         // c joins at the others' clock: one turn each, not 100 in a row.
-        assert_eq!(served.iter().filter(|k| *k == "c").count(), 2);
+        assert_eq!(served.iter().filter(|k| **k == t("c")).count(), 2);
     }
 
     #[test]
@@ -545,9 +561,9 @@ mod tests {
             vec![("low".to_string(), 0), ("high".to_string(), 5)],
         );
         for _ in 0..3 {
-            turns.served(None, "ns", "q", "high", None);
+            serve(&turns, &t("high"), None);
         }
-        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap()[0], "high");
+        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap()[0], t("high"));
     }
 
     #[test]
@@ -555,11 +571,11 @@ mod tests {
         let turns = FairTurns::default();
         turns.set_keys(None, "ns", "q", keys(&["a", "b", "c"]));
         assert_eq!(
-            turns.order(None, "ns", "q", &["a".to_string()]).unwrap(),
-            ["b", "c"]
+            turns.order(None, "ns", "q", &[t("a")]).unwrap(),
+            [t("b"), t("c")]
         );
-        turns.found_none(None, "ns", "q", "b");
-        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap(), ["a", "c"]);
+        turns.found_none(None, "ns", "q", &t("b"));
+        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap(), [t("a"), t("c")]);
     }
 
     #[test]
@@ -571,27 +587,35 @@ mod tests {
         assert!(turns.stale(None, "ns", "other"));
     }
 
-    fn owned(keys: &[(&str, i32, u128)]) -> Vec<ReadyKey> {
-        keys.iter()
-            .map(|(k, p, o)| (k.to_string(), *p, Some(Uuid::from_u128(*o))))
-            .collect()
-    }
-
     #[test]
     fn organizations_take_turns_whatever_their_priority() {
         let turns = FairTurns::default();
         turns.set_ready_keys(None, "ns", "q", owned(&[("a", 9, 1), ("b", 0, 2)]));
-        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap(), ["a", "b"]);
-        turns.served(None, "ns", "q", "a", None);
-        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap()[0], "b");
+        assert_eq!(
+            turns.order(None, "ns", "q", &[]).unwrap(),
+            [of(1, "a"), of(2, "b")]
+        );
+        serve(&turns, &of(1, "a"), None);
+        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap()[0], of(2, "b"));
         // Shares between organizations take any priority of theirs.
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 3),
-            Some(vec![
-                ("b".to_string(), 2, i32::MIN),
-                ("a".to_string(), 1, i32::MIN)
-            ])
+            Some(vec![(of(2, "b"), 2, i32::MIN), (of(1, "a"), 1, i32::MIN)])
         );
+    }
+
+    #[test]
+    fn organizations_take_turns_whatever_their_weight() {
+        let turns = FairTurns::default();
+        turns.set_ready_keys(None, "ns", "q", owned(&[("a", 0, 1), ("b", 0, 2)]));
+        let mut of_b = 0;
+        for _ in 0..10 {
+            let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
+            let weight = if next == of(1, "a") { 1000.0 } else { 1.0 };
+            serve(&turns, &next, Some(weight));
+            of_b += usize::from(next == of(2, "b"));
+        }
+        assert_eq!(of_b, 5);
     }
 
     #[test]
@@ -605,15 +629,12 @@ mod tests {
         );
         assert_eq!(
             turns.order(None, "ns", "q", &[]).unwrap(),
-            ["high", "other", "low"]
+            [of(1, "high"), of(2, "other"), of(1, "low")]
         );
         // Its turns go to its highest priority, at that priority.
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 4),
-            Some(vec![
-                ("high".to_string(), 2, 5),
-                ("other".to_string(), 2, i32::MIN)
-            ])
+            Some(vec![(of(1, "high"), 2, 5), (of(2, "other"), 2, i32::MIN)])
         );
     }
 
@@ -626,30 +647,40 @@ mod tests {
             "q",
             owned(&[("a1", 0, 1), ("a2", 0, 1), ("a3", 0, 1), ("b", 0, 2)]),
         );
-        let mut of_b = 0;
-        for _ in 0..8 {
-            let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
-            of_b += usize::from(next == "b");
-            turns.served(None, "ns", "q", &next, None);
-        }
+        let of_b = (0..8).filter(|_| take(&turns) == of(2, "b")).count();
         assert_eq!(of_b, 4);
     }
 
     #[test]
-    fn a_key_two_organizations_name_alike_moves_the_one_served() {
+    fn keys_two_organizations_name_alike_are_turns_apart() {
         let turns = FairTurns::default();
-        turns.set_ready_keys(None, "ns", "q", owned(&[("shared", 0, 1), ("b", 0, 2)]));
-        // A piece of organization 2's work under the key organization 1 has.
-        turns.served_of(
+        turns.set_ready_keys(
             None,
             "ns",
             "q",
-            "shared",
-            Some(Some(Uuid::from_u128(2))),
-            None,
+            owned(&[("shared", 0, 1), ("shared", 0, 2)]),
         );
-        turns.served(None, "ns", "q", "b", None);
-        // Organization 1 has had nothing: it goes first.
-        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap()[0], "shared");
+        assert_eq!(
+            turns.order(None, "ns", "q", &[of(1, "shared")]).unwrap(),
+            [of(2, "shared")]
+        );
+        let served: Vec<Turn> = (0..4).map(|_| take(&turns)).collect();
+        assert_eq!(
+            served,
+            [
+                of(1, "shared"),
+                of(2, "shared"),
+                of(1, "shared"),
+                of(2, "shared")
+            ]
+        );
+    }
+
+    #[test]
+    fn each_organization_gets_its_part_of_the_keys_read() {
+        assert_eq!(keys_per_organization(0), MAX_KEYS);
+        assert_eq!(keys_per_organization(1), MAX_KEYS);
+        assert_eq!(keys_per_organization(2), MAX_KEYS / 2);
+        assert_eq!(keys_per_organization(1000), 1);
     }
 }

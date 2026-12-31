@@ -104,6 +104,7 @@ use crate::migrations::sql::postgres::{
     V127_DATABASE_LAYOUTS, V128_DATABASE_LIST_NUMBERS, V129_ACTOR_TAKERS_GONE,
     V130_JOURNAL_LAST_UPDATE_COMPLETED, V131_EVENT_SEND_ORDER, V132_UNFINISHED_COMPLETIONS,
     V133_QUESTION_ANSWERS, V137_ACTOR_OPERATIONS_BY_ORGANIZATION,
+    V138_CLAIM_BY_ORGANIZATION_AND_KEY,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -1048,6 +1049,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 137,
             description: "actor_operations_by_organization",
             sql: V137_ACTOR_OPERATIONS_BY_ORGANIZATION,
+        },
+        MigrationDef {
+            version: 138,
+            description: "claim_by_organization_and_key",
+            sql: V138_CLAIM_BY_ORGANIZATION_AND_KEY,
         },
     ]
 }
