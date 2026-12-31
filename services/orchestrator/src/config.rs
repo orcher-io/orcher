@@ -1019,6 +1019,103 @@ impl PollingConfig {
     }
 }
 
+/// Where and why `contents` could not be read, without their text: a
+/// line of the file, or a value in it, can hold a secret such as a password
+/// in a database URL, and the reason goes to the log. Gives the line and
+/// column, the setting when the line names one, and what was expected.
+fn where_unreadable(contents: &str, error: &toml::de::Error) -> String {
+    let mut reason = error.message().trim().replace('\n', "; ");
+    let Some(span) = error.span() else {
+        return format!("Failed to parse config file: {}", without_quoted(&reason));
+    };
+    // The value the error points at, which the reason may quote in
+    // backticks; in double quotes it goes with the rest below.
+    let value = contents
+        .get(span.clone())
+        .unwrap_or_default()
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'');
+    if !value.is_empty() {
+        reason = reason.replace(&format!("`{value}`"), "`…`");
+    }
+    let reason = without_quoted(&reason);
+    let start = span.start.min(contents.len());
+    let before = &contents[..start];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let column = before[line_start..].chars().count() + 1;
+    let line_text = contents[line_start..].lines().next().unwrap_or_default();
+    // The section the line is in, and the key it sets, when they are plain
+    // names: a malformed line is not repeated.
+    let section = before[..line_start]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('['))
+        .and_then(|l| plain(l.trim_matches(|c| c == '[' || c == ']')));
+    let header = line_text.trim_start().starts_with('[');
+    let key = if header {
+        None
+    } else {
+        line_text.split_once('=').and_then(|(key, _)| plain(key))
+    };
+    let setting = match (section, key) {
+        (Some(section), Some(key)) => Some(format!("{section}.{key}")),
+        (None, Some(key)) => Some(key),
+        (Some(section), None) if header => Some(section),
+        _ => None,
+    };
+    match setting {
+        Some(setting) => format!(
+            "Failed to parse config file at line {line}, column {column} (`{setting}`): {reason}"
+        ),
+        None => format!("Failed to parse config file at line {line}, column {column}: {reason}"),
+    }
+}
+
+/// `name` when it is a plain setting name, as every setting the engine reads
+/// is: other text in a key, such as a URL pasted in the wrong place, is not
+/// repeated.
+fn plain(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    .then(|| name.to_string())
+}
+
+/// `reason` with any double-quoted text in it left out, which can only have
+/// come from the file. A quote mark between backticks is a token the parser
+/// expected, and is kept.
+fn without_quoted(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    let (mut in_backticks, mut in_quotes, mut escaped) = (false, false, false);
+    for c in reason.chars() {
+        if in_quotes {
+            match c {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => {
+                    in_quotes = false;
+                    out.push_str("…\"");
+                }
+                _ => escaped = false,
+            }
+            continue;
+        }
+        match c {
+            '`' => in_backticks = !in_backticks,
+            '"' if !in_backticks => in_quotes = true,
+            _ => {}
+        }
+        out.push(c);
+    }
+    if in_quotes {
+        out.push_str("…\"");
+    }
+    out
+}
+
 impl OrchestratorConfig {
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents =
@@ -1036,7 +1133,7 @@ impl OrchestratorConfig {
             serde_ignored::deserialize(toml::Deserializer::new(contents), |path| {
                 unknown.push(path.to_string())
             })
-            .context("Failed to parse config file")?;
+            .map_err(|e| anyhow::anyhow!("{}", where_unreadable(contents, &e)))?;
         unknown.retain(|path| {
             let section = path.split('.').next().unwrap_or_default();
             if !RETIRED_SECTIONS.contains(&section) {
@@ -1054,7 +1151,13 @@ impl OrchestratorConfig {
                 if unknown.len() == 1 { "" } else { "s" },
                 unknown
                     .iter()
-                    .map(|path| format!("`{path}`"))
+                    .map(|path| format!(
+                        "`{}`",
+                        path.split('.')
+                            .map(|part| plain(part).unwrap_or_else(|| "…".into()))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -1331,6 +1434,57 @@ impl OrchestratorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that cannot be read is reported by line, column and setting,
+    /// with what was expected, but never with the text of the line or its
+    /// value.
+    #[test]
+    fn an_unreadable_file_is_reported_without_its_text() {
+        let secret = "s3cr3t-pa55";
+        let url = format!("postgresql://orcher:{secret}@db:5432/orcher");
+        let cases = [
+            (
+                format!("[storage]\ndatabase_url = \"{url}\n"),
+                "line 2, column",
+                Some("`storage.database_url`"),
+            ),
+            (
+                format!("[storage]\ndatabase_url = {url}\n"),
+                "line 2, column 16",
+                Some("`storage.database_url`"),
+            ),
+            (
+                format!("[server]\ngrpc_addr = \"127.0.0.1:50051\"\n\n[limits]\npayload_max_bytes = \"{url}\"\n"),
+                "line 5, column 21",
+                Some("`limits.payload_max_bytes`"),
+            ),
+            (format!("{url}\n"), "line 1, column", None),
+            (
+                format!("[storage]\n\"{url}\" = 1\n"),
+                "`storage.…`",
+                None,
+            ),
+        ];
+        for (contents, at, setting) in cases {
+            let reported = format!(
+                "{:#}",
+                OrchestratorConfig::from_toml(&contents).unwrap_err()
+            );
+            assert!(!reported.contains(secret), "{reported}");
+            assert!(!reported.contains("orcher:"), "{reported}");
+            assert!(reported.contains(at), "{reported}");
+            if let Some(setting) = setting {
+                assert!(reported.contains(setting), "{reported}");
+            }
+        }
+        // What was expected is kept.
+        let reported = format!(
+            "{:#}",
+            OrchestratorConfig::from_toml("[limits]\npayload_max_bytes = \"many\"\n").unwrap_err()
+        );
+        assert!(reported.contains("expected"), "{reported}");
+        assert!(!reported.contains("many"), "{reported}");
+    }
 
     #[test]
     fn test_default_config() {
