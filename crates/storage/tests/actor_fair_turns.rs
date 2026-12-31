@@ -50,6 +50,18 @@ async fn offer(
     priority: i32,
     n: usize,
 ) {
+    offer_to(repo, actor, "op", organization_id, priority, n).await;
+}
+
+/// [`offer`] to `actor`'s `operation`.
+async fn offer_to(
+    repo: &ActorReadyOperationRepository,
+    actor: &str,
+    operation: &str,
+    organization_id: Option<Uuid>,
+    priority: i32,
+    n: usize,
+) {
     for _ in 0..n {
         repo.offer(&ReadyOperationRow {
             operation_id: Uuid::new_v4().to_string(),
@@ -57,7 +69,7 @@ async fn offer(
             organization_id,
             namespace: NAMESPACE.to_string(),
             actor_name: actor.to_string(),
-            operation: "op".to_string(),
+            operation: operation.to_string(),
             key: Uuid::new_v4().to_string(),
             payload: Vec::new(),
             mode: 0,
@@ -247,6 +259,119 @@ async fn operations_without_an_organization_take_turns_too() {
 
     let taken = claim_one_by_one(&repo, &actor, 9).await;
     assert_eq!(taken.iter().filter(|o| o.is_none()).count(), 4, "{taken:?}");
+
+    cleanup(&pool, &actor).await;
+}
+
+/// An organization's higher-priority operation wins it a turn for that
+/// operation only: its lower-priority backlog does not ride on the turn,
+/// so a trickle of higher-priority operations does not shut out another
+/// organization's work at the backlog's priority.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_higher_priority_turn_takes_only_that_priority() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let (large, small) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+    offer(&repo, &actor, large, 0, 600).await;
+    offer(&repo, &actor, small, 0, 50).await;
+
+    let (mut served, mut of_small) = (0, 0);
+    while of_small < 50 && served < 650 {
+        // One higher-priority operation of the large one before each claim.
+        offer(&repo, &actor, large, 1, 1).await;
+        let rows = repo
+            .claim(None, NAMESPACE, &handlers(&actor), &[], 10)
+            .await
+            .expect("claim");
+        assert!(!rows.is_empty(), "nothing claimed with work waiting");
+        // Every higher-priority one waiting goes first.
+        let first_low = rows
+            .iter()
+            .position(|r| r.priority == 0)
+            .unwrap_or(rows.len());
+        assert!(
+            rows[first_low..].iter().all(|r| r.priority == 0),
+            "{rows:?}"
+        );
+        served += rows.len();
+        of_small += rows.iter().filter(|r| r.organization_id == small).count();
+    }
+    assert_eq!(of_small, 50);
+    assert!(
+        served <= 150,
+        "the small organization's 50 waited for {served} operations"
+    );
+
+    cleanup(&pool, &actor).await;
+}
+
+/// A claim locks only the operations it takes: a worker with several
+/// handlers does not, while it claims, hide another handler's operation
+/// from a worker that serves only that one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore] // Requires PostgreSQL
+async fn a_claim_hides_no_operation_it_does_not_take() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let orgs = [Some(Uuid::new_v4()), Some(Uuid::new_v4())];
+    let wide: Vec<(String, String)> = ["x", "y"]
+        .iter()
+        .map(|o| (actor.clone(), o.to_string()))
+        .collect();
+    let narrow = vec![(actor.clone(), "y".to_string())];
+    // The wide workers have plenty of x, at a higher priority, to take.
+    for organization in orgs {
+        offer_to(&repo, &actor, "x", organization, 5, 2000).await;
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut wides = Vec::new();
+    for _ in 0..4 {
+        let (repo, wide, stop) = (
+            ActorReadyOperationRepository::new(pool.clone()),
+            wide.clone(),
+            stop.clone(),
+        );
+        wides.push(tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                repo.claim(None, NAMESPACE, &wide, &[], 1)
+                    .await
+                    .expect("wide claim");
+            }
+        }));
+    }
+    let mut hidden = 0;
+    for i in 0..100 {
+        offer_to(&repo, &actor, "y", orgs[i % 2], 0, 1).await;
+        let rows = repo
+            .claim(None, NAMESPACE, &narrow, &[], 1)
+            .await
+            .expect("narrow claim");
+        if rows.is_empty() {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM actor_ready_operations WHERE actor_name = $1 AND operation = 'y'",
+            )
+            .bind(&actor)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            hidden += usize::from(waiting > 0);
+            sqlx::query(
+                "DELETE FROM actor_ready_operations WHERE actor_name = $1 AND operation = 'y'",
+            )
+            .bind(&actor)
+            .execute(&pool)
+            .await
+            .expect("clear");
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for wide in wides {
+        wide.await.expect("wide worker");
+    }
+    assert_eq!(hidden, 0, "claims found nothing while an operation waited");
 
     cleanup(&pool, &actor).await;
 }

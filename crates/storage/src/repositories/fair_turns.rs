@@ -39,6 +39,11 @@ pub const MAX_TRIES: usize = 4;
 /// its plain order.
 pub const MAX_KEYS: i64 = 256;
 
+/// How long the turns of a queue no claim reads are kept: past this, its
+/// workers are gone, and a queue's turns start afresh, at level clocks, when
+/// one comes back.
+pub const QUEUE_IDLE: Duration = Duration::from_secs(300);
+
 /// A queue's keys with ready work, with the highest priority each has ready.
 #[derive(Debug, Default)]
 struct Queue {
@@ -103,6 +108,7 @@ impl FairTurns {
         keys: Vec<(String, i32)>,
     ) {
         let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        queues.retain(|_, (queue, _)| queue.read_at.is_some_and(|at| at.elapsed() < QUEUE_IDLE));
         let (queue, clocks) = queues
             .entry((
                 organization_id,
@@ -171,8 +177,11 @@ impl FairTurns {
     /// goes to the key [`order`](Self::order) would name first, whose clock
     /// then moves on by `1 / weight`, at weight 1 for each key. The keys are
     /// those `order` gives, in its order; one given no piece is left out.
-    /// `None` where `order` gives none. Nothing is moved on here: that is
-    /// for [`served`](Self::served), with what was taken.
+    /// Each comes with the priority that won the key its turns, the highest
+    /// it has ready: a claim should take only that key's work at that
+    /// priority, or its lower-priority work would ride on the higher one's
+    /// turn. `None` where `order` gives none. Nothing is moved on here: that
+    /// is for [`served`](Self::served), with what was taken.
     pub fn shares(
         &self,
         organization_id: Option<uuid::Uuid>,
@@ -180,7 +189,7 @@ impl FairTurns {
         task_queue: &str,
         blocked: &[String],
         n: usize,
-    ) -> Option<Vec<(String, usize)>> {
+    ) -> Option<Vec<(String, usize, i32)>> {
         let keys = self.order(organization_id, namespace, task_queue, blocked)?;
         let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
         let (queue, clocks) = queues.get(&(
@@ -214,7 +223,7 @@ impl FairTurns {
         Some(
             keys.into_iter()
                 .filter(|(_, _, _, share)| *share > 0)
-                .map(|(key, _, _, share)| (key, share))
+                .map(|(key, priority, _, share)| (key, share, priority))
                 .collect(),
         )
     }
@@ -285,19 +294,19 @@ mod tests {
         turns.set_keys(None, "ns", "q", keys(&["a", "b"]));
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 5),
-            Some(vec![("a".to_string(), 3), ("b".to_string(), 2)])
+            Some(vec![("a".to_string(), 3, 0), ("b".to_string(), 2, 0)])
         );
         // b was served less: it catches up first.
         turns.served(None, "ns", "q", "a", None);
         turns.served(None, "ns", "q", "a", None);
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 2),
-            Some(vec![("b".to_string(), 2)])
+            Some(vec![("b".to_string(), 2, 0)])
         );
         // A blocked key is given none.
         assert_eq!(
             turns.shares(None, "ns", "q", &["b".to_string()], 2),
-            Some(vec![("a".to_string(), 2)])
+            Some(vec![("a".to_string(), 2, 0)])
         );
     }
 
@@ -312,7 +321,7 @@ mod tests {
         );
         assert_eq!(
             turns.shares(None, "ns", "q", &[], 4),
-            Some(vec![("high".to_string(), 4)])
+            Some(vec![("high".to_string(), 4, 5)])
         );
     }
 
