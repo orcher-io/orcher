@@ -38,4 +38,5 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
