@@ -600,3 +600,58 @@ async fn a_stopping_worker_keeps_its_heartbeat_interval() {
         "the quick one gets 120 s, as one naming none; the slow one 720 s"
     );
 }
+
+/// A worker whose connections closed is marked gone after the quiet time
+/// moved by two of its own intervals, as the engine counts it in memory.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_disconnected_worker_is_marked_gone_after_its_own_quiet_time() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("quiet-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    // (interval named, seconds silent, marked): quiet 25 s is 7 s at 1 s,
+    // 25 s with none, 125 s at 60 s.
+    for (interval, silent, marked) in [
+        (Some(1.0), 10.0, 1),
+        (Some(1.0), 5.0, 0),
+        (None, 10.0, 0),
+        (None, 30.0, 1),
+        (Some(60.0), 100.0, 0),
+        (Some(60.0), 130.0, 1),
+    ] {
+        let service = format!("w-{}", Uuid::new_v4().simple());
+        handlers
+            .register(nil, NAMESPACE, &service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        take_for(&repo, &actor, &owner, &service, "node-a").await;
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent)
+        .execute(&pool)
+        .await
+        .expect("age");
+        sqlx::query(
+            "UPDATE actor_operation_takers SET taken_at = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent + 1.0)
+        .execute(&pool)
+        .await
+        .expect("age the take");
+        assert_eq!(
+            repo.mark_gone("node-a", nil, &service, "r", 2.0, 25.0)
+                .await
+                .expect("mark"),
+            marked,
+            "interval {interval:?}, silent {silent} s"
+        );
+    }
+}
