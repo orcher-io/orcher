@@ -265,30 +265,54 @@ impl ActorReadyOperationRepository {
         };
         let turns_of = handlers_queue(handlers);
         let mut rows = Vec::new();
+        // Turns may take a claim several statements. They run in one
+        // transaction, begun with the first that takes anything, so that a
+        // statement failing, or the poll going away, after some were taken
+        // puts every one back: none is left taken that no worker is handed.
+        let mut tx: Option<sqlx::Transaction<'_, sqlx::Postgres>> = None;
+        let mut served: Vec<String> = Vec::new();
         if organization_id.is_none() && !oldest_first {
             // Each round takes the shares of the organizations whose turn
             // it is, each only at the priority that won its turn. What they
             // did not find (an organization had fewer at that priority, or
             // they were being claimed) is shared again from a fresh read of
             // the organizations, so the next priority takes its turns too.
-            for round in 0..SHARE_ROUNDS {
+            for _ in 0..SHARE_ROUNDS {
                 let left = limit - rows.len() as i64;
                 if left <= 0 {
                     break;
                 }
-                let Some(shares) = self
-                    .organization_shares(&claim, &turns_of, left, round > 0)
-                    .await?
-                else {
+                // A later round reads within the transaction, so that it
+                // does not count again what the earlier ones took.
+                let shares = match &mut tx {
+                    Some(tx) => {
+                        self.organization_shares(&mut **tx, &claim, &turns_of, left, true)
+                            .await?
+                    }
+                    None => {
+                        self.organization_shares(&self.pool, &claim, &turns_of, left, false)
+                            .await?
+                    }
+                };
+                let Some(shares) = shares else {
                     break;
                 };
+                let tx = match &mut tx {
+                    Some(tx) => tx,
+                    None => tx.insert(self.pool.begin().await.map_err(|e| {
+                        OrcherError::internal(format!("Failed to claim actor operations: {e}"))
+                    })?),
+                };
                 let taken = self
-                    .take(&claim, organization_id, Pick::Shares(&shares), left)
+                    .take(
+                        &mut **tx,
+                        &claim,
+                        organization_id,
+                        Pick::Shares(&shares),
+                        left,
+                    )
                     .await?;
-                for row in &taken {
-                    self.turns
-                        .served(None, namespace, &turns_of, &organization_key(row.3), None);
-                }
+                served.extend(taken.iter().map(|row| organization_key(row.3)));
                 let found = taken.len();
                 rows.extend(taken);
                 if found == 0 {
@@ -303,14 +327,29 @@ impl ActorReadyOperationRepository {
             } else {
                 Pick::Plain
             };
-            let taken = self.take(&claim, organization_id, order, left).await?;
-            if organization_id.is_none() {
-                for row in &taken {
-                    self.turns
-                        .served(None, namespace, &turns_of, &organization_key(row.3), None);
+            let taken = match &mut tx {
+                Some(tx) => {
+                    self.take(&mut **tx, &claim, organization_id, order, left)
+                        .await?
                 }
-            }
+                None => {
+                    self.take(&self.pool, &claim, organization_id, order, left)
+                        .await?
+                }
+            };
+            served.extend(taken.iter().map(|row| organization_key(row.3)));
             rows.extend(taken);
+        }
+        if let Some(tx) = tx {
+            tx.commit().await.map_err(|e| {
+                OrcherError::internal(format!("Failed to claim actor operations: {e}"))
+            })?;
+        }
+        // The turns move on for what was taken, once it is.
+        if organization_id.is_none() {
+            for key in &served {
+                self.turns.served(None, namespace, &turns_of, key, None);
+            }
         }
         // RETURNING keeps no order.
         if oldest_first {
@@ -358,8 +397,9 @@ impl ActorReadyOperationRepository {
     /// organization splits them between the organizations whose turn it is,
     /// reading which have operations waiting for its handlers when the list
     /// is old. `None` when fewer than two have any: the plain order serves.
-    async fn organization_shares(
+    async fn organization_shares<'e>(
         &self,
+        executor: impl sqlx::PgExecutor<'e>,
         claim: &Claim<'_>,
         turns_of: &str,
         limit: i64,
@@ -403,7 +443,7 @@ impl ActorReadyOperationRepository {
             .bind(claim.operations)
             .bind(claim.live_owners)
             .bind(crate::repositories::fair_turns::MAX_KEYS)
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| {
                 OrcherError::internal(format!(
@@ -429,8 +469,9 @@ impl ActorReadyOperationRepository {
     }
 
     /// Claim, by `pick`, up to `limit` of the operations `claim` may take.
-    async fn take(
+    async fn take<'e>(
         &self,
+        executor: impl sqlx::PgExecutor<'e>,
         claim: &Claim<'_>,
         organization_id: Option<Uuid>,
         pick: Pick<'_>,
@@ -477,6 +518,7 @@ impl ActorReadyOperationRepository {
                               AND COALESCE(organization_id::text, '') = s.k
                               AND actor_name = h.a AND operation = h.o
                               AND priority >= s.p
+                              AND (cardinality($4::text[]) = 0 OR owner_node = ANY($4))
                             ORDER BY priority DESC, seq
                             LIMIT s.n + {SHARE_CANDIDATES_OVER}
                         ) c
@@ -575,7 +617,7 @@ impl ActorReadyOperationRepository {
             _ => query,
         };
         query
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))
     }

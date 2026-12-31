@@ -15,7 +15,7 @@
 //! ```
 
 use orcher_storage::repositories::domains::actor::{
-    ActorReadyOperationRepository, ReadyOperationRow,
+    ActorReadyOperationRepository, ReadyOperationRow, TakenBy,
 };
 use orcher_storage::repositories::starvation::OLDEST_FIRST_EVERY;
 use sqlx::PgPool;
@@ -372,6 +372,91 @@ async fn a_claim_hides_no_operation_it_does_not_take() {
         wide.await.expect("wide worker");
     }
     assert_eq!(hidden, 0, "claims found nothing while an operation waited");
+
+    cleanup(&pool, &actor).await;
+}
+
+/// A claim that takes its turns in several statements takes all or none:
+/// should a later statement fail, every operation an earlier one took is
+/// waiting again, none left taken that no worker is handed.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_claim_failing_part_way_leaves_every_operation_waiting() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let service = format!("fails-later-{}", Uuid::new_v4().simple());
+    // Refuses a claim's record of who took what from its second statement
+    // on: the first statement's records pass.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS fair_turns_first_statement (service_id TEXT PRIMARY KEY, at TIMESTAMPTZ)",
+    )
+    .execute(&pool)
+    .await
+    .expect("table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION fair_turns_fail_later() RETURNS trigger AS $$
+         BEGIN
+           IF NEW.service_id = '{service}' THEN
+             INSERT INTO fair_turns_first_statement VALUES (NEW.service_id, statement_timestamp())
+               ON CONFLICT DO NOTHING;
+             IF (SELECT at FROM fair_turns_first_statement WHERE service_id = NEW.service_id)
+                <> statement_timestamp() THEN
+               RAISE EXCEPTION 'a later statement fails';
+             END IF;
+           END IF;
+           RETURN NEW;
+         END $$ LANGUAGE plpgsql"
+    )))
+    .execute(&pool)
+    .await
+    .expect("function");
+    sqlx::query(
+        "CREATE OR REPLACE TRIGGER fair_turns_fail_later BEFORE INSERT ON actor_operation_takers
+         FOR EACH ROW EXECUTE FUNCTION fair_turns_fail_later()",
+    )
+    .execute(&pool)
+    .await
+    .expect("trigger");
+
+    let (large, small) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+    offer(&repo, &actor, large, 0, 100).await;
+    offer(&repo, &actor, small, 0, 2).await;
+    // Shares of 5 and 5 find 7: the other 3 are taken by a later statement.
+    let claimed = repo
+        .claim_for(
+            None,
+            NAMESPACE,
+            &handlers(&actor),
+            &[],
+            10,
+            &TakenBy {
+                service_id: service.clone(),
+                node: "node".to_string(),
+                registration_id: String::new(),
+            },
+        )
+        .await;
+    assert!(claimed.is_err(), "the later statement did not fail");
+
+    let waiting: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM actor_ready_operations WHERE actor_name = $1")
+            .bind(&actor)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    let taken: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM actor_operation_takers WHERE service_id = $1")
+            .bind(&service)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    sqlx::query("DROP TRIGGER fair_turns_fail_later ON actor_operation_takers")
+        .execute(&pool)
+        .await
+        .expect("drop trigger");
+    assert_eq!(waiting, 102, "operations were taken and lost");
+    assert_eq!(taken, 0);
 
     cleanup(&pool, &actor).await;
 }

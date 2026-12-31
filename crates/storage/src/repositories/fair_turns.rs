@@ -71,7 +71,12 @@ impl Clocks {
 #[derive(Debug, Default)]
 pub struct FairTurns {
     queues: Mutex<HashMap<QueueId, (Queue, Clocks)>>,
+    /// When queues idle past [`QUEUE_IDLE`] were last forgotten.
+    swept: Mutex<Option<Instant>>,
 }
+
+/// How often queues idle past [`QUEUE_IDLE`] are looked for.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// A queue as a claim sees it: the organization the poll is scoped to
 /// (`None` for any), its namespace and its name.
@@ -107,8 +112,19 @@ impl FairTurns {
         task_queue: &str,
         keys: Vec<(String, i32)>,
     ) {
+        let sweep = {
+            let mut swept = self.swept.lock().unwrap_or_else(|p| p.into_inner());
+            let due = swept.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+            if due {
+                *swept = Some(Instant::now());
+            }
+            due
+        };
         let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
-        queues.retain(|_, (queue, _)| queue.read_at.is_some_and(|at| at.elapsed() < QUEUE_IDLE));
+        if sweep {
+            queues
+                .retain(|_, (queue, _)| queue.read_at.is_some_and(|at| at.elapsed() < QUEUE_IDLE));
+        }
         let (queue, clocks) = queues
             .entry((
                 organization_id,
