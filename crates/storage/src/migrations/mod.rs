@@ -624,6 +624,10 @@ pub mod sql {
         /// V134 — a run held for a saved completion is no claim's candidate.
         pub const V134_HELD_RUNS_OUT_OF_CLAIMS: &str =
             include_str!("sql/postgres/V134__held_runs_out_of_claims.sql");
+        /// V135 — a run's UpdateCompleted entry for one update id, found by
+        /// index.
+        pub const V135_JOURNAL_UPDATE_COMPLETED_BY_ID: &str =
+            include_str!("sql/postgres/V135__journal_update_completed_by_id.sql");
     }
 }
 

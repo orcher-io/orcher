@@ -189,6 +189,7 @@ async fn organization(pool: &PgPool) -> Uuid {
 }
 
 /// A run of `organization`.
+#[derive(Clone)]
 struct Run {
     organization: Uuid,
     id: Uuid,
@@ -2901,4 +2902,318 @@ async fn kept_answers_of_a_deleted_run_are_swept_whatever_the_plan() {
         // 3000 of runs not there, of which 1000 written a moment ago.
         assert_eq!(left, vec![4000], "{table}: an open run's, or a new one's, went");
     }
+}
+
+/// What an update asked again returned to its client, or why it failed.
+async fn outcome(
+    asked: tokio::task::JoinHandle<Result<tonic::Response<UpdateWorkflowResponse>, Status>>,
+) -> Result<Vec<u8>, Status> {
+    match tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("the update is answered")
+        .expect("update task")?
+        .into_inner()
+        .outcome
+    {
+        Some(update_workflow_response::Outcome::Result(answer)) => Ok(answer),
+        other => panic!("not an answer: {other:?}"),
+    }
+}
+
+/// An update asked again under its id after it was answered is answered
+/// from the run's journal, however its first call ended: it does not wait
+/// for the run, and it does not go out with another activation.
+async fn answered_again_from_the_journal(first_call_ended_early: bool) {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    let waiting = if first_call_ended_early {
+        asked.abort();
+        let _ = asked.await;
+        None
+    } else {
+        Some(asked)
+    };
+    complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await;
+    if let Some(asked) = waiting {
+        assert_eq!(returned(asked).await, b"ran");
+    }
+
+    let again = ask(&workflows, &ours, "u1");
+    assert_eq!(outcome(again).await.expect("answered"), b"ran");
+    assert_eq!(
+        workflows
+            .pending_updates()
+            .questions_for(&ours.execution_id, i64::MAX)
+            .0
+            .len(),
+        0,
+        "nothing waits to go out"
+    );
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_answered_update_asked_again_is_answered_from_the_journal() {
+    answered_again_from_the_journal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_answered_update_asked_again_is_answered_from_the_journal_2() {
+    answered_again_from_the_journal(true).await;
+}
+
+/// A run that has ended since still answers an update it answered, asked
+/// again under its id, rather than refusing it as not running.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_ended_run_answers_an_update_it_answered() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await;
+    assert_eq!(returned(asked).await, b"ran");
+    sqlx::query("UPDATE workflow_executions SET status = 'completed' WHERE execution_id = $1")
+        .bind(&ours.execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome(ask(&workflows, &ours, "u1"))
+            .await
+            .expect("answered"),
+        b"ran"
+    );
+    let unknown = outcome(ask(&workflows, &ours, "u2"))
+        .await
+        .expect_err("refused");
+    assert_eq!(unknown.code(), Code::FailedPrecondition, "{unknown:?}");
+}
+
+/// An update asked again under its id while the activation that carried it
+/// is still out, with no call of it waiting here, waits for that
+/// activation's answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_still_out_asked_again_waits_for_its_answer() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+    asked.abort();
+    let _ = asked.await;
+    assert_eq!(recorded_carried(&pool, &ours).await, 1);
+
+    let again = ask(&workflows, &ours, "u1");
+    for _ in 0..200 {
+        if workflows
+            .pending_updates()
+            .carried_in(&ours.execution_id, "u1")
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        workflows
+            .pending_updates()
+            .carried_in(&ours.execution_id, "u1")
+            .is_some(),
+        "joined as carried by the activation out"
+    );
+    complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await;
+    assert_eq!(returned(again).await, b"ran");
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
+}
+
+/// Write `run`'s journal entry `event_id` of type `event_type`.
+async fn journal(
+    pool: &PgPool,
+    run: &Run,
+    event_id: i64,
+    event_type: &str,
+    payload: serde_json::Value,
+) {
+    sqlx::query(
+        "INSERT INTO workflow_execution_journal \
+             (workflow_id, execution_id, event_id, event_type, payload, organization_id) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(run.id.to_string())
+    .bind(&run.execution_id)
+    .bind(event_id)
+    .bind(event_type)
+    .bind(payload)
+    .bind(run.organization)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A run that answered `u1` with "ran" and then ended with `last`, and its
+/// successor, which names it as the run it came from.
+async fn answered_then_succeeded(pool: &PgPool, last: &str) -> (Run, Run) {
+    let organization = organization(pool).await;
+    let name = format!("chain-{}", Uuid::new_v4().simple());
+    let earlier = run_with_id(pool, organization, Uuid::new_v4(), &name).await;
+    journal(
+        pool,
+        &earlier,
+        2,
+        "UpdateCompleted",
+        serde_json::json!({"update_id": "u1", "update_type": "approve",
+            "result": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"ran")}),
+    )
+    .await;
+    journal(pool, &earlier, 3, last, serde_json::json!({})).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET status = 'restarted_fresh', completed_at = NOW() \
+         WHERE execution_id = $1",
+    )
+    .bind(&earlier.execution_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let later = run_with_id(pool, organization, Uuid::new_v4(), &name).await;
+    sqlx::query("UPDATE workflow_executions SET parent_execution_id = $2 WHERE execution_id = $1")
+        .bind(&later.execution_id)
+        .bind(&earlier.execution_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    (earlier, later)
+}
+
+/// An update answered by a run that continued as new, asked again of its
+/// successor under its id, is answered from the earlier run's journal: the
+/// successor carries on from what the update did.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_answered_before_continuing_as_new_is_answered_after() {
+    let pool = pool().await;
+    let (_, workflows, _) = engine(&pool).await;
+    let (_, later) = answered_then_succeeded(&pool, "WorkflowExecutionRestartedFresh").await;
+    assert_eq!(
+        outcome(ask(&workflows, &later, "u1"))
+            .await
+            .expect("answered"),
+        b"ran"
+    );
+    assert_eq!(journaled_accepted(&pool, &later).await, 0);
+}
+
+/// A retry starts its successor from the workflow's start, without what the
+/// failed run did: an update that run answered runs again in the retry.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_answered_by_a_run_retried_since_runs_in_the_retry() {
+    let pool = pool().await;
+    let (_, workflows, _) = engine(&pool).await;
+    let (_, later) = answered_then_succeeded(&pool, "WorkflowExecutionFailed").await;
+    let asked = ask(&workflows, &later, "u1");
+    updates_waiting(&workflows, &later, 1).await;
+    asked.abort();
+    let _ = asked.await;
+}
+
+/// Asked again under its id around the moment the first call of it is
+/// answered, whether that call still waits (`stays`) or has ended, an
+/// update is answered and goes out to the worker once.
+async fn asked_again_at_the_answer(stays: bool) {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let org = organization(&pool).await;
+    let (mut twice, mut waited, rounds) = (0, 0, 200u64);
+    for i in 0..rounds {
+        let ours = run(&pool, org).await;
+        let asked = ask(&workflows, &ours, "u1");
+        updates_waiting(&workflows, &ours, 1).await;
+        let first = poll(&executions, &ours).await;
+        let mut kept = Some(asked);
+        if !stays {
+            let asked = kept.take().unwrap();
+            asked.abort();
+            let _ = asked.await;
+        }
+        let complete = {
+            let (executions, ours) = (executions.clone(), ours.clone());
+            tokio::spawn(async move {
+                complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await
+            })
+        };
+        tokio::time::sleep(Duration::from_micros((i % 100) * 150)).await;
+        let mut again = ask(&workflows, &ours, "u1");
+        complete.await.unwrap();
+        if let Some(asked) = kept {
+            assert_eq!(returned(asked).await, b"ran");
+        }
+        match tokio::time::timeout(Duration::from_millis(700), &mut again).await {
+            Ok(done) => {
+                done.unwrap().expect("answered");
+            }
+            Err(_) => {
+                let next =
+                    tokio::time::timeout(Duration::from_secs(2), poll(&executions, &ours)).await;
+                again.abort();
+                match next {
+                    Ok(next) if carried(&next) == vec!["u1"] => twice += 1,
+                    _ => waited += 1,
+                }
+            }
+        }
+    }
+    assert_eq!(
+        (twice, waited),
+        (0, 0),
+        "of {rounds}: (sent again, left waiting)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_asked_again_as_its_waiting_call_is_answered_goes_out_once() {
+    asked_again_at_the_answer(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_asked_again_as_its_ended_call_is_answered_goes_out_once() {
+    asked_again_at_the_answer(false).await;
+}
+
+/// An update whose worker is lost, asked again under its id, goes out with
+/// the run's next activation and is answered once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_whose_worker_is_lost_goes_out_again_when_asked_again() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+    asked.abort();
+    let _ = asked.await;
+    wake(&pool, &ours).await;
+    let again = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["u1"]);
+    complete_answering(&executions, &ours, &second, vec![answer("u1", "ran")]).await;
+    assert_eq!(outcome(again).await.expect("answered"), b"ran");
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
 }
