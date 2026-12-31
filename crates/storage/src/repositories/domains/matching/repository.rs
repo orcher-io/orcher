@@ -333,7 +333,9 @@ impl PgMatchingStore {
         let last_seen: Vec<orcher_common::types::time::Timestamptz> =
             dead.iter().map(|d| d.last_seen).collect();
         let mut rows = Vec::new();
-        for pool in self.pools() {
+        // A database that does not answer is passed over: its claims wait for
+        // their lease, and the others' are released now.
+        for pool in crate::sharding::database_health::answering(self.pools()) {
             rows.extend(
                 sqlx::query_as::<_, (Uuid, Option<String>)>(
                     r#"
@@ -373,7 +375,9 @@ impl PgMatchingStore {
     /// the lease sweep. Call before this process claims anything.
     pub async fn claims_of_earlier_life(&self, node: &str) -> OrcherResult<Vec<(Uuid, Uuid)>> {
         let mut rows = Vec::new();
-        for pool in self.pools() {
+        // A database that does not answer is passed over: its claims wait for
+        // their lease, and the others' are released now.
+        for pool in crate::sharding::database_health::answering(self.pools()) {
             rows.extend(
                 sqlx::query_as::<_, (Uuid, Option<String>)>(
                     r#"
@@ -416,7 +420,9 @@ impl PgMatchingStore {
         let nodes: Vec<&str> = dead.iter().map(|d| d.node_id.as_str()).collect();
         #[allow(clippy::type_complexity)]
         let mut rows = Vec::new();
-        for pool in self.pools() {
+        // A database that does not answer is passed over: its claims wait for
+        // their lease, and the others' are released now.
+        for pool in crate::sharding::database_health::answering(self.pools()) {
             rows.extend(
                 sqlx::query_as::<_, (Uuid, String, String, Uuid, serde_json::Value, Option<Uuid>)>(
                     r#"

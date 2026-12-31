@@ -626,9 +626,6 @@ mod guard_tests {
         assert_eq!(permits.available(), 1);
     }
 
-    /// With two replicas, a completion can reach the one that did not hand the
-    /// activation out. It must not return someone else's permit there, and the
-    /// replica that holds the permit must get it back on its own.
     /// A poll waiting for a permit is let in as soon as one is returned,
     /// and told none is free once its wait is up.
     #[tokio::test]
@@ -651,6 +648,9 @@ mod guard_tests {
         assert!(free);
     }
 
+    /// With two replicas, a completion can reach the one that did not hand the
+    /// activation out. It must not return someone else's permit there, and the
+    /// replica that holds the permit must get it back on its own.
     #[test]
     fn a_permit_whose_completion_went_elsewhere_comes_back_when_it_expires() {
         let here = permits(1);
