@@ -60,8 +60,15 @@ struct Pending<Q, A> {
     /// worker may answer it with a later activation, whichever engine hands
     /// that out.
     carried_once: bool,
+    /// How many times it went out recorded as carried: a check of what
+    /// became of it, begun before the last of them, is of an earlier carry.
+    carries: u64,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
+    /// A caller has stepped out of it ([`step_out`](PendingAnswers::step_out))
+    /// to ask it elsewhere: no activation carries it from then on, so the
+    /// callers left step out too.
+    leaving: bool,
     answer: Arc<watch::Sender<Option<A>>>,
     /// The journal entry of the run's last answered update when this was
     /// asked: the activation that carries it must reach that entry.
@@ -176,7 +183,9 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     answered: false,
                     carried_in: None,
                     carried_once: false,
+                    carries: 0,
                     waiters: 1,
+                    leaving: false,
                     answer: Arc::new(answer),
                     asked_after,
                 });
@@ -289,6 +298,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         for mut entry in self.entries.iter_mut() {
             if entry.key().0 != execution_id
                 || entry.value().answered
+                || entry.value().leaving
                 || except.contains(&entry.key().1)
             {
                 continue;
@@ -460,6 +470,45 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         }
     }
 
+    /// Count one caller of `id` of the run `execution_id` out, so that it
+    /// can ask it elsewhere, while this engine hands out no more activations
+    /// (it is stopping): with none carrying it now and none having carried
+    /// it, none will, so no worker has it, and each of its callers may go,
+    /// whatever the others do. The last to go takes it; until then no
+    /// activation carries it, a poll that began before the stop included, so
+    /// that it cannot reach a worker here while a caller asks it elsewhere.
+    /// `true` when the caller was counted out: it must not
+    /// [`leave`](Self::leave) it after.
+    pub fn step_out(&self, execution_id: &str, id: &str) -> bool {
+        match self
+            .entries
+            .entry((execution_id.to_string(), id.to_string()))
+        {
+            Entry::Occupied(mut entry)
+                if !entry.get().answered
+                    && entry.get().carried_in.is_none()
+                    && !entry.get().carried_once =>
+            {
+                let pending = entry.get_mut();
+                pending.waiters = pending.waiters.saturating_sub(1);
+                pending.leaving = true;
+                if pending.waiters == 0 {
+                    entry.remove();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `id` of the run `execution_id` is held here at all, answered
+    /// or not: a caller that asks it again joins it, and is answered with
+    /// its answer if it has one.
+    pub fn holds(&self, execution_id: &str, id: &str) -> bool {
+        self.entries
+            .contains_key(&(execution_id.to_string(), id.to_string()))
+    }
+
     /// `id` of the run `execution_id` goes out recorded with the run as
     /// carried: see [`carried_once`](Self::carried_once).
     pub fn recorded(&self, execution_id: &str, id: &str) {
@@ -468,17 +517,32 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             .get_mut(&(execution_id.to_string(), id.to_string()))
         {
             pending.carried_once = true;
+            pending.carries += 1;
         }
+    }
+
+    /// How many times `id` of the run `execution_id` went out recorded as
+    /// carried, for [`forget_carried`](Self::forget_carried); 0 when it
+    /// does not wait here.
+    pub fn carries(&self, execution_id: &str, id: &str) -> u64 {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .map_or(0, |pending| pending.carries)
     }
 
     /// Forget that an activation carried `id` of the run `execution_id`:
     /// every one that did was handed back unrun, so no worker may run it.
-    pub fn forget_carried(&self, execution_id: &str, id: &str) {
+    /// `seen` is what [`carries`](Self::carries) said before that was found
+    /// out: if it went out again since, the finding is of an earlier carry,
+    /// and the later one is not forgotten.
+    pub fn forget_carried(&self, execution_id: &str, id: &str, seen: u64) {
         if let Some(mut pending) = self
             .entries
             .get_mut(&(execution_id.to_string(), id.to_string()))
         {
-            pending.carried_once = false;
+            if pending.carries == seen {
+                pending.carried_once = false;
+            }
         }
     }
 
@@ -517,6 +581,54 @@ mod tests {
     use std::time::Duration;
 
     type Registry = PendingAnswers<&'static str, &'static str>;
+
+    #[test]
+    fn a_question_a_caller_stepped_out_of_goes_out_with_no_activation() {
+        let registry = Registry::default();
+        let _a = registry.join("run", "u", "wf", 0, || "update");
+        let _b = registry.join("run", "u", "wf", 0, || "update");
+        assert!(registry.step_out("run", "u"));
+        assert!(
+            registry.carry("run", i64::MAX, 7).0.is_empty(),
+            "went out after a caller was told it had not"
+        );
+        assert!(registry.step_out("run", "u"), "the other steps out too");
+        assert!(!registry.holds("run", "u"));
+    }
+
+    #[test]
+    fn an_answered_question_still_held_is_held() {
+        let registry = Registry::default();
+        let _a = registry.join("run", "u", "wf", 0, || "update");
+        registry.answer("run", "u").unwrap().deliver("done");
+        assert!(registry.waiting("run", "u").is_none());
+        assert!(
+            registry.holds("run", "u"),
+            "asked again, it would be refused"
+        );
+    }
+
+    #[test]
+    fn each_caller_steps_out_of_a_question_no_activation_had() {
+        let registry = Registry::default();
+        let _a = registry.join("run", "q", "wf", 0, || "question");
+        let _b = registry.join("run", "q", "wf", 0, || "question");
+        assert!(!registry.take_back("run", "q"), "two callers");
+        assert!(registry.step_out("run", "q"));
+        assert!(registry.waiting("run", "q").is_some(), "one caller left");
+        assert!(registry.step_out("run", "q"));
+        assert!(registry.waiting("run", "q").is_none(), "the last took it");
+
+        let _c = registry.join("run", "u", "wf", 0, || "update");
+        registry.carry("run", i64::MAX, 7);
+        registry.recorded("run", "u");
+        assert!(!registry.step_out("run", "u"), "carried now");
+        registry.uncarry("run", 7);
+        assert!(
+            !registry.step_out("run", "u"),
+            "carried once: a worker may run it"
+        );
+    }
 
     #[tokio::test]
     async fn an_answer_reaches_only_the_run_it_is_for() {
@@ -686,9 +798,35 @@ mod carried_tests {
         assert!(!pending.waits_carried_once("run", "r"), "carried now");
         assert!(pending.uncarry("run", 2));
         assert!(pending.waits_carried_once("run", "r"));
-        pending.forget_carried("run", "r");
+        let seen = pending.carries("run", "r");
+        pending.forget_carried("run", "r", seen);
         assert!(!pending.waits_carried_once("run", "r"));
         assert!(pending.waits_uncarried("run", "r"));
+    }
+
+    /// A finding that every activation carrying a question was handed back,
+    /// made before it went out again, does not forget the later carry: its
+    /// worker may run it.
+    #[test]
+    fn a_later_carry_is_not_forgotten_by_an_earlier_finding() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _r = pending.join("run", "r", "wf", 0, || "r".to_string());
+        pending.carry("run", i64::MAX, 1);
+        pending.recorded("run", "r");
+        assert!(pending.uncarry("run", 1));
+        // A check begins, and finds the first carry handed back...
+        let seen = pending.carries("run", "r");
+        // ...while a poll here sends it out again, and that completes.
+        pending.carry("run", i64::MAX, 2);
+        pending.recorded("run", "r");
+        assert!(pending.uncarry("run", 2));
+        pending.forget_carried("run", "r", seen);
+        assert!(
+            pending.waits_carried_once("run", "r"),
+            "the second carry is not forgotten"
+        );
+        pending.forget_carried("run", "r", pending.carries("run", "r"));
+        assert!(!pending.waits_carried_once("run", "r"));
     }
 
     /// A question the completed activation did not carry is told apart from

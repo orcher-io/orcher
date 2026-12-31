@@ -621,6 +621,9 @@ pub mod sql {
         /// the question waits, and the updates its activations carried.
         pub const V133_QUESTION_ANSWERS: &str =
             include_str!("sql/postgres/V133__question_answers.sql");
+        /// V134 — a run held for a saved completion is no claim's candidate.
+        pub const V134_HELD_RUNS_OUT_OF_CLAIMS: &str =
+            include_str!("sql/postgres/V134__held_runs_out_of_claims.sql");
     }
 }
 

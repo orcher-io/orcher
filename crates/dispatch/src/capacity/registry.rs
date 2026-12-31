@@ -276,6 +276,28 @@ impl CapacityRegistry {
         })
     }
 
+    /// [`release_activation`](Self::release_activation) for the worker
+    /// `identity` on any queue of `namespace` in `organization_id`: for a
+    /// completion whose run cannot be read, so its queue is not known.
+    pub fn release_activation_of_worker(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        identity: &str,
+        execution_id: &str,
+        activation: i64,
+    ) -> bool {
+        self.workers.iter().any(|queue| {
+            let (org, _, ns) = queue.key();
+            *org == organization_id
+                && ns == namespace
+                && queue
+                    .value()
+                    .get(identity)
+                    .is_some_and(|permits| permits.release_for_activation(execution_id, activation))
+        })
+    }
+
     pub fn workers(
         &self,
         organization_id: Option<Uuid>,
@@ -416,6 +438,30 @@ pub fn create_capacity_registry_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker's permit for an activation is found on whichever of its
+    /// queues holds it, but only for that worker, organization and
+    /// namespace, and only once.
+    #[test]
+    fn a_workers_permit_is_returned_without_knowing_its_queue() {
+        let registry = CapacityRegistry::new();
+        let org = Some(Uuid::new_v4());
+        let ours = registry.register(org, "queue-b", "ns", "worker-1", 2);
+        let other = registry.register(org, "queue-b", "ns", "worker-2", 2);
+        ours.try_acquire_guard().unwrap().keep_activation("exec", 3);
+        other
+            .try_acquire_guard()
+            .unwrap()
+            .keep_activation("exec", 3);
+        registry.register(org, "queue-a", "ns", "worker-1", 2);
+
+        assert!(!registry.release_activation_of_worker(org, "ns", "worker-1", "exec", 2));
+        assert!(!registry.release_activation_of_worker(None, "ns", "worker-1", "exec", 3));
+        assert!(!registry.release_activation_of_worker(org, "other", "worker-1", "exec", 3));
+        assert!(registry.release_activation_of_worker(org, "ns", "worker-1", "exec", 3));
+        assert!(!registry.release_activation_of_worker(org, "ns", "worker-1", "exec", 3));
+        assert_eq!((ours.used(), other.used()), (0, 1), "only its own worker's");
+    }
 
     #[test]
     fn test_capacity_registry_register() {
