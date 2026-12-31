@@ -403,6 +403,7 @@ impl TaskRetryScheduler {
         })?;
 
         let new_task = TaskExecution::from(result);
+        super::retry_dispatcher::retry_due_at(scheduled_at);
 
         info!(
             "Created retry task execution: id={}, attempt={}",

@@ -1,0 +1,1 @@
+- A task retry is now handed to a worker when its backoff ends. It used to wait for the next once-a-second sweep, so retries came up to a second late: with a 1 s interval and a coefficient of 1, attempts were about 2 s apart.
