@@ -1753,7 +1753,13 @@ impl ExecutionService {
             .await
             .map_err(|e| match e {
                 OrcherError::InvalidInput { message, .. } => Status::invalid_argument(message),
-                other => Status::internal(format!("Failed to fence the activation: {other}")),
+                other => {
+                    let message = format!("Failed to fence the activation: {other}");
+                    if let Some(ref token) = token {
+                        self.return_permit_while_down(&completer, token, &message);
+                    }
+                    Status::internal(message)
+                }
             })?;
 
         // A completion names an execution that must exist, token or not. One
@@ -1916,6 +1922,41 @@ impl ExecutionService {
         }
     }
 
+    /// Give back the permit this engine holds for `token`'s activation, when
+    /// the completion of that activation could not even be fenced because
+    /// the run's database does not answer (`error`). The worker is told to
+    /// retry, and the permit is not held for it meanwhile: held, it came back
+    /// only when the claim expired, minutes after the database answered
+    /// again, and the worker was offered less work until then. With the run's
+    /// row out of reach, only a permit held for the completing worker itself,
+    /// in the caller's organization and namespace, is returned; one another
+    /// engine holds comes back when its claim expires, as before.
+    fn return_permit_while_down(
+        &self,
+        completer: &Completer<'_>,
+        token: &crate::grpc::activation_token::ActivationToken,
+        error: &str,
+    ) {
+        if completer.identity.is_empty()
+            || !orcher_storage::sharding::database_health::failed_because_down(error)
+        {
+            return;
+        }
+        if self.capacity_registry.release_activation_of_worker(
+            completer.organization_id,
+            completer.namespace,
+            completer.identity,
+            &token.execution_id,
+            token.activation_seq,
+        ) {
+            debug!(
+                execution_id = %token.execution_id,
+                activation = token.activation_seq,
+                "Returned the permit of an activation whose database does not answer"
+            );
+        }
+    }
+
     /// [`return_permit`](Self::return_permit) for a run on `task_queue`
     /// claimed by `claimed_by`, without its row.
     fn return_permit_on(
@@ -1973,6 +2014,17 @@ impl ExecutionService {
             return;
         };
         if orcher_storage::sharding::database_health::failed_because_down(error) {
+            // The worker is told to retry, and its permit is not held for it
+            // meanwhile: held, it came back only when the claim expired,
+            // minutes after the database answered again. A retry that
+            // succeeds later finds no permit left to return.
+            self.give_back_permit(
+                fence.organization_id(),
+                fence.task_queue(),
+                fence.namespace(),
+                execution_id,
+                activation,
+            );
             if let Err(e) = fence
                 .hold_for_retry(activation, HOLD_WHILE_A_DATABASE_IS_DOWN)
                 .await
@@ -8251,6 +8303,7 @@ impl ExecutionService {
         // activation another engine handed out.
         for (id, workflow_id) in registry.carried_once(execution_id) {
             use crate::grpc::services::update_dispatch::CarriedOnce;
+            let carries = registry.carries(execution_id, &id);
             match crate::grpc::services::update_dispatch::settle_carried_once(
                 registry,
                 &self.workflow_execution_repository,
@@ -8264,10 +8317,11 @@ impl ExecutionService {
                 // Answered, or not known: not sent again.
                 CarriedOnce::Answered | CarriedOnce::Unknown => not_again.push(id),
                 CarriedOnce::MayRun => {}
-                CarriedOnce::Free => registry.forget_carried(execution_id, &id),
+                CarriedOnce::Free => registry.forget_carried(execution_id, &id, carries),
             }
         }
         for carried in registry.carried_before(execution_id, activation) {
+            let carries = registry.carries(execution_id, &carried.id);
             match settle_update_carried(
                 registry,
                 &self.workflow_execution_repository,
@@ -8280,7 +8334,7 @@ impl ExecutionService {
             .await
             {
                 Settle::Again => {}
-                Settle::HandedBack => registry.forget_carried(execution_id, &carried.id),
+                Settle::HandedBack => registry.forget_carried(execution_id, &carried.id, carries),
                 Settle::Waiting | Settle::Settled => not_again.push(carried.id),
             }
         }
