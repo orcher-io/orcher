@@ -101,15 +101,6 @@ impl TaskRetryScheduler {
         )
     }
 
-    /// Pools to scan for an op keyed only by status/time (not the routing id): every
-    /// shard pool when a resolver is set, else the single pool.
-    fn scan_pools(&self) -> Vec<&PgPool> {
-        match self.shard_resolver.get() {
-            Some(resolver) => resolver.all_pools(),
-            None => vec![&self.pool],
-        }
-    }
-
     /// Handle a failed task execution - evaluate retry policy and either reschedule or move to DLQ
     ///
     /// # Arguments
@@ -403,7 +394,11 @@ impl TaskRetryScheduler {
         })?;
 
         let new_task = TaskExecution::from(result);
-        super::retry_dispatcher::retry_due_at(scheduled_at, new_task.id.as_uuid());
+        super::retry_dispatcher::retry_due_at(
+            scheduled_at,
+            new_task.id.as_uuid(),
+            new_task.workflow_id.as_uuid(),
+        );
 
         info!(
             "Created retry task execution: id={}, attempt={}",
@@ -523,16 +518,13 @@ impl TaskRetryScheduler {
     /// The sweep does not own the row — a worker claims it — so this only stops
     /// the next sweep from re-reading the same head of the queue while the rest
     /// of the backlog goes unseen.
-    pub async fn mark_dispatched(&self, id: &TaskExecutionId) -> OrcherResult<()> {
-        for pool in self.scan_pools() {
-            sqlx::query("UPDATE task_executions SET last_dispatched_at = NOW() WHERE id = $1")
-                .bind(id.as_uuid())
-                .execute(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!("Failed to record retry dispatch: {e}"))
-                })?;
-        }
+    pub async fn mark_dispatched(&self, task: &TaskExecution) -> OrcherResult<()> {
+        // On its workflow's database, where the retry row is written.
+        sqlx::query("UPDATE task_executions SET last_dispatched_at = NOW() WHERE id = $1")
+            .bind(task.id.as_uuid())
+            .execute(self.pool_for(task.workflow_id.as_uuid()))
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to record retry dispatch: {e}")))?;
         Ok(())
     }
 
@@ -624,13 +616,15 @@ impl TaskRetryScheduler {
         Ok(rows.into_iter().map(TaskExecution::from).collect())
     }
 
-    /// The retries among `ids` whose backoff has elapsed and that the sweep
-    /// would hand out, on whichever database they are: these are the ones
-    /// this engine scheduled, so it hands them out when they come due,
-    /// whether or not it owns their workflows' shards.
-    pub async fn find_due_retries(&self, ids: &[uuid::Uuid]) -> OrcherResult<Vec<TaskExecution>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
+    /// The retries among `due`, each a retry's id and its workflow's, whose
+    /// backoff has elapsed and that the sweep would hand out: these are the
+    /// ones this engine scheduled, so it hands them out when they come due,
+    /// whether or not it owns their workflows' shards. Each is asked of its
+    /// workflow's database alone; a database found down is passed over, and
+    /// one that fails does not keep the others' retries back.
+    pub async fn find_due_retries(&self, due: &[(Uuid, Uuid)]) -> Vec<TaskExecution> {
+        if due.is_empty() {
+            return Vec::new();
         }
         let sql = r#"
             SELECT id,
@@ -662,25 +656,37 @@ impl TaskRetryScheduler {
         let lease_cutoff = now
             .checked_sub(jiff::SignedDuration::from_secs(RETRY_DISPATCH_LEASE_SECS))
             .unwrap_or(now);
+        let mut by_pool: Vec<(&PgPool, Vec<Uuid>)> = Vec::new();
+        for (id, workflow_id) in due {
+            let pool = self.pool_for(*workflow_id);
+            match by_pool.iter_mut().find(|(p, _)| std::ptr::eq(*p, pool)) {
+                Some((_, ids)) => ids.push(*id),
+                None => by_pool.push((pool, vec![*id])),
+            }
+        }
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
-        for pool in self.scan_pools() {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
-                .bind(ids)
+        for (pool, ids) in by_pool {
+            if !orcher_storage::sharding::database_health::answers(pool) {
+                continue;
+            }
+            match sqlx::query_as::<_, TaskExecutionRow>(sql)
+                .bind(&ids)
                 .bind(now)
                 .bind(lease_cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)
                 .fetch_all(pool)
                 .await
-                .map_err(|e| {
+            {
+                Ok(batch) => rows.extend(batch),
+                Err(e) => {
                     if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
                         error!("Failed to fetch due retries: {}", e);
                     }
-                    OrcherError::internal(format!("Failed to find due retries: {}", e))
-                })?;
-            rows.extend(batch);
+                }
+            }
         }
         rows.sort_by_key(|a| a.scheduled_at);
-        Ok(rows.into_iter().map(TaskExecution::from).collect())
+        rows.into_iter().map(TaskExecution::from).collect()
     }
 
     /// Find first attempts scheduled between `scheduled_since` and `grace`

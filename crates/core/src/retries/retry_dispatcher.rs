@@ -57,7 +57,8 @@ const DUE_GAP: Duration = Duration::from_millis(50);
 /// interval late.
 const DUE_TIMES_KEPT: usize = 10_000;
 
-type DueTimes = std::collections::BTreeMap<tokio::time::Instant, Vec<uuid::Uuid>>;
+/// Each due time's retries, as a retry's id and its workflow's.
+type DueTimes = std::collections::BTreeMap<tokio::time::Instant, Vec<(uuid::Uuid, uuid::Uuid)>>;
 
 /// The retries scheduled on this engine, by the time each is due, not yet
 /// handed out; and the wake for the dispatcher when one is scheduled. A
@@ -80,10 +81,14 @@ fn due_times() -> std::sync::MutexGuard<'static, (DueTimes, usize)> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Tell the dispatcher that the retry `id` is due at `at`, so that it hands
+/// Tell the dispatcher that the retry `id`, of the workflow `workflow_id`, is due at `at`, so that it hands
 /// it out then rather than at its shard owner's next sweep, up to a sweep
 /// interval later.
-pub fn retry_due_at(at: orcher_common::types::time::Timestamptz, id: uuid::Uuid) {
+pub fn retry_due_at(
+    at: orcher_common::types::time::Timestamptz,
+    id: uuid::Uuid,
+    workflow_id: uuid::Uuid,
+) {
     let wait = at
         .signed_duration_since(orcher_common::types::time::Timestamptz::now())
         .try_into()
@@ -109,7 +114,7 @@ pub fn retry_due_at(at: orcher_common::types::time::Timestamptz, id: uuid::Uuid)
         .0
         .first_key_value()
         .is_none_or(|(known, _)| due < *known);
-    times.0.entry(due).or_default().push(id);
+    times.0.entry(due).or_default().push((id, workflow_id));
     times.1 += 1;
     drop(times);
     if earliest {
@@ -117,15 +122,30 @@ pub fn retry_due_at(at: orcher_common::types::time::Timestamptz, id: uuid::Uuid)
     }
 }
 
-/// Take the retries whose due time has come.
-fn take_due() -> Vec<uuid::Uuid> {
+/// At most how many due retries one hand-out takes, as the sweep: the rest
+/// wait for the next, after the gap, with the regular sweep between.
+const DUE_PER_HAND_OUT: usize = 100;
+
+/// Take the retries whose due time has come, the earliest first, at most
+/// [`DUE_PER_HAND_OUT`] of them.
+fn take_due() -> Vec<(uuid::Uuid, uuid::Uuid)> {
     let now = tokio::time::Instant::now();
     let mut times = due_times();
-    let later = times.0.split_off(&(now + Duration::from_nanos(1)));
-    let due: Vec<uuid::Uuid> = std::mem::replace(&mut times.0, later)
-        .into_values()
-        .flatten()
-        .collect();
+    let mut due = Vec::new();
+    while due.len() < DUE_PER_HAND_OUT {
+        let Some(mut first) = times.0.first_entry() else {
+            break;
+        };
+        if *first.key() > now {
+            break;
+        }
+        let ids = first.get_mut();
+        let take = (DUE_PER_HAND_OUT - due.len()).min(ids.len());
+        due.extend(ids.drain(..take));
+        if ids.is_empty() {
+            first.remove();
+        }
+    }
     times.1 -= due.len();
     due
 }
@@ -207,9 +227,9 @@ impl TaskRetryDispatcher {
         self.dispatch(ready).await
     }
 
-    /// Dispatch those of the retries `ids`, scheduled here, that are due.
-    async fn dispatch_due(&self, ids: &[uuid::Uuid]) -> OrcherResult<()> {
-        let due = self.scheduler.find_due_retries(ids).await?;
+    /// Dispatch those of the retries `due`, scheduled here, that are due.
+    async fn dispatch_due(&self, due: &[(uuid::Uuid, uuid::Uuid)]) -> OrcherResult<()> {
+        let due = self.scheduler.find_due_retries(due).await;
         self.dispatch(due).await
     }
 
@@ -243,7 +263,7 @@ impl TaskRetryDispatcher {
                     // row and see the rest of the backlog. Without it the same
                     // hundred rows are re-read every tick and anything newer
                     // never gets dispatched at all.
-                    if let Err(e) = self.scheduler.mark_dispatched(&t.id).await {
+                    if let Err(e) = self.scheduler.mark_dispatched(&t).await {
                         warn!(
                             task_id = %t.task_id,
                             error = %e,
@@ -325,13 +345,13 @@ mod tests {
                 .checked_add(jiff::SignedDuration::from_millis(ms))
                 .unwrap()
         };
-        let [a, b, c] = [(); 3].map(|_| uuid::Uuid::new_v4());
+        let [a, b, c] = [(); 3].map(|_| (uuid::Uuid::new_v4(), uuid::Uuid::new_v4()));
         let started = tokio::time::Instant::now();
-        retry_due_at(in_ms(400), a);
+        retry_due_at(in_ms(400), a.0, a.1);
         let woken = tokio::time::timeout(Duration::from_millis(50), RETRY_DUE.wake.notified());
-        retry_due_at(in_ms(150), b);
+        retry_due_at(in_ms(150), b.0, b.1);
         assert!(woken.await.is_ok(), "an earlier retry wakes the dispatcher");
-        retry_due_at(in_ms(300), c);
+        retry_due_at(in_ms(300), c.0, c.1);
 
         let first = earliest_due().expect("a due time");
         let after = first - started;
@@ -366,23 +386,44 @@ mod tests {
         due_times().0.clear();
         due_times().1 = 0;
         for i in 0..DUE_TIMES_KEPT {
-            retry_due_at(at(3_600 + i as i64), uuid::Uuid::new_v4());
+            retry_due_at(
+                at(3_600 + i as i64),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+            );
         }
         let latest = *due_times().0.last_key_value().unwrap().0;
         let later = uuid::Uuid::new_v4();
-        retry_due_at(at(90_000), later);
+        retry_due_at(at(90_000), later, later);
         assert_eq!(due_times().1, DUE_TIMES_KEPT, "a later one is not kept");
 
         let near = uuid::Uuid::new_v4();
         let woken = tokio::time::timeout(Duration::from_millis(50), RETRY_DUE.wake.notified());
-        retry_due_at(at(1), near);
+        retry_due_at(at(1), near, near);
         assert!(woken.await.is_ok(), "a near one wakes the dispatcher");
         let times = due_times();
         assert_eq!(times.1, DUE_TIMES_KEPT);
-        assert_eq!(times.0.first_key_value().unwrap().1, &vec![near]);
+        assert_eq!(times.0.first_key_value().unwrap().1, &vec![(near, near)]);
         assert!(!times.0.contains_key(&latest), "the latest is let go");
         drop(times);
         due_times().0.clear();
         due_times().1 = 0;
+    }
+
+    /// Many retries due at once are taken a hundred at a time, the earliest
+    /// first, the rest left for the next hand-out.
+    #[tokio::test]
+    async fn retries_due_at_once_are_taken_a_hundred_at_a_time() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
+        let _ = take_due();
+        let now = Timestamptz::now();
+        for _ in 0..250 {
+            let id = uuid::Uuid::new_v4();
+            retry_due_at(now, id, id);
+        }
+        tokio::time::sleep(DUE_MARGIN * 2).await;
+        let sizes: Vec<usize> = (0..4).map(|_| take_due().len()).collect();
+        assert_eq!(sizes, [100, 100, 50, 0]);
+        assert_eq!(due_times().1, 0);
     }
 }
