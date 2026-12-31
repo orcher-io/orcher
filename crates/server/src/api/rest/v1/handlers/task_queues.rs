@@ -17,11 +17,7 @@ use orcher_storage::repositories::domains::matching::{PgMatchingStore, QueueBack
 use orcher_storage::repositories::domains::worker::WorkerInstanceRepository;
 use serde::{Deserialize, Serialize};
 
-/// How far back a poll counts: a process recorded polling within this long
-/// is listed. Every engine records what it sees every few seconds, and a
-/// process with a poll open is recorded every time, so a live poller is
-/// never older than a few seconds here.
-pub const POLLERS_SEEN_WITHIN_SECS: i64 = 60;
+pub use orcher_storage::repositories::domains::worker::POLLERS_SEEN_WITHIN_SECS;
 
 /// Which queue to describe. The namespace defaults, as for releases.
 #[derive(Debug, Deserialize)]

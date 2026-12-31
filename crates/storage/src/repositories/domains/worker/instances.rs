@@ -16,6 +16,12 @@ use uuid::Uuid;
 /// The most rows one write or one read takes.
 const BATCH: usize = 1000;
 
+/// How far back a poll counts as current: a process recorded polling within
+/// this long is listed as a queue's poller. Every engine records what it sees
+/// every few seconds, and a process with a poll open is recorded every time,
+/// so a live poller is never older than a few seconds here.
+pub const POLLERS_SEEN_WITHIN_SECS: i64 = 60;
+
 /// A worker process an engine has seen polling.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeenInstance {
@@ -419,6 +425,39 @@ impl WorkerInstanceRepository {
                 },
             )
             .collect())
+    }
+
+    /// When each kind of poller was last recorded on `task_queue` in
+    /// `namespace`, for `organization_id` (any organization when `None`),
+    /// however long ago, as far as the records go: they are kept until
+    /// [`forget_older_than`](Self::forget_older_than) drops them. A kind with
+    /// no record is left out.
+    pub async fn last_polled(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+    ) -> OrcherResult<Vec<(String, Timestamptz)>> {
+        sqlx::query_as(
+            r#"
+            SELECT kind, MAX(last_seen)
+            FROM task_queue_pollers
+            WHERE ($1::uuid IS NULL OR organization_id = $1)
+              AND namespace = $2 AND task_queue = $3
+            GROUP BY kind
+            ORDER BY kind
+            "#,
+        )
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(task_queue)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!(
+                "Failed to read when the task queue was polled: {e}"
+            ))
+        })
     }
 
     /// Forget the processes not seen for more than `secs`, and the queues

@@ -8,13 +8,14 @@ use orcher_proto::orcher::v1::{
     BatchCancelWorkflowRequest, BatchCancelWorkflowResponse, BatchOperationError,
     BatchOperationResult, BatchSendEventRequest, BatchSendEventResponse,
     BatchTerminateWorkflowRequest, BatchTerminateWorkflowResponse, CancelWorkflowRequest,
-    CancelWorkflowResponse, GetWorkflowResultRequest, GetWorkflowResultResponse,
-    GetWorkflowStatusRequest, GetWorkflowStatusResponse, QueryWorkflowRequest,
-    QueryWorkflowResponse, ReadRunStreamRequest, ReadRunStreamResponse, ResetWorkflowRequest,
-    ResetWorkflowResponse, RunStreamChunk, SendEventRequest, SendEventResponse,
-    SendEventWithStartWorkflowRequest, SendEventWithStartWorkflowResponse, StartWorkflowRequest,
-    StartWorkflowResponse, TerminateWorkflowRequest, TerminateWorkflowResponse,
-    UpdateWorkflowRequest, UpdateWorkflowResponse, WorkflowExecution,
+    CancelWorkflowResponse, DescribeTaskQueueRequest, DescribeTaskQueueResponse,
+    GetWorkflowResultRequest, GetWorkflowResultResponse, GetWorkflowStatusRequest,
+    GetWorkflowStatusResponse, QueryWorkflowRequest, QueryWorkflowResponse, ReadRunStreamRequest,
+    ReadRunStreamResponse, ResetWorkflowRequest, ResetWorkflowResponse, RunStreamChunk,
+    SendEventRequest, SendEventResponse, SendEventWithStartWorkflowRequest,
+    SendEventWithStartWorkflowResponse, StartWorkflowRequest, StartWorkflowResponse,
+    TaskQueueBacklog, TaskQueuePoller, TaskQueuePollerKind, TerminateWorkflowRequest,
+    TerminateWorkflowResponse, UpdateWorkflowRequest, UpdateWorkflowResponse, WorkflowExecution,
     WorkflowStatus as ProtoWorkflowStatus,
 };
 use orcher_proto::tonic::{Request, Response, Status};
@@ -210,6 +211,44 @@ pub struct WorkflowService {
 
     /// How many queries and updates each organization may have waiting here.
     waiting_questions: Arc<crate::grpc::services::waiting_questions::WaitingQuestions>,
+
+    /// Who polls each task queue, and what waits on it, for
+    /// `DescribeTaskQueue`. Unset, the call is unimplemented here.
+    task_queues: Option<TaskQueueDirectory>,
+}
+
+/// What `DescribeTaskQueue` reads: the pollers engines record and the ready
+/// tasks, both on the primary database, and the claimable runs, on every one.
+#[derive(Clone)]
+pub struct TaskQueueDirectory {
+    /// The pollers every engine records (`task_queue_pollers`).
+    pub pollers: orcher_storage::repositories::domains::worker::WorkerInstanceRepository,
+    /// The tasks ready to hand out.
+    pub matching: orcher_storage::repositories::domains::matching::PgMatchingStore,
+}
+
+/// The most pollers one `DescribeTaskQueue` answer lists.
+pub const MAX_DESCRIBED_POLLERS: usize = 100;
+
+/// The longest task queue or namespace name `DescribeTaskQueue` takes, in
+/// bytes: 255 characters, as the engine stores them, of up to four bytes each.
+const MAX_TASK_QUEUE_NAME_BYTES: usize = 1024;
+
+/// A poller's kind as `task_queue_pollers` stores it, on the wire.
+fn poller_kind(kind: &str) -> TaskQueuePollerKind {
+    match kind {
+        "workflow" => TaskQueuePollerKind::Workflow,
+        "task" => TaskQueuePollerKind::Task,
+        _ => TaskQueuePollerKind::Unspecified,
+    }
+}
+
+/// A database time on the wire.
+fn timestamp_of(at: orcher_common::types::time::Timestamptz) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: at.timestamp(),
+        nanos: at.timestamp_subsec_nanos() as i32,
+    }
 }
 
 /// A stored chunk as a reader receives it.
@@ -294,7 +333,14 @@ impl WorkflowService {
             run_stream_waiters: RunStreamWaiters::default(),
             owner_forwarder: None,
             waiting_questions: Default::default(),
+            task_queues: None,
         }
+    }
+
+    /// Answer `DescribeTaskQueue` from `directory`.
+    pub fn with_task_queue_directory(mut self, directory: TaskQueueDirectory) -> Self {
+        self.task_queues = Some(directory);
+        self
     }
 
     /// Relay queries and updates to the engine that owns their run through
@@ -3622,6 +3668,121 @@ impl WorkflowServiceTrait for WorkflowService {
         Ok(Response::new(
             orcher_proto::orcher::v1::BatchStartWorkflowResponse { executions },
         ))
+    }
+
+    /// Who polls a task queue, and optionally what waits on it: read from
+    /// the records every engine keeps, for the caller's organization only.
+    #[instrument(skip(self, request), fields(
+        namespace = %request.get_ref().namespace,
+        task_queue = %request.get_ref().task_queue,
+    ))]
+    async fn describe_task_queue(
+        &self,
+        request: Request<DescribeTaskQueueRequest>,
+    ) -> Result<Response<DescribeTaskQueueResponse>, Status> {
+        use orcher_storage::repositories::domains::worker::POLLERS_SEEN_WITHIN_SECS;
+        let Some(directory) = &self.task_queues else {
+            return Err(Status::unimplemented(
+                "DescribeTaskQueue is not served by this engine",
+            ));
+        };
+        // Before `into_inner()`, which drops the metadata the tenant lives in.
+        let organization = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let req = request.into_inner();
+        if req.task_queue.is_empty() {
+            return Err(Status::invalid_argument("task_queue is required"));
+        }
+        if req.task_queue.len() > MAX_TASK_QUEUE_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "task queue names are at most {MAX_TASK_QUEUE_NAME_BYTES} bytes"
+            )));
+        }
+        let namespace = crate::grpc::runs::namespace_or_default(&req.namespace);
+        if namespace.len() > MAX_TASK_QUEUE_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "namespace names are at most {MAX_TASK_QUEUE_NAME_BYTES} bytes"
+            )));
+        }
+        let unavailable = |what: &str, e: orcher_common::error::OrcherError| {
+            warn!(error = %e, task_queue = %req.task_queue, "Could not read {what}");
+            Status::unavailable(format!("could not read {what}; retry"))
+        };
+
+        let (pollers, last_polled) = tokio::try_join!(
+            async {
+                directory
+                    .pollers
+                    .pollers_of(
+                        organization,
+                        namespace,
+                        &req.task_queue,
+                        POLLERS_SEEN_WITHIN_SECS,
+                    )
+                    .await
+                    .map_err(|e| unavailable("the queue's pollers", e))
+            },
+            async {
+                directory
+                    .pollers
+                    .last_polled(organization, namespace, &req.task_queue)
+                    .await
+                    .map_err(|e| unavailable("when the queue was polled", e))
+            },
+        )?;
+        let backlog = if req.include_backlog {
+            let (runs, tasks) = tokio::try_join!(
+                async {
+                    self.workflow_execution_repository
+                        .claimable_backlog(&req.task_queue, namespace, organization)
+                        .await
+                        .map_err(|e| unavailable("the queue's waiting runs", e))
+                },
+                async {
+                    directory
+                        .matching
+                        .ready_backlog(namespace, &req.task_queue, organization)
+                        .await
+                        .map_err(|e| unavailable("the queue's waiting tasks", e))
+                },
+            )?;
+            let oldest = [runs.oldest, tasks.oldest].into_iter().flatten().min();
+            Some(TaskQueueBacklog {
+                workflow_activations: runs.waiting,
+                tasks: tasks.waiting,
+                capped: runs.capped || tasks.capped,
+                oldest_at: oldest.map(timestamp_of),
+            })
+        } else {
+            None
+        };
+
+        let last_of = |kind: &str| {
+            last_polled
+                .iter()
+                .find(|(k, _)| k == kind)
+                .map(|(_, at)| timestamp_of(*at))
+        };
+        Ok(Response::new(DescribeTaskQueueResponse {
+            pollers: pollers
+                .into_iter()
+                .take(MAX_DESCRIBED_POLLERS)
+                .map(|poller| TaskQueuePoller {
+                    kind: poller_kind(&poller.kind) as i32,
+                    worker_instance_id: poller.worker_instance_id,
+                    identity: poller.identity,
+                    last_seen: Some(timestamp_of(poller.last_seen)),
+                })
+                .collect(),
+            pollers_seen_within: Some(prost_types::Duration {
+                seconds: POLLERS_SEEN_WITHIN_SECS,
+                nanos: 0,
+            }),
+            workflow_last_polled_at: last_of("workflow"),
+            task_last_polled_at: last_of("task"),
+            // No queue is known to scale on demand yet.
+            scaled_on_demand: false,
+            backlog,
+        }))
     }
 
     /// Read a run stream from an offset, waiting for a chunk when asked to.

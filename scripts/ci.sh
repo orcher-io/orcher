@@ -109,6 +109,7 @@ GUARDS=(
   "Children — a refused start fails the parent, a half-recorded start converges, a child holds its workflow id and one started under a held id is refused to its parent|--test child_start -- --include-ignored --test-threads=1"
   "Children — a child's outcome reaches its real parent once|--test child_lifecycle -- --include-ignored --test-threads=1"
   "Tenancy — an event by workflow id reaches only the caller's own workflow (delivery)|--test event_tenancy -- --include-ignored --test-threads=1"
+  "Tenancy — a task queue's pollers are told only to the caller's own organization|--test describe_task_queue -- --include-ignored --test-threads=1"
   "Runs — describe, status, result, journal, logs, events, queries, updates, cancel, reset and terminate name the caller's own run (RPCs)|--test run_resolution -- --include-ignored --test-threads=1"
   "Runs — a reset replaces its run in one transaction or not at all, and a run is replaced by one reset|--test reset_atomicity -- --include-ignored --test-threads=1"
   "Sharding — a completion that reaches a non-owner commits on the owner|--test forwarded_completion_commits_on_owner -- --include-ignored --test-threads=1"
