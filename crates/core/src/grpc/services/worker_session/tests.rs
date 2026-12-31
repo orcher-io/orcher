@@ -75,6 +75,8 @@ struct Fake {
     /// While set, workflow completions wait for its permits before they are
     /// answered.
     completion_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// How many workflow completions reached the gate.
+    gated: std::sync::atomic::AtomicUsize,
     /// The activations other engines of the cluster claim, by node id.
     elsewhere: Mutex<std::collections::BTreeMap<String, VecDeque<PollWorkflowExecutionResponse>>>,
     /// How long a request on another engine waits there when it has nothing.
@@ -121,6 +123,7 @@ impl Default for Fake {
             released_any: Default::default(),
             activations_released: Default::default(),
             completion_gate: Default::default(),
+            gated: Default::default(),
             elsewhere: Default::default(),
             elsewhere_wait: Mutex::new(Duration::from_millis(20)),
             queues_asked_elsewhere: Default::default(),
@@ -251,6 +254,7 @@ impl Delivery for Fake {
     ) -> Result<Option<session_reply::Answer>, Status> {
         if let worker_message::Message::CompleteWorkflow(m) = &message {
             let gate = self.completion_gate.lock().unwrap().clone();
+            self.gated.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await.expect("gate open");
             }
@@ -385,6 +389,11 @@ impl Delivery for Fake {
         _hello: &SessionHello,
         started_before: i64,
     ) -> Result<Vec<Vec<u8>>, Status> {
+        let gate = self.completion_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.gated.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _permit = gate.acquire().await.expect("gate open");
+        }
         self.started_before_asked
             .lock()
             .unwrap()
@@ -2320,5 +2329,491 @@ async fn a_session_that_ends_with_a_request_out_leaves_no_run_claimed() {
         })
         .await;
         drop(kept);
+    }
+}
+
+/// A credential the test revokes, changes or makes unreachable while the
+/// session is open.
+#[derive(Default)]
+struct Keys {
+    state: Mutex<KeyState>,
+    checks: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default, Clone)]
+enum KeyState {
+    #[default]
+    Valid,
+    /// Valid, holding only these task queues.
+    Narrowed(Vec<String>),
+    /// Valid until then.
+    Until(std::time::SystemTime),
+    Revoked,
+    Down,
+    /// The check never answers.
+    Hangs,
+}
+
+#[async_trait]
+impl crate::auth::Authenticator for Keys {
+    async fn authenticate(
+        &self,
+        _credential: crate::auth::Credential<'_>,
+    ) -> Result<crate::auth::Principal, crate::auth::AuthError> {
+        use crate::auth::AuthError;
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut principal = crate::auth::Principal::anonymous();
+        let state = self.state.lock().unwrap().clone();
+        match state {
+            KeyState::Valid => {}
+            KeyState::Narrowed(queues) => principal.task_queues = queues,
+            KeyState::Until(at) => principal.valid_until = Some(at),
+            KeyState::Revoked => return Err(AuthError::Unauthenticated("revoked".into())),
+            KeyState::Down => return Err(AuthError::Unavailable("the key store is down".into())),
+            KeyState::Hangs => std::future::pending().await,
+        }
+        Ok(principal)
+    }
+}
+
+/// Serve sessions behind the engine's credential check, checking an open
+/// session's credential every `every`.
+async fn serve_with_keys(
+    fake: Arc<Fake>,
+    keys: Arc<Keys>,
+    stop: EngineStop,
+    every: Duration,
+) -> WorkerSessionClient<tonic::transport::Channel> {
+    let settings = SessionSettings {
+        poll_wait: Duration::from_millis(200),
+        actor_heartbeat: Duration::from_millis(50),
+        retry_after: Duration::from_millis(10),
+        credential_check: every,
+        stop,
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().unwrap();
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .layer(crate::grpc::auth_layer::AuthLayer::new(
+                keys,
+                crate::grpc::auth_layer::AuthMode::ApiKey,
+            ))
+            .add_service(WorkerSessionService::with_delivery(fake, settings).into_server())
+            .serve_with_incoming(incoming),
+    );
+    WorkerSessionClient::connect(format!("http://{address}"))
+        .await
+        .expect("connect")
+}
+
+/// Open a session with a key, and read its acceptance.
+async fn open_with_key(mut client: WorkerSessionClient<tonic::transport::Channel>) -> Worker {
+    let (send, rx) = mpsc::channel(16);
+    send.send(WorkerMessage {
+        request_id: 0,
+        message: Some(worker_message::Message::Hello(hello())),
+    })
+    .await
+    .unwrap();
+    let mut request = Request::new(receiver_stream(rx));
+    request
+        .metadata_mut()
+        .insert("authorization", "Bearer key".parse().unwrap());
+    let receive = client.open(request).await.expect("open").into_inner();
+    let mut worker = Worker { send, receive };
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Accepted(_)
+    ));
+    worker
+}
+
+/// The status the session ends with, reading past what comes before it.
+async fn ended(worker: &mut Worker) -> Status {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match worker.receive.next().await {
+                Some(Ok(_)) => continue,
+                Some(Err(status)) => return status,
+                None => panic!("the stream ended without a status"),
+            }
+        }
+    })
+    .await
+    .expect("the session ends in time")
+}
+
+/// A key revoked while its session is open ends the session at the next
+/// check, as it would refuse the worker's next call.
+#[tokio::test]
+async fn a_revoked_credential_ends_its_session() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_millis(100),
+    )
+    .await;
+    let mut worker = open_with_key(client).await;
+    worker.grant(vec![tasks("orders", 2)]).await;
+    *keys.state.lock().unwrap() = KeyState::Revoked;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+}
+
+/// A credential that expires while its session is open ends the session at
+/// its expiry, however far off the next regular check is.
+#[tokio::test]
+async fn an_expired_credential_ends_its_session_when_it_expires() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    *keys.state.lock().unwrap() =
+        KeyState::Until(std::time::SystemTime::now() + Duration::from_millis(300));
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with_key(client).await;
+    let opened = Instant::now();
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(opened.elapsed() < Duration::from_secs(2));
+}
+
+/// A credential whose grants changed ends its session: the worker opens it
+/// again under what the credential grants now.
+#[tokio::test]
+async fn a_credential_whose_grants_changed_ends_its_session() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_millis(100),
+    )
+    .await;
+    let mut worker = open_with_key(client).await;
+    worker.grant(vec![tasks("orders", 2)]).await;
+    *keys.state.lock().unwrap() = KeyState::Narrowed(vec!["refunds".into()]);
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::PermissionDenied
+    );
+}
+
+/// A check that can't be made, with the key store down, keeps the session,
+/// and is made again soon.
+#[tokio::test]
+async fn a_session_outlasts_a_credential_check_that_cannot_be_made() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_millis(100),
+    )
+    .await;
+    let mut worker = open_with_key(client).await;
+    *keys.state.lock().unwrap() = KeyState::Down;
+    let before = keys.checks.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 7 }))
+        .await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Pong(Pong { nonce: 7 })
+    ));
+    assert!(keys.checks.load(std::sync::atomic::Ordering::SeqCst) > before);
+    // Revoked once it can be checked again: the session ends.
+    *keys.state.lock().unwrap() = KeyState::Revoked;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+}
+
+/// A worker that sends more than the session answers at once is read no
+/// further until answers are done; the engine stopping still reaches it,
+/// and every answer is given before the drain.
+#[tokio::test]
+async fn a_flood_of_messages_waits_for_answers_and_still_drains() {
+    let fake = Arc::new(Fake::default());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.completion_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    let flood = MAX_ANSWERS + 20;
+    let send = worker.send.clone();
+    tokio::spawn(async move {
+        for i in 0..flood {
+            let message = WorkerMessage {
+                request_id: i as u64 + 1,
+                message: Some(worker_message::Message::CompleteWorkflow(
+                    CompleteWorkflowExecutionRequest::default(),
+                )),
+            };
+            if send.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let gated = || fake.gated.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        gated(),
+        MAX_ANSWERS,
+        "no more taken than it answers at once"
+    );
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(10));
+    gate.add_permits(flood);
+    let mut answered = 0;
+    loop {
+        match worker.next().await {
+            engine_message::Message::Reply(_) => answered += 1,
+            engine_message::Message::Drain(_) => break,
+            _ => {}
+        }
+    }
+    assert!(
+        answered >= MAX_ANSWERS,
+        "every answer taken comes before the drain"
+    );
+}
+
+/// Large messages are held to what the session keeps in bytes while it
+/// answers them.
+#[tokio::test]
+async fn large_messages_wait_for_answers_past_the_bytes_a_session_holds() {
+    let fake = Arc::new(Fake::default());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.completion_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let (worker, _) = open(&fake, hello()).await;
+    let send = worker.send.clone();
+    let mib = 1 << 20;
+    let sent = MAX_ANSWER_BYTES / mib + 20;
+    tokio::spawn(async move {
+        for i in 0..sent {
+            let message = WorkerMessage {
+                request_id: i as u64 + 1,
+                message: Some(worker_message::Message::CompleteWorkflow(
+                    CompleteWorkflowExecutionRequest {
+                        execution_id: "x".repeat(mib),
+                        ..Default::default()
+                    },
+                )),
+            };
+            if send.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let gated = fake.gated.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        gated <= MAX_ANSWER_BYTES / mib + 1,
+        "{gated} messages of 1 MiB taken"
+    );
+    gate.add_permits(sent);
+}
+
+/// A session takes work from a bounded number of task queues, each with a
+/// bounded name.
+#[tokio::test]
+async fn a_session_refuses_too_many_or_too_long_task_queues() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(
+            (0..=MAX_SESSION_QUEUES)
+                .map(|q| tasks(&format!("q-{q}"), 1))
+                .collect(),
+        )
+        .await;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::ResourceExhausted
+    );
+
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(vec![tasks(&"q".repeat(MAX_QUEUE_BYTES + 1), 1)])
+        .await;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::InvalidArgument
+    );
+}
+
+/// A session keeps a bounded number of the runs a worker says it holds.
+#[tokio::test]
+async fn a_session_refuses_more_held_runs_than_it_keeps() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    let half = MAX_HELD / 2 + 1;
+    for part in 0..2 {
+        worker
+            .send(
+                0,
+                worker_message::Message::Held(HeldWork {
+                    runs_held: (0..half).map(|i| format!("run-{part}-{i}")).collect(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+    }
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::ResourceExhausted
+    );
+
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                tasks_held: Some(HeldTasks {
+                    task_tokens: vec![vec![1; MAX_HELD_TOKEN_BYTES + 1]],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::InvalidArgument
+    );
+}
+
+/// A credential check that hangs holds up nothing else the session does: it
+/// still answers, and hears the engine stop at once.
+#[tokio::test]
+async fn a_credential_check_that_hangs_holds_up_nothing_else() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let stop = EngineStop::default();
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        stop.clone(),
+        Duration::from_millis(100),
+    )
+    .await;
+    let mut worker = open_with_key(client).await;
+    *keys.state.lock().unwrap() = KeyState::Hangs;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let asked = Instant::now();
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 3 }))
+        .await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Pong(Pong { nonce: 3 })
+    ));
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "answered in {:?}",
+        asked.elapsed()
+    );
+
+    let stopped = Instant::now();
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(10));
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Drain(_)
+    ));
+    assert!(
+        stopped.elapsed() < Duration::from_secs(1),
+        "heard in {:?}",
+        stopped.elapsed()
+    );
+}
+
+/// Held work being handed back counts towards the bytes a session holds.
+#[tokio::test]
+async fn held_work_waits_past_the_bytes_a_session_holds() {
+    let fake = Arc::new(Fake::default());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.completion_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let (worker, _) = open(&fake, hello()).await;
+    let send = worker.send.clone();
+    // About 1 MiB of task tokens each.
+    let token = vec![7u8; MAX_HELD_TOKEN_BYTES];
+    let per_message = (1 << 20) / MAX_HELD_TOKEN_BYTES;
+    let sent = MAX_ANSWER_BYTES / (1 << 20) + 20;
+    tokio::spawn(async move {
+        for _ in 0..sent {
+            let message = WorkerMessage {
+                request_id: 0,
+                message: Some(worker_message::Message::Held(HeldWork {
+                    tasks_held: Some(HeldTasks {
+                        task_tokens: vec![token.clone(); per_message],
+                    }),
+                    ..Default::default()
+                })),
+            };
+            if send.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let gated = fake.gated.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(gated > 0, "the hand-backs started");
+    assert!(
+        gated <= MAX_ANSWER_BYTES / (1 << 20) + 1,
+        "{gated} hand-backs of 1 MiB held"
+    );
+    gate.add_permits(sent);
+}
+
+/// What polling takes, a session takes: a queue name of 255 characters in
+/// any script, and a long signed task token.
+#[tokio::test]
+async fn a_session_takes_the_longest_names_and_tokens_polling_takes() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    let name = "\u{9601}".repeat(255);
+    assert!(name.len() > 256);
+    worker.grant(vec![tasks(&name, 1)]).await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                tasks_held: Some(HeldTasks {
+                    task_tokens: vec![vec![b'A'; 1500]],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 5 }))
+        .await;
+    loop {
+        if let engine_message::Message::Pong(Pong { nonce: 5 }) = worker.next().await {
+            break;
+        }
     }
 }
