@@ -403,7 +403,7 @@ impl TaskRetryScheduler {
         })?;
 
         let new_task = TaskExecution::from(result);
-        super::retry_dispatcher::retry_due_at(scheduled_at);
+        super::retry_dispatcher::retry_due_at(scheduled_at, new_task.id.as_uuid());
 
         info!(
             "Created retry task execution: id={}, attempt={}",
@@ -621,6 +621,65 @@ impl TaskRetryScheduler {
         rows.sort_by_key(|a| a.scheduled_at);
         rows.truncate(100);
 
+        Ok(rows.into_iter().map(TaskExecution::from).collect())
+    }
+
+    /// The retries among `ids` whose backoff has elapsed and that the sweep
+    /// would hand out, on whichever database they are: these are the ones
+    /// this engine scheduled, so it hands them out when they come due,
+    /// whether or not it owns their workflows' shards.
+    pub async fn find_due_retries(&self, ids: &[uuid::Uuid]) -> OrcherResult<Vec<TaskExecution>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = r#"
+            SELECT id,
+                   COALESCE(
+                       (SELECT w.organization_id FROM workflow_executions w
+                        WHERE w.id = t.workflow_id),
+                       t.organization_id
+                   ) AS organization_id,
+                   task_id, task_type, workflow_id, execution_id,
+                   task_queue, namespace, service_identity, attempt_number, status,
+                   scheduled_at, started_at, completed_at, task_token,
+                   schedule_to_start_timeout_secs, start_to_close_timeout_secs,
+                   heartbeat_timeout_secs, input, result, error_message, error_type,
+                   error_details, retry_policy, headers, metadata,
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
+            FROM task_executions t
+            WHERE t.id = ANY($1)
+              AND t.status = 'scheduled'
+              AND t.attempt_number > 1
+              AND t.scheduled_at <= $2
+              AND (t.last_dispatched_at IS NULL OR t.last_dispatched_at <= $3)
+              AND NOT EXISTS (
+                  SELECT 1 FROM workflow_executions w
+                  WHERE w.id = t.workflow_id
+                    AND w.status = ANY($4)
+              )
+            "#;
+        let now = Timestamptz::now();
+        let lease_cutoff = now
+            .checked_sub(jiff::SignedDuration::from_secs(RETRY_DISPATCH_LEASE_SECS))
+            .unwrap_or(now);
+        let mut rows: Vec<TaskExecutionRow> = Vec::new();
+        for pool in self.scan_pools() {
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sql)
+                .bind(ids)
+                .bind(now)
+                .bind(lease_cutoff)
+                .bind(FINISHED_WORKFLOW_STATUSES)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                        error!("Failed to fetch due retries: {}", e);
+                    }
+                    OrcherError::internal(format!("Failed to find due retries: {}", e))
+                })?;
+            rows.extend(batch);
+        }
+        rows.sort_by_key(|a| a.scheduled_at);
         Ok(rows.into_iter().map(TaskExecution::from).collect())
     }
 

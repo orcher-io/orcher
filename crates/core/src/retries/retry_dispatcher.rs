@@ -47,59 +47,91 @@ pub const UNDISPATCHED_GRACE: Duration = Duration::from_secs(60);
 /// engine's.
 const DUE_MARGIN: Duration = Duration::from_millis(20);
 
-/// At most how many due times are kept. Past that, a retry is found by the
-/// regular sweep instead, at most one sweep interval late.
+/// The least time between the end of one hand-out of due retries and the
+/// start of the next, so that many retries coming due close together share
+/// one, and failing tasks with short backoffs never keep the databases busy.
+const DUE_GAP: Duration = Duration::from_millis(50);
+
+/// At most how many retries' due times are kept. Past that, a retry is
+/// found by its shard owner's regular sweep instead, at most one sweep
+/// interval late.
 const DUE_TIMES_KEPT: usize = 10_000;
 
-/// The times retries scheduled on this engine are due, not yet swept for,
-/// and the wake for the dispatcher when one is scheduled. Retries scheduled
-/// on another engine are found by the regular sweep.
+type DueTimes = std::collections::BTreeMap<tokio::time::Instant, Vec<uuid::Uuid>>;
+
+/// The retries scheduled on this engine, by the time each is due, not yet
+/// handed out; and the wake for the dispatcher when one is scheduled. A
+/// retry this engine did not schedule is found by its shard owner's
+/// regular sweep, which is also the backstop for these.
 struct RetryDue {
-    times: std::sync::Mutex<std::collections::BTreeSet<tokio::time::Instant>>,
+    times: std::sync::Mutex<(DueTimes, usize)>,
     wake: tokio::sync::Notify,
 }
 
 static RETRY_DUE: RetryDue = RetryDue {
-    times: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+    times: std::sync::Mutex::new((std::collections::BTreeMap::new(), 0)),
     wake: tokio::sync::Notify::const_new(),
 };
 
-fn due_times() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<tokio::time::Instant>> {
+fn due_times() -> std::sync::MutexGuard<'static, (DueTimes, usize)> {
     RETRY_DUE
         .times
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Tell the dispatcher that a retry is due at `at`, so that it sweeps then
-/// rather than at its next regular sweep, up to a sweep interval later.
-pub fn retry_due_at(at: orcher_common::types::time::Timestamptz) {
+/// Tell the dispatcher that the retry `id` is due at `at`, so that it hands
+/// it out then rather than at its shard owner's next sweep, up to a sweep
+/// interval later.
+pub fn retry_due_at(at: orcher_common::types::time::Timestamptz, id: uuid::Uuid) {
     let wait = at
         .signed_duration_since(orcher_common::types::time::Timestamptz::now())
         .try_into()
         .unwrap_or(Duration::ZERO);
     let due = tokio::time::Instant::now() + wait + DUE_MARGIN;
     let mut times = due_times();
-    if times.len() >= DUE_TIMES_KEPT {
-        return;
+    if times.1 >= DUE_TIMES_KEPT {
+        // Full: keep the nearer ones, so that far-off retries never keep
+        // out one due soon. The one let go is found by its owner's sweep.
+        let Some(mut last) = times.0.last_entry() else {
+            return;
+        };
+        if due >= *last.key() {
+            return;
+        }
+        last.get_mut().pop();
+        if last.get().is_empty() {
+            last.remove();
+        }
+        times.1 -= 1;
     }
-    let earliest = times.first().is_none_or(|known| due < *known);
-    times.insert(due);
+    let earliest = times
+        .0
+        .first_key_value()
+        .is_none_or(|(known, _)| due < *known);
+    times.0.entry(due).or_default().push(id);
+    times.1 += 1;
     drop(times);
     if earliest {
         RETRY_DUE.wake.notify_one();
     }
 }
 
-/// Forget the due times that have come: the sweep about to run covers them.
-fn forget_due_times() {
+/// Take the retries whose due time has come.
+fn take_due() -> Vec<uuid::Uuid> {
     let now = tokio::time::Instant::now();
     let mut times = due_times();
-    *times = times.split_off(&(now + Duration::from_nanos(1)));
+    let later = times.0.split_off(&(now + Duration::from_nanos(1)));
+    let due: Vec<uuid::Uuid> = std::mem::replace(&mut times.0, later)
+        .into_values()
+        .flatten()
+        .collect();
+    times.1 -= due.len();
+    due
 }
 
 fn earliest_due() -> Option<tokio::time::Instant> {
-    due_times().first().copied()
+    due_times().0.first_key_value().map(|(due, _)| *due)
 }
 
 /// Polls for task retries whose backoff has elapsed and dispatches them to workers.
@@ -132,6 +164,7 @@ impl TaskRetryDispatcher {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await; // consume the immediate first tick
             let mut ticks: u64 = 0;
+            let mut next_hand_out = tokio::time::Instant::now();
             loop {
                 // The regular sweep, or a retry scheduled here coming due
                 // before it, or an earlier one being scheduled meanwhile.
@@ -139,18 +172,24 @@ impl TaskRetryDispatcher {
                     _ = ticker.tick() => true,
                     _ = async {
                         match earliest_due() {
-                            Some(due) => tokio::time::sleep_until(due).await,
+                            Some(due) => tokio::time::sleep_until(due.max(next_hand_out)).await,
                             None => std::future::pending().await,
                         }
                     } => false,
                     _ = RETRY_DUE.wake.notified() => continue,
                 };
-                forget_due_times();
-                if let Err(e) = self.dispatch_ready().await {
-                    warn!(error = %e, "Task retry sweep failed");
+                let due = take_due();
+                if !due.is_empty() {
+                    if let Err(e) = self.dispatch_due(&due).await {
+                        warn!(error = %e, "Handing out due task retries failed");
+                    }
+                    next_hand_out = tokio::time::Instant::now() + DUE_GAP;
                 }
                 if !regular {
                     continue;
+                }
+                if let Err(e) = self.dispatch_ready().await {
+                    warn!(error = %e, "Task retry sweep failed");
                 }
                 if ticks.is_multiple_of(UNDISPATCHED_SWEEP_EVERY) {
                     if let Err(e) = self.dispatch_undispatched().await {
@@ -165,6 +204,19 @@ impl TaskRetryDispatcher {
     /// Dispatch every task retry whose backoff has elapsed.
     async fn dispatch_ready(&self) -> OrcherResult<()> {
         let ready = self.scheduler.find_ready_retries().await?;
+        self.dispatch(ready).await
+    }
+
+    /// Dispatch those of the retries `ids`, scheduled here, that are due.
+    async fn dispatch_due(&self, ids: &[uuid::Uuid]) -> OrcherResult<()> {
+        let due = self.scheduler.find_due_retries(ids).await?;
+        self.dispatch(due).await
+    }
+
+    async fn dispatch(
+        &self,
+        ready: Vec<orcher_storage::schema::types::execution::TaskExecution>,
+    ) -> OrcherResult<()> {
         if ready.is_empty() {
             return Ok(());
         }
@@ -258,22 +310,28 @@ mod tests {
     use super::*;
     use orcher_common::types::time::Timestamptz;
 
-    /// A retry scheduled here is swept for when it comes due, not at the
-    /// next regular sweep: each due time is kept until it has come, the
-    /// earliest first, and an earlier one wakes the dispatcher.
+    /// Held by each test for its whole body: the due times are one set for
+    /// the whole process.
+    static USES_THE_DUE_TIMES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A retry scheduled here is handed out when it comes due, not at the
+    /// next regular sweep: each is kept by its due time until that has come,
+    /// the earliest first, and an earlier one wakes the dispatcher.
     #[tokio::test]
-    async fn a_retry_is_swept_for_when_it_comes_due() {
+    async fn a_retry_is_taken_when_it_comes_due() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
         let in_ms = |ms: i64| {
             Timestamptz::now()
                 .checked_add(jiff::SignedDuration::from_millis(ms))
                 .unwrap()
         };
+        let [a, b, c] = [(); 3].map(|_| uuid::Uuid::new_v4());
         let started = tokio::time::Instant::now();
-        retry_due_at(in_ms(400));
+        retry_due_at(in_ms(400), a);
         let woken = tokio::time::timeout(Duration::from_millis(50), RETRY_DUE.wake.notified());
-        retry_due_at(in_ms(150));
+        retry_due_at(in_ms(150), b);
         assert!(woken.await.is_ok(), "an earlier retry wakes the dispatcher");
-        retry_due_at(in_ms(300));
+        retry_due_at(in_ms(300), c);
 
         let first = earliest_due().expect("a due time");
         let after = first - started;
@@ -281,17 +339,50 @@ mod tests {
             after >= Duration::from_millis(150) && after < Duration::from_millis(250),
             "the earliest is first: {after:?}"
         );
-        forget_due_times();
-        assert_eq!(due_times().len(), 3, "none has come yet");
+        assert!(take_due().is_empty(), "none has come yet");
 
         tokio::time::sleep_until(first).await;
-        forget_due_times();
+        assert_eq!(take_due(), vec![b]);
         let next = earliest_due().expect("the later ones are kept") - started;
         assert!(next >= Duration::from_millis(300), "{next:?}");
-        assert_eq!(due_times().len(), 2);
 
         tokio::time::sleep(Duration::from_millis(500)).await;
-        forget_due_times();
+        assert_eq!(take_due(), vec![c, a]);
         assert!(earliest_due().is_none(), "all have come");
+        assert_eq!(due_times().1, 0);
+    }
+
+    /// With the set full of far-off retries, one due soon still takes a
+    /// place, in place of the latest, and wakes the dispatcher.
+    #[tokio::test]
+    async fn a_full_set_of_far_off_retries_still_takes_a_near_one() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
+        let at = |secs: i64| {
+            Timestamptz::now()
+                .checked_add(jiff::SignedDuration::from_secs(secs))
+                .unwrap()
+        };
+        let _ = take_due();
+        due_times().0.clear();
+        due_times().1 = 0;
+        for i in 0..DUE_TIMES_KEPT {
+            retry_due_at(at(3_600 + i as i64), uuid::Uuid::new_v4());
+        }
+        let latest = *due_times().0.last_key_value().unwrap().0;
+        let later = uuid::Uuid::new_v4();
+        retry_due_at(at(90_000), later);
+        assert_eq!(due_times().1, DUE_TIMES_KEPT, "a later one is not kept");
+
+        let near = uuid::Uuid::new_v4();
+        let woken = tokio::time::timeout(Duration::from_millis(50), RETRY_DUE.wake.notified());
+        retry_due_at(at(1), near);
+        assert!(woken.await.is_ok(), "a near one wakes the dispatcher");
+        let times = due_times();
+        assert_eq!(times.1, DUE_TIMES_KEPT);
+        assert_eq!(times.0.first_key_value().unwrap().1, &vec![near]);
+        assert!(!times.0.contains_key(&latest), "the latest is let go");
+        drop(times);
+        due_times().0.clear();
+        due_times().1 = 0;
     }
 }
