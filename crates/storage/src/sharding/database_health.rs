@@ -150,12 +150,60 @@ fn set(place: &str, answering: bool) -> bool {
 /// Check each of `databases`, a label and a pool each, until the process
 /// ends, logging each change.
 pub fn watch(databases: Vec<(String, PgPool)>) {
-    for (label, pool) in databases {
+    watch_admitting(
+        databases
+            .into_iter()
+            .map(|(label, pool)| (label, pool, None))
+            .collect(),
+    );
+}
+
+/// What a database must pass before it is first counted answering, given a
+/// pool to it: for one that did not answer when the engine started, the
+/// checks it could not be put through then. A database that fails it stays
+/// down, and it is asked again at the next check that the database answers.
+pub type Admission =
+    Box<dyn Fn(PgPool) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// How long an [`Admission`] may take: longer than its slowest part, the
+/// wait for a notification to come back.
+pub const ADMISSION_AT_MOST: Duration = Duration::from_secs(20);
+
+/// How often a database that answers but fails its [`Admission`] is logged.
+pub const REFUSED_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// [`watch`], with an [`Admission`] for any database that needs one.
+pub fn watch_admitting(databases: Vec<(String, PgPool, Option<Admission>)>) {
+    for (label, pool, admission) in databases {
         tokio::spawn(async move {
-            Watched::new(label, &pool).run().await;
+            let mut watched = Watched::new(label, &pool);
+            watched.admission = admission;
+            watched.run().await;
         });
     }
     tokio::spawn(report_failures());
+}
+
+/// Count `pool`'s database down from the start, as an engine does with one
+/// that does not answer when it starts: claims and sweeps pass over it and
+/// requests for its runs fail at once, until [`watch_admitting`]'s checks
+/// find it answering and its [`Admission`] passes.
+pub fn start_down(pool: &PgPool) {
+    let options = (*pool.connect_options()).clone();
+    let place = place(&options);
+    started_down()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(place.clone(), options.clone());
+    set(&place, false);
+    pool.set_connect_options(options.socket(NOWHERE));
+}
+
+/// Where each database counted down by [`start_down`] really is, by its
+/// place: its pool points nowhere meanwhile.
+fn started_down() -> &'static RwLock<HashMap<String, PgConnectOptions>> {
+    static STARTED_DOWN: OnceLock<RwLock<HashMap<String, PgConnectOptions>>> = OnceLock::new();
+    STARTED_DOWN.get_or_init(Default::default)
 }
 
 /// How often the requests that failed because a database does not answer
@@ -249,19 +297,80 @@ struct Watched {
     connection: Option<PgConnection>,
     failed: u32,
     answering: Option<bool>,
+    /// Passed before the database is first counted answering, if set.
+    admission: Option<Admission>,
+    /// When a failed [`Admission`] was last logged.
+    refused_logged: Option<tokio::time::Instant>,
 }
 
 impl Watched {
     fn new(label: String, pool: &PgPool) -> Self {
         let options = (*pool.connect_options()).clone();
+        let place = place(&options);
+        // One counted down from the start (`start_down`) points its pool
+        // nowhere: the checks connect where it really is.
+        let real = started_down()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&place)
+            .cloned();
+        let started_down = real.is_some();
+        let options = real.unwrap_or(options);
         Self {
             label,
-            place: place(&options),
+            place,
             pool: pool.clone(),
             options,
             connection: None,
             failed: 0,
-            answering: None,
+            answering: started_down.then_some(false),
+            admission: None,
+            refused_logged: None,
+        }
+    }
+
+    /// Whether the database, which answers, may be counted answering: it has
+    /// no [`Admission`] left to pass, or passes it now.
+    async fn admitted(&mut self) -> bool {
+        let Some(admission) = &self.admission else {
+            return true;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(CHECK_TIMEOUT)
+            .connect_lazy_with(self.options.clone());
+        // A database that stops answering in the middle must not hold the
+        // checks up: they go on, and it is asked again.
+        let passed = tokio::time::timeout(ADMISSION_AT_MOST, admission(pool.clone()))
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "the checks took more than {} s",
+                    ADMISSION_AT_MOST.as_secs()
+                ))
+            });
+        let _ = tokio::time::timeout(CHECK_TIMEOUT, pool.close()).await;
+        match passed {
+            Ok(()) => {
+                self.admission = None;
+                info!(database = %self.label, "database passed the checks it missed at start");
+                true
+            }
+            Err(e) => {
+                if self
+                    .refused_logged
+                    .is_none_or(|at| at.elapsed() >= REFUSED_REPORT_EVERY)
+                {
+                    self.refused_logged = Some(tokio::time::Instant::now());
+                    tracing::error!(
+                        database = %self.label,
+                        error = %e,
+                        "database answers but is not used: it failed the checks it missed at \
+                         start, and its runs wait until it passes them"
+                    );
+                }
+                false
+            }
         }
     }
 
@@ -271,7 +380,13 @@ impl Watched {
         loop {
             every.tick().await;
             let answered = self.check_in_time().await;
-            if let Some(answering) = self.record(answered) {
+            let mut change = self.record(answered);
+            if change == Some(true) && !self.admitted().await {
+                // Still down: asked again at the next check.
+                self.answering = Some(false);
+                change = None;
+            }
+            if let Some(answering) = change {
                 let changed = set(&self.place, answering);
                 self.pool.set_connect_options(if answering {
                     self.options.clone()
@@ -381,6 +496,58 @@ mod tests {
         assert_eq!(db.record(false), Some(false), "two in a row: down");
         assert_eq!(db.record(false), None, "still down");
         assert_eq!(db.record(true), Some(true), "back on the first success");
+    }
+
+    /// A database counted down at start is checked where it really is, not
+    /// where its pool points meanwhile, and is counted answering only once
+    /// its admission passes.
+    #[tokio::test]
+    async fn a_database_down_at_start_is_used_once_it_passes_what_it_missed() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://u@127.0.0.1:3/health_started_down")
+            .expect("a lazy pool");
+        start_down(&pool);
+        assert!(!answers(&pool), "down from the start");
+        assert!(pool.acquire().await.is_err(), "its requests fail meanwhile");
+        let mut db = Watched::new("shard database 8".into(), &pool);
+        assert_eq!(db.options.get_port(), 3, "checked where it really is");
+        assert_eq!(db.answering, Some(false));
+        let passes = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = passes.clone();
+        db.admission = Some(Box::new(move |_pool| {
+            let passes = asked.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if passes {
+                    Ok(())
+                } else {
+                    Err("not yet".to_string())
+                }
+            })
+        }));
+        assert!(!db.admitted().await, "answers, but fails what it missed");
+        assert!(db.admission.is_some(), "asked again next time");
+        passes.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(db.admitted().await);
+        assert!(db.admission.is_none(), "passed once, never asked again");
+        assert!(db.admitted().await);
+        set(&place(&db.options), true);
+    }
+
+    /// An admission that never ends, as one does when its database stops
+    /// answering in the middle, fails once its time is up, and is asked
+    /// again: the checks are not held up by it.
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_that_never_ends_fails_in_time() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://u@127.0.0.1:4/health_admission_hangs")
+            .expect("a lazy pool");
+        let mut db = Watched::new("shard database 7".into(), &pool);
+        db.admission = Some(Box::new(|_pool| Box::pin(std::future::pending())));
+        let started = tokio::time::Instant::now();
+        assert!(!db.admitted().await);
+        assert!(started.elapsed() >= ADMISSION_AT_MOST);
+        assert!(started.elapsed() < ADMISSION_AT_MOST + CHECK_TIMEOUT * 2);
+        assert!(db.admission.is_some(), "asked again next time");
     }
 
     /// A check whose kept connection went silent is cut off, and the next

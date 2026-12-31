@@ -267,7 +267,8 @@ async fn cleanup_workflow_executions(
         ),
         -- Answers kept for the engine where a question waits, and records
         -- of carried updates (V133), are left to their own sweep, which
-        -- removes them long before a run is this old: joined to the runs
+        -- removes them a minute after their run closed, and those of a run
+        -- deleted here before that once it is gone: joined to the runs
         -- here, a plan made while those tables were empty, and kept, read
         -- them once for every run deleted.
         tasks AS (
