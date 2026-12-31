@@ -75,6 +75,19 @@ struct Fake {
     /// While set, workflow completions wait for its permits before they are
     /// answered.
     completion_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// The activations other engines of the cluster claim, by node id.
+    elsewhere: Mutex<std::collections::BTreeMap<String, VecDeque<PollWorkflowExecutionResponse>>>,
+    /// How long a request on another engine waits there when it has nothing.
+    elsewhere_wait: Mutex<Duration>,
+    /// Every queue asked for on another engine.
+    queues_asked_elsewhere: Mutex<std::collections::BTreeSet<String>>,
+    /// How long a request on another engine takes to answer with a run.
+    elsewhere_delay: Mutex<Duration>,
+    /// Requests on other engines under way now, and the most there were.
+    elsewhere_now: std::sync::atomic::AtomicUsize,
+    elsewhere_most: std::sync::atomic::AtomicUsize,
+    /// Requests made on other engines, in all.
+    elsewhere_asked: std::sync::atomic::AtomicUsize,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -108,6 +121,13 @@ impl Default for Fake {
             released_any: Default::default(),
             activations_released: Default::default(),
             completion_gate: Default::default(),
+            elsewhere: Default::default(),
+            elsewhere_wait: Mutex::new(Duration::from_millis(20)),
+            queues_asked_elsewhere: Default::default(),
+            elsewhere_delay: Mutex::new(Duration::ZERO),
+            elsewhere_now: Default::default(),
+            elsewhere_most: Default::default(),
+            elsewhere_asked: Default::default(),
         }
     }
 }
@@ -159,6 +179,40 @@ impl Delivery for Fake {
             self.held_polls.lock().unwrap().push(held);
         }
         Ok(self.take(&self.activations, max).await)
+    }
+
+    fn other_engines(&self) -> Vec<String> {
+        self.elsewhere.lock().unwrap().keys().cloned().collect()
+    }
+
+    async fn activation_on(
+        &self,
+        _caller: &Caller,
+        node: &str,
+        poll: PollWorkflowExecutionRequest,
+    ) -> Option<Result<PollWorkflowExecutionResponse, Status>> {
+        self.queues_asked_elsewhere
+            .lock()
+            .unwrap()
+            .insert(poll.task_queue);
+        use std::sync::atomic::Ordering::SeqCst;
+        self.elsewhere_asked.fetch_add(1, SeqCst);
+        let now = self.elsewhere_now.fetch_add(1, SeqCst) + 1;
+        self.elsewhere_most.fetch_max(now, SeqCst);
+        let delay = *self.elsewhere_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        let found = self
+            .elsewhere
+            .lock()
+            .unwrap()
+            .get_mut(node)
+            .and_then(VecDeque::pop_front);
+        if found.is_none() {
+            let wait = *self.elsewhere_wait.lock().unwrap();
+            tokio::time::sleep(wait).await;
+        }
+        self.elsewhere_now.fetch_sub(1, SeqCst);
+        Some(Ok(found.unwrap_or_default()))
     }
 
     async fn tasks(
@@ -1834,4 +1888,437 @@ fn activations_never_answered_are_forgotten_once_old() {
     left.sort();
     assert_eq!(left, ["new", "young"]);
     assert_eq!(queues["new"].0, "q2");
+}
+
+/// A session is one stream to one engine, which claims only from its own
+/// shards: it also asks every other engine of the cluster, against the same
+/// credit, so the runs on an engine no worker's stream reaches are served
+/// too, and not only once the rest are done (#283).
+#[tokio::test]
+async fn activations_on_an_engine_the_session_is_not_on_reach_it() {
+    let fake = Arc::new(Fake::default());
+    let on_c = (0..4)
+        .map(|i| PollWorkflowExecutionResponse {
+            execution_id: format!("node-c-run-{i}"),
+            task_queue: "orders".into(),
+            ..Default::default()
+        })
+        .collect();
+    {
+        let mut elsewhere = fake.elsewhere.lock().unwrap();
+        elsewhere.insert("node-b".to_string(), VecDeque::new());
+        elsewhere.insert("node-c".to_string(), on_c);
+    }
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 6,
+            ..Default::default()
+        }])
+        .await;
+    let mut pushed = Vec::new();
+    for _ in 0..4 {
+        match worker.next().await {
+            engine_message::Message::Activation(activation) => pushed.push(activation.execution_id),
+            other => panic!("expected an activation, got {other:?}"),
+        }
+    }
+    worker.quiet().await;
+    pushed.sort();
+    assert_eq!(
+        pushed,
+        (0..4)
+            .map(|i| format!("node-c-run-{i}"))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A request waiting here leaves one of the credit for the request each
+/// other engine keeps waiting, but takes the last one when it has none open.
+#[test]
+fn requests_here_leave_credit_for_each_other_engine() {
+    let ledger = Ledger::default();
+    ledger.set_engines(3);
+    ledger.state.lock().unwrap().credit = 10;
+    assert_eq!(ledger.reserve().map(|(max, _)| max), Some(8));
+    assert!(ledger.reserve_elsewhere(true).is_some());
+    assert!(ledger.reserve_elsewhere(true).is_some());
+    assert!(
+        ledger.reserve_elsewhere(true).is_none(),
+        "the credit is all asked for"
+    );
+    ledger.answered_here(8);
+    ledger.answered_elsewhere(true);
+    // One other engine's waiting request is open: one is kept for the other.
+    assert_eq!(ledger.reserve().map(|(max, _)| max), Some(8));
+
+    let scarce = Ledger::default();
+    scarce.set_engines(3);
+    scarce.state.lock().unwrap().credit = 1;
+    assert_eq!(scarce.reserve().map(|(max, _)| max), Some(1));
+}
+
+/// An engine that leaves the live set while a request waits there takes
+/// none of the session's credit with it: the request ends as a poll does,
+/// and the credit it held serves the engines that remain.
+#[tokio::test]
+async fn credit_comes_back_when_another_engine_leaves() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_millis(500);
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".to_string(), VecDeque::new());
+    let (mut worker, _) = open(&fake, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 2,
+            ..Default::default()
+        }])
+        .await;
+    // A request is waiting on node-b, holding one of the two.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fake.elsewhere.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for i in 0..2 {
+        fake.activations
+            .lock()
+            .unwrap()
+            .push_back(PollWorkflowExecutionResponse {
+                execution_id: format!("here-{i}"),
+                task_queue: "orders".into(),
+                ..Default::default()
+            });
+    }
+    fake.ready.notify_waiters();
+    for _ in 0..2 {
+        assert!(matches!(
+            worker.next().await,
+            engine_message::Message::Activation(_)
+        ));
+    }
+}
+
+/// A session asks the other engines for no more than
+/// [`QUEUES_ASKED_ELSEWHERE`] of its queues.
+#[tokio::test]
+async fn a_session_asks_other_engines_for_a_bounded_number_of_queues() {
+    let fake = Arc::new(Fake::default());
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".to_string(), VecDeque::new());
+    let (worker, _) = open(&fake, hello()).await;
+    let credits = (0..QUEUES_ASKED_ELSEWHERE + 6)
+        .map(|i| Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: format!("queue-{i}"),
+            grant: 2,
+            ..Default::default()
+        })
+        .collect();
+    worker.grant(credits).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fake.queues_asked_elsewhere.lock().unwrap().len(),
+        QUEUES_ASKED_ELSEWHERE
+    );
+}
+
+/// However many sessions an engine serves for one queue, together they keep
+/// at most [`REQUESTS_PER_ENGINE_AND_QUEUE`] requests on another engine.
+#[tokio::test]
+async fn sessions_together_ask_another_engine_a_bounded_number_of_times() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_delay.lock().unwrap() = Duration::from_millis(50);
+    fake.elsewhere.lock().unwrap().insert(
+        "node-b".to_string(),
+        (0..10_000)
+            .map(|i| PollWorkflowExecutionResponse {
+                execution_id: format!("there-{i}"),
+                task_queue: "orders".into(),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let client = serve(Arc::clone(&fake)).await;
+    let mut workers = Vec::new();
+    for i in 0..8 {
+        let hello = SessionHello {
+            worker_instance_id: format!("instance-{i}"),
+            ..hello()
+        };
+        let (worker, _) = open_on(client.clone(), hello).await;
+        worker
+            .grant(vec![Credit {
+                kind: WorkKind::WorkflowActivation.into(),
+                task_queue: "orders".into(),
+                grant: 100,
+                ..Default::default()
+            }])
+            .await;
+        workers.push(worker);
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let most = fake
+        .elsewhere_most
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(most > CLAIMS_PER_LEDGER, "the sessions ask it: {most}");
+    assert!(most <= REQUESTS_PER_ENGINE_AND_QUEUE, "{most}");
+}
+
+/// Sessions whose workers have no credit hold none of the requests an
+/// engine's sessions keep on another engine: a worker with credit still
+/// gets the runs there, however many such sessions there are.
+#[tokio::test]
+async fn sessions_without_credit_leave_the_requests_elsewhere_to_others() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_millis(50);
+    let grant = |n| {
+        vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: n,
+            ..Default::default()
+        }]
+    };
+    let run = |i: usize| PollWorkflowExecutionResponse {
+        execution_id: format!("r-{i}"),
+        task_queue: "orders".into(),
+        ..Default::default()
+    };
+    let client = serve(Arc::clone(&fake)).await;
+    let mut busy = Vec::new();
+    for i in 0..REQUESTS_PER_ENGINE_AND_QUEUE + 4 {
+        let hello = SessionHello {
+            worker_instance_id: format!("busy-{i}"),
+            ..hello()
+        };
+        let (mut worker, _) = open_on(client.clone(), hello).await;
+        worker.grant(grant(1)).await;
+        fake.activations.lock().unwrap().push_back(run(i));
+        fake.ready.notify_waiters();
+        let got = tokio::time::timeout(Duration::from_secs(3), worker.receive.next()).await;
+        assert!(got.is_ok(), "busy worker {i} has its run");
+        busy.push(worker);
+    }
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".into(), VecDeque::new());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let hello = SessionHello {
+        worker_instance_id: "free".into(),
+        ..hello()
+    };
+    let (mut free, _) = open_on(client.clone(), hello).await;
+    // One more than node-b has: a session's last credit serves this engine.
+    free.grant(grant(6)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..5 {
+        fake.elsewhere
+            .lock()
+            .unwrap()
+            .get_mut("node-b")
+            .unwrap()
+            .push_back(run(100 + i));
+    }
+    for i in 0..5 {
+        let got = tokio::time::timeout(Duration::from_secs(5), free.receive.next()).await;
+        assert!(got.is_ok(), "the free worker has run {i} of node-b's 5");
+    }
+}
+
+/// With more sessions than places, the places are used: a freed place goes
+/// to a session that makes a request with it, rather than round the waiters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_sessions_than_places_still_use_every_place() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_millis(50);
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".into(), VecDeque::new());
+    let client = serve(Arc::clone(&fake)).await;
+    let mut workers = Vec::new();
+    for i in 0..REQUESTS_PER_ENGINE_AND_QUEUE + 8 {
+        let hello = SessionHello {
+            worker_instance_id: format!("instance-{i}"),
+            ..hello()
+        };
+        let (worker, _) = open_on(client.clone(), hello).await;
+        worker
+            .grant(vec![Credit {
+                kind: WorkKind::WorkflowActivation.into(),
+                task_queue: "orders".into(),
+                grant: 4,
+                ..Default::default()
+            }])
+            .await;
+        workers.push(worker);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = || {
+        fake.elsewhere_asked
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = asked();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let made = asked() - before;
+    // Every place asks about every 50 ms: about 320 in the second.
+    assert!(
+        made >= REQUESTS_PER_ENGINE_AND_QUEUE * 10,
+        "{made} requests"
+    );
+}
+
+/// A request waiting on another engine does not hold up this engine's stop:
+/// it ends as the engine begins to stop, and the worker is asked to drain.
+#[tokio::test]
+async fn requests_on_other_engines_end_when_this_engine_stops() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_wait.lock().unwrap() = Duration::from_secs(20);
+    fake.elsewhere
+        .lock()
+        .unwrap()
+        .insert("node-b".into(), VecDeque::new());
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 4,
+            ..Default::default()
+        }])
+        .await;
+    until("node-b is asked", || {
+        fake.elsewhere_now.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+
+    let asked_at = tokio::time::Instant::now();
+    stop.stop(asked_at + Duration::from_secs(30));
+    let drain = tokio::time::timeout(Duration::from_secs(2), worker.receive.next()).await;
+    assert!(
+        matches!(
+            drain,
+            Ok(Some(Ok(EngineMessage {
+                message: Some(engine_message::Message::Drain(_)),
+                ..
+            })))
+        ),
+        "asked to drain at once: {drain:?}"
+    );
+}
+
+/// A request on another engine that brings a run after this engine began to
+/// stop does not push it to a session that is draining: the run is handed
+/// back for another poll, and the drain does not wait for the request.
+#[tokio::test]
+async fn a_run_brought_after_the_stop_is_handed_back() {
+    let fake = Arc::new(Fake::default());
+    *fake.elsewhere_delay.lock().unwrap() = Duration::from_millis(600);
+    fake.elsewhere.lock().unwrap().insert(
+        "node-b".into(),
+        VecDeque::from([PollWorkflowExecutionResponse {
+            workflow_id: "late".into(),
+            execution_id: "late".into(),
+            task_queue: "orders".into(),
+            stream_entry_id: "step-1".into(),
+            ..Default::default()
+        }]),
+    );
+    let stop = EngineStop::default();
+    let client = serve_until(Arc::clone(&fake), stop.clone()).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 4,
+            ..Default::default()
+        }])
+        .await;
+    until("node-b is asked", || {
+        fake.elsewhere_now.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(30));
+    let drain = tokio::time::timeout(Duration::from_millis(400), worker.receive.next()).await;
+    assert!(
+        matches!(
+            drain,
+            Ok(Some(Ok(EngineMessage {
+                message: Some(engine_message::Message::Drain(_)),
+                ..
+            })))
+        ),
+        "asked to drain before node-b answers: {drain:?}"
+    );
+    until("the late run is handed back", || {
+        fake.handled.lock().unwrap().iter().any(|m| {
+            matches!(m, worker_message::Message::ReleaseWorkflow(r)
+                if r.execution_id == "late" && r.task_token == b"step-1")
+        })
+    })
+    .await;
+}
+
+/// A session that ends while a request is out on another engine, by its
+/// worker leaving or draining, leaves no run claimed there: the run the
+/// request brings is handed back.
+#[tokio::test]
+async fn a_session_that_ends_with_a_request_out_leaves_no_run_claimed() {
+    for drains in [false, true] {
+        let fake = Arc::new(Fake::default());
+        *fake.elsewhere_delay.lock().unwrap() = Duration::from_millis(600);
+        fake.elsewhere.lock().unwrap().insert(
+            "node-b".into(),
+            VecDeque::from([PollWorkflowExecutionResponse {
+                workflow_id: "late".into(),
+                execution_id: "late".into(),
+                task_queue: "orders".into(),
+                stream_entry_id: "step-1".into(),
+                ..Default::default()
+            }]),
+        );
+        let client = serve(Arc::clone(&fake)).await;
+        let (worker, _) = open_on(client, hello()).await;
+        worker
+            .grant(vec![Credit {
+                kind: WorkKind::WorkflowActivation.into(),
+                task_queue: "orders".into(),
+                grant: 4,
+                ..Default::default()
+            }])
+            .await;
+        until("node-b is asked", || {
+            fake.elsewhere_now.load(std::sync::atomic::Ordering::SeqCst) > 0
+        })
+        .await;
+        let kept = if drains {
+            worker
+                .send(1, worker_message::Message::Drain(Default::default()))
+                .await;
+            Some(worker)
+        } else {
+            drop(worker);
+            None
+        };
+        until("the run node-b brings is handed back", || {
+            fake.handled.lock().unwrap().iter().any(|m| {
+                matches!(m, worker_message::Message::ReleaseWorkflow(r)
+                    if r.execution_id == "late" && r.task_token == b"step-1")
+            })
+        })
+        .await;
+        drop(kept);
+    }
 }

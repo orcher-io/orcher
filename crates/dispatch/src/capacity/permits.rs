@@ -35,6 +35,9 @@ pub struct TaskPermits {
     /// completion can return the permit of exactly the activation it answers
     /// and never the one handed out after it for the same execution.
     held: std::sync::Mutex<std::collections::HashMap<String, (Instant, Option<i64>)>>,
+    /// Woken at every permit returned, for a poll waiting for one
+    /// ([`TaskPermits::wait_for_free`]).
+    released: tokio::sync::Notify,
 }
 
 impl TaskPermits {
@@ -64,6 +67,7 @@ impl TaskPermits {
             total_acquired: AtomicUsize::new(0),
             total_released: AtomicUsize::new(0),
             held: std::sync::Mutex::new(std::collections::HashMap::new()),
+            released: tokio::sync::Notify::new(),
         }
     }
 
@@ -172,6 +176,7 @@ impl TaskPermits {
             *last = Some(Instant::now());
         }
         self.total_released.fetch_add(1, Ordering::Relaxed);
+        self.released.notify_waiters();
 
         debug!(
             identity = %self.identity,
@@ -295,6 +300,26 @@ impl TaskPermits {
 
     pub fn is_saturated(&self) -> bool {
         self.available() == 0
+    }
+
+    /// Wait up to `until` for a permit to be free; whether one is. A poll
+    /// from a worker with every permit taken waits here, as a poll waits for
+    /// work, instead of being answered at once with nothing: asked again at
+    /// once, a worker whose activations all waited on a database that was
+    /// down polled millions of times, and the engine answered nothing else.
+    pub async fn wait_for_free(&self, until: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + until;
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self.is_saturated() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                return !self.is_saturated();
+            }
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -604,6 +629,28 @@ mod guard_tests {
     /// With two replicas, a completion can reach the one that did not hand the
     /// activation out. It must not return someone else's permit there, and the
     /// replica that holds the permit must get it back on its own.
+    /// A poll waiting for a permit is let in as soon as one is returned,
+    /// and told none is free once its wait is up.
+    #[tokio::test]
+    async fn a_saturated_worker_waits_for_a_permit_instead_of_spinning() {
+        let permits = permits(1);
+        assert!(permits.try_acquire());
+        let started = tokio::time::Instant::now();
+        assert!(!permits.wait_for_free(Duration::from_millis(50)).await);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        let waiting = {
+            let permits = Arc::clone(&permits);
+            tokio::spawn(async move { permits.wait_for_free(Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        permits.release();
+        let free = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("woken by the release")
+            .unwrap();
+        assert!(free);
+    }
+
     #[test]
     fn a_permit_whose_completion_went_elsewhere_comes_back_when_it_expires() {
         let here = permits(1);

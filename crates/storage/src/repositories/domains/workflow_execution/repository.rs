@@ -1046,35 +1046,77 @@ pub async fn take_carried_updates_with(
         .collect())
 }
 
+/// The sweep of records of carried updates past their age (`$1` seconds),
+/// at most `$2` of them.
+///
+/// The rows are chosen once, into an array, and deleted by it: as
+/// `ctid IN (SELECT ...)`, a plan made while the table was nearly empty, and
+/// kept, ran the choice again for every row of the table.
+pub const CARRIED_UPDATES_SWEEP: &str = "DELETE FROM carried_updates WHERE ctid = ANY(ARRAY( \
+     SELECT ctid FROM carried_updates \
+     WHERE carried_at < NOW() - make_interval(secs => $1) \
+     LIMIT $2 FOR UPDATE SKIP LOCKED))";
+
+/// The sweep of answers kept past their age, as [`CARRIED_UPDATES_SWEEP`].
+pub const KEPT_ANSWERS_SWEEP: &str = "DELETE FROM question_answers WHERE ctid = ANY(ARRAY( \
+     SELECT ctid FROM question_answers \
+     WHERE saved_at < NOW() - make_interval(secs => $1) \
+     LIMIT $2 FOR UPDATE SKIP LOCKED))";
+
 /// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], and
 /// records of carried updates past [`CARRIED_UPDATES_KEPT_FOR`], at most
 /// `limit` of each; rows another statement holds are left for the next
 /// sweep. Returns the most deleted of either.
 pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> {
-    let carried = sqlx::query(
-        "DELETE FROM carried_updates WHERE ctid IN \
-         (SELECT ctid FROM carried_updates \
-          WHERE carried_at < NOW() - make_interval(secs => $1) \
-          LIMIT $2 FOR UPDATE SKIP LOCKED)",
-    )
-    .bind(CARRIED_UPDATES_KEPT_FOR.as_secs_f64())
-    .bind(limit)
-    .execute(pool)
-    .await
-    .map_err(|e| OrcherError::internal(format!("Failed to sweep carried updates: {e}")))?
-    .rows_affected();
-    let swept = sqlx::query(
-        "DELETE FROM question_answers WHERE ctid IN \
-         (SELECT ctid FROM question_answers \
-          WHERE saved_at < NOW() - make_interval(secs => $1) \
-          LIMIT $2 FOR UPDATE SKIP LOCKED)",
-    )
-    .bind(SAVED_ANSWERS_KEPT_FOR.as_secs_f64())
-    .bind(limit)
-    .execute(pool)
-    .await
-    .map_err(|e| OrcherError::internal(format!("Failed to sweep kept answers: {e}")))?;
+    let carried = sqlx::query(CARRIED_UPDATES_SWEEP)
+        .bind(CARRIED_UPDATES_KEPT_FOR.as_secs_f64())
+        .bind(limit)
+        .execute(pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to sweep carried updates: {e}")))?
+        .rows_affected();
+    let swept = sqlx::query(KEPT_ANSWERS_SWEEP)
+        .bind(SAVED_ANSWERS_KEPT_FOR.as_secs_f64())
+        .bind(limit)
+        .execute(pool)
+        .await
+        .map_err(|e| OrcherError::internal(format!("Failed to sweep kept answers: {e}")))?;
     Ok(swept.rows_affected().max(carried))
+}
+
+/// The statement that takes completions saved and not applied whole (V132)
+/// due to be applied again; see
+/// [`WorkflowExecutionRepository::take_unfinished_completions`]. Bound: the
+/// limit, the seconds one is left to settle, and the shard scope.
+pub fn take_unfinished_completions_sql() -> String {
+    format!(
+        r#"
+            -- Chosen once, and the rows taken found by where they are: joined
+            -- to the table, a plan made while it was empty, and kept, chose
+            -- them again for every row in it.
+            WITH due AS MATERIALIZED (
+                SELECT c.ctid AS row, COALESCE({live}, FALSE) AS run_live
+                FROM unfinished_completions c
+                LEFT JOIN workflow_executions w ON w.execution_id = c.execution_id
+                WHERE c.next_attempt_at <= NOW()
+                  AND c.saved_at <= NOW() - make_interval(secs => $2)
+                  AND {shard}
+                ORDER BY c.next_attempt_at
+                LIMIT $1
+                FOR UPDATE OF c SKIP LOCKED
+            )
+            UPDATE unfinished_completions u
+            SET attempts = u.attempts + 1,
+                next_attempt_at = NOW() + make_interval(secs => LEAST(60, power(2, u.attempts)))
+            FROM due
+            WHERE u.ctid = ANY(ARRAY(SELECT row FROM due))
+              AND u.ctid = due.row
+            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts,
+                      due.run_live
+            "#,
+        shard = shard_predicate("w", 3),
+        live = STILL_LIVE,
+    )
 }
 
 /// Where an activation of a run stands, for a question it carried.
@@ -3906,29 +3948,7 @@ impl WorkflowExecutionRepository {
             params: (los, his, min, max),
             pools,
         } = self.owned_scope();
-        let sql = format!(
-            r#"
-            UPDATE unfinished_completions u
-            SET attempts = u.attempts + 1,
-                next_attempt_at = NOW() + make_interval(secs => LEAST(60, power(2, u.attempts)))
-            FROM (
-                SELECT c.execution_id, COALESCE({live}, FALSE) AS run_live
-                FROM unfinished_completions c
-                LEFT JOIN workflow_executions w ON w.execution_id = c.execution_id
-                WHERE c.next_attempt_at <= NOW()
-                  AND c.saved_at <= NOW() - make_interval(secs => $2)
-                  AND {shard}
-                ORDER BY c.next_attempt_at
-                LIMIT $1
-                FOR UPDATE OF c SKIP LOCKED
-            ) AS due
-            WHERE u.execution_id = due.execution_id
-            RETURNING u.execution_id, u.activation_seq, u.organization_id, u.request, u.attempts,
-                      due.run_live
-            "#,
-            shard = shard_predicate("w", 3),
-            live = STILL_LIVE,
-        );
+        let sql = take_unfinished_completions_sql();
         let mut taken = Vec::new();
         for &pool in &pools {
             let rows: Vec<UnfinishedCompletionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
