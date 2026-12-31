@@ -218,7 +218,8 @@ static FAILED_WHILE_DOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// one to a down database does (its pool points at a socket that does not
 /// exist), or waited out the pool.
 pub fn failed_because_down(message: &str) -> bool {
-    any_down() && failed_on_a_connection(message)
+    // A down database's pool points at a socket that does not exist.
+    any_down() && (message.contains("No such file or directory") || failed_on_a_connection(message))
 }
 
 /// Whether a request failed with `message` failed on its connection to a
@@ -226,8 +227,7 @@ pub fn failed_because_down(message: &str) -> bool {
 /// not a database has been found down yet, as in the second before its
 /// health check notices.
 pub fn failed_on_a_connection(message: &str) -> bool {
-    const CONNECTION_FAILED: [&str; 3] = [
-        "No such file or directory",
+    const CONNECTION_FAILED: [&str; 2] = [
         "pool timed out while waiting for an open connection",
         "error communicating with database",
     ];

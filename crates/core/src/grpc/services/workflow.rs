@@ -267,6 +267,29 @@ pub const RETRY_MARKER: &str = "x-orcher-retry";
 /// back here before any could.
 pub const NOT_DELIVERED: &str = "not-delivered";
 
+/// The metadata on an answer that carries an error a worker's handler
+/// returned, as it returned it, with [`FROM_A_HANDLER`]'s value: whatever
+/// its text says, it is the handler's, and no database's, so the engine
+/// never answers it as a database failure.
+pub const FROM_HANDLER_MARKER: &str = "x-orcher-from-handler";
+
+/// [`FROM_HANDLER_MARKER`]'s value.
+pub const FROM_A_HANDLER: &str = "query";
+
+/// The answer to a query whose handler returned the error `message`.
+fn query_handler_failed(message: &str) -> Status {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert(
+        FROM_HANDLER_MARKER,
+        tonic::metadata::MetadataValue::from_static(FROM_A_HANDLER),
+    );
+    Status::with_metadata(
+        tonic::Code::Internal,
+        format!("Query handler error: {message}"),
+        metadata,
+    )
+}
+
 impl WorkflowService {
     /// Create a new WorkflowService
     ///
@@ -2735,7 +2758,7 @@ impl WorkflowServiceTrait for WorkflowService {
                     error = %msg,
                     "Query handler returned error"
                 );
-                Err(Status::internal(format!("Query handler error: {}", msg)))
+                Err(query_handler_failed(&msg))
             }
             None => Err(Status::internal("Query result was empty")),
         }
