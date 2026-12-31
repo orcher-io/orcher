@@ -142,6 +142,75 @@ const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 10;
 /// Longer than queries because updates may perform real work
 const DEFAULT_UPDATE_TIMEOUT_SECS: u64 = 30;
 
+/// How long after a run continued as new an update it answered is still
+/// answered from its journal when asked again of its successor: past the
+/// time a caller keeps asking again.
+const REPEAT_ANSWERED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How many runs continued as new, one from another, an update asked again
+/// is looked for in, its own run's predecessors.
+const REPEAT_RUNS_LOOKED_AT: usize = 64;
+
+/// A run as stored.
+type StoredRun = orcher_storage::schema::types::WorkflowExecution;
+
+/// What an update asked under an id its run may know already is.
+#[derive(Debug, Clone)]
+enum Repeat {
+    /// The run does not know it: it runs.
+    New,
+    /// Answered: its journaled answer.
+    Answered(orcher_proto::orcher::v1::UpdateResult),
+    /// Recorded as carried, by this activation while one carries it still:
+    /// it waits for that answer.
+    Carried(Option<i64>),
+}
+
+/// The response to the update `update_id` of type `update_type` answered
+/// `result`.
+fn update_response(
+    update_id: String,
+    update_type: &str,
+    result: orcher_proto::orcher::v1::UpdateResult,
+) -> Result<Response<UpdateWorkflowResponse>, Status> {
+    match result.result {
+        Some(orcher_proto::orcher::v1::update_result::Result::Answer(answer)) => {
+            info!(
+                update_id = %update_id,
+                update_type = %update_type,
+                result_size = answer.len(),
+                "Update completed successfully"
+            );
+            Ok(Response::new(UpdateWorkflowResponse {
+                update_id,
+                outcome: Some(
+                    orcher_proto::orcher::v1::update_workflow_response::Outcome::Result(answer),
+                ),
+            }))
+        }
+        Some(orcher_proto::orcher::v1::update_result::Result::ErrorMessage(msg)) => {
+            warn!(
+                update_id = %update_id,
+                update_type = %update_type,
+                error = %msg,
+                "Update handler returned error"
+            );
+            Ok(Response::new(UpdateWorkflowResponse {
+                update_id,
+                outcome: Some(
+                    orcher_proto::orcher::v1::update_workflow_response::Outcome::Failure(
+                        orcher_proto::orcher::v1::Failure {
+                            message: msg,
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            }))
+        }
+        None => Err(Status::internal("Update result was empty")),
+    }
+}
+
 /// WorkflowService gRPC implementation
 ///
 /// Handles client requests for workflow management operations.
@@ -471,6 +540,91 @@ impl WorkflowService {
     /// `UpdateCompleted`), 0 for none. Read from the journal, so an update
     /// answered on any engine counts; this engine's own record stands in
     /// when the journal can't be read.
+    /// What the update `update_id`, asked of `run` again under its id with
+    /// none waiting for it here, already is. Its record as carried first,
+    /// then the journal: the record is deleted in the transaction that
+    /// journals the answer, so a record seen gone has its answer, if any, in
+    /// the journal read after. A run continued as new keeps answering the
+    /// updates its earlier runs answered, for as long as their callers may
+    /// still be asking again. A read that fails leaves the caller to ask
+    /// again later rather than risk running the update twice.
+    async fn repeat_of(&self, run: &StoredRun, update_id: &str) -> Result<Repeat, Status> {
+        let Some(journal) = &self.journal_repository else {
+            return Ok(Repeat::New);
+        };
+        let unreadable = |e: orcher_common::error::OrcherError| {
+            warn!(error = %e, update_id, "Could not look up an update asked again under its id");
+            Status::unavailable(format!("Could not look up update {update_id:?}: {e}"))
+        };
+        match self
+            .workflow_execution_repository
+            .carried_update(&run.execution_id, update_id)
+            .await
+        {
+            Ok(Some(activation)) => return Ok(Repeat::Carried(activation)),
+            Ok(None) => {}
+            Err(e) => return Err(unreadable(e)),
+        }
+        let mut run = std::borrow::Cow::Borrowed(run);
+        for _ in 0..=REPEAT_RUNS_LOOKED_AT {
+            if let Some((_, payload)) = journal
+                .update_completed(&run.id.to_string(), &run.execution_id, update_id)
+                .await
+                .map_err(unreadable)?
+            {
+                return Ok(Repeat::Answered(
+                    crate::grpc::services::update_dispatch::result_from_journal(
+                        update_id, &payload,
+                    ),
+                ));
+            }
+            match self.continued_from(&run).await.map_err(unreadable)? {
+                Some(earlier) => run = std::borrow::Cow::Owned(earlier),
+                None => break,
+            }
+        }
+        Ok(Repeat::New)
+    }
+
+    /// The run `run` was continued as new from, if it ended so recently
+    /// that a caller of an update it answered may still be asking again.
+    /// A retry also starts a successor of a run it marks `restarted_fresh`,
+    /// but from the workflow's start, without what that run did: only a run
+    /// whose journal ends by continuing as new counts.
+    async fn continued_from(
+        &self,
+        run: &StoredRun,
+    ) -> orcher_common::error::OrcherResult<Option<StoredRun>> {
+        let (Some(parent), Some(journal)) = (&run.parent_execution_id, &self.journal_repository)
+        else {
+            return Ok(None);
+        };
+        let Some(earlier) = self
+            .workflow_execution_repository
+            .find_by_execution_id(parent)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let recent = earlier.completed_at.is_some_and(|ended| {
+            jiff::Timestamp::now().duration_since(ended.into())
+                < jiff::SignedDuration::try_from(REPEAT_ANSWERED_FOR).unwrap_or_default()
+        });
+        if earlier.status != "restarted_fresh"
+            || earlier.workflow_id != run.workflow_id
+            || earlier.namespace != run.namespace
+            || earlier.organization_id != run.organization_id
+            || !recent
+        {
+            return Ok(None);
+        }
+        let continued = journal
+            .last_entry_type(&earlier.id.to_string(), &earlier.execution_id)
+            .await?
+            .is_some_and(|last| last == "WorkflowExecutionRestartedFresh");
+        Ok(continued.then_some(earlier))
+    }
+
     async fn last_answered_update(&self, workflow_id: &str, execution_id: &str) -> i64 {
         let here = self.pending_updates.last_answered(execution_id);
         let Some(journal) = &self.journal_repository else {
@@ -2692,6 +2846,30 @@ impl WorkflowServiceTrait for WorkflowService {
             }
         }
 
+        // An update asked again under the id it was asked by is the same
+        // update: answered already, it is answered from the run's journal,
+        // and sent out already, it waits for that answer. Only an id the
+        // run does not know runs as a new update. Looked up before the
+        // run's state, so a run that has ended since still answers.
+        let repeat = if req.update_id.is_empty()
+            || self
+                .pending_updates
+                .waiting(&execution.execution_id, &req.update_id)
+                .is_some()
+        {
+            Repeat::New
+        } else {
+            self.repeat_of(&execution, &req.update_id).await?
+        };
+        if let Repeat::Answered(result) = repeat {
+            debug!(
+                update_id = %req.update_id,
+                execution_id = %execution.execution_id,
+                "Update asked again under its id: answered from the journal"
+            );
+            return update_response(req.update_id.clone(), &req.update_type, result);
+        }
+
         // Verify workflow is in a mutable state (running, pending, or waiting)
         if execution.status != "running"
             && execution.status != "pending"
@@ -2733,6 +2911,12 @@ impl WorkflowServiceTrait for WorkflowService {
         let mut leaving = self
             .pending_updates
             .leaving(&execution.execution_id, &update_id);
+        // Sent out before, under this id, by an earlier caller: it waits for
+        // that activation's answer, and goes out with no other.
+        if let Repeat::Carried(activation) = repeat {
+            self.pending_updates
+                .carried_elsewhere(&execution.execution_id, &update_id, activation);
+        }
 
         debug!(
             update_id = %update_id,
@@ -2898,43 +3082,7 @@ impl WorkflowServiceTrait for WorkflowService {
             )));
         };
 
-        // Map to response
-        match update_result.result {
-            Some(orcher_proto::orcher::v1::update_result::Result::Answer(answer)) => {
-                info!(
-                    update_id = %update_id,
-                    update_type = %req.update_type,
-                    result_size = answer.len(),
-                    "Update completed successfully"
-                );
-                Ok(Response::new(UpdateWorkflowResponse {
-                    update_id,
-                    outcome: Some(
-                        orcher_proto::orcher::v1::update_workflow_response::Outcome::Result(answer),
-                    ),
-                }))
-            }
-            Some(orcher_proto::orcher::v1::update_result::Result::ErrorMessage(msg)) => {
-                warn!(
-                    update_id = %update_id,
-                    update_type = %req.update_type,
-                    error = %msg,
-                    "Update handler returned error"
-                );
-                Ok(Response::new(UpdateWorkflowResponse {
-                    update_id,
-                    outcome: Some(
-                        orcher_proto::orcher::v1::update_workflow_response::Outcome::Failure(
-                            orcher_proto::orcher::v1::Failure {
-                                message: msg,
-                                ..Default::default()
-                            },
-                        ),
-                    ),
-                }))
-            }
-            None => Err(Status::internal("Update result was empty")),
-        }
+        update_response(update_id, &req.update_type, update_result)
     }
 
     async fn batch_cancel_workflow(

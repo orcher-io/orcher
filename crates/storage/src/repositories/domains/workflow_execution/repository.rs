@@ -7097,6 +7097,31 @@ impl WorkflowExecutionRepository {
         carry_updates_on(&mut conn, execution_id, activation, updates).await
     }
 
+    /// The record of the update `update_id` of the run `execution_id` as
+    /// carried (V133): `None` when there is none, else the last activation
+    /// that carried it, `None` inside once that one was handed back unrun
+    /// and an earlier one may still run it.
+    pub async fn carried_update(
+        &self,
+        execution_id: &str,
+        update_id: &str,
+    ) -> OrcherResult<Option<Option<i64>>> {
+        for pool in self.pools_for_execution(execution_id) {
+            let found: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT activation FROM carried_updates WHERE execution_id = $1 AND update_id = $2",
+            )
+            .bind(execution_id)
+            .bind(update_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to read carried updates: {e}")))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether the update `update_id` of the run `execution_id` is recorded
     /// as carried by an activation, and not answered: its record goes in the
     /// transaction that journals its answer.

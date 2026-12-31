@@ -471,6 +471,27 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         }
     }
 
+    /// `id` of the run `execution_id`, just asked here again, is recorded
+    /// with the run as carried by an activation, `activation` when one
+    /// carries it still (see `carried_update`): an earlier caller asked it,
+    /// here or on another engine, and its worker may have it. It waits for
+    /// that activation's answer rather than going out with another, and it
+    /// does not move.
+    pub fn carried_elsewhere(&self, execution_id: &str, id: &str, activation: Option<i64>) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            if pending.answered {
+                return;
+            }
+            pending.carried_once = true;
+            if pending.carried_in.is_none() {
+                pending.carried_in = activation;
+            }
+        }
+    }
+
     /// Forget that an activation carried `id` of the run `execution_id`:
     /// every one that did was handed back unrun, so no worker may run it.
     pub fn forget_carried(&self, execution_id: &str, id: &str) {

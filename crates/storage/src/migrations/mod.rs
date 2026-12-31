@@ -621,6 +621,10 @@ pub mod sql {
         /// the question waits, and the updates its activations carried.
         pub const V133_QUESTION_ANSWERS: &str =
             include_str!("sql/postgres/V133__question_answers.sql");
+        /// V135 — a run's UpdateCompleted entry for one update id, found by
+        /// index.
+        pub const V135_JOURNAL_UPDATE_COMPLETED_BY_ID: &str =
+            include_str!("sql/postgres/V135__journal_update_completed_by_id.sql");
     }
 }
 
