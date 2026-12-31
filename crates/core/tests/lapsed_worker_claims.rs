@@ -1602,3 +1602,65 @@ async fn every_task_a_dead_worker_was_running_is_timed_out_not_just_one_batch() 
 
     cleanup(&pool, &[id, lapsed_id], &[&disconnected, &lapsed]).await;
 }
+
+/// A task attempt started here is timed out when its start-to-close deadline
+/// passes, not at the timeout watcher's next sweep and grace: with a sweep an
+/// hour off, a one-second timeout still ends the attempt, and it is retried,
+/// within moments of the second.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_started_here_is_timed_out_at_its_deadline_not_at_the_next_sweep() {
+    let pool = pool().await;
+    let store = Arc::new(PgMatchingStore::new(pool.clone()));
+    let engine = engine_with(&pool, None, Some(store.clone()), false, None).await;
+    let watcher = TimeoutWatcher::new(
+        pool.clone(),
+        TimeoutWatcherConfig {
+            poll_interval_secs: 3600,
+            ..TimeoutWatcherConfig::default()
+        },
+    );
+    let watching = watcher.start();
+    // The first sweep runs at once; the next is an hour off.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let worker = process(None);
+    offered_task(&pool, &store, id, &execution_id, &task_queue, "charge").await;
+    sqlx::query(
+        "UPDATE task_executions SET start_to_close_timeout_secs = 1 \
+         WHERE workflow_id = $1 AND task_id = 'charge'",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("give the task a one-second timeout");
+    let taken = take_task(&engine.service, &task_queue, &worker).await;
+    assert_eq!(taken.task_id, "charge");
+    let started = Instant::now();
+
+    loop {
+        let charged = attempts(&pool, id, "charge").await;
+        if charged.len() == 2 {
+            assert_eq!(charged[0].1, "timed_out");
+            assert_eq!(charged[0].2.as_deref(), Some("TimeoutError"));
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the task was not timed out within moments of its deadline: {charged:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let waited = started.elapsed();
+    eprintln!("timed out {waited:?} after it started, under a one-second timeout");
+    assert!(
+        waited >= Duration::from_secs(1),
+        "timed out before its deadline"
+    );
+
+    watcher.stop().await;
+    let _ = watching.await;
+    cleanup(&pool, &[id], &[&worker]).await;
+}

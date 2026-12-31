@@ -229,6 +229,9 @@ impl EagerReturn {
             identity = %self.identity,
             "EAGER_DISPATCH: task started for the completing worker with its schedule"
         );
+        // Timed out at its deadline, not at the next sweep. Kept even if the
+        // transaction does not commit: read then, the attempt is not running.
+        crate::retries::task_deadlines::started(&started, self.auto_heartbeat_timeout_secs);
         self.lock().started.push(EagerStart {
             task: started,
             token,

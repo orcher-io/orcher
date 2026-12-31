@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::retry_scheduler::{RetryOutcome, TaskRetryScheduler};
+use super::task_deadlines;
 use super::task_failure;
 use crate::workflows::{WorkflowRetryDecision, WorkflowRetryPolicy, WorkflowRetryPolicyEvaluator};
 use jiff::SignedDuration;
@@ -120,6 +121,7 @@ pub struct TimeoutWatcher {
 impl TimeoutWatcher {
     /// Create a new timeout watcher
     pub fn new(pool: PgPool, config: TimeoutWatcherConfig) -> Self {
+        task_deadlines::set_heartbeat_grace(config.grace_period_secs.max(0) as u64);
         Self {
             pool: pool.clone(),
             config,
@@ -221,14 +223,40 @@ impl TimeoutWatcher {
     async fn run_loop(&self) -> OrcherResult<()> {
         info!("Timeout watcher loop started");
 
+        let interval = Duration::from_secs(self.config.poll_interval_secs);
+        let mut next_sweep = tokio::time::Instant::now();
+        let mut next_hand_out = tokio::time::Instant::now();
         while self.is_running() {
-            if let Err(e) = self.check_timeouts().await {
-                error!("Error checking timeouts: {}", e);
+            if tokio::time::Instant::now() >= next_sweep {
+                if let Err(e) = self.check_timeouts().await {
+                    error!("Error checking timeouts: {}", e);
+                }
+                next_sweep = tokio::time::Instant::now() + interval;
             }
 
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(self.config.poll_interval_secs)) => {}
-                _ = self.stop_signal.notified() => {}
+            // The next sweep, or the deadline of an attempt started here
+            // passing before it, or a nearer deadline being kept meanwhile.
+            let deadline = tokio::select! {
+                _ = tokio::time::sleep_until(next_sweep) => false,
+                _ = async {
+                    match task_deadlines::earliest() {
+                        Some(due) => tokio::time::sleep_until(due.max(next_hand_out)).await,
+                        None => std::future::pending().await,
+                    }
+                } => true,
+                _ = task_deadlines::nearer() => continue,
+                _ = self.stop_signal.notified() => false,
+            };
+            if deadline {
+                let due = task_deadlines::take_due();
+                if !due.is_empty() {
+                    match self.time_out_due(&due).await {
+                        Ok(0) => {}
+                        Ok(count) => debug!(count, "Timed out task attempts at their deadline"),
+                        Err(e) => warn!(error = %e, "Timing out tasks at their deadline failed"),
+                    }
+                    next_hand_out = tokio::time::Instant::now() + task_deadlines::DUE_GAP;
+                }
             }
         }
 
@@ -529,6 +557,88 @@ impl TimeoutWatcher {
             }
         }
 
+        Ok(count)
+    }
+
+    /// Time out those of the attempts `due`, started here, whose deadline
+    /// has passed: start-to-close counted from their start, which this
+    /// engine wrote, or heartbeat with the grace, as the sweep reads it. Each
+    /// is read from its workflow's database, and a database that is down is
+    /// skipped: the sweep finds its attempts once it is back. Returns how
+    /// many were timed out.
+    async fn time_out_due(&self, due: &[(Uuid, Uuid)]) -> OrcherResult<usize> {
+        let sql = r#"
+            SELECT id, organization_id, task_id, task_type, workflow_id, execution_id,
+                   task_queue, namespace, service_identity, attempt_number, status,
+                   scheduled_at, started_at, completed_at, task_token,
+                   schedule_to_start_timeout_secs, start_to_close_timeout_secs,
+                   heartbeat_timeout_secs, input, result, error_message, error_type,
+                   error_details, retry_policy, headers, metadata,
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority,
+                   ($4 AND start_to_close_timeout_secs IS NOT NULL
+                    AND started_at + make_interval(secs => start_to_close_timeout_secs) <= $2)
+                       AS start_to_close
+            FROM task_executions
+            WHERE id = ANY($1)
+              AND status = 'started'
+              AND started_at IS NOT NULL
+              AND (
+                  ($4 AND start_to_close_timeout_secs IS NOT NULL
+                   AND started_at + make_interval(secs => start_to_close_timeout_secs) <= $2)
+                  OR ($5 AND COALESCE(heartbeat_timeout_secs, auto_heartbeat_timeout_secs) IS NOT NULL
+                   AND COALESCE(last_heartbeat_at, started_at)
+                       + make_interval(secs => COALESCE(heartbeat_timeout_secs, auto_heartbeat_timeout_secs))
+                       + make_interval(secs => $3) <= $2)
+              )
+            "#;
+        let now = Timestamptz::now();
+        let mut by_pool: Vec<(&PgPool, Vec<Uuid>)> = Vec::new();
+        for (id, workflow_id) in due {
+            let pool = self.pool_for(*workflow_id);
+            match by_pool.iter_mut().find(|(p, _)| std::ptr::eq(*p, pool)) {
+                Some((_, ids)) => ids.push(*id),
+                None => by_pool.push((pool, vec![*id])),
+            }
+        }
+        let mut count = 0;
+        for (pool, ids) in by_pool {
+            if !database_health::answers(pool) {
+                continue;
+            }
+            let rows = sqlx::query_as::<_, DueTaskRow>(sql)
+                .bind(&ids)
+                .bind(now)
+                .bind(self.config.grace_period_secs as f64)
+                .bind(self.config.enable_start_to_close)
+                .bind(self.config.enable_heartbeat)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to read tasks past their deadline: {e}"))
+                })?;
+            for DueTaskRow {
+                task,
+                start_to_close,
+            } in rows
+            {
+                let kind = if start_to_close {
+                    "StartToClose"
+                } else {
+                    "Heartbeat"
+                };
+                let task = TaskExecution::from(task);
+                info!(
+                    task_id = %task.task_id,
+                    attempt = task.attempt_number,
+                    timeout_type = kind,
+                    "Timing out a task at its deadline"
+                );
+                match self.handle_timeout(task, kind).await {
+                    Ok(()) => count += 1,
+                    Err(e) => error!("Failed to time out a task at its deadline: {}", e),
+                }
+            }
+        }
         Ok(count)
     }
 
@@ -1440,6 +1550,15 @@ pub struct TimeoutStatistics {
 // ================================================================================================
 // DATABASE TYPES
 // ================================================================================================
+
+/// An attempt read at its deadline, and whether it was its start-to-close
+/// deadline that passed (otherwise its heartbeat one).
+#[derive(Debug, sqlx::FromRow)]
+struct DueTaskRow {
+    #[sqlx(flatten)]
+    task: TaskExecutionRow,
+    start_to_close: bool,
+}
 
 #[derive(Debug, sqlx::FromRow)]
 struct TaskExecutionRow {

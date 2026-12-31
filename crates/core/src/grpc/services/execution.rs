@@ -2894,7 +2894,9 @@ impl ExecutionService {
             )
             .await
         {
-            Ok(_) => {
+            Ok(started) => {
+                // Timed out at its deadline, not at the next sweep.
+                crate::retries::task_deadlines::started(&started, auto_heartbeat_timeout_secs);
                 info!(
                     task_execution_id = %id,
                     service_identity = %identity,

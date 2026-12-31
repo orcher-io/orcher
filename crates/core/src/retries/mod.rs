@@ -14,6 +14,9 @@ pub mod cancelled_before_start;
 
 pub(crate) mod task_failure;
 
+/// The deadlines of the task attempts this engine started
+pub mod task_deadlines;
+
 /// Task timeout watcher
 pub mod timeout_watcher;
 
