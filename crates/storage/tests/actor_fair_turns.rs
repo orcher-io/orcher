@@ -1,0 +1,252 @@
+//! Turns between organizations for actor operations (#403).
+//!
+//! A worker that serves every organization takes turns between the
+//! organizations with operations waiting for its handlers, as workflow and
+//! task claims take turns between fairness keys, so one organization's deep
+//! backlog no longer takes every claim ahead of another's. One claim in
+//! [`OLDEST_FIRST_EVERY`] still takes the oldest operation, whatever its
+//! organization, and a worker naming an organization takes only its own.
+//!
+//! Requires PostgreSQL. Run with:
+//!
+//! ```bash
+//! export TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/orcher_test"
+//! cargo test -p orcher-storage --test actor_fair_turns -- --ignored --test-threads=1
+//! ```
+
+use orcher_storage::repositories::domains::actor::{
+    ActorReadyOperationRepository, ReadyOperationRow,
+};
+use orcher_storage::repositories::starvation::OLDEST_FIRST_EVERY;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const NAMESPACE: &str = "default";
+
+async fn pool() -> PgPool {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+        "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+    });
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+    pool
+}
+
+/// An actor of its own, so that each test reads only its operations.
+fn actor() -> String {
+    format!("fair-{}", Uuid::new_v4().simple())
+}
+
+/// Offer `n` operations of `organization_id` to `actor`'s handler, at
+/// `priority`, oldest first.
+async fn offer(
+    repo: &ActorReadyOperationRepository,
+    actor: &str,
+    organization_id: Option<Uuid>,
+    priority: i32,
+    n: usize,
+) {
+    for _ in 0..n {
+        repo.offer(&ReadyOperationRow {
+            operation_id: Uuid::new_v4().to_string(),
+            owner_node: "node".to_string(),
+            organization_id,
+            namespace: NAMESPACE.to_string(),
+            actor_name: actor.to_string(),
+            operation: "op".to_string(),
+            key: Uuid::new_v4().to_string(),
+            payload: Vec::new(),
+            mode: 0,
+            execution_id: Uuid::new_v4().to_string(),
+            metadata: Default::default(),
+            priority,
+            seq: None,
+        })
+        .await
+        .expect("offer");
+    }
+}
+
+fn handlers(actor: &str) -> Vec<(String, String)> {
+    vec![(actor.to_string(), "op".to_string())]
+}
+
+/// The organizations of `n` claims of one operation each, by a worker
+/// serving every organization.
+async fn claim_one_by_one(
+    repo: &ActorReadyOperationRepository,
+    actor: &str,
+    n: usize,
+) -> Vec<Option<Uuid>> {
+    let mut taken = Vec::new();
+    for _ in 0..n {
+        let rows = repo
+            .claim(None, NAMESPACE, &handlers(actor), &[], 1)
+            .await
+            .expect("claim");
+        assert!(rows.len() <= 1, "a claim of one took {}", rows.len());
+        taken.extend(rows.into_iter().map(|row| row.organization_id));
+    }
+    taken
+}
+
+async fn cleanup(pool: &PgPool, actor: &str) {
+    for table in ["actor_ready_operations", "actor_key_holders"] {
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE actor_name = $1"
+        )))
+        .bind(actor)
+        .execute(pool)
+        .await;
+    }
+}
+
+/// With one organization's backlog ten times another's, and older, a worker
+/// serving both takes them in turns: the small one is served whole within
+/// about twice its size, not after the large one's backlog.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_deep_backlog_takes_turns_with_a_small_one() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let (large, small) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+    offer(&repo, &actor, large, 0, 100).await;
+    offer(&repo, &actor, small, 0, 10).await;
+
+    let taken = claim_one_by_one(&repo, &actor, 22).await;
+    let of_small = taken.iter().filter(|o| **o == small).count();
+    assert_eq!(of_small, 10, "the small backlog waited: {taken:?}");
+    // Each turn alternates while both have operations; the one claim in
+    // OLDEST_FIRST_EVERY that takes the oldest takes the large one's.
+    assert_ne!(taken[0], taken[1], "no turns: {taken:?}");
+
+    cleanup(&pool, &actor).await;
+}
+
+/// A claim of several splits them between the organizations as that many
+/// claims of one would.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_claim_of_several_is_shared_between_organizations() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let (large, small) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+    offer(&repo, &actor, large, 0, 100).await;
+    offer(&repo, &actor, small, 0, 10).await;
+
+    let rows = repo
+        .claim(None, NAMESPACE, &handlers(&actor), &[], 10)
+        .await
+        .expect("claim");
+    assert_eq!(rows.len(), 10);
+    let of_small = rows.iter().filter(|r| r.organization_id == small).count();
+    assert_eq!(of_small, 5, "shares: {of_small} of 10");
+
+    // What one organization's share did not find is topped up from the
+    // others': nothing is left waiting while the claim has room.
+    let rows = repo
+        .claim(None, NAMESPACE, &handlers(&actor), &[], 20)
+        .await
+        .expect("claim");
+    assert_eq!(rows.len(), 20);
+    assert_eq!(
+        rows.iter().filter(|r| r.organization_id == small).count(),
+        5,
+        "the small one's last 5, the rest the large one's"
+    );
+
+    cleanup(&pool, &actor).await;
+}
+
+/// Turns never pass over priority, and one claim in OLDEST_FIRST_EVERY
+/// still takes the oldest operation, whatever its organization.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn turns_keep_priority_and_the_oldest_first_claim() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let (old, busy, other) = (
+        Some(Uuid::new_v4()),
+        Some(Uuid::new_v4()),
+        Some(Uuid::new_v4()),
+    );
+    offer(&repo, &actor, old, 0, 1).await;
+    offer(&repo, &actor, busy, 5, 2 * OLDEST_FIRST_EVERY as usize).await;
+    offer(&repo, &actor, other, 5, 2 * OLDEST_FIRST_EVERY as usize).await;
+
+    let taken = claim_one_by_one(&repo, &actor, OLDEST_FIRST_EVERY as usize).await;
+    assert!(
+        !taken[..OLDEST_FIRST_EVERY as usize - 1].contains(&old),
+        "a lower priority went before its turn: {taken:?}"
+    );
+    assert_eq!(taken[OLDEST_FIRST_EVERY as usize - 1], old);
+    let of_busy = taken.iter().filter(|o| **o == busy).count();
+    assert!(
+        (4..=5).contains(&of_busy),
+        "two organizations at one priority alternate: {taken:?}"
+    );
+
+    cleanup(&pool, &actor).await;
+}
+
+/// A worker naming an organization takes only that organization's
+/// operations, and with one organization waiting the order is as before:
+/// highest priority, then oldest.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn one_organization_is_served_in_its_plain_order() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let (ours, theirs) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+    offer(&repo, &actor, ours, 0, 3).await;
+    offer(&repo, &actor, ours, 2, 3).await;
+    offer(&repo, &actor, theirs, 9, 3).await;
+
+    let rows = repo
+        .claim(ours, NAMESPACE, &handlers(&actor), &[], 10)
+        .await
+        .expect("claim");
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| r.organization_id == ours));
+    let priorities: Vec<i32> = rows.iter().map(|r| r.priority).collect();
+    assert_eq!(priorities, [2, 2, 2, 0, 0, 0]);
+    let seqs: Vec<i64> = rows.iter().map(|r| r.seq.unwrap()).collect();
+    assert!(seqs[..3].is_sorted() && seqs[3..].is_sorted(), "{seqs:?}");
+
+    // Only theirs left: a worker serving every organization takes them in
+    // order, as before turns.
+    let rows = repo
+        .claim(None, NAMESPACE, &handlers(&actor), &[], 10)
+        .await
+        .expect("claim");
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r.organization_id == theirs));
+
+    cleanup(&pool, &actor).await;
+}
+
+/// Operations invoked without an organization take their turn under the
+/// empty key, beside an organization's.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn operations_without_an_organization_take_turns_too() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = actor();
+    let some = Some(Uuid::new_v4());
+    offer(&repo, &actor, some, 0, 20).await;
+    offer(&repo, &actor, None, 0, 4).await;
+
+    let taken = claim_one_by_one(&repo, &actor, 9).await;
+    assert_eq!(taken.iter().filter(|o| o.is_none()).count(), 4, "{taken:?}");
+
+    cleanup(&pool, &actor).await;
+}

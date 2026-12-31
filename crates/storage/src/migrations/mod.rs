@@ -621,6 +621,12 @@ pub mod sql {
         /// the question waits, and the updates its activations carried.
         pub const V133_QUESTION_ANSWERS: &str =
             include_str!("sql/postgres/V133__question_answers.sql");
+
+        /// V137 — actor operations waiting for a worker, by organization,
+        /// for the turns a worker serving every organization takes between
+        /// them.
+        pub const V137_ACTOR_OPERATIONS_BY_ORGANIZATION: &str =
+            include_str!("sql/postgres/V137__actor_operations_by_organization.sql");
     }
 }
 

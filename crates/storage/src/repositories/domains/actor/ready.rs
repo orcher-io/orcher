@@ -91,6 +91,48 @@ pub struct ActorReadyOperationRepository {
     /// Which claims take the oldest operations whatever their priority; see
     /// [`crate::repositories::starvation`].
     guard: crate::repositories::starvation::StarvationGuard,
+    /// Whose turn it is among the organizations, for workers serving every
+    /// one; shared by the repository's clones.
+    turns: std::sync::Arc<crate::repositories::fair_turns::FairTurns>,
+}
+
+/// What a claim may take, as [`ActorReadyOperationRepository::claim_for`]
+/// was asked.
+struct Claim<'a> {
+    namespace: &'a str,
+    actors: &'a [&'a str],
+    operations: &'a [&'a str],
+    live_owners: &'a [String],
+    taken_by: &'a TakenBy,
+}
+
+/// Which operations a claim takes first.
+#[derive(Clone, Copy)]
+enum Pick<'a> {
+    /// Highest priority first, then oldest.
+    Plain,
+    /// Oldest first, whatever the priority.
+    Oldest,
+    /// So many of each organization's, by its key.
+    Shares(&'a [(String, usize)]),
+}
+
+/// The key an organization's operations are counted under, as the fairness
+/// gate counts its work: its id, or the empty key for none.
+fn organization_key(organization_id: Option<Uuid>) -> String {
+    crate::repositories::handout_gate::effective_key(None, organization_id)
+}
+
+/// The turns of workers with the same handlers are kept together: those
+/// handlers, in order, as one name.
+fn handlers_queue(handlers: &[(String, String)]) -> String {
+    let mut names: Vec<String> = handlers
+        .iter()
+        .map(|(a, o)| format!("{a}\u{1f}{o}"))
+        .collect();
+    names.sort();
+    names.dedup();
+    names.join("\u{1e}")
 }
 
 impl ActorReadyOperationRepository {
@@ -100,6 +142,7 @@ impl ActorReadyOperationRepository {
         Self {
             pool,
             guard: Default::default(),
+            turns: Default::default(),
         }
     }
 
@@ -171,6 +214,18 @@ impl ActorReadyOperationRepository {
     /// [`claim`](Self::claim) for the poll `taken_by` names, recorded with
     /// each operation claimed (see [`lost`](Self::lost)). A poll naming no
     /// worker records nothing.
+    ///
+    /// A worker that names no organization serves every one, and with more
+    /// than one organization's operations waiting for its handlers it takes
+    /// turns between them (#403), as workflow and task claims take turns
+    /// between fairness keys ([`crate::repositories::fair_turns`]), each
+    /// organization at weight 1: a claim of several splits them as that many
+    /// claims of one would, then tops up from the plain order what an
+    /// organization's turn did not find. One claim in
+    /// [`OLDEST_FIRST_EVERY`](crate::repositories::starvation::OLDEST_FIRST_EVERY)
+    /// still takes the oldest operations whatever their organization or
+    /// priority, so nothing starves. A worker naming an organization takes
+    /// only its operations, as before.
     pub async fn claim_for(
         &self,
         organization_id: Option<Uuid>,
@@ -185,15 +240,233 @@ impl ActorReadyOperationRepository {
         }
         let actors: Vec<&str> = handlers.iter().map(|(a, _)| a.as_str()).collect();
         let operations: Vec<&str> = handlers.iter().map(|(_, o)| o.as_str()).collect();
-        // One claim in N takes the oldest operations whatever their priority,
-        // so lower priorities are never starved. The rows are only those
-        // waiting for a worker, a handful per handler, so ordering them by age
-        // alone costs no more than by priority.
+        // One claim in N takes the oldest operations whatever their priority
+        // or organization, so lower priorities are never starved. The rows
+        // are only those waiting for a worker, a handful per handler, so
+        // ordering them by age alone costs no more than by priority.
         let oldest_first = self.guard.oldest_first();
-        let order = if oldest_first {
-            "seq"
+        let claim = Claim {
+            namespace,
+            actors: &actors,
+            operations: &operations,
+            live_owners,
+            taken_by,
+        };
+        let turns_of = handlers_queue(handlers);
+        let shares = if organization_id.is_none() && !oldest_first {
+            self.organization_shares(&claim, &turns_of, limit).await?
         } else {
-            "priority DESC, seq"
+            None
+        };
+        let mut rows = Vec::new();
+        if let Some(shares) = &shares {
+            rows = self
+                .take(&claim, organization_id, Pick::Shares(shares), limit)
+                .await?;
+            for (key, _) in shares {
+                if !rows.iter().any(|row| organization_key(row.3) == *key) {
+                    self.turns.found_none(None, namespace, &turns_of, key);
+                }
+            }
+        }
+        let left = limit - rows.len() as i64;
+        if left > 0 {
+            let order = if oldest_first {
+                Pick::Oldest
+            } else {
+                Pick::Plain
+            };
+            rows.extend(self.take(&claim, organization_id, order, left).await?);
+        }
+        if organization_id.is_none() {
+            for row in &rows {
+                self.turns
+                    .served(None, namespace, &turns_of, &organization_key(row.3), None);
+            }
+        }
+        // RETURNING keeps no order.
+        if oldest_first {
+            rows.sort_by_key(|row| row.0);
+        } else {
+            rows.sort_by_key(|row| (std::cmp::Reverse(row.12), row.0));
+        }
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    seq,
+                    operation_id,
+                    owner_node,
+                    organization_id,
+                    namespace,
+                    actor_name,
+                    operation,
+                    key,
+                    payload,
+                    mode,
+                    execution_id,
+                    metadata,
+                    priority,
+                )| ReadyOperationRow {
+                    operation_id,
+                    owner_node,
+                    organization_id,
+                    namespace,
+                    actor_name,
+                    operation,
+                    key,
+                    payload,
+                    mode,
+                    execution_id,
+                    metadata: serde_json::from_value(metadata).unwrap_or_default(),
+                    priority,
+                    seq: Some(seq),
+                },
+            )
+            .collect())
+    }
+
+    /// How a claim of `limit` operations for a worker serving every
+    /// organization splits them between the organizations whose turn it is,
+    /// reading which have operations waiting for its handlers when the list
+    /// is old. `None` when fewer than two have any: the plain order serves.
+    async fn organization_shares(
+        &self,
+        claim: &Claim<'_>,
+        turns_of: &str,
+        limit: i64,
+    ) -> OrcherResult<Option<Vec<(String, usize)>>> {
+        let namespace = claim.namespace;
+        if self.turns.stale(None, namespace, turns_of) {
+            // A walk of idx_actor_ready_operations_by_organization (V137)
+            // that reads one row per organization, then the highest
+            // priority each has waiting for these handlers.
+            let keys: Vec<(String, Option<i32>)> = sqlx::query_as(
+                r#"
+                WITH RECURSIVE keys(k) AS (
+                    (SELECT COALESCE(organization_id::text, '') FROM actor_ready_operations
+                     WHERE namespace = $1
+                     ORDER BY 1 LIMIT 1)
+                    UNION ALL
+                    SELECT (SELECT COALESCE(organization_id::text, '') FROM actor_ready_operations
+                            WHERE namespace = $1
+                              AND COALESCE(organization_id::text, '') > keys.k
+                            ORDER BY 1 LIMIT 1)
+                    FROM keys WHERE keys.k IS NOT NULL
+                )
+                SELECT keys.k,
+                       (SELECT max(top.priority)
+                        FROM unnest($2::text[], $3::text[]) AS h(a, o)
+                        CROSS JOIN LATERAL (
+                            SELECT priority FROM actor_ready_operations
+                            WHERE namespace = $1
+                              AND COALESCE(organization_id::text, '') = keys.k
+                              AND actor_name = h.a AND operation = h.o
+                              AND (cardinality($4::text[]) = 0 OR owner_node = ANY($4))
+                            ORDER BY priority DESC LIMIT 1
+                        ) top)
+                FROM keys WHERE keys.k IS NOT NULL
+                LIMIT $5
+                "#,
+            )
+            .bind(namespace)
+            .bind(claim.actors)
+            .bind(claim.operations)
+            .bind(claim.live_owners)
+            .bind(crate::repositories::fair_turns::MAX_KEYS)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to read which organizations have actor operations waiting: {e}"
+                ))
+            })?;
+            self.turns.set_keys(
+                None,
+                namespace,
+                turns_of,
+                keys.into_iter()
+                    .filter_map(|(key, priority)| priority.map(|p| (key, p)))
+                    .collect(),
+            );
+        }
+        Ok(self.turns.shares(
+            None,
+            namespace,
+            turns_of,
+            &[],
+            usize::try_from(limit).unwrap_or(0),
+        ))
+    }
+
+    /// Claim, by `pick`, up to `limit` of the operations `claim` may take.
+    async fn take(
+        &self,
+        claim: &Claim<'_>,
+        organization_id: Option<Uuid>,
+        pick: Pick<'_>,
+        limit: i64,
+    ) -> OrcherResult<Vec<Row>> {
+        let eligible = "($1::uuid IS NULL OR organization_id = $1)
+                  AND namespace = $6
+                  AND (actor_name, operation) IN (
+                      SELECT a, o FROM unnest($2::text[], $3::text[]) AS h(a, o)
+                  )
+                  AND (cardinality($4::text[]) = 0 OR owner_node = ANY($4))";
+        let (keys, counts): (Vec<&str>, Vec<i64>) = match pick {
+            Pick::Shares(shares) => shares
+                .iter()
+                .map(|(key, n)| (key.as_str(), i64::try_from(*n).unwrap_or(i64::MAX)))
+                .unzip(),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let picked = match pick {
+            // Each organization's share, through its own part of the
+            // index for each handler, highest priority first, then oldest:
+            // read in the index's order, so a share reads as many rows as it
+            // takes, however deep the organization's backlog.
+            Pick::Shares(_) => String::from(
+                r#"
+                SELECT p.operation_id
+                FROM unnest($10::text[], $11::bigint[]) AS s(k, n)
+                CROSS JOIN LATERAL (
+                    SELECT c.operation_id
+                    FROM unnest($2::text[], $3::text[]) AS h(a, o)
+                    CROSS JOIN LATERAL (
+                        SELECT operation_id, priority, seq
+                        FROM actor_ready_operations
+                        WHERE namespace = $6
+                          AND COALESCE(organization_id::text, '') = s.k
+                          AND actor_name = h.a AND operation = h.o
+                          AND ($1::uuid IS NULL OR organization_id = $1)
+                          AND (cardinality($4::text[]) = 0 OR owner_node = ANY($4))
+                        ORDER BY priority DESC, seq
+                        LIMIT s.n
+                        FOR UPDATE SKIP LOCKED
+                    ) c
+                    ORDER BY c.priority DESC, c.seq
+                    LIMIT s.n
+                ) p
+                LIMIT $5
+                "#,
+            ),
+            Pick::Plain | Pick::Oldest => {
+                let order = if matches!(pick, Pick::Oldest) {
+                    "seq"
+                } else {
+                    "priority DESC, seq"
+                };
+                format!(
+                    r#"
+                    SELECT operation_id
+                    FROM actor_ready_operations
+                    WHERE {eligible}
+                    ORDER BY {order}
+                    LIMIT $5
+                    FOR UPDATE SKIP LOCKED
+                    "#
+                )
+            }
         };
         // The rows are picked once, apart from the delete. As a subquery of
         // the delete, the planner may run the pick again for each row it
@@ -202,17 +475,7 @@ impl ActorReadyOperationRepository {
         let sql = format!(
             r#"
             WITH picked AS MATERIALIZED (
-                SELECT operation_id
-                FROM actor_ready_operations
-                WHERE ($1::uuid IS NULL OR organization_id = $1)
-                  AND namespace = $6
-                  AND (actor_name, operation) IN (
-                      SELECT a, o FROM unnest($2::text[], $3::text[]) AS h(a, o)
-                  )
-                  AND (cardinality($4::text[]) = 0 OR owner_node = ANY($4))
-                ORDER BY {order}
-                LIMIT $5
-                FOR UPDATE SKIP LOCKED
+                {picked}
             )
             , claimed AS (
                 DELETE FROM actor_ready_operations
@@ -256,59 +519,24 @@ impl ActorReadyOperationRepository {
             FROM claimed
             "#
         );
-        let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        let query = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(organization_id)
-            .bind(&actors)
-            .bind(&operations)
-            .bind(live_owners)
+            .bind(claim.actors)
+            .bind(claim.operations)
+            .bind(claim.live_owners)
             .bind(limit)
-            .bind(namespace)
-            .bind(&taken_by.service_id)
-            .bind(&taken_by.node)
-            .bind(&taken_by.registration_id)
+            .bind(claim.namespace)
+            .bind(&claim.taken_by.service_id)
+            .bind(&claim.taken_by.node)
+            .bind(&claim.taken_by.registration_id);
+        let query = match pick {
+            Pick::Shares(_) => query.bind(keys).bind(counts),
+            _ => query,
+        };
+        query
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))?;
-        // RETURNING keeps no order.
-        if oldest_first {
-            rows.sort_by_key(|row| row.0);
-        } else {
-            rows.sort_by_key(|row| (std::cmp::Reverse(row.12), row.0));
-        }
-        Ok(rows
-            .into_iter()
-            .map(
-                |(
-                    seq,
-                    operation_id,
-                    owner_node,
-                    organization_id,
-                    namespace,
-                    actor_name,
-                    operation,
-                    key,
-                    payload,
-                    mode,
-                    execution_id,
-                    metadata,
-                    priority,
-                )| ReadyOperationRow {
-                    operation_id,
-                    owner_node,
-                    organization_id,
-                    namespace,
-                    actor_name,
-                    operation,
-                    key,
-                    payload,
-                    mode,
-                    execution_id,
-                    metadata: serde_json::from_value(metadata).unwrap_or_default(),
-                    priority,
-                    seq: Some(seq),
-                },
-            )
-            .collect())
+            .map_err(|e| OrcherError::internal(format!("Failed to claim actor operations: {e}")))
     }
 
     /// Put back operations claimed for a poll that could not be handed them,
