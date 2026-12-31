@@ -416,6 +416,22 @@ pub struct ActorRouter {
     poll_connections: Arc<ActorPollConnections>,
 }
 
+/// Takes an operation back out of `undispatched` unless it reached its key's
+/// queue: an operation that was not queued is never dispatched, so nothing
+/// else would.
+struct NotQueued {
+    undispatched: Arc<DashMap<String, ()>>,
+    operation_id: Option<String>,
+}
+
+impl Drop for NotQueued {
+    fn drop(&mut self) {
+        if let Some(operation_id) = self.operation_id.take() {
+            self.undispatched.remove(&operation_id);
+        }
+    }
+}
+
 impl ActorRouter {
     /// Create a new actor router
     pub fn new() -> Self {
@@ -610,11 +626,16 @@ impl ActorRouter {
             response_tx,
         };
 
+        // Until the operation is in its key's queue, whose dispatcher then
+        // takes it out of `undispatched`, this call does: also when the call
+        // ends before that, its operation having been dropped with it.
         self.undispatched.insert(operation_id.clone(), ());
-        if let Err(e) = self.enqueue(pending_op).await {
-            self.undispatched.remove(&operation_id);
-            return Err(e);
-        }
+        let mut not_queued = NotQueued {
+            undispatched: self.undispatched.clone(),
+            operation_id: Some(operation_id.clone()),
+        };
+        self.enqueue(pending_op).await?;
+        not_queued.operation_id = None;
 
         Ok((operation_id, response_rx))
     }
@@ -2690,6 +2711,138 @@ mod tests {
         invoke_as(&router, org, "c")
             .await
             .expect_err("over its bytes");
+    }
+
+    /// Calls that end while their operation waits to enter its key's queue
+    /// leave nothing behind, and the key takes calls after them as before.
+    #[tokio::test]
+    async fn calls_ended_before_their_operation_is_queued_leave_nothing() {
+        let router = ActorRouter::new();
+        let org = Some(Uuid::new_v4());
+        let queue = router.get_or_create_queue(
+            &ActorRouter::build_tenant_actor_key(org, DEFAULT_NAMESPACE, ACTOR, KEY),
+            org,
+        );
+        let held = queue.in_flight.lock().await;
+        for _ in 0..200 {
+            let ended =
+                tokio::time::timeout(Duration::from_millis(1), invoke_as(&router, org, KEY)).await;
+            assert!(ended.is_err(), "still waiting to be queued");
+        }
+        assert_eq!(router.undispatched.len(), 0);
+        counted(&router, org, 0).await;
+        drop(held);
+        assert_eq!(*queue.in_flight.lock().await, 0);
+        let (_, answer) = invoke_as(&router, org, KEY).await.expect("admitted");
+        let running = poll_n(&router, 1).await;
+        complete_ok(&router, &running[0].operation_id).await;
+        assert!(answer.await.expect("answered").is_ok());
+        assert_eq!(router.undispatched.len(), 0);
+        counted(&router, org, 0).await;
+    }
+
+    /// A call that ends at any point around its operation's dispatch, as a
+    /// caller that hangs up does, leaves nothing behind; one that waits is
+    /// answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn calls_ending_around_their_dispatch_leave_nothing() {
+        let router = Arc::new(ActorRouter::new());
+        let org = Some(Uuid::new_v4());
+        let worker = {
+            let router = router.clone();
+            tokio::spawn(async move {
+                loop {
+                    let ops = router
+                        .poll_operations(
+                            "test-worker",
+                            16,
+                            Duration::from_millis(50),
+                            &test_handlers(),
+                        )
+                        .await
+                        .unwrap();
+                    for op in ops {
+                        complete_ok(&router, &op.operation_id).await;
+                    }
+                }
+            })
+        };
+        let (mut answered, mut ended) = (0, 0);
+        for n in 0..400u64 {
+            let call = async {
+                let (id, answer) = invoke_as(&router, org, KEY).await?;
+                let mut waiting = GiveUpOnEnd {
+                    router: router.clone(),
+                    operation_id: Some(id),
+                };
+                let result = answer.await;
+                waiting.operation_id = None;
+                OrcherResult::Ok(result)
+            };
+            // Ended after a different time each time, with the dispatcher and
+            // the worker running beside it, so that some end before their
+            // operation is dispatched, some just as it is, and some after a
+            // worker took it.
+            let mut call = std::pin::pin!(call);
+            let end_at = std::time::Instant::now()
+                + if n % 4 == 0 {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_micros(n % 300)
+                };
+            loop {
+                if let std::task::Poll::Ready(result) = futures::poll!(call.as_mut()) {
+                    assert!(result.expect("admitted").expect("answered").is_ok());
+                    answered += 1;
+                    break;
+                }
+                if std::time::Instant::now() >= end_at {
+                    assert!(
+                        n % 4 != 0,
+                        "call {n} not answered: {} not dispatched, {} dispatched",
+                        router.undispatched.len(),
+                        router.pending_results_count()
+                    );
+                    ended += 1;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(
+            answered >= 100 && ended > 0,
+            "{answered} answered, {ended} ended"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while router.undispatched.len() + router.pending_results_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{} not dispatched and {} dispatched left",
+                router.undispatched.len(),
+                router.pending_results_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        counted(&router, org, 0).await;
+        worker.abort();
+    }
+
+    /// Gives up a call's operation when the call ends without its answer,
+    /// as the gRPC handler does.
+    struct GiveUpOnEnd {
+        router: Arc<ActorRouter>,
+        operation_id: Option<String>,
+    }
+
+    impl Drop for GiveUpOnEnd {
+        fn drop(&mut self) {
+            if let Some(id) = self.operation_id.take() {
+                let router = self.router.clone();
+                tokio::spawn(async move {
+                    router.give_up(&id).await;
+                });
+            }
+        }
     }
 
     /// An organization keeps a bounded number of empty queues.
