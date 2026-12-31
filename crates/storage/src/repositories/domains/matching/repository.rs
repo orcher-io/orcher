@@ -240,12 +240,19 @@ impl PgMatchingStore {
         organization_id: Option<Uuid>,
     ) -> OrcherResult<super::QueueBacklog> {
         // The organization as a claim reads it: the row's own stamp, or its
-        // workflow's for a row transferred before rows were stamped.
-        let organization = "($3::uuid IS NULL \
-             OR mp.organization_id = $3 \
-             OR (mp.organization_id IS NULL \
-                 AND EXISTS (SELECT 1 FROM workflow_executions w \
-                             WHERE w.id = mp.workflow_id AND w.organization_id = $3)))";
+        // workflow's for a row transferred before rows were stamped. Given
+        // one, only its own rows and unstamped ones are read, through the
+        // organization's part of the ready index (V138), not every row on
+        // the queue; given none, every row is.
+        let organization = if organization_id.is_some() {
+            "COALESCE(mp.organization_id::text, '') IN ($3::text, '') \
+             AND (mp.organization_id = $3 \
+                  OR (mp.organization_id IS NULL \
+                      AND EXISTS (SELECT 1 FROM workflow_executions w \
+                                  WHERE w.id = mp.workflow_id AND w.organization_id = $3)))"
+        } else {
+            "$3::uuid IS NULL"
+        };
         let sql = format!(
             r#"
                 SELECT
@@ -254,11 +261,9 @@ impl PgMatchingStore {
                         WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
                           AND {organization}
                         LIMIT $4) capped),
-                    (SELECT mp.created_at FROM matching_partitions mp
+                    (SELECT min(mp.created_at) FROM matching_partitions mp
                      WHERE mp.namespace = $1 AND mp.task_queue = $2 AND mp.status = 'ready'
-                       AND {organization}
-                     ORDER BY mp.created_at
-                     LIMIT 1)
+                       AND {organization})
                 "#
         );
         let mut waiting = 0i64;
