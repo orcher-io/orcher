@@ -2513,17 +2513,16 @@ async fn outcome(
 }
 
 /// An update asked again under its id after it was answered is answered
-/// from the run's journal, whether its first caller waited for the answer
-/// or left before it: it does not wait for the run, and it does not go out
-/// with another activation.
-async fn answered_again_from_the_journal(first_caller_left: bool) {
+/// from the run's journal, however its first call ended: it does not wait
+/// for the run, and it does not go out with another activation.
+async fn answered_again_from_the_journal(first_call_ended_early: bool) {
     let pool = pool().await;
     let (executions, workflows, _) = engine(&pool).await;
     let ours = run(&pool, organization(&pool).await).await;
     let asked = ask(&workflows, &ours, "u1");
     updates_waiting(&workflows, &ours, 1).await;
     let first = poll(&executions, &ours).await;
-    let waiting = if first_caller_left {
+    let waiting = if first_call_ended_early {
         asked.abort();
         let _ = asked.await;
         None
@@ -2546,7 +2545,7 @@ async fn answered_again_from_the_journal(first_caller_left: bool) {
         0,
         "nothing waits to go out"
     );
-    assert_eq!(journaled_accepted(&pool, &ours).await, 1, "it ran once");
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2557,7 +2556,7 @@ async fn an_answered_update_asked_again_is_answered_from_the_journal() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires PostgreSQL"]
-async fn an_update_answered_after_its_caller_left_is_answered_from_the_journal() {
+async fn an_answered_update_asked_again_is_answered_from_the_journal_2() {
     answered_again_from_the_journal(true).await;
 }
 
@@ -2593,8 +2592,8 @@ async fn an_ended_run_answers_an_update_it_answered() {
 }
 
 /// An update asked again under its id while the activation that carried it
-/// is still out, after its first caller left, waits for that activation's
-/// answer: it does not run a second time.
+/// is still out, with no call of it waiting here, waits for that
+/// activation's answer.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires PostgreSQL"]
 async fn an_update_still_out_asked_again_waits_for_its_answer() {
@@ -2629,7 +2628,7 @@ async fn an_update_still_out_asked_again_waits_for_its_answer() {
     );
     complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await;
     assert_eq!(returned(again).await, b"ran");
-    assert_eq!(journaled_accepted(&pool, &ours).await, 1, "it ran once");
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
 }
 
 /// Write `run`'s journal entry `event_id` of type `event_type`.
