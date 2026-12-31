@@ -1063,11 +1063,76 @@ pub const KEPT_ANSWERS_SWEEP: &str = "DELETE FROM question_answers WHERE ctid = 
      WHERE saved_at < NOW() - make_interval(secs => $1) \
      LIMIT $2 FOR UPDATE SKIP LOCKED))";
 
-/// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], and
-/// records of carried updates past [`CARRIED_UPDATES_KEPT_FOR`], at most
+/// How long a run's kept answers and records of carried updates outlive the
+/// run: past the longest a question waits for its answer (30 seconds), after
+/// which nothing reads them. A closed run hands out no more activations, so
+/// nothing new is carried for it.
+pub const CLOSED_RUN_ANSWERS_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The sweep of `table`'s rows (`carried_updates` or `question_answers`)
+/// whose run closed more than `$1` seconds ago, at most `$2` of them, chosen
+/// once into an array as [`CARRIED_UPDATES_SWEEP`]'s are. Each row chosen
+/// reads its run by the run's id.
+pub fn closed_run_answers_sweep(table: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE ctid = ANY(ARRAY( \
+         SELECT kept.ctid FROM {table} kept \
+         JOIN workflow_executions we ON we.execution_id = kept.execution_id \
+         WHERE we.completed_at < NOW() - make_interval(secs => $1) \
+           AND NOT {STILL_LIVE} \
+         LIMIT $2 FOR UPDATE OF kept SKIP LOCKED))"
+    )
+}
+
+/// The sweep of `table`'s rows (`carried_updates` or `question_answers`)
+/// whose run is no longer there, as retention deletes runs, written more than
+/// `$1` seconds ago (`written`, the table's column for when), at most `$2` of
+/// them, chosen as [`closed_run_answers_sweep`]'s are.
+pub fn gone_run_answers_sweep(table: &str, written: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE ctid = ANY(ARRAY( \
+         SELECT kept.ctid FROM {table} kept \
+         WHERE kept.{written} < NOW() - make_interval(secs => $1) \
+           AND NOT EXISTS (SELECT 1 FROM workflow_executions we \
+                           WHERE we.execution_id = kept.execution_id) \
+         LIMIT $2 FOR UPDATE OF kept SKIP LOCKED))"
+    )
+}
+
+/// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], records of
+/// carried updates past [`CARRIED_UPDATES_KEPT_FOR`], and both of runs
+/// closed [`CLOSED_RUN_ANSWERS_KEPT_FOR`] ago or no longer there, at most
 /// `limit` of each; rows another statement holds are left for the next
-/// sweep. Returns the most deleted of either.
+/// sweep. Returns the most deleted of any.
 pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> {
+    let mut closed = 0;
+    for (table, written, what) in [
+        ("carried_updates", "carried_at", "carried updates"),
+        ("question_answers", "saved_at", "kept answers"),
+    ] {
+        closed = closed.max(
+            sqlx::query(sqlx::AssertSqlSafe(gone_run_answers_sweep(table, written)))
+                .bind(CLOSED_RUN_ANSWERS_KEPT_FOR.as_secs_f64())
+                .bind(limit)
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to sweep {what} of deleted runs: {e}"))
+                })?
+                .rows_affected(),
+        );
+        closed = closed.max(
+            sqlx::query(sqlx::AssertSqlSafe(closed_run_answers_sweep(table)))
+                .bind(CLOSED_RUN_ANSWERS_KEPT_FOR.as_secs_f64())
+                .bind(limit)
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to sweep {what} of closed runs: {e}"))
+                })?
+                .rows_affected(),
+        );
+    }
     let carried = sqlx::query(CARRIED_UPDATES_SWEEP)
         .bind(CARRIED_UPDATES_KEPT_FOR.as_secs_f64())
         .bind(limit)
@@ -1081,7 +1146,7 @@ pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> 
         .execute(pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to sweep kept answers: {e}")))?;
-    Ok(swept.rows_affected().max(carried))
+    Ok(swept.rows_affected().max(carried).max(closed))
 }
 
 /// The statement that takes completions saved and not applied whole (V132)
