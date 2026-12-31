@@ -2736,6 +2736,20 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                                     "Forgetting gone engines' actor operations failed"
                                 ),
                             }
+                            // Instances' last operations no live worker
+                            // holds: otherwise kept until the instance is
+                            // used again.
+                            match ready.forget_abandoned_holders().await {
+                                Ok(0) => {}
+                                Ok(removed) => info!(
+                                    removed,
+                                    "Forgot actor key holders no live worker holds"
+                                ),
+                                Err(e) => warn!(
+                                    error = %e,
+                                    "Forgetting abandoned actor key holders failed"
+                                ),
+                            }
                         }
                     }
                     _ = cleanup_shutdown.recv() => {
