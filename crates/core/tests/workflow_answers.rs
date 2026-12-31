@@ -2500,3 +2500,230 @@ async fn a_refused_question_is_marked_not_delivered_through_a_relay() {
     assert_eq!(updated.code(), Code::Unavailable);
     assert_eq!(marker(&updated).as_deref(), Some(NOT_DELIVERED));
 }
+
+/// The most times any step of `sql`'s plan ran, made generic while
+/// `tables` were empty and kept, then run once `fill` has filled them, on
+/// copies of the tables of a schema of its own; with the rows of each table
+/// left after. Nothing is kept.
+async fn loops_of_a_plan_made_while_empty(
+    pool: &PgPool,
+    tables: &[&str],
+    sql: &str,
+    types: &str,
+    args: &str,
+    fill: &str,
+) -> (u64, Vec<i64>) {
+    fn most_loops(plan: &serde_json::Value) -> u64 {
+        let here = plan["Actual Loops"].as_u64().unwrap_or(0);
+        plan["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(most_loops)
+            .fold(here, u64::max)
+    }
+    // One transaction, rolled back at the end: nothing is kept.
+    let mut conn = pool.begin().await.unwrap();
+    let schema = format!("plan_{}", Uuid::new_v4().simple());
+    let mut setup = format!("CREATE SCHEMA {schema};");
+    for table in tables {
+        setup += &format!(
+            "CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL); \
+             ANALYZE {schema}.{table};"
+        );
+    }
+    setup += &format!(
+        "SET LOCAL search_path = {schema}, public; \
+         SET LOCAL plan_cache_mode = force_generic_plan; \
+         PREPARE planned({types}) AS {sql}; \
+         EXECUTE planned({args}); EXECUTE planned({args}); EXECUTE planned({args});"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
+        .execute(&mut *conn)
+        .await
+        .expect("prepared while empty");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(fill.to_string()))
+        .execute(&mut *conn)
+        .await
+        .expect("filled");
+    let explained: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE planned({args})"
+    )))
+    .fetch_one(&mut *conn)
+    .await
+    .expect("explained");
+    let mut left = Vec::new();
+    for table in tables {
+        left.push(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {schema}.{table}"
+            )))
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
+        );
+    }
+    sqlx::raw_sql("DEALLOCATE planned")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    conn.rollback().await.unwrap();
+    (most_loops(&explained[0]["Plan"]), left)
+}
+
+/// The age sweeps of kept answers and carried updates choose their rows
+/// once, with a plan made while their tables were empty, as a plan kept from
+/// an engine's first minutes is, and delete no more than their limit.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_kept_answers_sweeps_choose_their_rows_once_whatever_the_plan() {
+    use orcher_storage::repositories::domains::workflow_execution::repository::{
+        CARRIED_UPDATES_SWEEP, KEPT_ANSWERS_SWEEP,
+    };
+    let pool = pool().await;
+    let (loops, left) = loops_of_a_plan_made_while_empty(
+        &pool,
+        &["carried_updates"],
+        CARRIED_UPDATES_SWEEP,
+        "float8, bigint",
+        "60, 1000",
+        "INSERT INTO carried_updates (execution_id, update_id, activation, update_type, args, carried_at) \
+         SELECT 'run-' || (g % 200), 'u-' || g, 1, 'add', 'x', \
+                NOW() - CASE WHEN g % 4 = 0 THEN interval '1 hour' ELSE interval '0' END \
+         FROM generate_series(1, 6000) g",
+    )
+    .await;
+    assert_eq!(loops, 1, "carried updates: chosen more than once");
+    assert_eq!(left, vec![5000], "carried updates: past the limit");
+
+    let (loops, left) = loops_of_a_plan_made_while_empty(
+        &pool,
+        &["question_answers"],
+        KEPT_ANSWERS_SWEEP,
+        "float8, bigint",
+        "60, 1000",
+        "INSERT INTO question_answers (execution_id, kind, question_id, activation, answer, saved_at) \
+         SELECT 'run-' || (g % 200), 1, 'q-' || g, 1, 'a', \
+                NOW() - CASE WHEN g % 4 = 0 THEN interval '1 hour' ELSE interval '0' END \
+         FROM generate_series(1, 6000) g",
+    )
+    .await;
+    assert_eq!(loops, 1, "kept answers: chosen more than once");
+    assert_eq!(left, vec![5000], "kept answers: past the limit");
+}
+
+/// The sweep that takes saved completions due to be applied again chooses
+/// them once, with a plan made while its tables were empty: its steps run
+/// at most once for each completion taken, however many are saved.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_unfinished_completions_sweep_chooses_its_rows_once_whatever_the_plan() {
+    use orcher_storage::repositories::domains::workflow_execution::repository::take_unfinished_completions_sql;
+    let pool = pool().await;
+    let (loops, left) = loops_of_a_plan_made_while_empty(
+        &pool,
+        &["workflow_executions", "unfinished_completions"],
+        &take_unfinished_completions_sql(),
+        "bigint, float8, int[], int[], int, int",
+        "64, 5, NULL, NULL, NULL, NULL",
+        "INSERT INTO workflow_executions (execution_id, workflow_name, status) \
+         SELECT 'run-' || g, 'wf', 'running' FROM generate_series(1, 20000) g; \
+         INSERT INTO unfinished_completions (execution_id, activation_seq, request, saved_at, next_attempt_at) \
+         SELECT 'run-' || g, 1, 'r', NOW() - interval '1 hour', \
+                NOW() + CASE WHEN g % 100 = 0 THEN interval '0' ELSE interval '1 hour' END \
+         FROM generate_series(1, 20000) g",
+    )
+    .await;
+    assert!(loops <= 64, "chosen again for each row: {loops} times");
+    assert_eq!(left, vec![20000, 20000]);
+}
+
+/// A poll of `run`'s queue by the test's worker, waiting up to `seconds`.
+fn poll_for(
+    engine: &Arc<ExecutionService>,
+    run: &Run,
+    seconds: i64,
+) -> tokio::task::JoinHandle<()> {
+    let engine = engine.clone();
+    let request = as_org(
+        run.organization,
+        orcher_proto::orcher::v1::PollWorkflowExecutionRequest {
+            task_queue: run.task_queue.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity: WORKER.to_string(),
+            poll_timeout: Some(prost_types::Duration { seconds, nanos: 0 }),
+            ..Default::default()
+        },
+    );
+    tokio::spawn(async move {
+        let _ = engine.poll_workflow_execution(request).await;
+    })
+}
+
+/// A worker on `run`'s queue, every permit taken when `full`, with nothing
+/// to hand out.
+async fn worker_with_nothing_to_do(full: bool) -> (Arc<ExecutionService>, Run) {
+    let pool = pool().await;
+    let (engine, _, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET status = 'completed', completed_at = NOW() WHERE id = $1",
+    )
+    .bind(ours.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let permits = engine.capacity_registry().get_or_register(
+        Some(ours.organization),
+        &ours.task_queue,
+        NAMESPACE,
+        WORKER,
+        100,
+    );
+    if full {
+        assert_eq!(permits.try_acquire_many(1000), permits.capacity());
+    }
+    (engine, ours)
+}
+
+/// A poll ends as the engine stops, whether it waits for work or, from a
+/// worker with every permit taken, for a permit to come back.
+async fn a_poll_ends_at_the_stop(full: bool) {
+    let (engine, ours) = worker_with_nothing_to_do(full).await;
+    let polled = poll_for(&engine, &ours, 8);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stop = std::time::Instant::now();
+    engine.poll_stopper()();
+    polled.await.unwrap();
+    assert!(
+        stop.elapsed() < Duration::from_secs(2),
+        "full: {full}: the poll held the stop for {:?}",
+        stop.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_poll_waiting_for_work_ends_at_the_stop() {
+    a_poll_ends_at_the_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_full_workers_poll_ends_at_the_stop() {
+    a_poll_ends_at_the_stop(true).await;
+}
+
+/// A poll that asks to wait a negative time is answered, not left to
+/// overflow its deadline, from an idle worker and from a full one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_poll_asking_a_negative_wait_is_answered() {
+    for full in [false, true] {
+        let (engine, ours) = worker_with_nothing_to_do(full).await;
+        tokio::time::timeout(Duration::from_secs(3), poll_for(&engine, &ours, -1))
+            .await
+            .unwrap_or_else(|_| panic!("full: {full}: still waiting"))
+            .unwrap_or_else(|e| panic!("full: {full}: {e}"));
+    }
+}

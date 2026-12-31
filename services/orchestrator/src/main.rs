@@ -691,6 +691,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             let mut forward_config = ForwardConfig {
                 // A relayed completion is as large as the worker's.
                 max_message_bytes: config.limits.grpc_max_message_bytes,
+                // Peers serve the same limit on concurrent streams as this node.
+                streams_per_connection: ForwardConfig::streams_per_connection_for(
+                    config.server.max_concurrent_streams,
+                ),
                 ..ForwardConfig::default()
             };
             if let Some(ms) = env_settings::number::<u64>("ORCHER_FORWARD_TIMEOUT_MS") {
