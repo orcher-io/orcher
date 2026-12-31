@@ -8,7 +8,24 @@ A change adds its note as a file of its own in [`upgrading.d/`](upgrading.d/),
 which says how. The release pull request moves those notes here, under its
 version.
 
-## Unreleased
+## 0.8.1
+
+- **Runs held for a saved completion no longer slow every claim.** A run
+  whose completion was saved and not yet applied whole (V132) is not
+  handed out, and every claim used to filter such runs out of its
+  candidates: with many held, as while a database is down, each claim
+  slowed with their number (12 ms at 20,000 held, and far more past what
+  fits in memory). Migration V134 keeps a held run out of the candidates
+  instead: released while held, it keeps its claim time with no claimant,
+  so no claim reads it, and it holds no worker's place and counts in no
+  work in flight. It is a candidate again once its completion is applied
+  or forgotten. This is kept in the database, so engines of 0.8.0 and this
+  release agree on it during a rolling upgrade, and a rollback to 0.8.0
+  keeps working with it. Run `orcher-migrate` first.
+- **Queries and updates move off a stopping engine.** In a cluster, a query or update waiting on an engine that is shutting down now moves to the run's new owner instead of waiting out its timeout. It is answered UNAVAILABLE only when no other engine can take it, or just before the drain deadline. That refusal carries the response header `x-orcher-retry: not-delivered`, which means no worker received the question, so it is safe to ask again. SDKs on sdk-core 0.30.1 or later retry only on that header. A client of your own that retries UNAVAILABLE should do the same for updates, because any other UNAVAILABLE may come after a worker ran the update.
+- **An engine now starts while a shard database does not answer.** It used to exit after about 30 seconds. If engines have run with the same list of databases before, it takes the missing database's identity from that recorded list, reports ready, and serves the runs on the databases that answer, while runs on the missing one wait as they do during an outage. If an alert or a restart policy relied on the engine exiting, alert on the engine's "database does not answer" warning instead. An engine whose list has not been used before still refuses to start until every database answers.
+
+## 0.8.0
 
 - Events one workflow sends another arrive in the order they were sent. A
   send whose delivery failed used to be retried after a backoff while a
@@ -139,6 +156,66 @@ version.
   and checks that refuse an install whose connections, drain time or
   authentication would not work. See its README. The kustomize bundle in
   `infra/k8s/deploy` stays as it is for now.
+- **A workflow completion takes effect whole or not at all.** An engine that
+  stopped while it applied a completion, or a write that failed part way,
+  could leave a recorded value without the event, task or child that came
+  after it in the same completion. The worker then skipped that code on
+  replay, and what it asked for was never done: an event sent from a
+  workflow could be lost for good, in every SDK. A completion of more than
+  one command is now saved before it is applied (V132, a new table,
+  `unfinished_completions`). Until it is applied whole, its run is not
+  handed out, and each engine applies, once a second, the saved completions
+  of the runs it owns, as the worker sent them. A run whose engine stopped
+  part way through a completion goes on within a few seconds. A completion
+  that keeps failing is never given up, since handing its run out would lose
+  what it had not applied: it is tried again at most a minute apart, and
+  logged as an error every 10 tries. While a database is down it waits for
+  it, however long the outage. Terminating the run lets the completion go. A
+  cancel request waits until the completion is applied, or until its cleanup
+  timeout ends the run. While a 0.7.23 engine is still in the cluster, a
+  completion it applies is not saved first, so an engine stopping part way
+  through it can still lose what came after, as before; the protection is
+  whole once every engine runs this release. Rolling back to 0.7.23 leaves
+  the table in place, unused.
+- **Clusters: queries and updates reach the run's engine.** With
+  clustering on, a query or update asked of an engine that did not own the
+  run waited there until it timed out, because only the owner hands out the
+  activations that carry it to a worker. Behind a balancer with two engines
+  about half of them failed. The engine that receives one now relays it to
+  the owner, with the caller's credentials, as it does completions and actor
+  calls. An owner that cannot be reached is asked nothing, and the question
+  is asked where it arrived, as before. An engine's occasional sweep of
+  every shard can hand out a run's activation without the questions waiting
+  on the owner; the owner now hands the run out again when that activation
+  completes. While engines briefly disagree on who owns a run, as one
+  starts, stops or comes back, a worker's answer can reach an engine other
+  than the one where the question waits. Each update an activation carries
+  is now recorded with the run as it goes out, and the engine that takes
+  the worker's answer journals the update; a query's answer is kept for
+  the engine where it waits (migration V133, two new tables,
+  `carried_updates` and `question_answers`; run `orcher-migrate` first). An
+  update answered elsewhere is never sent to a worker twice, once every
+  engine runs this release: an engine still on 0.7.23 drops an answer that
+  reaches it with nothing waiting, so during a rolling upgrade such an
+  update can be sent to a worker again. Rolling back
+  leaves the tables in place, unused. An `UpdateWorkflow` whose update id is
+  longer than 1 KiB, or holds a NUL character, is now refused with
+  `INVALID_ARGUMENT`.
+- **Waiting queries and updates are limited per organization.** Each
+  organization may have at most 256 queries and updates waiting on one
+  engine at once (`ORCHER_MAX_WAITING_QUESTIONS`, a whole number above 0;
+  any other value refuses to start). One more is refused at once with `RESOURCE_EXHAUSTED` and a `retry-after` of 1 second.
+- **Actors on one engine: a dead worker's key is freed too.** On an engine
+  that runs alone, without clustering, an operation handed to a worker that
+  died was failed only at the completion timeout (5 minutes by default), so
+  its exclusive key waited that long. The engine now tells from its own
+  registrations and heartbeats that the worker has gone, as a cluster does,
+  and the key is freed within about 25 seconds, or about a minute when its
+  connection's close is not seen, such as behind a proxy that holds its own
+  connections to the engine (see 0.7.11). A worker that ends
+  its registration to stop gracefully is now also counted as heard from
+  while it finishes what it holds, and is no longer asked to register
+  again meanwhile. Nothing to migrate.
 
 ## 0.7.23
 
