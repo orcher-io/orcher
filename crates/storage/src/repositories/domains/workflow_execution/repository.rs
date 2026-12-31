@@ -6829,9 +6829,9 @@ impl WorkflowExecutionRepository {
             -- the next ones.
             listed AS (
                 SELECT o, round FROM (
-                    SELECT o, 0 AS round FROM after WHERE o IS NOT NULL
+                    (SELECT o, 0 AS round FROM after WHERE o IS NOT NULL LIMIT $4)
                     UNION ALL
-                    SELECT o, 1 FROM before WHERE o IS NOT NULL
+                    (SELECT o, 1 FROM before WHERE o IS NOT NULL LIMIT $4)
                 ) w
                 ORDER BY round, o
                 LIMIT $4
@@ -6885,9 +6885,10 @@ impl WorkflowExecutionRepository {
                             "Failed to read the queue's fairness keys: {e}"
                         ))
                     })?;
+            let mut stopped: Option<(i32, String)> = None;
             for (key, priority, organization, round, listed_as, listed) in rows {
                 if listed >= crate::repositories::fair_turns::MAX_KEYS {
-                    last = last.max(Some((round, listed_as)));
+                    stopped = stopped.max(Some((round, listed_as)));
                 }
                 let priority = priority.unwrap_or(0);
                 found
@@ -6895,6 +6896,11 @@ impl WorkflowExecutionRepository {
                     .and_modify(|p| *p = (*p).max(priority))
                     .or_insert(priority);
             }
+            // The earliest stop of any database, so that none is passed over.
+            last = match (last, stopped) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
         self.fair_turns.set_organizations_from(
             organization_id,

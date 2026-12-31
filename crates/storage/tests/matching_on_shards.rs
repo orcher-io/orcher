@@ -309,3 +309,40 @@ async fn an_engine_sweeps_only_its_own_database() {
     assert_eq!(ready, vec![0, 1], "only the owned database is swept");
     cleanup(&databases, &task_queue).await;
 }
+
+/// Past MAX_KEYS organizations with tasks waiting across two databases,
+/// each read of the queue's keys starts after the earliest place a database
+/// stopped listing, so that no organization is passed over: all 700 are
+/// listed within a few reads.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn organizations_on_two_databases_are_all_listed_in_turn() {
+    let databases = databases().await;
+    let store = store(&databases);
+    let task_queue = format!("many-organizations-{}", Uuid::new_v4());
+    let organization = |i: u128| Uuid::from_u128((i << 96) | 1);
+    for (index, from, n) in [(0, 1, 400), (1, 1000, 300)] {
+        for i in 0..n {
+            let mut task = task(&task_queue, workflow_on(index), 0);
+            task.organization_id = Some(organization(from + i));
+            store.enqueue(&task).await.expect("enqueue");
+        }
+    }
+
+    let mut listed = std::collections::HashSet::new();
+    let mut reads = 0;
+    while listed.len() < 700 && reads < 10 {
+        let keys = store
+            .ready_keys(NAMESPACE, &task_queue, None)
+            .await
+            .expect("read keys");
+        listed.extend(keys.into_iter().map(|(_, _, organization)| organization));
+        reads += 1;
+    }
+    assert_eq!(listed.len(), 700);
+    assert!(
+        reads <= 4,
+        "every organization listed only after {reads} reads"
+    );
+    cleanup(&databases, &task_queue).await;
+}
