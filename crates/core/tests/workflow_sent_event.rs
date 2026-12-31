@@ -1491,3 +1491,128 @@ async fn a_completion_that_cannot_reach_a_down_database_gives_its_permit_back() 
         "the completing worker's permit came back, once, and only its own"
     );
 }
+
+/// A completion saved while a release of its run is still under way: the
+/// release read no saved completion and cleared the claim time. The save
+/// waits for it, then marks the run held, so the run never sits first in the
+/// queue with no claim time and a completion saved, refused by every claim
+/// while the runs behind it wait.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_saved_during_a_release_still_holds_its_run() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let queue = format!("overlap-{}", Uuid::new_v4().simple());
+    let held = waiting(&pool, &queue, 60).await;
+    let behind = waiting(&pool, &queue, 1).await;
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_by = 'w', claimed_at = NOW(), \
+         claim_timeout_at = NOW() - interval '1 second' WHERE execution_id = $1",
+    )
+    .bind(&held.1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The release, not yet committed.
+    let mut release = pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE workflow_executions SET claimed_by = NULL, claimed_at = NULL, \
+         claim_timeout_at = NULL WHERE execution_id = $1",
+    )
+    .bind(&held.1)
+    .execute(&mut *release)
+    .await
+    .unwrap();
+    let (db, id) = (pool.clone(), held.1.clone());
+    let save = tokio::spawn(async move {
+        sqlx::query(
+            "INSERT INTO unfinished_completions (execution_id, activation_seq, request) \
+             VALUES ($1, 1, '\\x00')",
+        )
+        .bind(&id)
+        .execute(&db)
+        .await
+        .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    release.commit().await.unwrap();
+    save.await.unwrap();
+
+    let state = claim_of(&pool, &held.1).await;
+    let claimed = engine
+        .executions
+        .claim_and_get_next(&queue, NAMESPACE, WORKER, 300, None, None)
+        .await
+        .unwrap()
+        .map(|r| r.execution_id);
+    sqlx::query("DELETE FROM unfinished_completions WHERE execution_id = $1")
+        .bind(&held.1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup(&pool, &[(held.0, &held.1), (behind.0, &behind.1)]).await;
+    assert_eq!(state.1, None, "no claimant");
+    assert!(state.0, "the run is held: it keeps a claim time");
+    assert_eq!(
+        claimed,
+        Some(behind.1.clone()),
+        "the run behind it is claimed"
+    );
+}
+
+/// Forgetting a saved completion takes the run, then the saved row, the
+/// order applying a completion takes them in, so the two overlapping wait
+/// for each other in turn rather than deadlock.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn forgetting_a_saved_completion_while_it_is_applied_does_not_deadlock() {
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let queue = format!("forget-{}", Uuid::new_v4().simple());
+    let run = waiting(&pool, &queue, 60).await;
+    sqlx::query(
+        "INSERT INTO unfinished_completions (execution_id, activation_seq, request) \
+         VALUES ($1, 1, '\\x00')",
+    )
+    .bind(&run.1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Applying it: the run first.
+    let mut apply = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM workflow_executions WHERE execution_id = $1 FOR UPDATE")
+        .bind(&run.1)
+        .execute(&mut *apply)
+        .await
+        .unwrap();
+    let (executions, id) = (engine.executions.clone(), run.1.clone());
+    let forget = tokio::spawn(async move { executions.forget_unfinished_completion(&id, 1).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Then the saved row: a forget holding it would deadlock here.
+    let applied = sqlx::query(
+        "DELETE FROM unfinished_completions WHERE execution_id = $1 AND activation_seq = 1",
+    )
+    .bind(&run.1)
+    .execute(&mut *apply)
+    .await;
+    let applied = match applied {
+        Ok(done) => {
+            apply.commit().await.unwrap();
+            Ok(done.rows_affected())
+        }
+        Err(e) => Err(e),
+    };
+    let forgot = forget.await.unwrap();
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unfinished_completions WHERE execution_id = $1")
+            .bind(&run.1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    cleanup(&pool, &[(run.0, &run.1)]).await;
+    assert_eq!(applied.expect("applying it was not aborted"), 1);
+    forgot.expect("forgetting it was not aborted");
+    assert_eq!(left, 0);
+}
