@@ -8952,9 +8952,18 @@ impl WorkflowExecutionRepository {
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
                     updated_at = NOW()
-                WHERE claimed_at IS NOT NULL
+                -- Chosen and locked first, skipping rows another statement
+                -- holds: two engines' sweeps, or a sweep and a claim, taking
+                -- the same rows in different orders deadlocked, and one of
+                -- them failed. A row skipped here is left for the next sweep.
+                WHERE ctid = ANY(ARRAY(
+                    SELECT ctid FROM workflow_executions
+                    WHERE claimed_at IS NOT NULL
+                      AND claim_timeout_at < NOW()
+                      AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                    FOR UPDATE SKIP LOCKED))
+                  AND claimed_at IS NOT NULL
                   AND claim_timeout_at < NOW()
-                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
                 RETURNING execution_id
                 "#,
             )
@@ -11288,6 +11297,57 @@ mod tests {
         assert_eq!(claimed.claimed_by, Some("service-1".to_string()));
         assert!(claimed.claimed_at.is_some());
         assert!(claimed.claim_timeout_at.is_some());
+    }
+
+    /// A row another statement holds is skipped, not waited for: two
+    /// engines' sweeps taking the same rows in different orders deadlocked.
+    /// The next sweep takes it.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn reclaim_expired_skips_rows_another_statement_holds() {
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        let pool = create_test_pool().await;
+        let repo = WorkflowExecutionRepository::new(pool.clone());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut execution = WorkflowExecution::builder()
+                .execution_id(format!("test_exec_{}", Uuid::new_v4()))
+                .workflow_name("test_workflow".to_string())
+                .workflow_version("v1.0".to_string())
+                .namespace("test".to_string())
+                .parameters(serde_json::json!({}))
+                .build();
+            execution.task_queue = queue.clone();
+            execution.status = "running".to_string();
+            let created = repo.create(&execution).await.unwrap();
+            sqlx::query(
+                "UPDATE workflow_executions SET claimed_by = 'crashed-service', \
+                 claimed_at = NOW() - INTERVAL '2 hours', \
+                 claim_timeout_at = NOW() - INTERVAL '1 hour' WHERE execution_id = $1",
+            )
+            .bind(&created.execution_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            ids.push(created.execution_id);
+        }
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM workflow_executions WHERE execution_id = $1 FOR UPDATE")
+            .bind(&ids[0])
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), repo.reclaim_expired())
+            .await
+            .expect("not waiting for the held row")
+            .unwrap();
+        holder.rollback().await.unwrap();
+        let second = repo.reclaim_expired().await.unwrap();
+
+        assert!(first.contains(&ids[1]), "the free row is reclaimed");
+        assert!(!first.contains(&ids[0]), "the held row is skipped");
+        assert!(second.contains(&ids[0]), "and taken by the next sweep");
     }
 
     #[tokio::test]
