@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::SystemTime;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -97,7 +97,12 @@ struct Keys {
 pub struct OidcAuthenticator {
     config: OidcConfig,
     http: reqwest::Client,
+    /// Held only to read or swap in the keys, never across a fetch: a token
+    /// whose key is held is checked while the provider is slow.
     keys: RwLock<Keys>,
+    /// Held across a fetch, so tokens with a key not held at the same time
+    /// wait for one fetch instead of each starting its own.
+    refresh: Mutex<()>,
 }
 
 impl OidcAuthenticator {
@@ -111,6 +116,7 @@ impl OidcAuthenticator {
             config,
             http,
             keys: RwLock::new(Keys::default()),
+            refresh: Mutex::new(()),
         }
     }
 
@@ -158,21 +164,26 @@ impl OidcAuthenticator {
     /// them and no fetch was attempted within [`MIN_REFETCH`] (or
     /// [`MIN_REFETCH_WITHOUT_KEYS`] while none are held). When `kid` is
     /// not held and the last fetch failed, the caller is told to try again.
+    ///
+    /// The keys are fetched with no lock on them held, so tokens whose key is
+    /// held are checked meanwhile; tokens that need a fetch at the same time
+    /// share one.
     async fn key_for(&self, kid: Option<&str>) -> Result<DecodingKey, AuthError> {
         if let Some(key) = self.held_key(kid).await? {
             return Ok(key);
         }
-        {
-            let mut keys = self.keys.write().await;
-            let wait = if keys.set.is_some() {
-                MIN_REFETCH
-            } else {
-                MIN_REFETCH_WITHOUT_KEYS
-            };
-            let attempted_recently = keys.attempted_at.is_some_and(|at| at.elapsed() < wait);
-            if !attempted_recently {
+        if !self.attempted_recently().await {
+            let _refreshing = self.refresh.lock().await;
+            // A fetch that ran while this one waited has the keys it would
+            // have fetched, or failed just now.
+            if self.held_key(kid).await?.is_none() && !self.attempted_recently().await {
+                self.keys.write().await.attempted_at = Some(Instant::now());
+                let fetched = self.fetch_keys().await;
+                let mut keys = self.keys.write().await;
+                // From the end of the attempt: a slow provider is not asked
+                // again as soon as it answers.
                 keys.attempted_at = Some(Instant::now());
-                match self.fetch_keys().await {
+                match fetched {
                     Ok(set) => {
                         debug!(
                             keys = set.keys.len(),
@@ -197,6 +208,18 @@ impl OidcAuthenticator {
         Err(AuthError::Unauthenticated(
             "token signed with an unknown key".into(),
         ))
+    }
+
+    /// Whether a fetch was attempted too recently to try again: within
+    /// [`MIN_REFETCH`], or [`MIN_REFETCH_WITHOUT_KEYS`] while none are held.
+    async fn attempted_recently(&self) -> bool {
+        let keys = self.keys.read().await;
+        let wait = if keys.set.is_some() {
+            MIN_REFETCH
+        } else {
+            MIN_REFETCH_WITHOUT_KEYS
+        };
+        keys.attempted_at.is_some_and(|at| at.elapsed() < wait)
     }
 
     /// The held key for `kid`: the one with that id, or, for a token with no
@@ -520,6 +543,137 @@ mod tests {
             stale,
             "not asked again"
         );
+    }
+
+    /// A stand-in provider on a local port: it answers its discovery
+    /// document and the test keys after `delay`, and counts the requests.
+    async fn provider(delay: Duration) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (served, counted) = (issuer.clone(), asked.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (issuer, asked) = (served.clone(), counted.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    let body = if String::from_utf8_lossy(&request).contains("openid-configuration") {
+                        serde_json::json!({"issuer": issuer, "jwks_uri": format!("{issuer}/keys")})
+                    } else {
+                        serde_json::json!({"keys": [{
+                            "kty": "OKP", "crv": "Ed25519", "x": TEST_PUBLIC_KEY_X,
+                            "kid": "test", "alg": "EdDSA", "use": "sig",
+                        }]})
+                    }
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (issuer, asked)
+    }
+
+    fn trusting(issuer: &str) -> OidcAuthenticator {
+        OidcAuthenticator::new(OidcConfig {
+            issuer: issuer.into(),
+            audience: "orcher".into(),
+            organization_claim: None,
+            scopes_claim: None,
+            leeway_secs: 60,
+        })
+    }
+
+    /// While the provider is slow to send its keys, a token signed with a key
+    /// already held is still checked at once.
+    #[tokio::test]
+    async fn a_held_key_is_used_while_the_provider_is_slow() {
+        let (issuer, asked) = provider(Duration::from_secs(60)).await;
+        let held = Arc::new(trusting(&issuer));
+        *held.keys.write().await = Keys {
+            set: holding_the_test_key().await.keys.into_inner().set,
+            attempted_at: Instant::now().checked_sub(MIN_REFETCH),
+            failed: false,
+        };
+        let rotated = shaped_token(
+            serde_json::json!({"alg": "EdDSA", "kid": "rotated"}),
+            serde_json::json!({"sub": "x"}),
+        );
+        let fetching = {
+            let held = held.clone();
+            tokio::spawn(async move { held.authenticate(Credential::Bearer(&rotated)).await })
+        };
+        while asked.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let token = signed(serde_json::json!({"iss": issuer}));
+        let checked = tokio::time::timeout(
+            Duration::from_secs(2),
+            held.authenticate(Credential::Bearer(&token)),
+        )
+        .await
+        .expect("not waiting for the fetch");
+        assert_eq!(checked.unwrap().subject, "u-1");
+        assert!(!fetching.is_finished(), "the fetch is still under way");
+        fetching.abort();
+    }
+
+    /// Tokens with a key not held, arriving together, share one fetch; and
+    /// once it has run, more of them do not ask the provider again.
+    #[tokio::test]
+    async fn tokens_with_an_unknown_key_share_one_fetch() {
+        let (issuer, asked) = provider(Duration::from_millis(300)).await;
+        let authenticator = Arc::new(trusting(&issuer));
+        let rotated = shaped_token(
+            serde_json::json!({"alg": "EdDSA", "kid": "rotated"}),
+            serde_json::json!({"sub": "x"}),
+        );
+        let checks: Vec<_> = (0..20)
+            .map(|_| {
+                let (authenticator, rotated) = (authenticator.clone(), rotated.clone());
+                tokio::spawn(async move {
+                    authenticator
+                        .authenticate(Credential::Bearer(&rotated))
+                        .await
+                })
+            })
+            .collect();
+        for check in checks {
+            assert!(matches!(
+                check.await.unwrap(),
+                Err(AuthError::Unauthenticated(_))
+            ));
+        }
+        // The discovery document and the keys, once.
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        for _ in 0..20 {
+            let _ = authenticator
+                .authenticate(Credential::Bearer(&rotated))
+                .await;
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let token = signed(serde_json::json!({"iss": issuer}));
+        assert!(authenticator
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .is_ok());
     }
 
     /// With the provider's keys held, a key id it never published is a bad
