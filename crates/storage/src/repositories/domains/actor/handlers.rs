@@ -54,6 +54,8 @@ impl ActorHandlerRepository {
     /// any namespace, and count it as heard from now.
     ///
     /// An operation listed twice keeps the first mode it was listed with.
+    /// `heartbeat_interval_secs` is the interval the worker named, if any.
+    #[allow(clippy::too_many_arguments)]
     pub async fn register(
         &self,
         organization_id: Uuid,
@@ -62,6 +64,7 @@ impl ActorHandlerRepository {
         registration_id: &str,
         status: i32,
         handlers: &[HandlerRow],
+        heartbeat_interval_secs: Option<f64>,
     ) -> OrcherResult<()> {
         let failed = |e: sqlx::Error| {
             OrcherError::internal(format!("Failed to register actor handlers: {e}"))
@@ -80,14 +83,15 @@ impl ActorHandlerRepository {
             r#"
             INSERT INTO actor_services
                 (organization_id, service_id, registration_id, status, registered_at, last_heartbeat,
-                 namespace)
-            VALUES ($1, $2, $3, $4, NOW(), NOW(), $5)
+                 namespace, heartbeat_interval_secs)
+            VALUES ($1, $2, $3, $4, NOW(), NOW(), $5, $6)
             ON CONFLICT (organization_id, service_id) DO UPDATE
             SET registration_id = EXCLUDED.registration_id,
                 namespace = EXCLUDED.namespace,
                 status = EXCLUDED.status,
                 registered_at = NOW(),
-                last_heartbeat = NOW()
+                last_heartbeat = NOW(),
+                heartbeat_interval_secs = EXCLUDED.heartbeat_interval_secs
             "#,
         )
         .bind(organization_id)
@@ -95,6 +99,7 @@ impl ActorHandlerRepository {
         .bind(registration_id)
         .bind(status)
         .bind(namespace)
+        .bind(heartbeat_interval_secs)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -175,6 +180,9 @@ impl ActorHandlerRepository {
 
     /// The worker's current registration, if it was heard from within
     /// `gone_after_secs`.
+    ///
+    /// Each wait here is counted for a worker heartbeating every 10 seconds,
+    /// and scaled for one that named another interval (V136).
     pub async fn registration_of(
         &self,
         organization_id: Uuid,
@@ -189,7 +197,8 @@ impl ActorHandlerRepository {
             WHERE organization_id = $1
               AND service_id = $2
               AND namespace = $4
-              AND last_heartbeat >= NOW() - make_interval(secs => $3)
+              AND last_heartbeat >= NOW()
+                  - make_interval(secs => $3 * COALESCE(heartbeat_interval_secs, 10.0) / 10.0)
             "#,
         )
         .bind(organization_id)
@@ -226,15 +235,19 @@ impl ActorHandlerRepository {
                 DELETE FROM actor_services
                 WHERE organization_id = $1 AND service_id = $2 AND registration_id = $3
                   AND namespace = $4
-                RETURNING organization_id, namespace, service_id, registration_id
+                RETURNING organization_id, namespace, service_id, registration_id,
+                          heartbeat_interval_secs
             ), kept AS (
                 INSERT INTO actor_draining_registrations
-                    (organization_id, namespace, service_id, registration_id, last_heartbeat)
-                SELECT organization_id, namespace, service_id, registration_id, NOW()
+                    (organization_id, namespace, service_id, registration_id, last_heartbeat,
+                     heartbeat_interval_secs)
+                SELECT organization_id, namespace, service_id, registration_id, NOW(),
+                       heartbeat_interval_secs
                 FROM ended
                 WHERE $5
                 ON CONFLICT (organization_id, service_id, registration_id) DO UPDATE
-                SET last_heartbeat = NOW()
+                SET last_heartbeat = NOW(),
+                    heartbeat_interval_secs = EXCLUDED.heartbeat_interval_secs
             )
             SELECT COUNT(*) FROM ended
             "#,
@@ -270,7 +283,7 @@ impl ActorHandlerRepository {
             WHERE s.organization_id = $1
               AND s.service_id = $2
               AND s.namespace = $4
-              AND s.last_heartbeat >= NOW() - make_interval(secs => $3)
+              AND s.last_heartbeat >= NOW() - make_interval(secs => $3 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0)
             "#,
         )
         .bind(organization_id)
@@ -310,14 +323,15 @@ impl ActorHandlerRepository {
         let rows: Vec<(i32, bool)> = sqlx::query_as(
             r#"
             SELECT h.mode,
-                   s.last_heartbeat >= NOW() - make_interval(secs => $4) AND s.status = $6
+                   s.last_heartbeat >= NOW() - make_interval(secs => $4 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0)
+                       AND s.status = $6
             FROM actor_service_handlers h
             JOIN actor_services s USING (organization_id, namespace, service_id)
             WHERE h.actor_name = $2
               AND h.operation = $3
               AND h.organization_id = ANY($1)
               AND h.namespace = $7
-              AND s.last_heartbeat >= NOW() - make_interval(secs => $5)
+              AND s.last_heartbeat >= NOW() - make_interval(secs => $5 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0)
             "#,
         )
         .bind(organizations)
@@ -344,8 +358,12 @@ impl ActorHandlerRepository {
     /// handlers.
     pub async fn forget_older_than(&self, secs: f64) -> OrcherResult<u64> {
         sqlx::query(
+            // The first test, with the shortest interval a worker may name,
+            // is the one the index on last_heartbeat serves.
             "DELETE FROM actor_draining_registrations \
-             WHERE last_heartbeat < NOW() - make_interval(secs => $1)",
+             WHERE last_heartbeat < NOW() - make_interval(secs => $1 * 0.1) \
+               AND last_heartbeat < NOW() \
+                   - make_interval(secs => $1 * COALESCE(heartbeat_interval_secs, 10.0) / 10.0)",
         )
         .bind(secs)
         .execute(&self.pool)
@@ -354,7 +372,10 @@ impl ActorHandlerRepository {
             OrcherError::internal(format!("Failed to forget draining actor workers: {e}"))
         })?;
         let forgotten = sqlx::query(
-            "DELETE FROM actor_services WHERE last_heartbeat < NOW() - make_interval(secs => $1)",
+            "DELETE FROM actor_services \
+             WHERE last_heartbeat < NOW() - make_interval(secs => $1 * 0.1) \
+               AND last_heartbeat < NOW() \
+                   - make_interval(secs => $1 * COALESCE(heartbeat_interval_secs, 10.0) / 10.0)",
         )
         .bind(secs)
         .execute(&self.pool)

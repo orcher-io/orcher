@@ -846,6 +846,7 @@ mod tests {
                 last_heartbeat: Timestamptz::now(),
                 metadata: Default::default(),
                 metrics: None,
+                heartbeat_interval: None,
             })
             .await
             .unwrap();

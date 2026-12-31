@@ -103,7 +103,7 @@ use crate::migrations::sql::postgres::{
     V124_JOURNAL_SEND_LOOKUP, V125_JOURNAL_RUN_STATISTICS, V126_ACTOR_KEY_HOLDERS,
     V127_DATABASE_LAYOUTS, V128_DATABASE_LIST_NUMBERS, V129_ACTOR_TAKERS_GONE,
     V130_JOURNAL_LAST_UPDATE_COMPLETED, V131_EVENT_SEND_ORDER, V132_UNFINISHED_COMPLETIONS,
-    V133_QUESTION_ANSWERS,
+    V133_QUESTION_ANSWERS, V136_ACTOR_HEARTBEAT_INTERVALS,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -1043,6 +1043,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 133,
             description: "question_answers",
             sql: V133_QUESTION_ANSWERS,
+        },
+        MigrationDef {
+            version: 136,
+            description: "actor_heartbeat_intervals",
+            sql: V136_ACTOR_HEARTBEAT_INTERVALS,
         },
     ]
 }

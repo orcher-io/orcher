@@ -441,7 +441,8 @@ impl ActorReadyOperationRepository {
                           SELECT 1 FROM actor_services s
                           WHERE s.organization_id = t.organization_id
                             AND s.service_id = t.service_id
-                            AND s.last_heartbeat > NOW() - make_interval(secs => $4)
+                            AND s.last_heartbeat > NOW()
+                                - make_interval(secs => $4 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0)
                       )
                       -- A worker that ended its registration to stop, and
                       -- still heartbeats while it finishes what it holds.
@@ -450,7 +451,8 @@ impl ActorReadyOperationRepository {
                           WHERE d.organization_id = t.organization_id
                             AND d.service_id = t.service_id
                             AND d.registration_id = t.registration_id
-                            AND d.last_heartbeat > NOW() - make_interval(secs => $4)
+                            AND d.last_heartbeat > NOW()
+                                - make_interval(secs => $4 * COALESCE(d.heartbeat_interval_secs, 10.0) / 10.0)
                       )
                   )
               )
@@ -506,7 +508,8 @@ impl ActorReadyOperationRepository {
                     AND s.service_id = t.service_id
                     AND s.registration_id = t.registration_id
                     AND s.last_heartbeat
-                        > NOW() - make_interval(secs => GREATEST($5, $6))
+                        > NOW() - make_interval(secs => GREATEST(
+                            $5, $6 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0))
               )
               -- A worker stopping gracefully closes its polls and finishes
               -- what it holds: its heartbeats, in lost(), say when it went.
