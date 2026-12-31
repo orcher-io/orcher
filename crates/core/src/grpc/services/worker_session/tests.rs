@@ -389,6 +389,11 @@ impl Delivery for Fake {
         _hello: &SessionHello,
         started_before: i64,
     ) -> Result<Vec<Vec<u8>>, Status> {
+        let gate = self.completion_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.gated.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _permit = gate.acquire().await.expect("gate open");
+        }
         self.started_before_asked
             .lock()
             .unwrap()
@@ -2345,6 +2350,8 @@ enum KeyState {
     Until(std::time::SystemTime),
     Revoked,
     Down,
+    /// The check never answers.
+    Hangs,
 }
 
 #[async_trait]
@@ -2357,12 +2364,14 @@ impl crate::auth::Authenticator for Keys {
         self.checks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut principal = crate::auth::Principal::anonymous();
-        match self.state.lock().unwrap().clone() {
+        let state = self.state.lock().unwrap().clone();
+        match state {
             KeyState::Valid => {}
             KeyState::Narrowed(queues) => principal.task_queues = queues,
             KeyState::Until(at) => principal.valid_until = Some(at),
             KeyState::Revoked => return Err(AuthError::Unauthenticated("revoked".into())),
             KeyState::Down => return Err(AuthError::Unavailable("the key store is down".into())),
+            KeyState::Hangs => std::future::pending().await,
         }
         Ok(principal)
     }
@@ -2684,7 +2693,7 @@ async fn a_session_refuses_more_held_runs_than_it_keeps() {
             0,
             worker_message::Message::Held(HeldWork {
                 tasks_held: Some(HeldTasks {
-                    task_tokens: vec![vec![1; MAX_HELD_ID_BYTES + 1]],
+                    task_tokens: vec![vec![1; MAX_HELD_TOKEN_BYTES + 1]],
                 }),
                 ..Default::default()
             }),
@@ -2694,4 +2703,117 @@ async fn a_session_refuses_more_held_runs_than_it_keeps() {
         ended(&mut worker).await.code(),
         tonic::Code::InvalidArgument
     );
+}
+
+/// A credential check that hangs holds up nothing else the session does: it
+/// still answers, and hears the engine stop at once.
+#[tokio::test]
+async fn a_credential_check_that_hangs_holds_up_nothing_else() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let stop = EngineStop::default();
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        stop.clone(),
+        Duration::from_millis(100),
+    )
+    .await;
+    let mut worker = open_with_key(client).await;
+    *keys.state.lock().unwrap() = KeyState::Hangs;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let asked = Instant::now();
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 3 }))
+        .await;
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Pong(Pong { nonce: 3 })
+    ));
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "answered in {:?}",
+        asked.elapsed()
+    );
+
+    let stopped = Instant::now();
+    stop.stop(tokio::time::Instant::now() + Duration::from_secs(10));
+    assert!(matches!(
+        worker.next().await,
+        engine_message::Message::Drain(_)
+    ));
+    assert!(
+        stopped.elapsed() < Duration::from_secs(1),
+        "heard in {:?}",
+        stopped.elapsed()
+    );
+}
+
+/// Held work being handed back counts towards the bytes a session holds.
+#[tokio::test]
+async fn held_work_waits_past_the_bytes_a_session_holds() {
+    let fake = Arc::new(Fake::default());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.completion_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let (worker, _) = open(&fake, hello()).await;
+    let send = worker.send.clone();
+    // About 1 MiB of task tokens each.
+    let token = vec![7u8; MAX_HELD_TOKEN_BYTES];
+    let per_message = (1 << 20) / MAX_HELD_TOKEN_BYTES;
+    let sent = MAX_ANSWER_BYTES / (1 << 20) + 20;
+    tokio::spawn(async move {
+        for _ in 0..sent {
+            let message = WorkerMessage {
+                request_id: 0,
+                message: Some(worker_message::Message::Held(HeldWork {
+                    tasks_held: Some(HeldTasks {
+                        task_tokens: vec![token.clone(); per_message],
+                    }),
+                    ..Default::default()
+                })),
+            };
+            if send.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let gated = fake.gated.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(gated > 0, "the hand-backs started");
+    assert!(
+        gated <= MAX_ANSWER_BYTES / (1 << 20) + 1,
+        "{gated} hand-backs of 1 MiB held"
+    );
+    gate.add_permits(sent);
+}
+
+/// What polling takes, a session takes: a queue name of 255 characters in
+/// any script, and a long signed task token.
+#[tokio::test]
+async fn a_session_takes_the_longest_names_and_tokens_polling_takes() {
+    let fake = Arc::new(Fake::default());
+    let (mut worker, _) = open(&fake, hello()).await;
+    let name: String = std::iter::repeat('\u{9601}').take(255).collect();
+    assert!(name.len() > 256);
+    worker.grant(vec![tasks(&name, 1)]).await;
+    worker
+        .send(
+            0,
+            worker_message::Message::Held(HeldWork {
+                tasks_held: Some(HeldTasks {
+                    task_tokens: vec![vec![b'A'; 1500]],
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    worker
+        .send(0, worker_message::Message::Ping(Ping { nonce: 5 }))
+        .await;
+    loop {
+        if let engine_message::Message::Pong(Pong { nonce: 5 }) = worker.next().await {
+            break;
+        }
+    }
 }

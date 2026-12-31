@@ -145,16 +145,20 @@ const MAX_ANSWER_BYTES: usize = 128 << 20;
 /// from. Each is served by requests of its own.
 const MAX_SESSION_QUEUES: usize = 256;
 
-/// The longest task queue name a session takes, in bytes.
-const MAX_QUEUE_BYTES: usize = 256;
+/// The longest task queue name a session takes, in bytes: 255 characters,
+/// as the engine stores them, of up to four bytes each.
+const MAX_QUEUE_BYTES: usize = 1024;
 
 /// The most runs a worker may say it holds on one session, and the most
 /// tasks or activations one message may say it holds.
 const MAX_HELD: usize = 100_000;
 
-/// The longest run id, task token or execution id a worker may say it
-/// holds, in bytes.
+/// The longest run or execution id a worker may say it holds, in bytes.
 const MAX_HELD_ID_BYTES: usize = 1024;
+
+/// The longest task token a worker may say it holds, in bytes: a signed
+/// token carries a task id of up to 255 characters, encoded.
+const MAX_HELD_TOKEN_BYTES: usize = 4096;
 
 /// How long a credential check of an open session may take before it counts
 /// as one that could not be made.
@@ -2140,6 +2144,10 @@ struct Session<S> {
 
 /// What the credential a session opened with granted, checked again while
 /// the session is open.
+/// What a credential check gives: who the credential is, and the
+/// organisation the session acts for.
+type Checked = Result<(crate::auth::Principal, Option<Uuid>), Status>;
+
 struct Credential {
     recheck: crate::grpc::auth_layer::Recheck,
     granted: Granted,
@@ -2147,6 +2155,8 @@ struct Credential {
     next_check: tokio::time::Instant,
     /// When it stops being valid, if it says.
     valid_until: Option<tokio::time::Instant>,
+    /// The check under way, if one is.
+    checking: Option<tokio::task::JoinHandle<Checked>>,
 }
 
 /// What a credential grants a session: anything else on a later check ends
@@ -2198,17 +2208,31 @@ impl Credential {
             granted: Granted::of(principal, organization_id),
             next_check: valid_until.map_or(next_check, |until| until.min(next_check)),
             valid_until,
+            checking: None,
         })
     }
 
-    /// Check the credential again, as the worker's next call would be: an
-    /// error ends the session. One that could not be made is tried again
-    /// soon, until the credential's expiry.
+    /// Start checking the credential again, beside the session, so that a
+    /// slow check holds up nothing else it does. Given up at the credential's
+    /// expiry, if that comes first.
+    fn start_check(&self) -> tokio::task::JoinHandle<Checked> {
+        let recheck = self.recheck.clone();
+        let give_up = self.valid_until.map_or(
+            tokio::time::Instant::now() + CREDENTIAL_CHECK_TIMEOUT,
+            |until| until.min(tokio::time::Instant::now() + CREDENTIAL_CHECK_TIMEOUT),
+        );
+        tokio::spawn(async move {
+            tokio::time::timeout_at(give_up, recheck.authorize())
+                .await
+                .unwrap_or_else(|_| Err(Status::unavailable("the credential check timed out")))
+        })
+    }
+
+    /// Take a check's result, as the worker's next call would: an error ends
+    /// the session. One that could not be made is tried again soon, until
+    /// the credential's expiry.
     #[allow(clippy::result_large_err)]
-    async fn check(&mut self, every: Duration) -> Result<(), Status> {
-        let checked = tokio::time::timeout(CREDENTIAL_CHECK_TIMEOUT, self.recheck.authorize())
-            .await
-            .unwrap_or_else(|_| Err(Status::unavailable("the credential check timed out")));
+    fn settle(&mut self, checked: Checked, every: Duration) -> Result<(), Status> {
         let now = tokio::time::Instant::now();
         let expired = || Status::unauthenticated("the session's credential has expired");
         match checked {
@@ -2396,10 +2420,29 @@ where
                 _ = actor_heartbeat.tick() => {
                     self.shared.keep_actor_registration().await;
                 }
-                () = sleep_until_or_never(self.credential.as_ref().map(|c| c.next_check)) => {
+                () = sleep_until_or_never(
+                    self.credential
+                        .as_ref()
+                        .filter(|c| c.checking.is_none())
+                        .map(|c| c.next_check)
+                ) => {
+                    if let Some(credential) = self.credential.as_mut() {
+                        credential.checking = Some(credential.start_check());
+                    }
+                }
+                checked = async {
+                    match self.credential.as_mut().and_then(|c| c.checking.as_mut()) {
+                        Some(checking) => checking.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     let every = self.shared.settings.credential_check;
                     if let Some(credential) = self.credential.as_mut() {
-                        if let Err(status) = credential.check(every).await {
+                        credential.checking = None;
+                        let checked = checked.unwrap_or_else(|_| {
+                            Err(Status::unavailable("the credential check did not finish"))
+                        });
+                        if let Err(status) = credential.settle(checked, every) {
                             info!(
                                 identity = %self.shared.hello.identity,
                                 worker_instance_id = %self.shared.hello.worker_instance_id,
@@ -2447,13 +2490,18 @@ where
             (None, true) => SessionEnd::Shutdown,
             (None, false) => SessionEnd::Disconnected,
         });
+        // Nothing more is asked for the worker, even while the status waits
+        // for a worker that may not be reading.
+        self.serving.abort_all();
+        if let Some(checking) = self.credential.as_mut().and_then(|c| c.checking.take()) {
+            checking.abort();
+        }
         if let Some(status) = ended {
             tokio::select! {
                 _ = self.shared.out.send(Err(status)) => {}
                 () = engine_closed(&self.shared.settings.stop) => {}
             }
         }
-        self.serving.abort_all();
         self.presences.clear();
         self.shared
             .running_tasks
@@ -2581,14 +2629,23 @@ where
                     }
                 }
                 if let Some(tasks) = held.tasks_held {
-                    self.replies
-                        .spawn(Arc::clone(&self.shared).release_unheld(tasks.task_tokens));
+                    let answering =
+                        Answering::new(&self.answering, prost::Message::encoded_len(&tasks));
+                    let release = Arc::clone(&self.shared).release_unheld(tasks.task_tokens);
+                    self.replies.spawn(async move {
+                        let _answering = answering;
+                        release.await;
+                    });
                 }
                 if let Some(activations) = held.activations_held {
-                    self.replies.spawn(
-                        Arc::clone(&self.shared)
-                            .release_unheld_activations(activations.execution_ids),
-                    );
+                    let answering =
+                        Answering::new(&self.answering, prost::Message::encoded_len(&activations));
+                    let release = Arc::clone(&self.shared)
+                        .release_unheld_activations(activations.execution_ids);
+                    self.replies.spawn(async move {
+                        let _answering = answering;
+                        release.await;
+                    });
                 }
                 Ok(())
             }
@@ -2873,10 +2930,11 @@ fn check_held(held: &orcher_proto::orcher::v1::HeldWork) -> Result<(), Status> {
         .chain(&held.runs_dropped)
         .chain(activations)
         .any(|id| id.len() > MAX_HELD_ID_BYTES)
-        || tasks.iter().any(|token| token.len() > MAX_HELD_ID_BYTES);
+        || tasks.iter().any(|token| token.len() > MAX_HELD_TOKEN_BYTES);
     if too_long {
         return Err(Status::invalid_argument(format!(
-            "held work: ids and tokens are at most {MAX_HELD_ID_BYTES} bytes"
+            "held work: ids are at most {MAX_HELD_ID_BYTES} bytes, task tokens at most \
+             {MAX_HELD_TOKEN_BYTES}"
         )));
     }
     Ok(())
