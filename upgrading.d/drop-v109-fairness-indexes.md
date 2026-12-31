@@ -1,0 +1,1 @@
+- Migration V139 drops two indexes that engines since V138 no longer read, `idx_workflow_executions_claim_by_key` and `idx_matching_ready_by_key`, without blocking writes. Upgrade from the release that added V138, not from an earlier one, so that every engine still running during the upgrade has stopped reading them.

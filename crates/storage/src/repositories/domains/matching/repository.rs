@@ -57,8 +57,8 @@ pub struct PgMatchingStore {
     fair_turns: std::sync::Arc<crate::repositories::fair_turns::FairTurns>,
 }
 
-/// A matching row's fairness key, as `idx_matching_ready_by_key` (V109)
-/// indexes it: the task's own, else its organization's, else empty.
+/// A matching row's fairness key, as `idx_matching_ready_by_organization_key`
+/// (V138) indexes it: the task's own, else its organization's, else empty.
 const MATCH_KEY: &str = "COALESCE(mp.payload->>'fairness_key', mp.organization_id::text, '')";
 
 /// A matching row's dispatch priority, as `idx_matching_ready_priority`

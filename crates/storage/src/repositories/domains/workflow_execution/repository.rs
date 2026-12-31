@@ -6762,9 +6762,7 @@ impl WorkflowExecutionRepository {
 
     /// The fairness keys with claimable runs on this queue, with the highest
     /// priority each has ready and the organization of that run, on every
-    /// pool: a walk of
-    /// `idx_workflow_executions_claim_by_key` (V109) that reads one row per key, not
-    /// the backlog.
+    /// pool, read as [`Self::ready_keys_in`] reads them.
     pub async fn ready_keys(
         &self,
         task_queue: &str,

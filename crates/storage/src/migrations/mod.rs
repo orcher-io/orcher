@@ -633,6 +633,11 @@ pub mod sql {
         /// takes between organizations and their keys.
         pub const V138_CLAIM_BY_ORGANIZATION_AND_KEY: &str =
             include_str!("sql/postgres/V138__claim_by_organization_and_key.sql");
+
+        /// V139 — V109's claim-by-key indexes dropped, V138's serving their
+        /// reads.
+        pub const V139_DROP_CLAIM_BY_FAIRNESS_KEY: &str =
+            include_str!("sql/postgres/V139__drop_claim_by_fairness_key.sql");
     }
 }
 
