@@ -749,9 +749,6 @@ async fn read(connection: &mut sqlx::PgConnection) -> Result<Known, sqlx::Error>
     })
 }
 
-/// Why `this` is not `newest` with databases added after it, if it is not.
-/// Databases are named as engines name them: the primary is "the primary
-/// database", the next "shard database 1", and so on.
 /// The identities of the databases in `read`, each read from its database,
 /// or `None` for one that does not answer. Those are taken from the newest of
 /// `recorded` whose databases are the ones read, in the same places, over
@@ -783,7 +780,10 @@ fn identities_of(
                 .iter()
                 .enumerate()
                 .filter(|(_, id)| id.is_none())
-                .map(|(at, _)| format!("shard database {at}"))
+                .map(|(at, _)| match at {
+                    0 => "the primary database".to_string(),
+                    at => format!("shard database {at}"),
+                })
                 .collect();
             OrcherError::internal(format!(
                 "refusing to start: {} does not answer, and engines have not run with this list \
@@ -801,6 +801,9 @@ impl DatabaseLayouts {
     }
 }
 
+/// Why `this` is not `newest` with databases added after it, if it is not.
+/// Databases are named as engines name them: the primary is "the primary
+/// database", the next "shard database 1", and so on.
 fn not_grown_from(newest: &Layout, this: &Layout) -> Option<String> {
     let name = |at: usize| match at {
         0 => "the primary database".to_string(),
@@ -905,7 +908,6 @@ async fn nothing_written(pools: &[&PgPool]) -> OrcherResult<bool> {
 mod tests {
     use super::*;
 
-    /// A router over `n` databases that places a run by its id's first byte.
     /// A database that does not answer at start takes its identity from the
     /// newest list recorded over the same databases in the same places, and
     /// only from one: without such a list the engine does not start.
@@ -952,6 +954,7 @@ mod tests {
         );
     }
 
+    /// A router over `n` databases that places a run by its id's first byte.
     #[derive(Debug)]
     struct ByFirstByte(Vec<PgPool>);
 
