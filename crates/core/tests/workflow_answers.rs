@@ -2269,6 +2269,238 @@ async fn a_hand_back_after_a_saved_completion_keeps_its_updates_for_the_sweep() 
     an_answer_that_fails_part_way(2, true).await;
 }
 
+/// What `asked` ended with, within `within`.
+async fn ended_with(
+    asked: tokio::task::JoinHandle<Result<tonic::Response<impl Sized>, Status>>,
+    within: Duration,
+) -> Result<(), Code> {
+    tokio::time::timeout(within, asked)
+        .await
+        .expect("the caller hears back in time")
+        .expect("task")
+        .map(|_| ())
+        .map_err(|status| status.code())
+}
+
+/// A query or update waiting on an engine that starts stopping, carried by
+/// no activation, is answered UNAVAILABLE at once, so the client asks
+/// another engine: stopping, this engine hands out no more activations.
+/// One asked of it while it stops is answered so too. Before, they waited
+/// out their timeout, or until the engine exited under them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn questions_waiting_on_a_stopping_engine_are_told_to_ask_again() {
+    let pool = pool().await;
+    let (_, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let query = {
+        let workflows = workflows.clone();
+        let request = as_org(
+            ours.organization,
+            QueryWorkflowRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                query_type: "state".to_string(),
+                ..Default::default()
+            },
+        );
+        tokio::spawn(async move { workflows.query_workflow(request).await })
+    };
+    let update = ask(&workflows, &ours, "waiting");
+    updates_waiting(&workflows, &ours, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    workflows.result_waits_stopper()(std::time::Instant::now() + Duration::from_secs(30));
+    assert_eq!(
+        ended_with(query, Duration::from_secs(3)).await,
+        Err(Code::Unavailable)
+    );
+    assert_eq!(
+        ended_with(update, Duration::from_secs(3)).await,
+        Err(Code::Unavailable)
+    );
+    updates_waiting(&workflows, &ours, 0).await;
+    assert_eq!(
+        ended_with(ask(&workflows, &ours, "late"), Duration::from_secs(3)).await,
+        Err(Code::Unavailable),
+        "asked while it stops"
+    );
+}
+
+/// An update an activation carried, which its worker may still run, keeps
+/// waiting on a stopping engine for that answer, and gets it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_a_worker_may_run_waits_on_a_stopping_engine_for_its_answer() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "running");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["running"]);
+
+    workflows.result_waits_stopper()(std::time::Instant::now() + Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!asked.is_finished(), "still waiting for its worker");
+    complete_answering(&executions, &ours, &first, vec![answer("running", "done")]).await;
+    assert_eq!(returned(asked).await, b"done");
+}
+
+/// With other engines, an update waiting on one that starts stopping is not
+/// refused while its run's new owner is not known yet, as for a moment after
+/// the stop it is not: it moves there once it is, and is answered there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_waiting_update_moves_to_the_new_owner_when_its_engine_stops() {
+    let pool = pool().await;
+    let ((_, a_workflows, _), (b_executions, b_workflows, b_repo), view) =
+        engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&a_workflows, &ours, "moving");
+    updates_waiting(&a_workflows, &ours, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a_workflows.result_waits_stopper()(std::time::Instant::now() + Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !asked.is_finished(),
+        "refused before the new owner was known"
+    );
+    view.b_owns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    updates_waiting(&b_workflows, &ours, 1).await;
+    let token = claim(&b_repo, &ours).await;
+    b_executions
+        .respond_update_task(as_org(
+            ours.organization,
+            respond(&token, vec![answer("moving", "moved")]),
+        ))
+        .await
+        .expect("answers");
+    assert_eq!(returned(asked).await, b"moved");
+}
+
+/// A query asked of a stopping engine, with other engines, waits for the
+/// run's new owner as one asked before the stop does; with none known by the
+/// time the engine is to leave, it is refused, to be asked again elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_query_asked_of_a_stopping_engine_waits_for_the_new_owner_until_it_leaves() {
+    let pool = pool().await;
+    let ((_, a_workflows, _), _, _) = engines_whose_owner_moves(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    a_workflows.result_waits_stopper()(std::time::Instant::now() + Duration::from_millis(800));
+    let queried = {
+        let request = as_org(
+            ours.organization,
+            QueryWorkflowRequest {
+                workflow_id: ours.id.to_string(),
+                execution_id: ours.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                query_type: "state".to_string(),
+                ..Default::default()
+            },
+        );
+        let a_workflows = a_workflows.clone();
+        tokio::spawn(async move { a_workflows.query_workflow(request).await })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!queried.is_finished(), "refused while it could still move");
+    assert_eq!(
+        ended_with(queried, Duration::from_secs(2)).await,
+        Err(Code::Unavailable)
+    );
+}
+
+/// An update a worker has, asked again under its id of an engine that is
+/// stopping, joins the first caller rather than being refused: refused, it
+/// would be asked of the next engine and sent to a worker again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_at_its_worker_asked_again_of_a_stopping_engine_joins_it() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let first = ask(&workflows, &ours, "pay");
+    updates_waiting(&workflows, &ours, 1).await;
+    let activation = poll(&executions, &ours).await;
+    assert_eq!(carried(&activation), vec!["pay"]);
+    workflows.result_waits_stopper()(std::time::Instant::now() + Duration::from_secs(30));
+    let again = ask(&workflows, &ours, "pay");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!again.is_finished(), "the second caller was refused");
+    complete_answering(&executions, &ours, &activation, vec![answer("pay", "done")]).await;
+    assert_eq!(returned(first).await, b"done");
+    assert_eq!(returned(again).await, b"done");
+}
+
+/// Two callers of one update no activation has carried are both refused
+/// when their one engine stops, not left to wait out the stop.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn every_caller_of_a_waiting_update_is_refused_when_its_one_engine_stops() {
+    let pool = pool().await;
+    let (_, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let first = ask(&workflows, &ours, "twice");
+    let second = ask(&workflows, &ours, "twice");
+    updates_waiting(&workflows, &ours, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    workflows.result_waits_stopper()(std::time::Instant::now() + Duration::from_secs(30));
+    assert_eq!(
+        ended_with(first, Duration::from_secs(3)).await,
+        Err(Code::Unavailable)
+    );
+    assert_eq!(
+        ended_with(second, Duration::from_secs(3)).await,
+        Err(Code::Unavailable)
+    );
+    updates_waiting(&workflows, &ours, 0).await;
+}
+
+/// The refusal of a question no worker has carries the marker that lets the
+/// client ask it again, also through the engine that relayed it to the
+/// run's owner; an id that waits there already joins it instead.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn a_refused_question_is_marked_not_delivered_through_a_relay() {
+    use orcher_core::grpc::services::workflow::{NOT_DELIVERED, RETRY_MARKER};
+    let pool = pool().await;
+    let (a_workflows, (_, b_workflows, _), run) = two_engines_and_a_run_owned_by_b(&pool).await;
+    b_workflows.result_waits_stopper()(std::time::Instant::now());
+    let marker = |status: &Status| {
+        status
+            .metadata()
+            .get(RETRY_MARKER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+
+    let queried = a_workflows
+        .query_workflow(as_org(
+            run.organization,
+            QueryWorkflowRequest {
+                workflow_id: run.workflow_id.clone(),
+                execution_id: run.execution_id.clone(),
+                namespace: NAMESPACE.to_string(),
+                query_type: "state".to_string(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("refused");
+    assert_eq!(queried.code(), Code::Unavailable);
+    assert_eq!(marker(&queried).as_deref(), Some(NOT_DELIVERED));
+
+    let updated = ask(&a_workflows, &run, "refused")
+        .await
+        .unwrap()
+        .expect_err("refused");
+    assert_eq!(updated.code(), Code::Unavailable);
+    assert_eq!(marker(&updated).as_deref(), Some(NOT_DELIVERED));
+}
+
 /// The most times any step of `sql`'s plan ran, made generic while
 /// `tables` were empty and kept, then run once `fill` has filled them, on
 /// copies of the tables of a schema of its own; with the rows of each table
