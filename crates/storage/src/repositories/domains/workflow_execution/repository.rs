@@ -2371,6 +2371,23 @@ pub fn start_dispatch_payload(
 /// default a random one) so it is known before the write and stays the
 /// stable shard-routing key for every later operation; `shard_id` is the
 /// shard that id resolves to, `None` without a resolver.
+/// A new run's `dispatch_step` payload: the caller's, with the run's
+/// organization (`null` for none), so that handling it says whose run is
+/// ready. A payload without the key, written before, leaves it unknown.
+fn dispatch_payload(
+    payload: &serde_json::Value,
+    organization_id: Option<Uuid>,
+) -> serde_json::Value {
+    let mut payload = payload.clone();
+    if let Some(fields) = payload.as_object_mut() {
+        fields.insert(
+            "organization_id".to_string(),
+            serde_json::to_value(organization_id).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    payload
+}
+
 async fn insert_new_run(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     execution: &WorkflowExecution,
@@ -2482,7 +2499,10 @@ async fn insert_new_run(
     .bind(task_id)
     .bind(created.id.as_uuid())
     .bind("dispatch_step") // OutboxTaskType::DispatchStep (using Display trait format)
-    .bind(outbox_task_payload)
+    .bind(dispatch_payload(
+        outbox_task_payload,
+        execution.organization_id,
+    ))
     .bind(idempotency_key)
     .bind("pending") // TaskStatus::Pending (using Display trait format)
     .bind(Timestamptz::now())
@@ -9958,6 +9978,18 @@ impl WorkflowExecutionRepository {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_new_runs_dispatch_says_whose_run_it_is() {
+        let organization = Uuid::new_v4();
+        let payload = serde_json::json!({"execution_id": "e", "task_queue": "q"});
+        let with = super::dispatch_payload(&payload, Some(organization));
+        assert_eq!(with["organization_id"], organization.to_string());
+        assert_eq!(with["execution_id"], "e");
+        let without = super::dispatch_payload(&payload, None);
+        assert!(without["organization_id"].is_null());
+        assert!(without.as_object().unwrap().contains_key("organization_id"));
+    }
     use super::*;
     use jiff::SignedDuration;
     use sqlx::PgPool;

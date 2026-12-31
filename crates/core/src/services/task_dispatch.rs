@@ -136,9 +136,16 @@ impl TaskDispatchService {
                 )
             })?;
 
-        // Notify PostgreSQL pollers (fallback mechanism)
+        // The run is ready: its database is marked for the queue's polls.
+        // Its organization is in the payload (`null` for none); a payload
+        // written without it leaves it unknown.
+        let organization = payload.get("organization_id").map(|organization| {
+            organization
+                .as_str()
+                .and_then(|organization| uuid::Uuid::parse_str(organization).ok())
+        });
         self.polling_manager
-            .notify_work_available(task_queue, namespace)
+            .notify_run_ready_of(organization, task_queue, namespace, execution_id)
             .await;
 
         debug!(

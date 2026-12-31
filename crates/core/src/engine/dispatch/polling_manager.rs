@@ -1490,14 +1490,37 @@ impl PollingManager {
         namespace: &str,
         execution_id: &str,
     ) {
+        self.notify_run_ready_of(Some(organization_id), task_queue, namespace, execution_id)
+            .await;
+    }
+
+    /// As [`Self::notify_run_ready`], for a run whose organization may not be
+    /// known (`None`), such as one woken by a dispatch written before its
+    /// organization was recorded with it.
+    ///
+    /// The run's database is marked, so of the polls that wake only the
+    /// first of each kind reads it. A wake that does not say where the work
+    /// is ([`Self::notify_work_available`]) has every poll woken read every
+    /// database, and with many polls waiting that is many reads for one run.
+    pub async fn notify_run_ready_of(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+    ) {
         let signals = self.execution_repo.work_signals();
         match (signals, uuid::Uuid::parse_str(execution_id)) {
-            (Some(signals), Ok(routing_id)) => signals.run_ready(
+            (Some(signals), Ok(routing_id)) => signals.run_ready_of(
                 routing_id,
                 WorkKey::runs(namespace, task_queue),
-                organization_id,
-                self.handoffs
-                    .has_waiting(organization_id, task_queue, namespace),
+                organization,
+                // Not knowing whose run it is, it is announced: a poll
+                // waiting here may not be one that can take it.
+                organization.is_some_and(|organization_id| {
+                    self.handoffs
+                        .has_waiting(organization_id, task_queue, namespace)
+                }),
             ),
             _ => self.notify_work_available(task_queue, namespace).await,
         }
