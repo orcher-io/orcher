@@ -518,7 +518,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // For each of those, the identity the recorded list of databases gives
     // it, set once the lists are read: the database that answers later must
     // be that one.
-    let mut shard_expected: Vec<Option<Arc<std::sync::OnceLock<uuid::Uuid>>>> =
+    // `Some(None)` when the lists are not used, so there is no identity to
+    // check; until it is set, such a database is not used.
+    let mut shard_expected: Vec<Option<Arc<std::sync::OnceLock<Option<uuid::Uuid>>>>> =
         Vec::with_capacity(shard_database_urls.len());
     for url in &shard_database_urls {
         let opts = url
@@ -538,6 +540,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         .acquire_timeout(Duration::from_secs(30))
         .idle_timeout(Duration::from_secs(600))
         .connect_lazy_with(opts);
+        // Where it really is: a database counted down below has its pool
+        // pointed nowhere meanwhile.
+        let real_options = (*shard_pool.connect_options()).clone();
         // One that does not answer is not a reason to refuse to start: a
         // running engine goes on without it, and so does one started now.
         // One that answers and refuses (a wrong password, a database that
@@ -566,6 +571,12 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                     let expected = expected.get().copied();
                     Box::pin(async move {
                         use orcher_storage::sharding::database_layouts::DatabaseLayouts;
+                        let Some(expected) = expected else {
+                            return Err(format!(
+                                "{label} answers before the lists of databases were read, so \
+                                 which database it is cannot be checked yet"
+                            ));
+                        };
                         if let Some(expected) = expected {
                             let found = DatabaseLayouts::identity(&pool)
                                 .await
@@ -587,10 +598,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                 })));
             }
         }
-        orcher_storage::backends::postgres::connection_limit::watch(
-            label,
-            (*shard_pool.connect_options()).clone(),
-        );
+        orcher_storage::backends::postgres::connection_limit::watch(label, real_options);
         shard_pools.push(Arc::new(shard_pool));
     }
     if !shard_pools.is_empty() {
@@ -1160,16 +1168,24 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     // the runs written before are then known to be on the primary.
     {
         use orcher_storage::sharding::database_layouts::DatabaseLayouts;
-        if let Some(recorded) = DatabaseLayouts::record(&pool, databases.as_ref())
+        let recorded = DatabaseLayouts::record(&pool, databases.as_ref())
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
-        {
-            let layouts = std::sync::Arc::new(recorded.layouts);
-            for (at, expected) in shard_expected.iter().enumerate() {
-                if let (Some(expected), Some(id)) = (expected, layouts.identity_at(at + 1)) {
-                    let _ = expected.set(id);
-                }
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        // A shard database that did not answer at start is checked against
+        // the identity its list gives it once it answers. Without lists in
+        // use there is none: starts read every database, which one it is
+        // matters to nothing, and it is checked for its schema alone.
+        for (at, expected) in shard_expected.iter().enumerate() {
+            if let Some(expected) = expected {
+                let _ = expected.set(
+                    recorded
+                        .as_ref()
+                        .and_then(|recorded| recorded.layouts.identity_at(at + 1)),
+                );
             }
+        }
+        if let Some(recorded) = recorded {
+            let layouts = std::sync::Arc::new(recorded.layouts);
             if recorded.new {
                 // New runs keep the list in use until every running engine
                 // has this one.

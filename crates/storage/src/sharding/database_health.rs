@@ -165,6 +165,10 @@ pub fn watch(databases: Vec<(String, PgPool)>) {
 pub type Admission =
     Box<dyn Fn(PgPool) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
+/// How long an [`Admission`] may take: longer than its slowest part, the
+/// wait for a notification to come back.
+pub const ADMISSION_AT_MOST: Duration = Duration::from_secs(20);
+
 /// How often a database that answers but fails its [`Admission`] is logged.
 pub const REFUSED_REPORT_EVERY: Duration = Duration::from_secs(60);
 
@@ -335,8 +339,17 @@ impl Watched {
             .max_connections(2)
             .acquire_timeout(CHECK_TIMEOUT)
             .connect_lazy_with(self.options.clone());
-        let passed = admission(pool.clone()).await;
-        pool.close().await;
+        // A database that stops answering in the middle must not hold the
+        // checks up: they go on, and it is asked again.
+        let passed = tokio::time::timeout(ADMISSION_AT_MOST, admission(pool.clone()))
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "the checks took more than {} s",
+                    ADMISSION_AT_MOST.as_secs()
+                ))
+            });
+        let _ = tokio::time::timeout(CHECK_TIMEOUT, pool.close()).await;
         match passed {
             Ok(()) => {
                 self.admission = None;
@@ -504,6 +517,23 @@ mod tests {
         assert!(db.admission.is_none(), "passed once, never asked again");
         assert!(db.admitted().await);
         set(&place(&db.options), true);
+    }
+
+    /// An admission that never ends, as one does when its database stops
+    /// answering in the middle, fails once its time is up, and is asked
+    /// again: the checks are not held up by it.
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_that_never_ends_fails_in_time() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://u@127.0.0.1:4/health_admission_hangs")
+            .expect("a lazy pool");
+        let mut db = Watched::new("shard database 7".into(), &pool);
+        db.admission = Some(Box::new(|_pool| Box::pin(std::future::pending())));
+        let started = tokio::time::Instant::now();
+        assert!(!db.admitted().await);
+        assert!(started.elapsed() >= ADMISSION_AT_MOST);
+        assert!(started.elapsed() < ADMISSION_AT_MOST + CHECK_TIMEOUT * 2);
+        assert!(db.admission.is_some(), "asked again next time");
     }
 
     /// A pool whose database is down is left out; every pool to another
