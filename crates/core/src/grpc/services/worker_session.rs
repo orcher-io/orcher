@@ -2142,12 +2142,12 @@ struct Session<S> {
     credential: Option<Credential>,
 }
 
-/// What the credential a session opened with granted, checked again while
-/// the session is open.
 /// What a credential check gives: who the credential is, and the
 /// organisation the session acts for.
 type Checked = Result<(crate::auth::Principal, Option<Uuid>), Status>;
 
+/// What the credential a session opened with granted, checked again while
+/// the session is open.
 struct Credential {
     recheck: crate::grpc::auth_layer::Recheck,
     granted: Granted,
