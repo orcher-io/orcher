@@ -1073,45 +1073,68 @@ fn where_unreadable(contents: &str, error: &toml::de::Error) -> String {
     }
 }
 
-/// `name` when it is a plain setting name, as every setting the engine reads
-/// is: other text in a key, such as a URL pasted in the wrong place, is not
-/// repeated.
+/// `name` when it is shaped like the engine's own setting and section
+/// names: dotted parts of a lowercase letter, then lowercase letters, digits
+/// and `_`, each at most 40 long, with at most two digits, and words joined
+/// by `_` past 12 letters. Any other text in a key, such as a URL or a key
+/// pasted in the wrong place, is not repeated.
 fn plain(name: &str) -> Option<String> {
     let name = name.trim();
-    (!name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-    .then(|| name.to_string())
+    let part = |part: &str| {
+        part.len() <= 40
+            && part.starts_with(|c: char| c.is_ascii_lowercase())
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            && part.chars().filter(char::is_ascii_digit).count() <= 2
+            && (part.len() <= 12 || part.contains('_'))
+    };
+    name.split('.').all(part).then(|| name.to_string())
 }
 
-/// `reason` with any double-quoted text in it left out, which can only have
-/// come from the file. A quote mark between backticks is a token the parser
-/// expected, and is kept.
+/// `reason` with any text in it that can only have come from the file
+/// left out: double-quoted text, and text in backticks unless it is a plain
+/// name or a token the parser expected (`"`, `=`, `.`).
 fn without_quoted(reason: &str) -> String {
     let mut out = String::with_capacity(reason.len());
-    let (mut in_backticks, mut in_quotes, mut escaped) = (false, false, false);
-    for c in reason.chars() {
-        if in_quotes {
-            match c {
-                '\\' if !escaped => escaped = true,
-                '"' if !escaped => {
-                    in_quotes = false;
-                    out.push_str("…\"");
-                }
-                _ => escaped = false,
-            }
-            continue;
-        }
+    let mut chars = reason.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            '`' => in_backticks = !in_backticks,
-            '"' if !in_backticks => in_quotes = true,
-            _ => {}
+            '`' => {
+                let mut inside = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '`' {
+                        closed = true;
+                        break;
+                    }
+                    inside.push(c);
+                }
+                let token =
+                    inside.chars().count() <= 3 && !inside.chars().any(|c| c.is_alphanumeric());
+                out.push('`');
+                if token || plain(&inside).is_some() {
+                    out.push_str(&inside);
+                } else {
+                    out.push('…');
+                }
+                if closed {
+                    out.push('`');
+                }
+            }
+            '"' => {
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    match c {
+                        '\\' if !escaped => escaped = true,
+                        '"' if !escaped => break,
+                        _ => escaped = false,
+                    }
+                }
+                out.push_str("\"…\"");
+            }
+            c => out.push(c),
         }
-        out.push(c);
-    }
-    if in_quotes {
-        out.push_str("…\"");
     }
     out
 }
@@ -1434,6 +1457,108 @@ impl OrchestratorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Secrets of several shapes, put in the file wrongly in several ways or
+    /// in place of any value of the example file, never come back in the
+    /// error.
+    #[test]
+    fn secrets_put_anywhere_in_the_file_do_not_come_back() {
+        let example = include_str!("../config.example.toml");
+        let secrets = [
+            ("base64", "c2VjcmV0LXNpZ25pbmcta2V5LTMyLWJ5dGVzLWxvbmc="),
+            ("hex", "9f86d081884c7d659a2feaa0c55ad015"),
+            ("hex from a letter", "f86d081884c7d659a2feaa0c55ad015a"),
+            ("digits", "4815162342"),
+            ("url", "postgresql://orcher:hunter2pass@db:5432/orcher"),
+            (
+                "url with =",
+                "postgresql://orcher:hunter2pass@db/orcher?sslmode=require",
+            ),
+            ("quotes", "hunter2`pass\"word'x"),
+        ];
+        let mut leaks = std::collections::BTreeSet::new();
+        let mut check = |how: &str, shape: &str, secret: &str, contents: String| {
+            if let Err(e) = OrchestratorConfig::from_toml(&contents) {
+                let out = format!("{e:#} {e:?}");
+                let core = if secret.contains("hunter2") {
+                    "hunter2"
+                } else {
+                    secret.trim_end_matches('=')
+                };
+                if out.contains(core) {
+                    leaks.insert(format!("{how} / {shape}: {e:#}"));
+                }
+            }
+        };
+        for (shape, s) in secrets {
+            check("alone on a line", shape, s, format!("[storage]\n{s}\n"));
+            check(
+                "line break in a quoted value",
+                shape,
+                s,
+                format!("[storage]\ndatabase_url = \"\n{s}\"\n"),
+            );
+            check("as a section", shape, s, format!("[{s}]\nx = 1\n"));
+            check("as a key", shape, s, format!("[storage]\n{s} = 1\n"));
+            check(
+                "as a key twice",
+                shape,
+                s,
+                format!("[storage]\n\"{s}\" = 1\n\"{s}\" = 2\n"),
+            );
+            check(
+                "after a value",
+                shape,
+                s,
+                format!("[storage]\ndatabase_url = \"x\" {s}\n"),
+            );
+            check("whole section", shape, s, format!("storage = '{s}'\n"));
+            check(
+                "escaped",
+                shape,
+                s,
+                format!("storage = \"\\u0068{}\"\n", s.replace('"', "\\\"")),
+            );
+            // In place of every value of the example file.
+            let mut section = String::new();
+            for line in example.lines() {
+                let line = line.trim().trim_start_matches("# ").trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line.to_string();
+                    continue;
+                }
+                let Some((key, _)) = line.split_once(" = ") else {
+                    continue;
+                };
+                if super::plain(key).is_none() {
+                    continue;
+                }
+                for q in [
+                    s.to_string(),
+                    format!("\"{s}\""),
+                    format!("'{s}'"),
+                    format!("\"\"\"{s}\"\"\""),
+                    format!("[\"{s}\"]"),
+                    format!("{{ a = \"{s}\" }}"),
+                ] {
+                    let c = format!("{section}\n{key} = {q}\n");
+                    if toml::from_str::<toml::Value>(&c).is_err()
+                        && q.starts_with('"')
+                        && !s.contains('"')
+                    {
+                        continue;
+                    }
+                    check(
+                        &format!("value of {section} {key} written {}", &q[..1]),
+                        shape,
+                        s,
+                        c,
+                    );
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
 
     /// A file that cannot be read is reported by line, column and setting,
     /// with what was expected, but never with the text of the line or its
