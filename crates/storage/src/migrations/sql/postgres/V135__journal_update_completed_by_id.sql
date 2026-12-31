@@ -8,6 +8,10 @@
 -- then has them all read for one id. This index holds each entry by its
 -- update id.
 --
+-- Only ids an engine takes now (at most 1,024 bytes) are held: an engine
+-- before 0.8.0 took ids of any length, and one past what an index entry can
+-- hold would fail the build. A longer id is refused before it is looked up.
+--
 -- Built CONCURRENTLY, as in V124 and V130, so writes to the journal carry
 -- on while it builds; the migration runner executes this file outside a
 -- transaction, statement by statement. A build that fails leaves an invalid
@@ -17,4 +21,5 @@ DROP INDEX CONCURRENTLY IF EXISTS idx_journal_update_completed_by_id;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_journal_update_completed_by_id
     ON workflow_execution_journal (workflow_id, execution_id, (payload->>'update_id'), event_id)
-    WHERE event_type = 'UpdateCompleted';
+    WHERE event_type = 'UpdateCompleted'
+      AND octet_length(payload->>'update_id') <= 1024;

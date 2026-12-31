@@ -536,12 +536,8 @@ impl WorkflowService {
         }
     }
 
-    /// The journal entry of the run's last answered update (its
-    /// `UpdateCompleted`), 0 for none. Read from the journal, so an update
-    /// answered on any engine counts; this engine's own record stands in
-    /// when the journal can't be read.
-    /// What the update `update_id`, asked of `run` again under its id with
-    /// none waiting for it here, already is. Its record as carried first,
+    /// What the update `update_id`, asked of `run` under its id and joined
+    /// as being looked up, already is. Its record as carried first,
     /// then the journal: the record is deleted in the transaction that
     /// journals the answer, so a record seen gone has its answer, if any, in
     /// the journal read after. A run continued as new keeps answering the
@@ -625,6 +621,10 @@ impl WorkflowService {
         Ok(continued.then_some(earlier))
     }
 
+    /// The journal entry of the run's last answered update (its
+    /// `UpdateCompleted`), 0 for none. Read from the journal, so an update
+    /// answered on any engine counts; this engine's own record stands in
+    /// when the journal can't be read.
     async fn last_answered_update(&self, workflow_id: &str, execution_id: &str) -> i64 {
         let here = self.pending_updates.last_answered(execution_id);
         let Some(journal) = &self.journal_repository else {
@@ -2846,28 +2846,82 @@ impl WorkflowServiceTrait for WorkflowService {
             }
         }
 
+        // Generate update_id (use client-provided for idempotency, or generate)
+        let named = !req.update_id.is_empty();
+        let update_id = if named {
+            req.update_id.clone()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+
+        // Put the update to the run; only an answer for this run reaches it.
+        // The same id asked again while it waits joins it: the id is the
+        // client's idempotency key.
+        // Asked after its run's last answered update, which the activation
+        // that runs it must carry.
+        let asked_after = self
+            .last_answered_update(&execution.id.to_string(), &execution.execution_id)
+            .await;
+        let ask = || orcher_proto::orcher::v1::UpdateRequest {
+            update_id: update_id.clone(),
+            update_type: req.update_type.clone(),
+            args: req.args.clone(),
+        };
+        let (mut answer, look_up) = if named {
+            self.pending_updates.join_to_look_up(
+                &execution.execution_id,
+                &update_id,
+                &execution.id.to_string(),
+                asked_after,
+                ask,
+            )
+        } else {
+            let joined = self.pending_updates.join(
+                &execution.execution_id,
+                &update_id,
+                &execution.id.to_string(),
+                asked_after,
+                ask,
+            );
+            (joined, false)
+        };
+        // Counted out however the wait ends, the caller hanging up included.
+        let mut leaving = self
+            .pending_updates
+            .leaving(&execution.execution_id, &update_id);
+
         // An update asked again under the id it was asked by is the same
         // update: answered already, it is answered from the run's journal,
         // and sent out already, it waits for that answer. Only an id the
-        // run does not know runs as a new update. Looked up before the
-        // run's state, so a run that has ended since still answers.
-        let repeat = if req.update_id.is_empty()
-            || self
-                .pending_updates
-                .waiting(&execution.execution_id, &req.update_id)
-                .is_some()
-        {
-            Repeat::New
-        } else {
-            self.repeat_of(&execution, &req.update_id).await?
-        };
-        if let Repeat::Answered(result) = repeat {
-            debug!(
-                update_id = %req.update_id,
-                execution_id = %execution.execution_id,
-                "Update asked again under its id: answered from the journal"
-            );
-            return update_response(req.update_id.clone(), &req.update_type, result);
+        // run does not know runs as a new update. Joined first, so an
+        // earlier caller's answer is either in the journal read here or
+        // reaches this wait; and looked up before the run's state, so a run
+        // that has ended since still answers.
+        if look_up {
+            match self.repeat_of(&execution, &update_id).await? {
+                Repeat::Answered(result) => {
+                    debug!(
+                        update_id = %update_id,
+                        execution_id = %execution.execution_id,
+                        "Update asked again under its id: answered from the journal"
+                    );
+                    if let Some(answering) = self
+                        .pending_updates
+                        .answer(&execution.execution_id, &update_id)
+                    {
+                        answering.deliver(result.clone());
+                    }
+                    return update_response(update_id, &req.update_type, result);
+                }
+                Repeat::Carried(activation) => self.pending_updates.carried_elsewhere(
+                    &execution.execution_id,
+                    &update_id,
+                    activation,
+                ),
+                Repeat::New => self
+                    .pending_updates
+                    .looked_up(&execution.execution_id, &update_id),
+            }
         }
 
         // Verify workflow is in a mutable state (running, pending, or waiting)
@@ -2879,43 +2933,6 @@ impl WorkflowServiceTrait for WorkflowService {
                 "Workflow is not running (status: {})",
                 execution.status
             )));
-        }
-
-        // Generate update_id (use client-provided for idempotency, or generate)
-        let update_id = if req.update_id.is_empty() {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            req.update_id.clone()
-        };
-
-        // Put the update to the run; only an answer for this run reaches it.
-        // The same id asked again while it waits joins it: the id is the
-        // client's idempotency key.
-        // Asked after its run's last answered update, which the activation
-        // that runs it must carry.
-        let asked_after = self
-            .last_answered_update(&execution.id.to_string(), &execution.execution_id)
-            .await;
-        let mut answer = self.pending_updates.join(
-            &execution.execution_id,
-            &update_id,
-            &execution.id.to_string(),
-            asked_after,
-            || orcher_proto::orcher::v1::UpdateRequest {
-                update_id: update_id.clone(),
-                update_type: req.update_type.clone(),
-                args: req.args.clone(),
-            },
-        );
-        // Counted out however the wait ends, the caller hanging up included.
-        let mut leaving = self
-            .pending_updates
-            .leaving(&execution.execution_id, &update_id);
-        // Sent out before, under this id, by an earlier caller: it waits for
-        // that activation's answer, and goes out with no other.
-        if let Repeat::Carried(activation) = repeat {
-            self.pending_updates
-                .carried_elsewhere(&execution.execution_id, &update_id, activation);
         }
 
         debug!(

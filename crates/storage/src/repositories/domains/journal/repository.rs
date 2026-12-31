@@ -1247,6 +1247,8 @@ impl JournalRepository {
                 SELECT event_id, payload FROM workflow_execution_journal
                 WHERE workflow_id = $1 AND execution_id = $2
                   AND event_type = 'UpdateCompleted' AND payload->>'update_id' = $3
+                  -- As V135's index holds them; a longer id is refused first.
+                  AND octet_length(payload->>'update_id') <= 1024
                 ORDER BY event_id DESC LIMIT 1
                 "#,
                 )

@@ -139,6 +139,7 @@ async fn an_update_found_by_its_id_reads_one_entry_of_many_answered() {
          SELECT event_id, payload FROM workflow_execution_journal \
          WHERE workflow_id = $1 AND execution_id = $2 \
            AND event_type = 'UpdateCompleted' AND payload->>'update_id' = $3 \
+           AND octet_length(payload->>'update_id') <= 1024 \
          ORDER BY event_id DESC LIMIT 1"
             .to_string(),
     ] {

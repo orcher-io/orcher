@@ -189,6 +189,7 @@ async fn organization(pool: &PgPool) -> Uuid {
 }
 
 /// A run of `organization`.
+#[derive(Clone)]
 struct Run {
     organization: Uuid,
     id: Uuid,
@@ -2719,4 +2720,93 @@ async fn an_update_answered_by_a_run_retried_since_runs_in_the_retry() {
     updates_waiting(&workflows, &later, 1).await;
     asked.abort();
     let _ = asked.await;
+}
+
+/// Asked again under its id around the moment the first call of it is
+/// answered, whether that call still waits (`stays`) or has ended, an
+/// update is answered and goes out to the worker once.
+async fn asked_again_at_the_answer(stays: bool) {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let org = organization(&pool).await;
+    let (mut twice, mut waited, rounds) = (0, 0, 200u64);
+    for i in 0..rounds {
+        let ours = run(&pool, org).await;
+        let asked = ask(&workflows, &ours, "u1");
+        updates_waiting(&workflows, &ours, 1).await;
+        let first = poll(&executions, &ours).await;
+        let mut kept = Some(asked);
+        if !stays {
+            let asked = kept.take().unwrap();
+            asked.abort();
+            let _ = asked.await;
+        }
+        let complete = {
+            let (executions, ours) = (executions.clone(), ours.clone());
+            tokio::spawn(async move {
+                complete_answering(&executions, &ours, &first, vec![answer("u1", "ran")]).await
+            })
+        };
+        tokio::time::sleep(Duration::from_micros((i % 100) * 150)).await;
+        let mut again = ask(&workflows, &ours, "u1");
+        complete.await.unwrap();
+        if let Some(asked) = kept {
+            assert_eq!(returned(asked).await, b"ran");
+        }
+        match tokio::time::timeout(Duration::from_millis(700), &mut again).await {
+            Ok(done) => {
+                done.unwrap().expect("answered");
+            }
+            Err(_) => {
+                let next =
+                    tokio::time::timeout(Duration::from_secs(2), poll(&executions, &ours)).await;
+                again.abort();
+                match next {
+                    Ok(next) if carried(&next) == vec!["u1"] => twice += 1,
+                    _ => waited += 1,
+                }
+            }
+        }
+    }
+    assert_eq!(
+        (twice, waited),
+        (0, 0),
+        "of {rounds}: (sent again, left waiting)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_asked_again_as_its_waiting_call_is_answered_goes_out_once() {
+    asked_again_at_the_answer(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_asked_again_as_its_ended_call_is_answered_goes_out_once() {
+    asked_again_at_the_answer(false).await;
+}
+
+/// An update whose worker is lost, asked again under its id, goes out with
+/// the run's next activation and is answered once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn an_update_whose_worker_is_lost_goes_out_again_when_asked_again() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    assert_eq!(carried(&first), vec!["u1"]);
+    asked.abort();
+    let _ = asked.await;
+    wake(&pool, &ours).await;
+    let again = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let second = poll(&executions, &ours).await;
+    assert_eq!(carried(&second), vec!["u1"]);
+    complete_answering(&executions, &ours, &second, vec![answer("u1", "ran")]).await;
+    assert_eq!(outcome(again).await.expect("answered"), b"ran");
+    assert_eq!(journaled_accepted(&pool, &ours).await, 1);
 }
