@@ -259,3 +259,75 @@ async fn a_queues_ready_tasks_are_counted() {
     clean(&pool, &task_queue).await;
     clean(&pool, &format!("{task_queue}-runs")).await;
 }
+
+/// Asked for one organization, a queue's backlog counts that organization's
+/// ready tasks and the unstamped ones of its runs, and no other
+/// organization's; asked for none, it counts them all.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_queues_backlog_for_an_organization_counts_only_its_own_tasks() {
+    let pool = pool().await;
+    let task_queue = format!("tasks-{}", Uuid::new_v4());
+    let runs = format!("{task_queue}-runs");
+    let store = PgMatchingStore::new(pool.clone());
+    let (ours, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+    let our_run = run(&pool, &runs, 0, 1.0, true).await;
+    sqlx::query("UPDATE workflow_executions SET organization_id = $2 WHERE id = $1")
+        .bind(our_run)
+        .bind(ours)
+        .execute(&pool)
+        .await
+        .expect("give the run its organization");
+    let their_run = run(&pool, &runs, 0, 1.0, true).await;
+
+    let enqueue = |workflow_id: Uuid, organization_id: Option<Uuid>| {
+        let store = store.clone();
+        let task_queue = task_queue.clone();
+        async move {
+            store
+                .enqueue(&MatchTask {
+                    task_id: Uuid::new_v4(),
+                    namespace: NAMESPACE.to_string(),
+                    task_queue,
+                    workflow_id,
+                    payload: serde_json::json!({}),
+                    organization_id,
+                })
+                .await
+                .expect("enqueue a task");
+        }
+    };
+    // Two of ours, stamped; one of ours from before rows were stamped; three
+    // of theirs.
+    enqueue(our_run, Some(ours)).await;
+    enqueue(our_run, Some(ours)).await;
+    enqueue(our_run, None).await;
+    for _ in 0..3 {
+        enqueue(their_run, Some(theirs)).await;
+    }
+
+    let backlog = |organization: Option<Uuid>| {
+        let store = store.clone();
+        let task_queue = task_queue.clone();
+        async move {
+            store
+                .ready_backlog(NAMESPACE, &task_queue, organization)
+                .await
+                .expect("read the backlog")
+        }
+    };
+    let our_backlog = backlog(Some(ours)).await;
+    assert_eq!(
+        our_backlog.waiting, 3,
+        "ours, and the unstamped one of our run"
+    );
+    assert!(our_backlog.oldest.is_some());
+    assert_eq!(backlog(Some(theirs)).await.waiting, 3);
+    let nobodys = backlog(Some(Uuid::new_v4())).await;
+    assert_eq!(nobodys.waiting, 0);
+    assert!(nobodys.oldest.is_none());
+    assert_eq!(backlog(None).await.waiting, 6);
+
+    clean(&pool, &task_queue).await;
+    clean(&pool, &runs).await;
+}
