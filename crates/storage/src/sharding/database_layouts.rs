@@ -220,14 +220,22 @@ impl DatabaseLayouts {
             return Ok(None);
         };
         let pools = resolver.all_pools();
-        let mut current: Vec<Uuid> = Vec::with_capacity(pools.len());
+        // A database that did not answer when the engine started cannot say
+        // its identity: it is taken from the list recorded for these
+        // databases before, below, and checked once it answers.
+        let mut read_ids: Vec<Option<Uuid>> = Vec::with_capacity(pools.len());
         for pool in &pools {
-            current.push(Self::identity(pool).await?);
+            if super::database_health::answers(pool) {
+                read_ids.push(Some(Self::identity(pool).await?));
+            } else {
+                read_ids.push(None);
+            }
         }
-        let mut distinct = current.clone();
+        let mut distinct: Vec<Uuid> = read_ids.iter().flatten().copied().collect();
+        let answered = distinct.len();
         distinct.sort_unstable();
         distinct.dedup();
-        if distinct.len() != current.len() {
+        if distinct.len() != answered {
             warn!(
                 "two databases have the same identity, so one was made as a copy of the other; \
                  starts under a workflow id read every database. Give the copy an identity of \
@@ -235,11 +243,6 @@ impl DatabaseLayouts {
             );
             return Ok(None);
         }
-        let this = Layout {
-            databases: current.clone(),
-            vshards,
-        };
-
         let failed = |e: sqlx::Error| {
             OrcherError::internal(format!("Failed to record the list of databases: {e}"))
         };
@@ -250,6 +253,10 @@ impl DatabaseLayouts {
             .await
             .map_err(failed)?;
         let mut known = read(&mut tx).await.map_err(failed)?;
+        let this = Layout {
+            databases: identities_of(&read_ids, vshards, &known.layouts)?,
+            vshards,
+        };
         let new = !known.layouts.contains(&this);
         if new {
             if let Some(newest) = known.layouts.last() {
@@ -742,6 +749,58 @@ async fn read(connection: &mut sqlx::PgConnection) -> Result<Known, sqlx::Error>
     })
 }
 
+/// The identities of the databases in `read`, each read from its database,
+/// or `None` for one that does not answer. Those are taken from the newest of
+/// `recorded` whose databases are the ones read, in the same places, over
+/// `vshards` shards. With none, the list cannot be known, and the engine does
+/// not start until each database it has not seen before answers.
+fn identities_of(
+    read: &[Option<Uuid>],
+    vshards: u32,
+    recorded: &[Layout],
+) -> OrcherResult<Vec<Uuid>> {
+    if read.iter().all(Option::is_some) {
+        return Ok(read.iter().flatten().copied().collect());
+    }
+    recorded
+        .iter()
+        .rev()
+        .find(|layout| {
+            layout.vshards == vshards
+                && layout.databases.len() == read.len()
+                && layout
+                    .databases
+                    .iter()
+                    .zip(read)
+                    .all(|(known, read)| read.is_none_or(|read| read == *known))
+        })
+        .map(|layout| layout.databases.clone())
+        .ok_or_else(|| {
+            let down: Vec<String> = read
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| id.is_none())
+                .map(|(at, _)| match at {
+                    0 => "the primary database".to_string(),
+                    at => format!("shard database {at}"),
+                })
+                .collect();
+            OrcherError::internal(format!(
+                "refusing to start: {} does not answer, and engines have not run with this list \
+                 of databases before, so which database it is cannot be known. Start once it \
+                 answers",
+                down.join(", ")
+            ))
+        })
+}
+
+impl DatabaseLayouts {
+    /// The identity this engine's list gives the database at `position`.
+    pub fn identity_at(&self, position: usize) -> Option<Uuid> {
+        self.this.databases.get(position).copied()
+    }
+}
+
 /// Why `this` is not `newest` with databases added after it, if it is not.
 /// Databases are named as engines name them: the primary is "the primary
 /// database", the next "shard database 1", and so on.
@@ -848,6 +907,52 @@ async fn nothing_written(pools: &[&PgPool]) -> OrcherResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A database that does not answer at start takes its identity from the
+    /// newest list recorded over the same databases in the same places, and
+    /// only from one: without such a list the engine does not start.
+    #[test]
+    fn a_database_down_at_start_is_known_by_the_list_recorded_before() {
+        let [a, b, c, d] = [(); 4].map(|_| Uuid::new_v4());
+        let layout = |databases: Vec<Uuid>| Layout {
+            databases,
+            vshards: 64,
+        };
+        let recorded = [
+            layout(vec![a, b]),
+            layout(vec![a, c]),
+            layout(vec![a, b, d]),
+        ];
+        assert_eq!(
+            identities_of(&[Some(a), Some(b)], 64, &recorded).unwrap(),
+            vec![a, b],
+            "all read: as read, recorded or not"
+        );
+        assert_eq!(
+            identities_of(&[Some(a), None], 64, &recorded).unwrap(),
+            vec![a, c],
+            "the newest list of two"
+        );
+        assert_eq!(
+            identities_of(&[Some(a), None, Some(d)], 64, &recorded).unwrap(),
+            vec![a, b, d]
+        );
+        for (read, vshards) in [
+            (vec![Some(b), None], 64),
+            (vec![Some(a), None], 32),
+            (vec![Some(a), None, None, None], 64),
+        ] {
+            let refused = identities_of(&read, vshards, &recorded).unwrap_err();
+            assert!(
+                refused.to_string().contains("does not answer"),
+                "{read:?} over {vshards}: {refused}"
+            );
+        }
+        assert!(
+            identities_of(&[Some(a), None], 64, &[]).is_err(),
+            "nothing recorded"
+        );
+    }
 
     /// A router over `n` databases that places a run by its id's first byte.
     #[derive(Debug)]
