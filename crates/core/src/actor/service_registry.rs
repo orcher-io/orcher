@@ -101,13 +101,28 @@ pub fn heartbeat_interval(named: Option<&prost_types::Duration>) -> Option<Durat
 }
 
 /// `wait`, counted for [`DEFAULT_HEARTBEAT_INTERVAL`], for a worker that
-/// heartbeats every `interval`.
+/// heartbeats every `interval`: longer for a longer interval, never shorter.
+/// A worker whose connections are open is not taken for gone sooner than
+/// one that names no interval, since a database failover or a stalled
+/// engine silences every worker alike.
 pub fn scaled_wait(wait: SignedDuration, interval: Option<Duration>) -> SignedDuration {
     match interval {
-        Some(interval) => SignedDuration::from_secs_f64(
+        Some(interval) if interval > DEFAULT_HEARTBEAT_INTERVAL => SignedDuration::from_secs_f64(
             wait.as_secs_f64() * interval.as_secs_f64() / DEFAULT_HEARTBEAT_INTERVAL.as_secs_f64(),
         ),
-        None => wait,
+        _ => wait,
+    }
+}
+
+/// How long a worker whose connections here closed must have been silent
+/// before it is taken for gone: `quiet`, counted for
+/// [`DEFAULT_HEARTBEAT_INTERVAL`], moved by two of the worker's own
+/// intervals against two default ones. 25 s for the default stays 25 s; a
+/// worker heartbeating every second gets 7 s, every minute 125 s.
+pub fn quiet_wait(quiet: Duration, interval: Option<Duration>) -> Duration {
+    match interval {
+        Some(interval) => (quiet + 2 * interval).saturating_sub(2 * DEFAULT_HEARTBEAT_INTERVAL),
+        None => quiet,
     }
 }
 
@@ -444,11 +459,42 @@ impl ServiceRegistry {
         registration_id: Option<&str>,
         within: SignedDuration,
     ) -> bool {
+        self.heard_within(organization_id, service_id, registration_id, |service| {
+            service.wait(within)
+        })
+    }
+
+    /// Whether the service, whose connections here closed `disconnected`
+    /// ago, heartbeated since or within its [`quiet_wait`] of `quiet`, under
+    /// a current registration: `registration_id`, or any when `None`.
+    pub fn heard_from_since_closed(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: Option<&str>,
+        disconnected: Duration,
+        quiet: Duration,
+    ) -> bool {
+        self.heard_within(organization_id, service_id, registration_id, |service| {
+            SignedDuration::try_from(
+                disconnected.max(quiet_wait(quiet, service.heartbeat_interval)),
+            )
+            .unwrap_or(SignedDuration::MAX)
+        })
+    }
+
+    fn heard_within(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: Option<&str>,
+        wait: impl Fn(&ServiceInfo) -> SignedDuration,
+    ) -> bool {
         let now = Timestamptz::now();
         let recent = |key: &ServiceKey| {
             self.services
                 .get(key)
-                .is_some_and(|service| now - service.last_heartbeat < service.wait(within))
+                .is_some_and(|service| now - service.last_heartbeat < wait(&service))
         };
         match registration_id {
             Some(registration_id) => self.registrations.get(registration_id).is_some_and(|key| {
@@ -457,7 +503,7 @@ impl ServiceRegistry {
             None => self.services.iter().any(|entry| {
                 entry.key().0 == organization_id
                     && entry.key().2 == service_id
-                    && now - entry.value().last_heartbeat < entry.value().wait(within)
+                    && now - entry.value().last_heartbeat < wait(entry.value())
             }),
         }
     }
@@ -852,6 +898,26 @@ mod tests {
         assert_eq!(named(2, 500_000_000), Some(Duration::from_millis(2500)));
         assert_eq!(named(3600, 0), Some(Duration::from_secs(60)));
         assert_eq!(named(i64::MAX, 0), Some(Duration::from_secs(60)));
+        // Waits on open connections are never shorter than the default's;
+        // the quiet time after they close moves by two intervals.
+        let wait = SignedDuration::from_secs(60);
+        assert_eq!(scaled_wait(wait, Some(Duration::from_secs(1))), wait);
+        assert_eq!(scaled_wait(wait, None), wait);
+        assert_eq!(
+            scaled_wait(wait, Some(Duration::from_secs(60))),
+            SignedDuration::from_secs(360)
+        );
+        let quiet = Duration::from_secs(25);
+        assert_eq!(quiet_wait(quiet, None), quiet);
+        assert_eq!(quiet_wait(quiet, Some(Duration::from_secs(10))), quiet);
+        assert_eq!(
+            quiet_wait(quiet, Some(Duration::from_secs(1))),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            quiet_wait(quiet, Some(Duration::from_secs(60))),
+            Duration::from_secs(125)
+        );
         // The database counts the same default (V136).
         assert_eq!(DEFAULT_HEARTBEAT_INTERVAL, Duration::from_secs(10));
     }
@@ -865,8 +931,8 @@ mod tests {
         for (id, interval, secs_ago, heard, healthy) in [
             ("unnamed", None, 40, true, false),
             ("unnamed-old", None, 70, false, false),
-            ("quick", Some(Duration::from_secs(1)), 4, true, false),
-            ("quick-old", Some(Duration::from_secs(1)), 7, false, false),
+            ("quick", Some(Duration::from_secs(1)), 40, true, false),
+            ("quick-old", Some(Duration::from_secs(1)), 70, false, false),
             ("slow", Some(Duration::from_secs(60)), 170, true, true),
             ("slow-old", Some(Duration::from_secs(60)), 400, false, false),
         ] {

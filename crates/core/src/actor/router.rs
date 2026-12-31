@@ -462,11 +462,18 @@ impl ActorRouter {
     ///
     /// A worker heard from within `quiet` is not recorded: a live worker
     /// whose connection here closed and that went on through another engine
-    /// heartbeats there within that time. One is asked about again at every
-    /// call until it has been disconnected for `quiet`.
+    /// heartbeats there within that time, `quiet` being counted for the
+    /// default heartbeat interval and moved for its own
+    /// ([`quiet_wait`](crate::actor::service_registry::quiet_wait)). One is
+    /// asked about again at every call until it has been disconnected for
+    /// the longest such time.
     pub async fn mark_gone_workers(&self, grace: Duration, quiet: Duration) -> u64 {
         let mut marked = 0;
-        for (taker, since) in self.poll_connections.gone(grace, quiet + grace) {
+        let longest = crate::actor::service_registry::quiet_wait(
+            quiet,
+            Some(*crate::actor::service_registry::HEARTBEAT_INTERVALS.end()),
+        );
+        for (taker, since) in self.poll_connections.gone(grace, longest + grace) {
             marked += self.ready.mark_gone(&taker, since, quiet).await;
         }
         marked

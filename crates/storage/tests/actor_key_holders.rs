@@ -492,8 +492,9 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     assert_eq!(lost, vec![of_stopping]);
 }
 
-/// A worker that named its heartbeat interval is taken for gone after the
-/// waits scaled by it; one that named none, after the waits as they were.
+/// A worker that named a longer heartbeat interval is taken for gone after
+/// the waits scaled by it; one that named a shorter one or none, after the
+/// waits as they were.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn a_worker_is_lost_after_waits_scaled_by_its_heartbeat_interval() {
@@ -507,8 +508,8 @@ async fn a_worker_is_lost_after_waits_scaled_by_its_heartbeat_interval() {
     let workers = [
         (None, 40.0, false),
         (None, 70.0, true),
-        (Some(2.0), 15.0, true),
-        (Some(2.0), 10.0, false),
+        (Some(2.0), 40.0, false),
+        (Some(2.0), 70.0, true),
         (Some(60.0), 300.0, false),
         (Some(60.0), 400.0, true),
     ];
@@ -578,7 +579,7 @@ async fn a_stopping_worker_keeps_its_heartbeat_interval() {
         vec![(quick.clone(), Some(1.0)), (slow.clone(), Some(60.0))]
     );
     sqlx::query(
-        "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '100 seconds' \
+        "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '150 seconds' \
          WHERE service_id = ANY($1)",
     )
     .bind(vec![quick.clone(), slow.clone()])
@@ -596,6 +597,6 @@ async fn a_stopping_worker_keeps_its_heartbeat_interval() {
     assert_eq!(
         left,
         vec![slow],
-        "120 s is 12 s for the quick one, 720 s for the slow one"
+        "the quick one gets 120 s, as one naming none; the slow one 720 s"
     );
 }
