@@ -2223,23 +2223,13 @@ impl ActivationFence {
 /// Nor is one whose completion was saved and not yet applied whole (V132):
 /// the engine applying it stopped, or a write failed, part way. The sweep
 /// applies the rest first (see
-/// [`WorkflowExecutionRepository::take_unfinished_completions`]).
-/// That the run `alias` has no completion saved and not yet applied whole
-/// (V132). [`fence_free`] refuses such a run as well, but a claim's choice
-/// of candidates, ordered and limited, must leave it out first: otherwise
-/// the runs held this way, oldest first, fill every batch and are then
-/// refused, and the runs behind them are never reached, as while a
-/// database is down and many completions wait for it.
-fn not_held_for_a_saved_completion(alias: &str) -> String {
-    // A hashed filter, read once per statement, rather than a join the
-    // planner may choose to drive the claim's own reading of the runs.
-    format!("{alias}.execution_id NOT IN (SELECT u.execution_id FROM unfinished_completions u)")
-}
-
+/// [`WorkflowExecutionRepository::take_unfinished_completions`]). Such a
+/// run is no claim's candidate in the first place (V134): released while
+/// held, it keeps its claim time and no claimant, and candidates are only
+/// runs with no claim time; this check is for one saved since it was chosen.
 fn fence_free(alias: &str) -> String {
     format!(
-        "(NOT EXISTS (SELECT 1 FROM unfinished_completions u \
-                      WHERE u.execution_id = {alias}.execution_id) \
+        "(NOT orcher_completion_saved({alias}.execution_id) \
           AND pg_try_advisory_xact_lock(hashtextextended('orcher.activation:' || {alias}.execution_id, 0)))"
     )
 }
@@ -6538,7 +6528,6 @@ impl WorkflowExecutionRepository {
                   AND {holder}
                   AND {shard}
                   AND {key_filter}
-                  AND {unsaved}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 LIMIT 1
@@ -6603,7 +6592,6 @@ impl WorkflowExecutionRepository {
             "#
                     ),
                     shard = shard_predicate("workflow_executions", 5),
-                    unsaved = not_held_for_a_saved_completion("workflow_executions"),
                     due = START_DUE,
                     release = release_predicate("$9", "$4", "$3", sql_bool(candidates)),
                     moving_to = moving_to("$9", "we."),
@@ -8146,7 +8134,6 @@ impl WorkflowExecutionRepository {
                   AND {holder}
                   AND {open_key} <> ALL($11::text[])
                   AND {shard}
-                  AND {unsaved}
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 OFFSET $6
@@ -8218,7 +8205,6 @@ impl WorkflowExecutionRepository {
                 fence_free = fence_free("we"),
                 organization = organization_predicate(organization_id, "$16"),
                 shard = shard_predicate("workflow_executions", 12),
-                unsaved = not_held_for_a_saved_completion("workflow_executions"),
                 open_key = crate::repositories::handout_gate::effective_key_sql(""),
                 holder = holder_predicate("workflow_executions", "NULL::text"),
                 tier = starvation_tier(oldest_tier_only),
@@ -8515,10 +8501,8 @@ impl WorkflowExecutionRepository {
                   SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key)) \
               AND {release} \
               AND {step_ids} \
-              AND {holder} \
-              AND {unsaved}",
+              AND {holder}",
             due = START_DUE,
-            unsaved = not_held_for_a_saved_completion("workflow_executions"),
             // Not a run of a key whose cap or rate is spent: it stays on its
             // queue and waits its turn there.
             open_key = crate::repositories::handout_gate::effective_key_sql(""),
