@@ -198,7 +198,7 @@ impl ActorHandlerRepository {
               AND service_id = $2
               AND namespace = $4
               AND last_heartbeat >= NOW()
-                  - make_interval(secs => $3 * COALESCE(heartbeat_interval_secs, 10.0) / 10.0)
+                  - make_interval(secs => $3 * GREATEST(COALESCE(heartbeat_interval_secs, 10.0) / 10.0, 1.0))
             "#,
         )
         .bind(organization_id)
@@ -283,7 +283,7 @@ impl ActorHandlerRepository {
             WHERE s.organization_id = $1
               AND s.service_id = $2
               AND s.namespace = $4
-              AND s.last_heartbeat >= NOW() - make_interval(secs => $3 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0)
+              AND s.last_heartbeat >= NOW() - make_interval(secs => $3 * GREATEST(COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0, 1.0))
             "#,
         )
         .bind(organization_id)
@@ -323,7 +323,7 @@ impl ActorHandlerRepository {
         let rows: Vec<(i32, bool)> = sqlx::query_as(
             r#"
             SELECT h.mode,
-                   s.last_heartbeat >= NOW() - make_interval(secs => $4 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0)
+                   s.last_heartbeat >= NOW() - make_interval(secs => $4 * GREATEST(COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0, 1.0))
                        AND s.status = $6
             FROM actor_service_handlers h
             JOIN actor_services s USING (organization_id, namespace, service_id)
@@ -331,7 +331,7 @@ impl ActorHandlerRepository {
               AND h.operation = $3
               AND h.organization_id = ANY($1)
               AND h.namespace = $7
-              AND s.last_heartbeat >= NOW() - make_interval(secs => $5 * COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0)
+              AND s.last_heartbeat >= NOW() - make_interval(secs => $5 * GREATEST(COALESCE(s.heartbeat_interval_secs, 10.0) / 10.0, 1.0))
             "#,
         )
         .bind(organizations)
@@ -358,12 +358,12 @@ impl ActorHandlerRepository {
     /// handlers.
     pub async fn forget_older_than(&self, secs: f64) -> OrcherResult<u64> {
         sqlx::query(
-            // The first test, with the shortest interval a worker may name,
-            // is the one the index on last_heartbeat serves.
+            // The first test, the shortest wait any worker gets, is the one
+            // the index on last_heartbeat serves.
             "DELETE FROM actor_draining_registrations \
-             WHERE last_heartbeat < NOW() - make_interval(secs => $1 * 0.1) \
+             WHERE last_heartbeat < NOW() - make_interval(secs => $1) \
                AND last_heartbeat < NOW() \
-                   - make_interval(secs => $1 * COALESCE(heartbeat_interval_secs, 10.0) / 10.0)",
+                   - make_interval(secs => $1 * GREATEST(COALESCE(heartbeat_interval_secs, 10.0) / 10.0, 1.0))",
         )
         .bind(secs)
         .execute(&self.pool)
@@ -373,9 +373,9 @@ impl ActorHandlerRepository {
         })?;
         let forgotten = sqlx::query(
             "DELETE FROM actor_services \
-             WHERE last_heartbeat < NOW() - make_interval(secs => $1 * 0.1) \
+             WHERE last_heartbeat < NOW() - make_interval(secs => $1) \
                AND last_heartbeat < NOW() \
-                   - make_interval(secs => $1 * COALESCE(heartbeat_interval_secs, 10.0) / 10.0)",
+                   - make_interval(secs => $1 * GREATEST(COALESCE(heartbeat_interval_secs, 10.0) / 10.0, 1.0))",
         )
         .bind(secs)
         .execute(&self.pool)
