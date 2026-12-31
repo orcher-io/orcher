@@ -6666,11 +6666,12 @@ impl WorkflowExecutionRepository {
                                 execution_row.fairness_weight,
                             );
                         }
-                        self.fair_turns.served(
+                        self.fair_turns.served_of(
                             organization_id,
                             namespace,
                             task_queue,
                             &claimed_key,
+                            Some(execution_row.organization_id),
                             execution_row.fairness_weight,
                         );
                         debug!(
@@ -6721,9 +6722,10 @@ impl WorkflowExecutionRepository {
                 .ready_keys_in(task_queue, namespace, organization_id, pools)
                 .await
             {
-                Ok(keys) => self
-                    .fair_turns
-                    .set_keys(organization_id, namespace, task_queue, keys),
+                Ok(keys) => {
+                    self.fair_turns
+                        .set_ready_keys(organization_id, namespace, task_queue, keys)
+                }
                 // The plain order still serves every key; turns resume once
                 // the keys can be read.
                 Err(e) => {
@@ -6737,7 +6739,8 @@ impl WorkflowExecutionRepository {
     }
 
     /// The fairness keys with claimable runs on this queue, with the highest
-    /// priority each has ready, on every pool: a walk of
+    /// priority each has ready and the organization of that run, on every
+    /// pool: a walk of
     /// `idx_workflow_executions_claim_by_key` (V109) that reads one row per key, not
     /// the backlog.
     pub async fn ready_keys(
@@ -6745,7 +6748,7 @@ impl WorkflowExecutionRepository {
         task_queue: &str,
         namespace: &str,
         organization_id: Option<Uuid>,
-    ) -> OrcherResult<Vec<(String, i32)>> {
+    ) -> OrcherResult<Vec<crate::repositories::fair_turns::ReadyKey>> {
         self.ready_keys_in(
             task_queue,
             namespace,
@@ -6762,7 +6765,7 @@ impl WorkflowExecutionRepository {
         namespace: &str,
         organization_id: Option<Uuid>,
         pools: &[&PgPool],
-    ) -> OrcherResult<Vec<(String, i32)>> {
+    ) -> OrcherResult<Vec<crate::repositories::fair_turns::ReadyKey>> {
         let key = crate::repositories::handout_gate::effective_key_sql("t.");
         // The queue's claimable runs, numbered for this statement: the
         // queue $1, the namespace $2.
@@ -6783,35 +6786,48 @@ impl WorkflowExecutionRepository {
                         ORDER BY {key} LIMIT 1)
                 FROM keys WHERE keys.key IS NOT NULL
             )
-            SELECT k.key,
-                   (SELECT t.priority FROM workflow_executions t
-                    WHERE {claimable} {organization} AND {key} = k.key
-                    ORDER BY t.priority DESC LIMIT 1)
-            FROM keys k WHERE k.key IS NOT NULL
+            SELECT k.key, top.priority, top.organization_id
+            FROM keys k
+            LEFT JOIN LATERAL (
+                SELECT t.priority, t.organization_id FROM workflow_executions t
+                WHERE {claimable} {organization} AND {key} = k.key
+                ORDER BY t.priority DESC LIMIT 1
+            ) top ON true
+            WHERE k.key IS NOT NULL
             LIMIT $4
             "#,
         );
-        let mut found: std::collections::BTreeMap<String, i32> = Default::default();
+        let mut found: std::collections::BTreeMap<String, (i32, Option<Uuid>)> = Default::default();
         for &pool in pools {
-            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                .bind(task_queue)
-                .bind(namespace)
-                .bind(organization_id)
-                .bind(crate::repositories::fair_turns::MAX_KEYS)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
-                })?;
-            for (key, priority) in rows {
+            let rows: Vec<(String, Option<i32>, Option<Uuid>)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                    .bind(task_queue)
+                    .bind(namespace)
+                    .bind(organization_id)
+                    .bind(crate::repositories::fair_turns::MAX_KEYS)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to read the queue's fairness keys: {e}"
+                        ))
+                    })?;
+            for (key, priority, organization) in rows {
                 let priority = priority.unwrap_or(0);
                 found
                     .entry(key)
-                    .and_modify(|p| *p = (*p).max(priority))
-                    .or_insert(priority);
+                    .and_modify(|p| {
+                        if priority > p.0 {
+                            *p = (priority, organization);
+                        }
+                    })
+                    .or_insert((priority, organization));
             }
         }
-        Ok(found.into_iter().collect())
+        Ok(found
+            .into_iter()
+            .map(|(key, (priority, organization))| (key, priority, organization))
+            .collect())
     }
 
     /// Release a claim on a workflow execution

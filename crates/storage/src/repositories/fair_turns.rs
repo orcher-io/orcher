@@ -1,5 +1,5 @@
 //! Weighted turns between fairness keys on a queue with a backlog (#12,
-//! fairness step 3).
+//! fairness step 3), and between the organizations they belong to.
 //!
 //! A claim used to take a queue's ready work highest priority first, then
 //! oldest first, so one key's burst was served whole before a key that
@@ -13,19 +13,29 @@
 //! lowest clock goes next, so over a backlog each key is served in proportion
 //! to its weight. A key that has had no ready work restarts at the lowest
 //! clock among the keys that have, so it can't bank credit while idle.
-//! Priority still comes first: keys whose highest ready priority is higher
-//! go before keys whose is lower.
+//!
+//! Keys belong to organizations. A claim for a worker serving every
+//! organization takes turns between the organizations first, by a clock of
+//! each organization's own moved on the same way (#403), and only then
+//! between that organization's keys. Priority orders work within an
+//! organization: its keys whose highest ready priority is higher go before
+//! its keys whose is lower. It never orders work across organizations, so
+//! no tenant's choice of priority puts its work ahead of another tenant's.
+//! A claim for one organization, or on a queue whose keys all belong to one,
+//! takes turns between keys alone, priority first, as before.
 //!
 //! The clocks are kept by each engine for its own claims, and the keys with
 //! ready work on a queue are read from the database at most every
 //! [`KEYS_EVERY`] per queue. Shares are therefore approximate across
-//! engines, as in Temporal's fairness, and a key that starts having work is
-//! seen within that interval; until then the claim falls back to the queue's
-//! plain order, so its work is never stranded.
+//! engines, and a key that starts having work is seen within that interval;
+//! until then the claim falls back to the queue's plain order, so its work
+//! is never stranded.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use uuid::Uuid;
 
 /// How long a queue's list of keys with ready work is trusted.
 pub const KEYS_EVERY: Duration = Duration::from_millis(250);
@@ -44,27 +54,30 @@ pub const MAX_KEYS: i64 = 256;
 /// one comes back.
 pub const QUEUE_IDLE: Duration = Duration::from_secs(300);
 
-/// A queue's keys with ready work, with the highest priority each has ready.
+/// A key with ready work: its name, the highest priority it has ready, and
+/// the organization it belongs to (`None` for work of none).
+pub type ReadyKey = (String, i32, Option<Uuid>);
+
+/// A queue's keys with ready work.
 #[derive(Debug, Default)]
 struct Queue {
-    keys: Vec<(String, i32)>,
+    keys: Vec<ReadyKey>,
     read_at: Option<Instant>,
 }
 
-/// Each key's virtual clock on one queue.
+/// Each key's and each organization's virtual clock on one queue.
 #[derive(Debug, Default)]
 struct Clocks {
     by_key: HashMap<String, f64>,
+    by_organization: HashMap<Option<Uuid>, f64>,
 }
 
-impl Clocks {
-    /// The lowest clock among `keys`, or 0 with none.
-    fn floor(&self, keys: &[(String, i32)]) -> f64 {
-        keys.iter()
-            .filter_map(|(key, _)| self.by_key.get(key).copied())
-            .reduce(f64::min)
-            .unwrap_or(0.0)
-    }
+/// The lowest of `clocks` for `names`, or 0 with none.
+fn floor<K: Eq + std::hash::Hash>(clocks: &HashMap<K, f64>, names: impl Iterator<Item = K>) -> f64 {
+    names
+        .filter_map(|name| clocks.get(&name).copied())
+        .reduce(f64::min)
+        .unwrap_or(0.0)
 }
 
 /// Turns between keys, per `(organization scope, namespace, task queue)`.
@@ -80,17 +93,66 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// A queue as a claim sees it: the organization the poll is scoped to
 /// (`None` for any), its namespace and its name.
-type QueueId = (Option<uuid::Uuid>, String, String);
+type QueueId = (Option<Uuid>, String, String);
+
+/// A key as turns are chosen: its name, ready priority, organization, and
+/// the key's and organization's clocks.
+#[derive(Clone)]
+struct Candidate {
+    key: String,
+    priority: i32,
+    organization: Option<Uuid>,
+    clock: f64,
+    organization_clock: f64,
+}
+
+/// The candidates in turn order. With one organization among them, highest
+/// priority first, then lowest clock, then by name so that engines agree on
+/// ties. With several, the organizations take turns by their clocks, each
+/// offering its own keys in that order: its first key, then the next
+/// organization's first, and so on.
+fn in_turn_order(mut keys: Vec<Candidate>) -> Vec<Candidate> {
+    let within = |a: &Candidate, b: &Candidate| {
+        b.priority
+            .cmp(&a.priority)
+            .then(a.clock.total_cmp(&b.clock))
+            .then_with(|| a.key.cmp(&b.key))
+    };
+    keys.sort_by(within);
+    let mut organizations: Vec<(Option<Uuid>, f64)> = Vec::new();
+    for key in &keys {
+        if !organizations.iter().any(|(o, _)| *o == key.organization) {
+            organizations.push((key.organization, key.organization_clock));
+        }
+    }
+    if organizations.len() < 2 {
+        return keys;
+    }
+    organizations.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut by_organization: Vec<std::collections::VecDeque<Candidate>> = organizations
+        .iter()
+        .map(|(o, _)| {
+            keys.iter()
+                .filter(|k| k.organization == *o)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let mut ordered = Vec::with_capacity(keys.len());
+    while ordered.len() < keys.len() {
+        for queue in &mut by_organization {
+            if let Some(key) = queue.pop_front() {
+                ordered.push(key);
+            }
+        }
+    }
+    ordered
+}
 
 impl FairTurns {
     /// Whether the keys with ready work on this queue should be read again
     /// before the next claim.
-    pub fn stale(
-        &self,
-        organization_id: Option<uuid::Uuid>,
-        namespace: &str,
-        task_queue: &str,
-    ) -> bool {
+    pub fn stale(&self, organization_id: Option<Uuid>, namespace: &str, task_queue: &str) -> bool {
         let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
         match queues.get(&(
             organization_id,
@@ -103,14 +165,35 @@ impl FairTurns {
     }
 
     /// The keys with ready work on this queue, as just read, with the
-    /// highest priority each has ready. A key new to the list starts at the
-    /// lowest clock among them; a key no longer in it is forgotten.
+    /// highest priority each has ready, all of one organization (or of
+    /// none): see [`set_ready_keys`](Self::set_ready_keys).
     pub fn set_keys(
         &self,
-        organization_id: Option<uuid::Uuid>,
+        organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
         keys: Vec<(String, i32)>,
+    ) {
+        self.set_ready_keys(
+            organization_id,
+            namespace,
+            task_queue,
+            keys.into_iter()
+                .map(|(k, p)| (k, p, organization_id))
+                .collect(),
+        );
+    }
+
+    /// The keys with ready work on this queue, as just read, each with the
+    /// highest priority it has ready and its organization. A key or an
+    /// organization new to the list starts at the lowest clock among those
+    /// in it; one no longer in it is forgotten.
+    pub fn set_ready_keys(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        keys: Vec<ReadyKey>,
     ) {
         let sweep = {
             let mut swept = self.swept.lock().unwrap_or_else(|p| p.into_inner());
@@ -132,28 +215,34 @@ impl FairTurns {
                 task_queue.to_string(),
             ))
             .or_default();
-        let floor = clocks.floor(&keys);
+        let key_floor = floor(&clocks.by_key, keys.iter().map(|(k, _, _)| k.clone()));
+        let organization_floor = floor(&clocks.by_organization, keys.iter().map(|(_, _, o)| *o));
         clocks
             .by_key
-            .retain(|key, _| keys.iter().any(|(k, _)| k == key));
-        for (key, _) in &keys {
-            clocks.by_key.entry(key.clone()).or_insert(floor);
+            .retain(|key, _| keys.iter().any(|(k, _, _)| k == key));
+        clocks
+            .by_organization
+            .retain(|organization, _| keys.iter().any(|(_, _, o)| o == organization));
+        for (key, _, organization) in &keys {
+            clocks.by_key.entry(key.clone()).or_insert(key_floor);
+            clocks
+                .by_organization
+                .entry(*organization)
+                .or_insert(organization_floor);
         }
         queue.keys = keys;
         queue.read_at = Some(Instant::now());
     }
 
-    /// The keys to try, in turn order, leaving out `blocked`: highest ready
-    /// priority first, then lowest clock, then by name so that engines
-    /// agree on ties. `None` when fewer than two keys have ready work, where
-    /// turns change nothing and the queue's plain order serves.
-    pub fn order(
+    /// The candidates of this queue, leaving out `blocked`, in no order;
+    /// `None` when fewer than two keys have ready work.
+    fn candidates(
         &self,
-        organization_id: Option<uuid::Uuid>,
+        organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
         blocked: &[String],
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<Candidate>> {
         let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
         let (queue, clocks) = queues.get(&(
             organization_id,
@@ -163,27 +252,44 @@ impl FairTurns {
         if queue.keys.len() < 2 {
             return None;
         }
-        let mut keys: Vec<(&str, i32, f64)> = queue
-            .keys
-            .iter()
-            .filter(|(key, _)| !blocked.contains(key))
-            .map(|(key, priority)| {
-                (
-                    key.as_str(),
-                    *priority,
-                    clocks.by_key.get(key).copied().unwrap_or(0.0),
-                )
-            })
-            .collect();
-        keys.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then(a.2.total_cmp(&b.2))
-                .then_with(|| a.0.cmp(b.0))
-        });
         Some(
-            keys.into_iter()
+            queue
+                .keys
+                .iter()
+                .filter(|(key, _, _)| !blocked.contains(key))
+                .map(|(key, priority, organization)| Candidate {
+                    key: key.clone(),
+                    priority: *priority,
+                    organization: *organization,
+                    clock: clocks.by_key.get(key).copied().unwrap_or(0.0),
+                    organization_clock: clocks
+                        .by_organization
+                        .get(organization)
+                        .copied()
+                        .unwrap_or(0.0),
+                })
+                .collect(),
+        )
+    }
+
+    /// The keys to try, in turn order, leaving out `blocked`: the
+    /// organization whose turn it is first, and within an organization its
+    /// highest ready priority first, then lowest clock, then by name so that
+    /// engines agree on ties. `None` when fewer than two keys have ready
+    /// work, where turns change nothing and the queue's plain order serves.
+    pub fn order(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        blocked: &[String],
+    ) -> Option<Vec<String>> {
+        let keys = self.candidates(organization_id, namespace, task_queue, blocked)?;
+        Some(
+            in_turn_order(keys)
+                .into_iter()
                 .take(MAX_TRIES)
-                .map(|(key, _, _)| key.to_string())
+                .map(|key| key.key)
                 .collect(),
         )
     }
@@ -191,78 +297,120 @@ impl FairTurns {
     /// How a claim of up to `n` pieces at once splits them between the keys,
     /// as `n` claims of one piece each would take their turns: each piece
     /// goes to the key [`order`](Self::order) would name first, whose clock
-    /// then moves on by `1 / weight`, at weight 1 for each key. The keys are
-    /// those `order` gives, in its order; one given no piece is left out.
-    /// Each comes with the priority that won the key its turns, the highest
-    /// it has ready: a claim should take only that key's work at that
-    /// priority, or its lower-priority work would ride on the higher one's
-    /// turn. `None` where `order` gives none. Nothing is moved on here: that
-    /// is for [`served`](Self::served), with what was taken.
+    /// and organization's clock then move on by 1, at weight 1. A key given
+    /// no piece is left out; at most [`MAX_TRIES`] are given any.
+    ///
+    /// Each comes with the lowest priority it should take: the priority that
+    /// won it its turns where it took them from other keys of its own
+    /// organization, so that its lower-priority work does not ride on that
+    /// turn, and none (`i32::MIN`) where it took them from another
+    /// organization's, whose turns priority has no part in. `None` where
+    /// `order` gives none. Nothing is moved on here: that is for
+    /// [`served`](Self::served), with what was taken.
     pub fn shares(
         &self,
-        organization_id: Option<uuid::Uuid>,
+        organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
         blocked: &[String],
         n: usize,
     ) -> Option<Vec<(String, usize, i32)>> {
-        let keys = self.order(organization_id, namespace, task_queue, blocked)?;
-        let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
-        let (queue, clocks) = queues.get(&(
-            organization_id,
-            namespace.to_string(),
-            task_queue.to_string(),
-        ))?;
-        let mut keys: Vec<(String, i32, f64, usize)> = keys
-            .into_iter()
-            .map(|key| {
-                let priority = queue
-                    .keys
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map_or(0, |(_, p)| *p);
-                let clock = clocks.by_key.get(&key).copied().unwrap_or(0.0);
-                (key, priority, clock, 0)
-            })
-            .collect();
+        let mut keys = self.candidates(organization_id, namespace, task_queue, blocked)?;
+        let mut given: HashMap<String, usize> = HashMap::new();
         for _ in 0..n {
-            let Some(next) = keys.iter_mut().min_by(|a, b| {
-                b.1.cmp(&a.1)
-                    .then(a.2.total_cmp(&b.2))
-                    .then_with(|| a.0.cmp(&b.0))
-            }) else {
+            let ordered = in_turn_order(keys.clone());
+            let Some(next) = ordered.first() else {
                 break;
             };
-            next.2 += 1.0;
-            next.3 += 1;
+            if !given.contains_key(&next.key) && given.len() >= MAX_TRIES {
+                break;
+            }
+            *given.entry(next.key.clone()).or_default() += 1;
+            let (key, organization) = (next.key.clone(), next.organization);
+            for candidate in &mut keys {
+                if candidate.key == key {
+                    candidate.clock += 1.0;
+                }
+                if candidate.organization == organization {
+                    candidate.organization_clock += 1.0;
+                }
+            }
         }
-        Some(
-            keys.into_iter()
-                .filter(|(_, _, _, share)| *share > 0)
-                .map(|(key, priority, _, share)| (key, share, priority))
-                .collect(),
-        )
+        let organizations = {
+            let mut seen: Vec<Option<Uuid>> = Vec::new();
+            for key in &keys {
+                if !seen.contains(&key.organization) {
+                    seen.push(key.organization);
+                }
+            }
+            seen.len()
+        };
+        let mut shares: Vec<(String, usize, i32)> = Vec::new();
+        for key in
+            in_turn_order(self.candidates(organization_id, namespace, task_queue, blocked)?)
+        {
+            if let Some(n) = given.get(&key.key) {
+                let own_keys = keys
+                    .iter()
+                    .filter(|k| k.organization == key.organization)
+                    .count();
+                let lowest = if organizations > 1 && own_keys == 1 {
+                    i32::MIN
+                } else {
+                    key.priority
+                };
+                shares.push((key.key, *n, lowest));
+            }
+        }
+        Some(shares)
     }
 
     /// One piece of `key`'s work, at `weight`, was handed out from this
-    /// queue: its clock moves on by `1 / weight`. A key whose last ready
-    /// piece this was keeps its place until the list is read again.
+    /// queue: its clock, and the clock of the organization it belongs to,
+    /// move on by `1 / weight`. A key whose last ready piece this was keeps
+    /// its place until the list is read again.
     pub fn served(
         &self,
-        organization_id: Option<uuid::Uuid>,
+        organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
         key: &str,
         weight: Option<f32>,
     ) {
+        self.served_of(organization_id, namespace, task_queue, key, None, weight);
+    }
+
+    /// [`served`](Self::served), for a piece of work of `organization`: two
+    /// organizations may name their work's keys alike, and the turn is of
+    /// the one whose work was taken. `None` for the organization the list
+    /// gave the key.
+    pub fn served_of(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        key: &str,
+        organization: Option<Option<Uuid>>,
+        weight: Option<f32>,
+    ) {
         let weight = f64::from(weight.filter(|w| *w > 0.0).unwrap_or(1.0));
         let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, clocks)) = queues.get_mut(&(
+        if let Some((queue, clocks)) = queues.get_mut(&(
             organization_id,
             namespace.to_string(),
             task_queue.to_string(),
         )) {
             if let Some(clock) = clocks.by_key.get_mut(key) {
+                *clock += 1.0 / weight;
+            }
+            let organization = organization.or_else(|| {
+                queue
+                    .keys
+                    .iter()
+                    .find(|(k, _, _)| k == key)
+                    .map(|(_, _, o)| *o)
+            });
+            if let Some(clock) = organization.and_then(|o| clocks.by_organization.get_mut(&o)) {
                 *clock += 1.0 / weight;
             }
         }
@@ -273,7 +421,7 @@ impl FairTurns {
     /// is read again, so the next claims don't try it first.
     pub fn found_none(
         &self,
-        organization_id: Option<uuid::Uuid>,
+        organization_id: Option<Uuid>,
         namespace: &str,
         task_queue: &str,
         key: &str,
@@ -284,7 +432,7 @@ impl FairTurns {
             namespace.to_string(),
             task_queue.to_string(),
         )) {
-            queue.keys.retain(|(k, _)| k != key);
+            queue.keys.retain(|(k, _, _)| k != key);
         }
     }
 }
@@ -421,5 +569,87 @@ mod tests {
         turns.set_keys(None, "ns", "q", keys(&["a", "b"]));
         assert!(!turns.stale(None, "ns", "q"));
         assert!(turns.stale(None, "ns", "other"));
+    }
+
+    fn owned(keys: &[(&str, i32, u128)]) -> Vec<ReadyKey> {
+        keys.iter()
+            .map(|(k, p, o)| (k.to_string(), *p, Some(Uuid::from_u128(*o))))
+            .collect()
+    }
+
+    #[test]
+    fn organizations_take_turns_whatever_their_priority() {
+        let turns = FairTurns::default();
+        turns.set_ready_keys(None, "ns", "q", owned(&[("a", 9, 1), ("b", 0, 2)]));
+        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap(), ["a", "b"]);
+        turns.served(None, "ns", "q", "a", None);
+        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap()[0], "b");
+        // Shares between organizations take any priority of theirs.
+        assert_eq!(
+            turns.shares(None, "ns", "q", &[], 3),
+            Some(vec![
+                ("b".to_string(), 2, i32::MIN),
+                ("a".to_string(), 1, i32::MIN)
+            ])
+        );
+    }
+
+    #[test]
+    fn priority_orders_the_keys_of_one_organization() {
+        let turns = FairTurns::default();
+        turns.set_ready_keys(
+            None,
+            "ns",
+            "q",
+            owned(&[("low", 0, 1), ("high", 5, 1), ("other", 0, 2)]),
+        );
+        assert_eq!(
+            turns.order(None, "ns", "q", &[]).unwrap(),
+            ["high", "other", "low"]
+        );
+        // Its turns go to its highest priority, at that priority.
+        assert_eq!(
+            turns.shares(None, "ns", "q", &[], 4),
+            Some(vec![
+                ("high".to_string(), 2, 5),
+                ("other".to_string(), 2, i32::MIN)
+            ])
+        );
+    }
+
+    #[test]
+    fn an_organization_with_many_keys_gets_one_turn_of_its_own() {
+        let turns = FairTurns::default();
+        turns.set_ready_keys(
+            None,
+            "ns",
+            "q",
+            owned(&[("a1", 0, 1), ("a2", 0, 1), ("a3", 0, 1), ("b", 0, 2)]),
+        );
+        let mut of_b = 0;
+        for _ in 0..8 {
+            let next = turns.order(None, "ns", "q", &[]).unwrap()[0].clone();
+            of_b += usize::from(next == "b");
+            turns.served(None, "ns", "q", &next, None);
+        }
+        assert_eq!(of_b, 4);
+    }
+
+    #[test]
+    fn a_key_two_organizations_name_alike_moves_the_one_served() {
+        let turns = FairTurns::default();
+        turns.set_ready_keys(None, "ns", "q", owned(&[("shared", 0, 1), ("b", 0, 2)]));
+        // A piece of organization 2's work under the key organization 1 has.
+        turns.served_of(
+            None,
+            "ns",
+            "q",
+            "shared",
+            Some(Some(Uuid::from_u128(2))),
+            None,
+        );
+        turns.served(None, "ns", "q", "b", None);
+        // Organization 1 has had nothing: it goes first.
+        assert_eq!(turns.order(None, "ns", "q", &[]).unwrap()[0], "shared");
     }
 }

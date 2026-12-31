@@ -249,7 +249,10 @@ async fn a_queues_ready_keys_are_listed_once_each() {
         .ready_keys(&task_queue, NAMESPACE, None)
         .await
         .expect("read keys");
-    assert_eq!(keys, vec![("a".to_string(), 0), ("b".to_string(), 7)]);
+    assert_eq!(
+        keys,
+        vec![("a".to_string(), 0, None), ("b".to_string(), 7, None)]
+    );
     clean(&pool, &task_queue).await;
 }
 
@@ -294,5 +297,132 @@ async fn task_claims_take_turns_between_keys() {
         quiet += usize::from(task.payload["fairness_key"] == "quiet");
     }
     assert_eq!(quiet, 5, "every quiet task within the first 12 claims");
+    clean(&pool, &task_queue).await;
+}
+
+/// A run of `organization` at `priority`, with no fairness key of its own:
+/// its key is its organization.
+async fn run_of(pool: &PgPool, task_queue: &str, organization: Uuid, priority: i32, age_secs: f64) {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_executions (
+            id, execution_id, workflow_id, workflow_name, workflow_version, namespace,
+            task_queue, status, parameters, context, environment, progress,
+            total_steps, completed_steps, failed_steps, retried_steps, priority, submitted_at,
+            organization_id
+        )
+        VALUES ($1, $2, $1, 'fair', '1.0.0', $3, $4, 'running',
+                '{}', '{}', '{}', '{}', 0, 0, 0, 0, $5,
+                NOW() - make_interval(secs => $6), $7)
+        "#,
+    )
+    .bind(id)
+    .bind(Uuid::new_v4().to_string())
+    .bind(NAMESPACE)
+    .bind(task_queue)
+    .bind(priority)
+    .bind(age_secs)
+    .bind(organization)
+    .execute(pool)
+    .await
+    .expect("insert a run");
+}
+
+/// Organizations take turns whatever the priority of their runs: one
+/// organization's higher priority does not put its runs ahead of another's.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn organizations_take_turns_whatever_the_priority_of_their_runs() {
+    let pool = pool().await;
+    let task_queue = queue("organizations");
+    let (high, low) = (Uuid::new_v4(), Uuid::new_v4());
+    for i in 0..40 {
+        run_of(&pool, &task_queue, high, 9, 100.0 + f64::from(i)).await;
+    }
+    for i in 0..5 {
+        run_of(&pool, &task_queue, low, 0, f64::from(i)).await;
+    }
+    let repo = WorkflowExecutionRepository::new(pool.clone());
+
+    let mut of_low = 0;
+    for _ in 0..12 {
+        let run = repo
+            .claim_and_get_next(&task_queue, NAMESPACE, "w", 30, None, None)
+            .await
+            .expect("claim")
+            .expect("a run to claim");
+        of_low += usize::from(run.organization_id == Some(low));
+    }
+    assert_eq!(
+        of_low, 5,
+        "every run of the lower priority within 12 claims"
+    );
+    clean(&pool, &task_queue).await;
+}
+
+/// Within one organization, priority still goes first: its higher-priority
+/// runs are claimed before its other key's.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn priority_orders_the_runs_of_one_organization() {
+    let pool = pool().await;
+    let task_queue = queue("one-organization");
+    let organization = Uuid::new_v4();
+    for i in 0..5 {
+        run_of(&pool, &task_queue, organization, 9, f64::from(i)).await;
+    }
+    run(&pool, &task_queue, Some("older"), None, 100.0).await;
+    sqlx::query("UPDATE workflow_executions SET organization_id = $1 WHERE task_queue = $2")
+        .bind(organization)
+        .bind(&task_queue)
+        .execute(&pool)
+        .await
+        .expect("one organization");
+    let repo = WorkflowExecutionRepository::new(pool.clone());
+
+    let keys = claimed_runs(&repo, &task_queue, 6).await;
+    assert_eq!(keys.last().map(String::as_str), Some("older"), "{keys:?}");
+    clean(&pool, &task_queue).await;
+}
+
+/// Task claims take turns between organizations whatever the priority of
+/// their tasks.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn task_claims_take_turns_between_organizations_whatever_the_priority() {
+    let pool = pool().await;
+    let task_queue = queue("task-organizations");
+    let store = PgMatchingStore::new(pool.clone());
+    let (high, low) = (Uuid::new_v4(), Uuid::new_v4());
+    for (organization, priority, n) in [(high, 9, 40), (low, 0, 5)] {
+        for _ in 0..n {
+            store
+                .enqueue(&MatchTask {
+                    task_id: Uuid::new_v4(),
+                    namespace: NAMESPACE.to_string(),
+                    task_queue: task_queue.clone(),
+                    workflow_id: Uuid::new_v4(),
+                    payload: serde_json::json!({ "priority": priority }),
+                    organization_id: Some(organization),
+                })
+                .await
+                .expect("enqueue");
+        }
+    }
+
+    let mut of_low = 0;
+    for _ in 0..12 {
+        let task = store
+            .claim(NAMESPACE, &task_queue, "w", Duration::from_secs(30), None)
+            .await
+            .expect("claim")
+            .expect("a task to claim");
+        of_low += usize::from(task.organization_id == Some(low));
+    }
+    assert_eq!(
+        of_low, 5,
+        "every task of the lower priority within 12 claims"
+    );
     clean(&pool, &task_queue).await;
 }

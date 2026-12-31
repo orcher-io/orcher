@@ -856,8 +856,14 @@ impl PgMatchingStore {
                 task.organization_id,
             );
             let weight = fairness_weight(&task.payload);
-            self.fair_turns
-                .served(organization_id, namespace, task_queue, &key, weight);
+            self.fair_turns.served_of(
+                organization_id,
+                namespace,
+                task_queue,
+                &key,
+                Some(task.organization_id),
+                weight,
+            );
         }
         Ok(task)
     }
@@ -879,9 +885,10 @@ impl PgMatchingStore {
                 .ready_keys(namespace, task_queue, organization_id)
                 .await
             {
-                Ok(keys) => self
-                    .fair_turns
-                    .set_keys(organization_id, namespace, task_queue, keys),
+                Ok(keys) => {
+                    self.fair_turns
+                        .set_ready_keys(organization_id, namespace, task_queue, keys)
+                }
                 // The plain order still serves every key; turns resume once
                 // the keys can be read.
                 Err(e) => {
@@ -896,7 +903,7 @@ impl PgMatchingStore {
     }
 
     /// The fairness keys with ready tasks on this queue, with the highest
-    /// priority each has ready: a walk of `idx_matching_ready_by_key`
+    /// priority each has ready and the organization of that task: a walk of `idx_matching_ready_by_key`
     /// (V109) that reads one row per key, not the backlog. A poll for an
     /// organization sees its own tasks' keys only.
     pub async fn ready_keys(
@@ -904,7 +911,7 @@ impl PgMatchingStore {
         namespace: &str,
         task_queue: &str,
         organization_id: Option<Uuid>,
-    ) -> OrcherResult<Vec<(String, i32)>> {
+    ) -> OrcherResult<Vec<crate::repositories::fair_turns::ReadyKey>> {
         let organization = match organization_id {
             Some(_) => "AND mp.organization_id = $3",
             None => "AND $3::uuid IS NULL",
@@ -923,38 +930,50 @@ impl PgMatchingStore {
                         ORDER BY {MATCH_KEY} LIMIT 1)
                 FROM keys WHERE keys.key IS NOT NULL
             )
-            SELECT k.key,
-                   (SELECT {priority} FROM matching_partitions mp
-                    WHERE {ready} {organization} AND {MATCH_KEY} = k.key
-                    ORDER BY {priority} DESC LIMIT 1)
-            FROM keys k WHERE k.key IS NOT NULL
+            SELECT k.key, top.priority, top.organization_id
+            FROM keys k
+            LEFT JOIN LATERAL (
+                SELECT {priority} AS priority, mp.organization_id
+                FROM matching_partitions mp
+                WHERE {ready} {organization} AND {MATCH_KEY} = k.key
+                ORDER BY {priority} DESC LIMIT 1
+            ) top ON true
+            WHERE k.key IS NOT NULL
             LIMIT $4
             "#
         );
         // Each database's keys, merged: a key's highest priority anywhere.
-        let mut keys: std::collections::BTreeMap<String, i32> = Default::default();
+        let mut keys: std::collections::BTreeMap<String, (i32, Option<Uuid>)> = Default::default();
         for pool in self.pools() {
-            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                .persistent(false)
-                .bind(namespace)
-                .bind(task_queue)
-                .bind(organization_id)
-                .bind(crate::repositories::fair_turns::MAX_KEYS)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
-                })?;
-            for (key, priority) in rows {
+            let rows: Vec<(String, Option<i32>, Option<Uuid>)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                    .persistent(false)
+                    .bind(namespace)
+                    .bind(task_queue)
+                    .bind(organization_id)
+                    .bind(crate::repositories::fair_turns::MAX_KEYS)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to read the queue's fairness keys: {e}"
+                        ))
+                    })?;
+            for (key, priority, organization) in rows {
                 let priority = priority.unwrap_or(0);
                 keys.entry(key)
-                    .and_modify(|p| *p = (*p).max(priority))
-                    .or_insert(priority);
+                    .and_modify(|p| {
+                        if priority > p.0 {
+                            *p = (priority, organization);
+                        }
+                    })
+                    .or_insert((priority, organization));
             }
         }
         Ok(keys
             .into_iter()
             .take(crate::repositories::fair_turns::MAX_KEYS as usize)
+            .map(|(key, (priority, organization))| (key, priority, organization))
             .collect())
     }
 }
