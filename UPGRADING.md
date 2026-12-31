@@ -8,6 +8,23 @@ A change adds its note as a file of its own in [`upgrading.d/`](upgrading.d/),
 which says how. The release pull request moves those notes here, under its
 version.
 
+## 0.8.1
+
+- **Runs held for a saved completion no longer slow every claim.** A run
+  whose completion was saved and not yet applied whole (V132) is not
+  handed out, and every claim used to filter such runs out of its
+  candidates: with many held, as while a database is down, each claim
+  slowed with their number (12 ms at 20,000 held, and far more past what
+  fits in memory). Migration V134 keeps a held run out of the candidates
+  instead: released while held, it keeps its claim time with no claimant,
+  so no claim reads it, and it holds no worker's place and counts in no
+  work in flight. It is a candidate again once its completion is applied
+  or forgotten. This is kept in the database, so engines of 0.8.0 and this
+  release agree on it during a rolling upgrade, and a rollback to 0.8.0
+  keeps working with it. Run `orcher-migrate` first.
+- **Queries and updates move off a stopping engine.** In a cluster, a query or update waiting on an engine that is shutting down now moves to the run's new owner instead of waiting out its timeout. It is answered UNAVAILABLE only when no other engine can take it, or just before the drain deadline. That refusal carries the response header `x-orcher-retry: not-delivered`, which means no worker received the question, so it is safe to ask again. SDKs on sdk-core 0.30.1 or later retry only on that header. A client of your own that retries UNAVAILABLE should do the same for updates, because any other UNAVAILABLE may come after a worker ran the update.
+- **An engine now starts while a shard database does not answer.** It used to exit after about 30 seconds. If engines have run with the same list of databases before, it takes the missing database's identity from that recorded list, reports ready, and serves the runs on the databases that answer, while runs on the missing one wait as they do during an outage. If an alert or a restart policy relied on the engine exiting, alert on the engine's "database does not answer" warning instead. An engine whose list has not been used before still refuses to start until every database answers.
+
 ## 0.8.0
 
 - Events one workflow sends another arrive in the order they were sent. A

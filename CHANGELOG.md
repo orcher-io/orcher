@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.8.1](https://github.com/orcher-io/orcher/compare/v0.8.0...v0.8.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cluster:** an engine starts while a shard database does not answer ([#411](https://github.com/orcher-io/orcher/issues/411)) ([69232c4](https://github.com/orcher-io/orcher/commit/69232c4bfe24ccff753c8491f66ab98d396f2265))
+* **core:** move questions to the new owner when their engine stops ([#405](https://github.com/orcher-io/orcher/issues/405)) ([1ba98a9](https://github.com/orcher-io/orcher/commit/1ba98a96f74c69c5efd6b19dde3ce872b82ce903))
+* **storage:** expired-claim sweeps skip rows another holds ([#408](https://github.com/orcher-io/orcher/issues/408)) ([f96b87b](https://github.com/orcher-io/orcher/commit/f96b87b00fffa2525886071157bb00b3ebdc12d2))
+* **storage:** keep a run's answers and carried updates on its database ([#407](https://github.com/orcher-io/orcher/issues/407)) ([44ef806](https://github.com/orcher-io/orcher/commit/44ef8062c35584f64cdedf0a7f71dd7596f37ace))
+* **storage:** sweep a closed run's kept answers soon after it closes ([#406](https://github.com/orcher-io/orcher/issues/406)) ([eb38785](https://github.com/orcher-io/orcher/commit/eb38785fe0b0c030c69608d54da7550952ea2cb5))
+* **workflows:** a completion refused while a database is down gives its permit back ([#410](https://github.com/orcher-io/orcher/issues/410)) ([5def967](https://github.com/orcher-io/orcher/commit/5def9672eb7b841cfcb5e5badc7d6930c52f982a))
+* **workflows:** forget an update's carry only if no later one happened ([#404](https://github.com/orcher-io/orcher/issues/404)) ([4946976](https://github.com/orcher-io/orcher/commit/49469768b9a2158e2e038c70a656bdb0767699b0))
+
+
+### Performance
+
+* **storage:** keep runs held for a saved completion out of claims ([#409](https://github.com/orcher-io/orcher/issues/409)) ([a8e37d4](https://github.com/orcher-io/orcher/commit/a8e37d49c2b4ca5ca5fea140c164846d91d7e1c8))
+
 ## [0.8.0](https://github.com/orcher-io/orcher/compare/v0.7.23...v0.8.0) (2026-12-31)
 
 
