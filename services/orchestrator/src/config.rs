@@ -1019,6 +1019,126 @@ impl PollingConfig {
     }
 }
 
+/// Where and why `contents` could not be read, without their text: a
+/// line of the file, or a value in it, can hold a secret such as a password
+/// in a database URL, and the reason goes to the log. Gives the line and
+/// column, the setting when the line names one, and what was expected.
+fn where_unreadable(contents: &str, error: &toml::de::Error) -> String {
+    let mut reason = error.message().trim().replace('\n', "; ");
+    let Some(span) = error.span() else {
+        return format!("Failed to parse config file: {}", without_quoted(&reason));
+    };
+    // The value the error points at, which the reason may quote in
+    // backticks; in double quotes it goes with the rest below.
+    let value = contents
+        .get(span.clone())
+        .unwrap_or_default()
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'');
+    if !value.is_empty() {
+        reason = reason.replace(&format!("`{value}`"), "`…`");
+    }
+    let reason = without_quoted(&reason);
+    let start = span.start.min(contents.len());
+    let before = &contents[..start];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let column = before[line_start..].chars().count() + 1;
+    let line_text = contents[line_start..].lines().next().unwrap_or_default();
+    // The section the line is in, and the key it sets, when they are plain
+    // names: a malformed line is not repeated.
+    let section = before[..line_start]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('['))
+        .and_then(|l| plain(l.trim_matches(|c| c == '[' || c == ']')));
+    let header = line_text.trim_start().starts_with('[');
+    let key = if header {
+        None
+    } else {
+        line_text.split_once('=').and_then(|(key, _)| plain(key))
+    };
+    let setting = match (section, key) {
+        (Some(section), Some(key)) => Some(format!("{section}.{key}")),
+        (None, Some(key)) => Some(key),
+        (Some(section), None) if header => Some(section),
+        _ => None,
+    };
+    match setting {
+        Some(setting) => format!(
+            "Failed to parse config file at line {line}, column {column} (`{setting}`): {reason}"
+        ),
+        None => format!("Failed to parse config file at line {line}, column {column}: {reason}"),
+    }
+}
+
+/// `name` when it is shaped like the engine's own setting and section
+/// names: dotted parts of a lowercase letter, then lowercase letters, digits
+/// and `_`, each at most 40 long, with at most two digits, and words joined
+/// by `_` past 12 letters. Any other text in a key, such as a URL or a key
+/// pasted in the wrong place, is not repeated.
+fn plain(name: &str) -> Option<String> {
+    let name = name.trim();
+    let part = |part: &str| {
+        part.len() <= 40
+            && part.starts_with(|c: char| c.is_ascii_lowercase())
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            && part.chars().filter(char::is_ascii_digit).count() <= 2
+            && (part.len() <= 12 || part.contains('_'))
+    };
+    name.split('.').all(part).then(|| name.to_string())
+}
+
+/// `reason` with any text in it that can only have come from the file
+/// left out: double-quoted text, and text in backticks unless it is a plain
+/// name or a token the parser expected (`"`, `=`, `.`).
+fn without_quoted(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    let mut chars = reason.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => {
+                let mut inside = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '`' {
+                        closed = true;
+                        break;
+                    }
+                    inside.push(c);
+                }
+                let token =
+                    inside.chars().count() <= 3 && !inside.chars().any(|c| c.is_alphanumeric());
+                out.push('`');
+                if token || plain(&inside).is_some() {
+                    out.push_str(&inside);
+                } else {
+                    out.push('…');
+                }
+                if closed {
+                    out.push('`');
+                }
+            }
+            '"' => {
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    match c {
+                        '\\' if !escaped => escaped = true,
+                        '"' if !escaped => break,
+                        _ => escaped = false,
+                    }
+                }
+                out.push_str("\"…\"");
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl OrchestratorConfig {
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents =
@@ -1036,7 +1156,7 @@ impl OrchestratorConfig {
             serde_ignored::deserialize(toml::Deserializer::new(contents), |path| {
                 unknown.push(path.to_string())
             })
-            .context("Failed to parse config file")?;
+            .map_err(|e| anyhow::anyhow!("{}", where_unreadable(contents, &e)))?;
         unknown.retain(|path| {
             let section = path.split('.').next().unwrap_or_default();
             if !RETIRED_SECTIONS.contains(&section) {
@@ -1054,7 +1174,13 @@ impl OrchestratorConfig {
                 if unknown.len() == 1 { "" } else { "s" },
                 unknown
                     .iter()
-                    .map(|path| format!("`{path}`"))
+                    .map(|path| format!(
+                        "`{}`",
+                        path.split('.')
+                            .map(|part| plain(part).unwrap_or_else(|| "…".into()))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -1331,6 +1457,159 @@ impl OrchestratorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Secrets of several shapes, put in the file wrongly in several ways or
+    /// in place of any value of the example file, never come back in the
+    /// error.
+    #[test]
+    fn secrets_put_anywhere_in_the_file_do_not_come_back() {
+        let example = include_str!("../config.example.toml");
+        let secrets = [
+            ("base64", "c2VjcmV0LXNpZ25pbmcta2V5LTMyLWJ5dGVzLWxvbmc="),
+            ("hex", "9f86d081884c7d659a2feaa0c55ad015"),
+            ("hex from a letter", "f86d081884c7d659a2feaa0c55ad015a"),
+            ("digits", "4815162342"),
+            ("url", "postgresql://orcher:hunter2pass@db:5432/orcher"),
+            (
+                "url with =",
+                "postgresql://orcher:hunter2pass@db/orcher?sslmode=require",
+            ),
+            ("quotes", "hunter2`pass\"word'x"),
+        ];
+        let mut leaks = std::collections::BTreeSet::new();
+        let mut check = |how: &str, shape: &str, secret: &str, contents: String| {
+            if let Err(e) = OrchestratorConfig::from_toml(&contents) {
+                let out = format!("{e:#} {e:?}");
+                let core = if secret.contains("hunter2") {
+                    "hunter2"
+                } else {
+                    secret.trim_end_matches('=')
+                };
+                if out.contains(core) {
+                    leaks.insert(format!("{how} / {shape}: {e:#}"));
+                }
+            }
+        };
+        for (shape, s) in secrets {
+            check("alone on a line", shape, s, format!("[storage]\n{s}\n"));
+            check(
+                "line break in a quoted value",
+                shape,
+                s,
+                format!("[storage]\ndatabase_url = \"\n{s}\"\n"),
+            );
+            check("as a section", shape, s, format!("[{s}]\nx = 1\n"));
+            check("as a key", shape, s, format!("[storage]\n{s} = 1\n"));
+            check(
+                "as a key twice",
+                shape,
+                s,
+                format!("[storage]\n\"{s}\" = 1\n\"{s}\" = 2\n"),
+            );
+            check(
+                "after a value",
+                shape,
+                s,
+                format!("[storage]\ndatabase_url = \"x\" {s}\n"),
+            );
+            check("whole section", shape, s, format!("storage = '{s}'\n"));
+            check(
+                "escaped",
+                shape,
+                s,
+                format!("storage = \"\\u0068{}\"\n", s.replace('"', "\\\"")),
+            );
+            // In place of every value of the example file.
+            let mut section = String::new();
+            for line in example.lines() {
+                let line = line.trim().trim_start_matches("# ").trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line.to_string();
+                    continue;
+                }
+                let Some((key, _)) = line.split_once(" = ") else {
+                    continue;
+                };
+                if super::plain(key).is_none() {
+                    continue;
+                }
+                for q in [
+                    s.to_string(),
+                    format!("\"{s}\""),
+                    format!("'{s}'"),
+                    format!("\"\"\"{s}\"\"\""),
+                    format!("[\"{s}\"]"),
+                    format!("{{ a = \"{s}\" }}"),
+                ] {
+                    let c = format!("{section}\n{key} = {q}\n");
+                    if toml::from_str::<toml::Value>(&c).is_err()
+                        && q.starts_with('"')
+                        && !s.contains('"')
+                    {
+                        continue;
+                    }
+                    check(
+                        &format!("value of {section} {key} written {}", &q[..1]),
+                        shape,
+                        s,
+                        c,
+                    );
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    /// A file that cannot be read is reported by line, column and setting,
+    /// with what was expected, but never with the text of the line or its
+    /// value.
+    #[test]
+    fn an_unreadable_file_is_reported_without_its_text() {
+        let secret = "s3cr3t-pa55";
+        let url = format!("postgresql://orcher:{secret}@db:5432/orcher");
+        let cases = [
+            (
+                format!("[storage]\ndatabase_url = \"{url}\n"),
+                "line 2, column",
+                Some("`storage.database_url`"),
+            ),
+            (
+                format!("[storage]\ndatabase_url = {url}\n"),
+                "line 2, column 16",
+                Some("`storage.database_url`"),
+            ),
+            (
+                format!("[server]\ngrpc_addr = \"127.0.0.1:50051\"\n\n[limits]\npayload_max_bytes = \"{url}\"\n"),
+                "line 5, column 21",
+                Some("`limits.payload_max_bytes`"),
+            ),
+            (format!("{url}\n"), "line 1, column", None),
+            (
+                format!("[storage]\n\"{url}\" = 1\n"),
+                "`storage.…`",
+                None,
+            ),
+        ];
+        for (contents, at, setting) in cases {
+            let reported = format!(
+                "{:#}",
+                OrchestratorConfig::from_toml(&contents).unwrap_err()
+            );
+            assert!(!reported.contains(secret), "{reported}");
+            assert!(!reported.contains("orcher:"), "{reported}");
+            assert!(reported.contains(at), "{reported}");
+            if let Some(setting) = setting {
+                assert!(reported.contains(setting), "{reported}");
+            }
+        }
+        // What was expected is kept.
+        let reported = format!(
+            "{:#}",
+            OrchestratorConfig::from_toml("[limits]\npayload_max_bytes = \"many\"\n").unwrap_err()
+        );
+        assert!(reported.contains("expected"), "{reported}");
+        assert!(!reported.contains("many"), "{reported}");
+    }
 
     #[test]
     fn test_default_config() {

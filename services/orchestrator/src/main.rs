@@ -693,9 +693,6 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         use orcher_cluster::{ClusterStore, DbCluster, NodeId, ShardOwnership};
         use orcher_storage::repositories::domains::cluster::ClusterMembershipRepository;
 
-        // Stable identity (defaults to the gRPC bind address).
-        let node_id =
-            std::env::var("ORCHER_NODE_ID").unwrap_or_else(|_| config.server.grpc_addr.clone());
         // The address peers dial to relay a request to this node. Without one,
         // the bind address is registered as before — peers recognise it as not
         // dialable and never relay here.
@@ -704,6 +701,13 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             config.cluster.advertise_address.as_deref(),
             &config.server.grpc_addr,
         );
+        // Stable identity: ORCHER_NODE_ID, else an address of this node alone.
+        let node_id = node_id(
+            std::env::var("ORCHER_NODE_ID").ok(),
+            advertised.as_deref(),
+            &config.server.grpc_addr,
+        )
+        .map_err(anyhow::Error::msg)?;
         let address = advertised
             .clone()
             .unwrap_or_else(|| config.server.grpc_addr.clone());
@@ -3334,6 +3338,40 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     }
 }
 
+/// This node's id in the cluster: `ORCHER_NODE_ID`, else the gRPC bind
+/// address when it names a host of this machine alone, else the address it
+/// advertises. A wildcard bind address (`0.0.0.0:50051`) or a loopback one
+/// (`127.0.0.1:50051`, the default) is the same on every machine, so engines
+/// taking it as their id would take each other's shards and claims: with
+/// none of the three, the engine does not start.
+fn node_id(
+    from_env: Option<String>,
+    advertised: Option<&str>,
+    grpc_addr: &str,
+) -> Result<String, String> {
+    use orcher_cluster::address::{is_dialable, is_loopback};
+    if let Some(id) = from_env
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(id);
+    }
+    // The bind address first, as before, so a node that had an id keeps it.
+    if is_dialable(grpc_addr) && !is_loopback(grpc_addr) {
+        return Ok(grpc_addr.to_string());
+    }
+    if let Some(advertised) = advertised {
+        return Ok(advertised.to_string());
+    }
+    Err(format!(
+        "cluster: this engine has no id of its own. ORCHER_NODE_ID is not set, no \
+         advertise address is set, and the gRPC bind address {grpc_addr} is a wildcard or \
+         loopback address, the same on every engine, so engines would take each other's \
+         shards and claims. Set ORCHER_NODE_ID to a name unique to this engine, or \
+         ORCHER_ADVERTISE_ADDR to the address other engines reach it at"
+    ))
+}
+
 /// The address this node advertises to its peers, if it has one they can dial:
 /// `ORCHER_ADVERTISE_ADDR`, else the config file's `cluster.advertise_address`,
 /// else the gRPC bind address when that names a concrete host. A wildcard bind
@@ -3728,6 +3766,52 @@ mod tests {
             advertise_address(Some("0.0.0.0:50051".into()), None, "10.0.0.9:50051"),
             None,
             "an explicit but useless setting is a mistake, not a cue to guess"
+        );
+    }
+
+    /// Without an id of its own, a clustered engine whose bind address is the
+    /// same on every machine does not start, and says what to set.
+    #[test]
+    fn an_engine_bound_to_a_wildcard_or_loopback_address_needs_an_id() {
+        for bind in [
+            "0.0.0.0:50051",
+            "[::]:50051",
+            "127.0.0.1:50051",
+            "localhost:50051",
+        ] {
+            for unset in [None, Some(String::new()), Some("  ".into())] {
+                let refused = node_id(unset, None, bind).expect_err(bind);
+                assert!(refused.contains("ORCHER_NODE_ID"), "{refused}");
+                assert!(refused.contains("ORCHER_ADVERTISE_ADDR"), "{refused}");
+                assert!(refused.contains(bind), "{refused}");
+            }
+        }
+    }
+
+    /// An id given, a specific bind address, or an advertise address is used.
+    #[test]
+    fn an_explicit_id_or_a_specific_address_names_the_engine() {
+        assert_eq!(
+            node_id(Some(" node-1 ".into()), None, "0.0.0.0:50051").unwrap(),
+            "node-1"
+        );
+        assert_eq!(
+            node_id(None, Some("10.0.0.9:50051"), "10.0.0.9:50051").unwrap(),
+            "10.0.0.9:50051"
+        );
+        // The bind address before the advertised one, as before.
+        assert_eq!(
+            node_id(None, Some("10.0.0.8:50051"), "10.0.0.9:50051").unwrap(),
+            "10.0.0.9:50051"
+        );
+        assert_eq!(
+            node_id(None, Some("10.244.0.5:50051"), "0.0.0.0:50051").unwrap(),
+            "10.244.0.5:50051"
+        );
+        assert_eq!(
+            node_id(None, Some("127.0.0.1:50151"), "127.0.0.1:50151").unwrap(),
+            "127.0.0.1:50151",
+            "an advertise address set by hand is taken as meant"
         );
     }
 }
