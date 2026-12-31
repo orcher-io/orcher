@@ -35,6 +35,7 @@ const MISSES_FOR_DOWN: u32 = 2;
 const INTERNAL: &[u8] = b"13";
 const MESSAGE: &str = "the database does not answer; retry";
 const SHARD_MESSAGE: &str = "a shard database does not answer; retry";
+const CONNECTION_MESSAGE: &str = "a database connection failed; retry";
 
 /// Whether a call answered `status` failed because a shard database does not
 /// answer: one is down, and the call failed on a connection, as a request to
@@ -42,6 +43,12 @@ const SHARD_MESSAGE: &str = "a shard database does not answer; retry";
 /// or waited out the pool.
 fn failed_on_a_down_shard(status: &tonic::Status) -> bool {
     orcher_storage::sharding::database_health::failed_because_down(status.message())
+}
+
+/// Whether a call answered `status` failed on its connection to a database,
+/// or waiting for one, whether or not that database is found down yet.
+fn failed_on_a_connection(status: &tonic::Status) -> bool {
+    orcher_storage::sharding::database_health::failed_on_a_connection(status.message())
 }
 
 /// Whether the database answers, as last asked.
@@ -174,9 +181,17 @@ where
                 let replace = if probe.is_some_and(|probe| probe.is_down()) {
                     Some(MESSAGE)
                 } else {
-                    tonic::Status::from_header_map(response.headers())
-                        .filter(failed_on_a_down_shard)
-                        .map(|_| SHARD_MESSAGE)
+                    tonic::Status::from_header_map(response.headers()).and_then(|status| {
+                        if failed_on_a_down_shard(&status) {
+                            Some(SHARD_MESSAGE)
+                        } else if failed_on_a_connection(&status) {
+                            // A database not yet found down: the second
+                            // before its health check notices.
+                            Some(CONNECTION_MESSAGE)
+                        } else {
+                            None
+                        }
+                    })
                 };
                 if let Some(message) = replace {
                     let headers = response.headers_mut();
@@ -301,10 +316,20 @@ mod tests {
             let response = service.call(http::Request::new(())).await.unwrap();
             tonic::Status::from_header_map(response.headers()).unwrap()
         };
+        let before_it_is_noticed = through(failed).await;
         assert_eq!(
-            through(failed).await.code(),
-            tonic::Code::Internal,
-            "no database is down"
+            before_it_is_noticed.code(),
+            tonic::Code::Unavailable,
+            "a connection failure, before any database is found down"
+        );
+        assert_eq!(before_it_is_noticed.message(), CONNECTION_MESSAGE);
+        assert_eq!(
+            through(
+                "Failed to look up a start: error communicating with database: connection reset"
+            )
+            .await
+            .code(),
+            tonic::Code::Unavailable
         );
         database_health::mark_down_for_test("127.0.0.1:9/down_shard");
         let status = through(failed).await;

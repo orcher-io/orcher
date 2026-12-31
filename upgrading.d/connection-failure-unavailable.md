@@ -1,0 +1,1 @@
+- A call that fails on its connection to a database is now answered UNAVAILABLE, which clients retry, also in the second before the engine's health check finds that database down. It used to be answered INTERNAL until then.
