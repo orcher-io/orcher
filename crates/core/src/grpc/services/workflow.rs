@@ -2772,6 +2772,11 @@ impl WorkflowServiceTrait for WorkflowService {
             let Some(forwarder) = &self.owner_forwarder else {
                 continue;
             };
+            // Before anything is read: what is found out below is of the
+            // carries up to here.
+            let carries = self
+                .pending_updates
+                .carries(&execution.execution_id, &update_id);
             if let Some((carried, journal)) = self
                 .pending_updates
                 .carried_in(&execution.execution_id, &update_id)
@@ -2797,8 +2802,11 @@ impl WorkflowServiceTrait for WorkflowService {
                     Settle::HandedBack => {
                         self.pending_updates
                             .uncarry(&execution.execution_id, carried);
-                        self.pending_updates
-                            .forget_carried(&execution.execution_id, &update_id);
+                        self.pending_updates.forget_carried(
+                            &execution.execution_id,
+                            &update_id,
+                            carries,
+                        );
                     }
                 }
             }
@@ -2824,9 +2832,11 @@ impl WorkflowServiceTrait for WorkflowService {
                 {
                     CarriedOnce::Answered => continue,
                     CarriedOnce::MayRun | CarriedOnce::Unknown => stays = true,
-                    CarriedOnce::Free => self
-                        .pending_updates
-                        .forget_carried(&execution.execution_id, &update_id),
+                    CarriedOnce::Free => self.pending_updates.forget_carried(
+                        &execution.execution_id,
+                        &update_id,
+                        carries,
+                    ),
                 }
             }
             let Some((node, address)) = forwarder.owner_elsewhere(&execution.id.to_string()) else {

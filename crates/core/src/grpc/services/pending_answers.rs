@@ -60,6 +60,9 @@ struct Pending<Q, A> {
     /// worker may answer it with a later activation, whichever engine hands
     /// that out.
     carried_once: bool,
+    /// How many times it went out recorded as carried: a check of what
+    /// became of it, begun before the last of them, is of an earlier carry.
+    carries: u64,
     /// Callers waiting on the answer. The entry goes when the last one leaves.
     waiters: usize,
     answer: Arc<watch::Sender<Option<A>>>,
@@ -176,6 +179,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     answered: false,
                     carried_in: None,
                     carried_once: false,
+                    carries: 0,
                     waiters: 1,
                     answer: Arc::new(answer),
                     asked_after,
@@ -468,17 +472,32 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             .get_mut(&(execution_id.to_string(), id.to_string()))
         {
             pending.carried_once = true;
+            pending.carries += 1;
         }
+    }
+
+    /// How many times `id` of the run `execution_id` went out recorded as
+    /// carried, for [`forget_carried`](Self::forget_carried); 0 when it
+    /// does not wait here.
+    pub fn carries(&self, execution_id: &str, id: &str) -> u64 {
+        self.entries
+            .get(&(execution_id.to_string(), id.to_string()))
+            .map_or(0, |pending| pending.carries)
     }
 
     /// Forget that an activation carried `id` of the run `execution_id`:
     /// every one that did was handed back unrun, so no worker may run it.
-    pub fn forget_carried(&self, execution_id: &str, id: &str) {
+    /// `seen` is what [`carries`](Self::carries) said before that was found
+    /// out: if it went out again since, the finding is of an earlier carry,
+    /// and the later one is not forgotten.
+    pub fn forget_carried(&self, execution_id: &str, id: &str, seen: u64) {
         if let Some(mut pending) = self
             .entries
             .get_mut(&(execution_id.to_string(), id.to_string()))
         {
-            pending.carried_once = false;
+            if pending.carries == seen {
+                pending.carried_once = false;
+            }
         }
     }
 
@@ -686,9 +705,35 @@ mod carried_tests {
         assert!(!pending.waits_carried_once("run", "r"), "carried now");
         assert!(pending.uncarry("run", 2));
         assert!(pending.waits_carried_once("run", "r"));
-        pending.forget_carried("run", "r");
+        let seen = pending.carries("run", "r");
+        pending.forget_carried("run", "r", seen);
         assert!(!pending.waits_carried_once("run", "r"));
         assert!(pending.waits_uncarried("run", "r"));
+    }
+
+    /// A finding that every activation carrying a question was handed back,
+    /// made before it went out again, does not forget the later carry: its
+    /// worker may run it.
+    #[test]
+    fn a_later_carry_is_not_forgotten_by_an_earlier_finding() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let _r = pending.join("run", "r", "wf", 0, || "r".to_string());
+        pending.carry("run", i64::MAX, 1);
+        pending.recorded("run", "r");
+        assert!(pending.uncarry("run", 1));
+        // A check begins, and finds the first carry handed back...
+        let seen = pending.carries("run", "r");
+        // ...while a poll here sends it out again, and that completes.
+        pending.carry("run", i64::MAX, 2);
+        pending.recorded("run", "r");
+        assert!(pending.uncarry("run", 2));
+        pending.forget_carried("run", "r", seen);
+        assert!(
+            pending.waits_carried_once("run", "r"),
+            "the second carry is not forgotten"
+        );
+        pending.forget_carried("run", "r", pending.carries("run", "r"));
+        assert!(!pending.waits_carried_once("run", "r"));
     }
 
     /// A question the completed activation did not carry is told apart from
