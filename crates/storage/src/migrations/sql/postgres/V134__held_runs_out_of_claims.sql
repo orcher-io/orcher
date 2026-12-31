@@ -21,6 +21,11 @@
 -- made while a table was empty, and kept, read it whole instead, for every
 -- run released or claimed.
 
+-- Creating a trigger waits for every transaction using its table, and every
+-- write to workflow_executions waits behind it: give up rather than stall
+-- them (the migration is retried).
+SET LOCAL lock_timeout = '5s';
+
 -- Whether the run `run` has a completion saved and not yet applied whole:
 -- the check every claim and release makes of the rows it chose.
 CREATE OR REPLACE FUNCTION orcher_completion_saved(run TEXT)
@@ -43,6 +48,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SET enable_seqscan = off;
 
+-- contract: workflow_executions_held_run_kept_out is new in V134; no released engine has or uses it.
 DROP TRIGGER IF EXISTS workflow_executions_held_run_kept_out ON workflow_executions;
 CREATE TRIGGER workflow_executions_held_run_kept_out
     BEFORE UPDATE OF claimed_at ON workflow_executions
@@ -53,6 +59,12 @@ CREATE TRIGGER workflow_executions_held_run_kept_out
 CREATE OR REPLACE FUNCTION orcher_hold_run_for_saved_completion()
 RETURNS trigger AS $$
 BEGIN
+    -- Locked before it is read: a release under way, which read no saved
+    -- completion and so cleared the claim time, commits first, and the
+    -- claim time is then read as it left it.
+    PERFORM 1 FROM workflow_executions
+    WHERE execution_id = NEW.execution_id
+    FOR UPDATE;
     UPDATE workflow_executions
     SET claimed_at = NOW()
     WHERE execution_id = NEW.execution_id
@@ -61,6 +73,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SET enable_seqscan = off;
 
+-- contract: unfinished_completions_hold_run is new in V134; no released engine has or uses it.
 DROP TRIGGER IF EXISTS unfinished_completions_hold_run ON unfinished_completions;
 CREATE TRIGGER unfinished_completions_hold_run
     AFTER INSERT ON unfinished_completions
@@ -88,6 +101,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SET enable_seqscan = off;
 
+-- contract: unfinished_completions_free_run is new in V134; no released engine has or uses it.
 DROP TRIGGER IF EXISTS unfinished_completions_free_run ON unfinished_completions;
 CREATE TRIGGER unfinished_completions_free_run
     AFTER DELETE ON unfinished_completions
