@@ -245,6 +245,7 @@ impl HandlerDirectory for DbHandlerDirectory {
                 &registration_id,
                 service.status,
                 &handlers,
+                service.heartbeat_interval.map(|i| i.as_secs_f64()),
             )
             .await?;
         Ok(registration_id)

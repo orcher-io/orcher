@@ -2969,9 +2969,9 @@ dependencies = [
 
 [[package]]
 name = "orcher-proto"
-version = "0.43.0"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4e3789f77466337f101c9a84f5abd4be7056513d6bb929c397c537a7b61c513"
+checksum = "1370865a75feb8bb85d5e7f4e08ae03d845ee1e85a6980abf6e178b65ae45cca"
 dependencies = [
  "prost 0.13.5",
  "prost-types",
