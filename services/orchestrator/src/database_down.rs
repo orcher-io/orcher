@@ -223,6 +223,10 @@ fn unavailable<ResBody: Default>() -> http::Response<ResBody> {
 mod tests {
     use super::*;
 
+    /// Held by each test that marks a database down, for its whole body:
+    /// the list of databases down is one for the whole process.
+    static MARKS_A_DATABASE_DOWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn answering(
         status: &'static str,
     ) -> impl Service<
@@ -311,6 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_failed_by_a_down_shard_database_is_unavailable() {
+        let _marking = MARKS_A_DATABASE_DOWN.lock().await;
         use orcher_storage::sharding::database_health;
         let failed = "Failed to load run: error communicating with database: \
                       No such file or directory (os error 2)";
@@ -349,6 +354,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_handlers_error_keeps_its_code_and_message() {
+        let _marking = MARKS_A_DATABASE_DOWN.lock().await;
         use orcher_storage::sharding::database_health;
         let from_a_handler = |message: &'static str| {
             tower::service_fn(move |_: http::Request<()>| {
