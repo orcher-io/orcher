@@ -81,9 +81,9 @@ fn due_times() -> std::sync::MutexGuard<'static, (DueTimes, usize)> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Tell the dispatcher that the retry `id`, of the workflow `workflow_id`, is due at `at`, so that it hands
-/// it out then rather than at its shard owner's next sweep, up to a sweep
-/// interval later.
+/// Tell the dispatcher that the retry `id`, of the workflow `workflow_id`,
+/// is due at `at`, so that it hands it out then rather than at its shard
+/// owner's next sweep, up to a sweep interval later.
 pub fn retry_due_at(
     at: orcher_common::types::time::Timestamptz,
     id: uuid::Uuid,
