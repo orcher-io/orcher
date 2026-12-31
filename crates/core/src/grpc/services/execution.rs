@@ -79,6 +79,17 @@ use super::task_completions::TaskCompletion;
 // Reduced from 60s to 5s for better responsiveness and lower latency
 const DEFAULT_POLL_TIMEOUT_SECS: i64 = 5;
 
+/// The longest a poll waits, whatever it asks for: a negative or huge wait
+/// overflowed the deadline and panicked the call's task.
+const MAX_POLL_TIMEOUT_SECS: i64 = 300;
+
+/// The seconds a poll that asks for `requested` waits.
+fn poll_wait_secs(requested: Option<&prost_types::Duration>) -> u64 {
+    requested
+        .map_or(DEFAULT_POLL_TIMEOUT_SECS, |timeout| timeout.seconds)
+        .clamp(0, MAX_POLL_TIMEOUT_SECS) as u64
+}
+
 /// The most heartbeats one RecordTaskHeartbeats call carries: a worker
 /// running more sends them in several.
 const MAX_HEARTBEATS_PER_CALL: usize = 1000;
@@ -4101,24 +4112,33 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // Check if worker has available capacity before polling
         // This prevents over-saturation of workers
-        if worker_permits.is_saturated() {
+        // Poll timeout: how long to wait for work (long-polling)
+        let poll_timeout_secs = poll_wait_secs(req.poll_timeout.as_ref());
+
+        // A worker with every permit taken waits for one to come back, as a
+        // poll waits for work, and is answered empty only when its wait is
+        // up: answered at once, it asked again at once, millions of times
+        // while its activations waited on a database that was down.
+        // The wait ends too when the worker says it is shutting down or this
+        // engine stops, as the wait for work does.
+        let watch = self.worker_shutdowns.watch(shutdown_poll);
+        if worker_permits.is_saturated()
+            && !tokio::select! {
+                free = worker_permits
+                    .wait_for_free(std::time::Duration::from_secs(poll_timeout_secs)) => free,
+                () = watch.wait() => false,
+            }
+        {
             debug!(
                 identity = %req.identity,
                 task_queue = %req.task_queue,
                 used = worker_permits.used(),
                 capacity = worker_permits.capacity(),
-                "Worker at capacity, returning empty response"
+                "Worker at capacity for the whole poll, returning empty response"
             );
             poll_guard.timeout();
             return Ok(Response::new(PollWorkflowExecutionResponse::default()));
         }
-
-        // Poll timeout: how long to wait for work (long-polling)
-        let poll_timeout_secs = if let Some(timeout) = &req.poll_timeout {
-            timeout.seconds as u64
-        } else {
-            DEFAULT_POLL_TIMEOUT_SECS as u64
-        };
 
         debug!(
             task_queue = %req.task_queue,
@@ -4135,7 +4155,8 @@ impl ExecutionServiceTrait for ExecutionService {
             req.task_queue.clone(),
             req.namespace.clone(),
             req.identity.clone(),
-            std::time::Duration::from_secs(poll_timeout_secs),
+            // What is left of the poll's wait, after any wait for a permit.
+            std::time::Duration::from_secs(poll_timeout_secs).saturating_sub(received_at.elapsed()),
         )
         .with_version_id(Some(req.version_id.clone()))
         .with_organization_id(organization_id)
@@ -5260,11 +5281,7 @@ impl ExecutionServiceTrait for ExecutionService {
         self.validate_namespace(&req.namespace, organization_id.as_ref())
             .await?;
 
-        let poll_timeout_secs = req
-            .poll_timeout
-            .as_ref()
-            .map(|t| t.seconds as u64)
-            .unwrap_or(DEFAULT_POLL_TIMEOUT_SECS as u64);
+        let poll_timeout_secs = poll_wait_secs(req.poll_timeout.as_ref());
 
         // Try TaskPollingManager first (efficient notification-based polling)
         if let Some(ref task_manager) = self.task_polling_manager {

@@ -7,7 +7,7 @@ type: application
 version: 0.1.0
 # The engine version the chart installs by default. The release PR moves it
 # (the marker below, release-please's generic updater).
-appVersion: "0.7.23" # x-release-please-version
+appVersion: "0.8.0" # x-release-please-version
 home: https://github.com/orcher-io/orcher
 sources:
   - https://github.com/orcher-io/orcher/tree/main/charts/orcher
