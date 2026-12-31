@@ -379,9 +379,7 @@ impl Watched {
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             every.tick().await;
-            let answered = tokio::time::timeout(CHECK_TIMEOUT, self.check())
-                .await
-                .unwrap_or(false);
+            let answered = self.check_in_time().await;
             let mut change = self.record(answered);
             if change == Some(true) && !self.admitted().await {
                 // Still down: asked again at the next check.
@@ -406,6 +404,22 @@ impl Watched {
                          socket that does not exist meanwhile)"
                     );
                 }
+            }
+        }
+    }
+
+    /// One check, within [`CHECK_TIMEOUT`]. One cut off leaves no connection
+    /// kept: a connection that stopped answering without closing, as one
+    /// does through a failover or a balancer that drops connections without
+    /// a word, would have every later check wait on it and fail, though a
+    /// new connection answers, until the operating system gave up on it,
+    /// minutes later. The database was counted down all that while.
+    async fn check_in_time(&mut self) -> bool {
+        match tokio::time::timeout(CHECK_TIMEOUT, self.check()).await {
+            Ok(answered) => answered,
+            Err(_) => {
+                self.connection = None;
+                false
             }
         }
     }
@@ -534,6 +548,88 @@ mod tests {
         assert!(started.elapsed() >= ADMISSION_AT_MOST);
         assert!(started.elapsed() < ADMISSION_AT_MOST + CHECK_TIMEOUT * 2);
         assert!(db.admission.is_some(), "asked again next time");
+    }
+
+    /// A check whose kept connection went silent is cut off, and the next
+    /// one connects afresh: the database is not counted down because one
+    /// connection to it stopped answering.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_silent_check_connection_is_dropped_not_waited_on() {
+        use std::str::FromStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+        });
+        let real = PgConnectOptions::from_str(&url).expect("TEST_DATABASE_URL");
+        let target = format!("{}:{}", real.get_host(), real.get_port());
+        // A relay to the database whose connections made so far can be
+        // silenced, as a dropped path silences them: new ones still work.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let made = Arc::new(AtomicUsize::new(0));
+        let silenced_below = Arc::new(AtomicUsize::new(0));
+        {
+            let (made, silenced_below) = (made.clone(), silenced_below.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((client, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
+                        continue;
+                    };
+                    let born = made.fetch_add(1, Ordering::SeqCst);
+                    let silenced_below = silenced_below.clone();
+                    tokio::spawn(async move {
+                        let (mut cr, mut cw) = client.into_split();
+                        let (mut sr, mut sw) = server.into_split();
+                        let up = async move {
+                            let mut buf = vec![0u8; 16384];
+                            loop {
+                                let Ok(n) = cr.read(&mut buf).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                if silenced_below.load(Ordering::SeqCst) > born {
+                                    continue;
+                                }
+                                if sw.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        };
+                        let down = async move {
+                            let mut buf = vec![0u8; 16384];
+                            loop {
+                                let Ok(n) = sr.read(&mut buf).await else {
+                                    return;
+                                };
+                                if n == 0 || cw.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        };
+                        tokio::join!(up, down);
+                    });
+                }
+            });
+        }
+        let pool =
+            PgPoolOptions::new().connect_lazy_with(real.clone().host("127.0.0.1").port(port));
+        let mut db = Watched::new("shard database 6".into(), &pool);
+        assert!(db.check_in_time().await, "answers");
+        assert!(db.connection.is_some(), "its connection kept");
+
+        silenced_below.store(made.load(Ordering::SeqCst), Ordering::SeqCst);
+        assert!(!db.check_in_time().await, "the kept connection is silent");
+        assert!(db.connection.is_none(), "and dropped");
+        assert!(db.check_in_time().await, "a new one answers");
+        assert_eq!(db.record(true), Some(true));
     }
 
     /// A pool whose database is down is left out; every pool to another
