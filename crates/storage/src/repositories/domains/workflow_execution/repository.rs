@@ -10618,7 +10618,10 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(task_payload, payload, "Task payload should match");
+        // The caller's payload, with the run's organization added: none here.
+        let mut expected = payload.clone();
+        expected["organization_id"] = serde_json::Value::Null;
+        assert_eq!(task_payload, expected, "Task payload should match");
     }
 
     #[tokio::test]
