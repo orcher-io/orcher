@@ -18,7 +18,6 @@ use orcher_core::workflows::{JournalService, WorkflowExecutionService};
 use orcher_events::bus::EventBusConfig;
 use orcher_proto::orcher::v1::workflow_service_server::WorkflowService as WorkflowServiceTrait;
 use orcher_proto::orcher::v1::{DescribeTaskQueueRequest, TaskQueuePollerKind};
-use orcher_storage::repositories::domains::matching::PgMatchingStore;
 use orcher_storage::repositories::domains::worker::{
     PollKind, SeenPoller, WorkerInstanceRepository,
 };
@@ -59,7 +58,6 @@ fn bare_service(pool: &PgPool) -> WorkflowService {
 fn service(pool: &PgPool) -> WorkflowService {
     bare_service(pool).with_task_queue_directory(TaskQueueDirectory {
         pollers: WorkerInstanceRepository::new(pool.clone()),
-        matching: PgMatchingStore::new(pool.clone()),
     })
 }
 
@@ -85,16 +83,10 @@ fn seen(
     }
 }
 
-fn asked_by(
-    organization: Uuid,
-    namespace: &str,
-    queue: &str,
-    include_backlog: bool,
-) -> Request<DescribeTaskQueueRequest> {
+fn asked_by(organization: Uuid, namespace: &str, queue: &str) -> Request<DescribeTaskQueueRequest> {
     let mut request = Request::new(DescribeTaskQueueRequest {
         namespace: namespace.into(),
         task_queue: queue.into(),
-        include_backlog,
     });
     request.metadata_mut().insert(
         ORGANIZATION_METADATA_KEY,
@@ -124,7 +116,7 @@ async fn a_caller_sees_only_its_own_organizations_pollers() {
     let service = service(&pool);
 
     let answer = service
-        .describe_task_queue(asked_by(mine, "", &queue, false))
+        .describe_task_queue(asked_by(mine, "", &queue))
         .await
         .unwrap()
         .into_inner();
@@ -143,14 +135,10 @@ async fn a_caller_sees_only_its_own_organizations_pollers() {
     );
     assert_eq!(answer.pollers_seen_within.unwrap().seconds, 60);
     assert!(!answer.scaled_on_demand);
-    assert!(
-        answer.backlog.is_none(),
-        "the backlog is read only when asked"
-    );
 
     // Another namespace of the same organization has its own pollers.
     let elsewhere = service
-        .describe_task_queue(asked_by(mine, "payments", &queue, false))
+        .describe_task_queue(asked_by(mine, "payments", &queue))
         .await
         .unwrap()
         .into_inner();
@@ -188,7 +176,7 @@ async fn a_poller_seen_before_the_window_is_only_a_last_poll() {
     .unwrap();
 
     let answer = service(&pool)
-        .describe_task_queue(asked_by(organization, "default", &queue, true))
+        .describe_task_queue(asked_by(organization, "default", &queue))
         .await
         .unwrap()
         .into_inner();
@@ -198,9 +186,6 @@ async fn a_poller_seen_before_the_window_is_only_a_last_poll() {
         .expect("the last poll is kept");
     let age = chrono::Utc::now().timestamp() - last.seconds;
     assert!((170..=200).contains(&age), "last polled {age} s ago");
-    let backlog = answer.backlog.expect("asked for the backlog");
-    assert_eq!((backlog.workflow_activations, backlog.tasks), (0, 0));
-    assert!(backlog.oldest_at.is_none());
 }
 
 /// A queue nobody polled reads as empty, and a request without a queue name
@@ -211,7 +196,7 @@ async fn an_unpolled_queue_reads_as_empty() {
     let pool = pool().await;
     let service = service(&pool);
     let answer = service
-        .describe_task_queue(asked_by(Uuid::new_v4(), "default", &queue("none"), false))
+        .describe_task_queue(asked_by(Uuid::new_v4(), "default", &queue("none")))
         .await
         .unwrap()
         .into_inner();
@@ -220,7 +205,7 @@ async fn an_unpolled_queue_reads_as_empty() {
     assert!(answer.task_last_polled_at.is_none());
 
     let refused = service
-        .describe_task_queue(asked_by(Uuid::new_v4(), "default", "", false))
+        .describe_task_queue(asked_by(Uuid::new_v4(), "default", ""))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::InvalidArgument);
@@ -233,8 +218,65 @@ async fn an_unpolled_queue_reads_as_empty() {
 async fn without_the_records_the_call_is_unimplemented() {
     let pool = pool().await;
     let refused = bare_service(&pool)
-        .describe_task_queue(asked_by(Uuid::new_v4(), "default", &queue("bare"), false))
+        .describe_task_queue(asked_by(Uuid::new_v4(), "default", &queue("bare")))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unimplemented);
+}
+
+/// A worker that names no organization serves every organization's runs, so
+/// a caller with an organization is told of it, but without its identity or
+/// process id, which are the operator's.
+#[tokio::test]
+#[ignore]
+async fn a_worker_serving_every_organization_counts_without_its_name() {
+    let pool = pool().await;
+    let repository = WorkerInstanceRepository::new(pool.clone());
+    let caller = Uuid::new_v4();
+    let queue = queue("shared");
+    repository
+        .record_pollers(&[seen(
+            Uuid::nil(),
+            "default",
+            &queue,
+            PollKind::Task,
+            "operator-worker",
+        )])
+        .await
+        .unwrap();
+
+    let answer = service(&pool)
+        .describe_task_queue(asked_by(caller, "default", &queue))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(answer.pollers.len(), 1);
+    let poller = &answer.pollers[0];
+    assert_eq!(poller.kind, TaskQueuePollerKind::Task as i32);
+    assert!(poller.identity.is_empty(), "{poller:?}");
+    assert!(poller.worker_instance_id.is_empty(), "{poller:?}");
+    assert!(answer.task_last_polled_at.is_some());
+    assert!(answer.workflow_last_polled_at.is_none());
+}
+
+/// A caller held to one namespace or to some queues reads only those, as its
+/// polls would.
+#[tokio::test]
+#[ignore]
+async fn a_caller_held_to_a_namespace_reads_only_it() {
+    use orcher_core::grpc::service_auth::{ServiceIdentity, ServicePermissions};
+    let pool = pool().await;
+    let queue = queue("held");
+    let mut request = asked_by(Uuid::new_v4(), "payments", &queue);
+    request.extensions_mut().insert(ServiceIdentity::new(
+        "svc".into(),
+        "billing".into(),
+        Vec::new(),
+        ServicePermissions::default(),
+    ));
+    let refused = service(&pool)
+        .describe_task_queue(request)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
 }

@@ -1934,12 +1934,9 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     )))
     .with_payload_limits(config.limits.payload_limits())
     // Who polls a queue, for clients that warn when nothing does. Pollers
-    // and ready tasks are recorded on the primary database.
+    // are recorded on the primary database.
     .with_task_queue_directory(orcher_core::grpc::services::workflow::TaskQueueDirectory {
         pollers: orcher_storage::repositories::domains::worker::WorkerInstanceRepository::new(
-            pool.clone(),
-        ),
-        matching: orcher_storage::repositories::domains::matching::PgMatchingStore::new(
             pool.clone(),
         ),
     });

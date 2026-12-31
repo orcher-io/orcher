@@ -427,9 +427,65 @@ impl WorkerInstanceRepository {
             .collect())
     }
 
-    /// When each kind of poller was last recorded on `task_queue` in
-    /// `namespace`, for `organization_id` (any organization when `None`),
-    /// however long ago, as far as the records go: they are kept until
+    /// The processes seen polling `task_queue` in `namespace` in the last
+    /// `within_secs`, as a caller of `organization_id` may be told of them:
+    /// its own organization's, and those that name no organization, which
+    /// serve every organization's runs. Those are the operator's, so their
+    /// identity and process id are left empty. With no organization, every
+    /// organization's, as [`pollers_of`](Self::pollers_of) reads them.
+    pub async fn pollers_serving(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        within_secs: i64,
+        limit: usize,
+    ) -> OrcherResult<Vec<QueuePoller>> {
+        let rows: Vec<(Uuid, String, String, String, Timestamptz)> = sqlx::query_as(
+            r#"
+            SELECT organization_id, kind, worker_instance_id, identity, last_seen
+            FROM task_queue_pollers
+            WHERE ($1::uuid IS NULL OR organization_id IN ($1, '00000000-0000-0000-0000-000000000000'))
+              AND namespace = $2 AND task_queue = $3
+              AND last_seen >= NOW() - make_interval(secs => $4)
+            ORDER BY last_seen DESC, kind, worker_instance_id
+            LIMIT $5
+            "#,
+        )
+        .bind(organization_id)
+        .bind(namespace)
+        .bind(task_queue)
+        .bind(within_secs as f64)
+        .bind(limit.min(BATCH) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to read the task queue's pollers: {e}"))
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(organization, kind, worker_instance_id, identity, last_seen)| {
+                    let shared = organization_id.is_some() && organization.is_nil();
+                    QueuePoller {
+                        kind,
+                        worker_instance_id: if shared {
+                            String::new()
+                        } else {
+                            worker_instance_id
+                        },
+                        identity: if shared { String::new() } else { identity },
+                        last_seen,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// When each kind of poller that serves a caller of `organization_id`
+    /// (as [`pollers_serving`](Self::pollers_serving) counts them) was last
+    /// recorded on `task_queue` in `namespace`, however long ago, as far as
+    /// the records go: they are kept until
     /// [`forget_older_than`](Self::forget_older_than) drops them. A kind with
     /// no record is left out.
     pub async fn last_polled(
@@ -442,7 +498,7 @@ impl WorkerInstanceRepository {
             r#"
             SELECT kind, MAX(last_seen)
             FROM task_queue_pollers
-            WHERE ($1::uuid IS NULL OR organization_id = $1)
+            WHERE ($1::uuid IS NULL OR organization_id IN ($1, '00000000-0000-0000-0000-000000000000'))
               AND namespace = $2 AND task_queue = $3
             GROUP BY kind
             ORDER BY kind
@@ -454,9 +510,7 @@ impl WorkerInstanceRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
-            OrcherError::internal(format!(
-                "Failed to read when the task queue was polled: {e}"
-            ))
+            OrcherError::internal(format!("Failed to read when the task queue was polled: {e}"))
         })
     }
 
