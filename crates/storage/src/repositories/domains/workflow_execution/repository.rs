@@ -1063,11 +1063,76 @@ pub const KEPT_ANSWERS_SWEEP: &str = "DELETE FROM question_answers WHERE ctid = 
      WHERE saved_at < NOW() - make_interval(secs => $1) \
      LIMIT $2 FOR UPDATE SKIP LOCKED))";
 
-/// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], and
-/// records of carried updates past [`CARRIED_UPDATES_KEPT_FOR`], at most
+/// How long a run's kept answers and records of carried updates outlive the
+/// run: past the longest a question waits for its answer (30 seconds), after
+/// which nothing reads them. A closed run hands out no more activations, so
+/// nothing new is carried for it.
+pub const CLOSED_RUN_ANSWERS_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The sweep of `table`'s rows (`carried_updates` or `question_answers`)
+/// whose run closed more than `$1` seconds ago, at most `$2` of them, chosen
+/// once into an array as [`CARRIED_UPDATES_SWEEP`]'s are. Each row chosen
+/// reads its run by the run's id.
+pub fn closed_run_answers_sweep(table: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE ctid = ANY(ARRAY( \
+         SELECT kept.ctid FROM {table} kept \
+         JOIN workflow_executions we ON we.execution_id = kept.execution_id \
+         WHERE we.completed_at < NOW() - make_interval(secs => $1) \
+           AND NOT {STILL_LIVE} \
+         LIMIT $2 FOR UPDATE OF kept SKIP LOCKED))"
+    )
+}
+
+/// The sweep of `table`'s rows (`carried_updates` or `question_answers`)
+/// whose run is no longer there, as retention deletes runs, written more than
+/// `$1` seconds ago (`written`, the table's column for when), at most `$2` of
+/// them, chosen as [`closed_run_answers_sweep`]'s are.
+pub fn gone_run_answers_sweep(table: &str, written: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE ctid = ANY(ARRAY( \
+         SELECT kept.ctid FROM {table} kept \
+         WHERE kept.{written} < NOW() - make_interval(secs => $1) \
+           AND NOT EXISTS (SELECT 1 FROM workflow_executions we \
+                           WHERE we.execution_id = kept.execution_id) \
+         LIMIT $2 FOR UPDATE OF kept SKIP LOCKED))"
+    )
+}
+
+/// Delete answers kept on `pool` past [`SAVED_ANSWERS_KEPT_FOR`], records of
+/// carried updates past [`CARRIED_UPDATES_KEPT_FOR`], and both of runs
+/// closed [`CLOSED_RUN_ANSWERS_KEPT_FOR`] ago or no longer there, at most
 /// `limit` of each; rows another statement holds are left for the next
-/// sweep. Returns the most deleted of either.
+/// sweep. Returns the most deleted of any.
 pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> {
+    let mut closed = 0;
+    for (table, written, what) in [
+        ("carried_updates", "carried_at", "carried updates"),
+        ("question_answers", "saved_at", "kept answers"),
+    ] {
+        closed = closed.max(
+            sqlx::query(sqlx::AssertSqlSafe(gone_run_answers_sweep(table, written)))
+                .bind(CLOSED_RUN_ANSWERS_KEPT_FOR.as_secs_f64())
+                .bind(limit)
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to sweep {what} of deleted runs: {e}"))
+                })?
+                .rows_affected(),
+        );
+        closed = closed.max(
+            sqlx::query(sqlx::AssertSqlSafe(closed_run_answers_sweep(table)))
+                .bind(CLOSED_RUN_ANSWERS_KEPT_FOR.as_secs_f64())
+                .bind(limit)
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    OrcherError::internal(format!("Failed to sweep {what} of closed runs: {e}"))
+                })?
+                .rows_affected(),
+        );
+    }
     let carried = sqlx::query(CARRIED_UPDATES_SWEEP)
         .bind(CARRIED_UPDATES_KEPT_FOR.as_secs_f64())
         .bind(limit)
@@ -1081,7 +1146,7 @@ pub async fn sweep_kept_answers(pool: &PgPool, limit: i64) -> OrcherResult<u64> 
         .execute(pool)
         .await
         .map_err(|e| OrcherError::internal(format!("Failed to sweep kept answers: {e}")))?;
-    Ok(swept.rows_affected().max(carried))
+    Ok(swept.rows_affected().max(carried).max(closed))
 }
 
 /// The statement that takes completions saved and not applied whole (V132)
@@ -7037,7 +7102,7 @@ impl WorkflowExecutionRepository {
         kind: i16,
         answers: &[(String, Vec<u8>)],
     ) -> OrcherResult<()> {
-        let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
+        let Some(pool) = self.pool_holding_run(execution_id).await? else {
             return Ok(());
         };
         let mut conn = pool
@@ -7086,7 +7151,7 @@ impl WorkflowExecutionRepository {
         activation: i64,
         updates: &[(&str, &str, &[u8])],
     ) -> OrcherResult<Vec<CarriedUpdate>> {
-        let Some(pool) = self.pools_for_execution(execution_id).into_iter().next() else {
+        let Some(pool) = self.pool_holding_run(execution_id).await? else {
             return Ok(Vec::new());
         };
         let mut conn = pool
@@ -7094,6 +7159,34 @@ impl WorkflowExecutionRepository {
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to record carried updates: {e}")))?;
         carry_updates_on(&mut conn, execution_id, activation, updates).await
+    }
+
+    /// The database that holds the run `execution_id`, where its records go:
+    /// the completion that takes them reads them in its fence, on that
+    /// database, and the sweep of rows whose run is not there would delete
+    /// them anywhere else. The first database
+    /// [`pools_for_execution`](Self::pools_for_execution) names is the run's
+    /// own but for a run made before runs were routed by their execution id,
+    /// or one whose execution id isn't a UUID; with one database, it is the
+    /// one. `None` when no database holds the run.
+    async fn pool_holding_run(&self, execution_id: &str) -> OrcherResult<Option<&PgPool>> {
+        let pools = self.pools_for_execution(execution_id);
+        if pools.len() < 2 {
+            return Ok(pools.into_iter().next());
+        }
+        for pool in pools {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE execution_id = $1)",
+            )
+            .bind(execution_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to look for a run: {e}")))?;
+            if held {
+                return Ok(Some(pool));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the update `update_id` of the run `execution_id` is recorded
@@ -8854,9 +8947,18 @@ impl WorkflowExecutionRepository {
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
                     updated_at = NOW()
-                WHERE claimed_at IS NOT NULL
+                -- Chosen and locked first, skipping rows another statement
+                -- holds: two engines' sweeps, or a sweep and a claim, taking
+                -- the same rows in different orders deadlocked, and one of
+                -- them failed. A row skipped here is left for the next sweep.
+                WHERE ctid = ANY(ARRAY(
+                    SELECT ctid FROM workflow_executions
+                    WHERE claimed_at IS NOT NULL
+                      AND claim_timeout_at < NOW()
+                      AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                    FOR UPDATE SKIP LOCKED))
+                  AND claimed_at IS NOT NULL
                   AND claim_timeout_at < NOW()
-                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
                 RETURNING execution_id
                 "#,
             )
@@ -11190,6 +11292,57 @@ mod tests {
         assert_eq!(claimed.claimed_by, Some("service-1".to_string()));
         assert!(claimed.claimed_at.is_some());
         assert!(claimed.claim_timeout_at.is_some());
+    }
+
+    /// A row another statement holds is skipped, not waited for: two
+    /// engines' sweeps taking the same rows in different orders deadlocked.
+    /// The next sweep takes it.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn reclaim_expired_skips_rows_another_statement_holds() {
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        let pool = create_test_pool().await;
+        let repo = WorkflowExecutionRepository::new(pool.clone());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut execution = WorkflowExecution::builder()
+                .execution_id(format!("test_exec_{}", Uuid::new_v4()))
+                .workflow_name("test_workflow".to_string())
+                .workflow_version("v1.0".to_string())
+                .namespace("test".to_string())
+                .parameters(serde_json::json!({}))
+                .build();
+            execution.task_queue = queue.clone();
+            execution.status = "running".to_string();
+            let created = repo.create(&execution).await.unwrap();
+            sqlx::query(
+                "UPDATE workflow_executions SET claimed_by = 'crashed-service', \
+                 claimed_at = NOW() - INTERVAL '2 hours', \
+                 claim_timeout_at = NOW() - INTERVAL '1 hour' WHERE execution_id = $1",
+            )
+            .bind(&created.execution_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            ids.push(created.execution_id);
+        }
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM workflow_executions WHERE execution_id = $1 FOR UPDATE")
+            .bind(&ids[0])
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), repo.reclaim_expired())
+            .await
+            .expect("not waiting for the held row")
+            .unwrap();
+        holder.rollback().await.unwrap();
+        let second = repo.reclaim_expired().await.unwrap();
+
+        assert!(first.contains(&ids[1]), "the free row is reclaimed");
+        assert!(!first.contains(&ids[0]), "the held row is skipped");
+        assert!(second.contains(&ids[0]), "and taken by the next sweep");
     }
 
     #[tokio::test]

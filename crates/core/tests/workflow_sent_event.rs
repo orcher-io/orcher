@@ -1480,3 +1480,67 @@ async fn forgetting_a_saved_completion_while_it_is_applied_does_not_deadlock() {
     forgot.expect("forgetting it was not aborted");
     assert_eq!(left, 0);
 }
+
+/// With more than one database, an activation's records of carried updates
+/// and a run's kept answers are written where the run is, also for a run its
+/// id does not route to (made before runs were routed by execution id, or
+/// whose execution id isn't a UUID): the completion reads them there, and
+/// the sweep of rows whose run is not there would delete them anywhere else.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn records_of_a_run_go_to_its_own_database() {
+    use orcher_cluster::MultiPoolRouter;
+    let pool = pool().await;
+    let shard_db = shard_database(&pool).await;
+    let router = Arc::new(MultiPoolRouter::with_vshards(
+        vec![pool.clone(), shard_db.clone()],
+        16,
+    ));
+    let engine = engine(&pool, Some(router)).await;
+    let execution_id = format!("not-a-uuid-{}", Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO workflow_executions (execution_id, workflow_name, status) \
+         VALUES ($1, 'wf', 'running')",
+    )
+    .bind(&execution_id)
+    .execute(&shard_db)
+    .await
+    .expect("a run on the second database");
+
+    let recorded = engine
+        .executions
+        .carry_updates(&execution_id, 1, &[("u", "add", b"x".as_slice())])
+        .await
+        .expect("record");
+    engine
+        .executions
+        .save_answers(&execution_id, 1, 1, &[("q".to_string(), b"a".to_vec())])
+        .await
+        .expect("keep");
+    let rows = |db: PgPool| {
+        let execution_id = execution_id.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT COUNT(*) FROM carried_updates WHERE execution_id = $1) \
+                      + (SELECT COUNT(*) FROM question_answers WHERE execution_id = $1)",
+            )
+            .bind(&execution_id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let (on_first, on_its_own) = (rows(pool.clone()).await, rows(shard_db.clone()).await);
+    for db in [&pool, &shard_db] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM carried_updates WHERE execution_id = '{execution_id}'; \
+             DELETE FROM question_answers WHERE execution_id = '{execution_id}'; \
+             DELETE FROM workflow_executions WHERE execution_id = '{execution_id}';"
+        )))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    assert_eq!(recorded.len(), 1);
+    assert_eq!((on_first, on_its_own), (0, 2));
+}
