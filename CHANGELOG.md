@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.8.1](https://github.com/orcher-io/orcher/compare/v0.8.0...v0.8.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cluster:** an engine starts while a shard database does not answer ([#411](https://github.com/orcher-io/orcher/issues/411)) ([69232c4](https://github.com/orcher-io/orcher/commit/69232c4bfe24ccff753c8491f66ab98d396f2265))
+* **core:** move questions to the new owner when their engine stops ([#405](https://github.com/orcher-io/orcher/issues/405)) ([1ba98a9](https://github.com/orcher-io/orcher/commit/1ba98a96f74c69c5efd6b19dde3ce872b82ce903))
+* **storage:** expired-claim sweeps skip rows another holds ([#408](https://github.com/orcher-io/orcher/issues/408)) ([f96b87b](https://github.com/orcher-io/orcher/commit/f96b87b00fffa2525886071157bb00b3ebdc12d2))
+* **storage:** keep a run's answers and carried updates on its database ([#407](https://github.com/orcher-io/orcher/issues/407)) ([44ef806](https://github.com/orcher-io/orcher/commit/44ef8062c35584f64cdedf0a7f71dd7596f37ace))
+* **storage:** sweep a closed run's kept answers soon after it closes ([#406](https://github.com/orcher-io/orcher/issues/406)) ([eb38785](https://github.com/orcher-io/orcher/commit/eb38785fe0b0c030c69608d54da7550952ea2cb5))
+* **workflows:** a completion refused while a database is down gives its permit back ([#410](https://github.com/orcher-io/orcher/issues/410)) ([5def967](https://github.com/orcher-io/orcher/commit/5def9672eb7b841cfcb5e5badc7d6930c52f982a))
+* **workflows:** forget an update's carry only if no later one happened ([#404](https://github.com/orcher-io/orcher/issues/404)) ([4946976](https://github.com/orcher-io/orcher/commit/49469768b9a2158e2e038c70a656bdb0767699b0))
+
+
+### Performance
+
+* **storage:** keep runs held for a saved completion out of claims ([#409](https://github.com/orcher-io/orcher/issues/409)) ([a8e37d4](https://github.com/orcher-io/orcher/commit/a8e37d49c2b4ca5ca5fea140c164846d91d7e1c8))
+
+## [0.8.0](https://github.com/orcher-io/orcher/compare/v0.7.23...v0.8.0) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* **config:** refuse settings the engine cannot use ([#380](https://github.com/orcher-io/orcher/issues/380))
+
+### Features
+
+* **actors:** limit actor operations per organization ([#387](https://github.com/orcher-io/orcher/issues/387)) ([8620a8f](https://github.com/orcher-io/orcher/commit/8620a8f5c580839f6934fadae963194de3a82b7b))
+* **chart:** add a Helm chart for the engine ([#388](https://github.com/orcher-io/orcher/issues/388)) ([ae614b4](https://github.com/orcher-io/orcher/commit/ae614b4f2557368fc0e76a230e6ee314d1d328c9))
+
+
+### Bug Fixes
+
+* **actors:** free a dead worker's key on an engine running alone ([#391](https://github.com/orcher-io/orcher/issues/391)) ([629cf42](https://github.com/orcher-io/orcher/commit/629cf42338cc52721f71f57c81b87e468cf0b806))
+* **actors:** free a dead worker's keys in seconds and let a stopping worker finish its operations ([#375](https://github.com/orcher-io/orcher/issues/375)) ([d095ba0](https://github.com/orcher-io/orcher/commit/d095ba0e42a9bae7c613cd11c4ab9e1d8fd01a8e))
+* **actors:** honour an actor call's timeout_ms ([#386](https://github.com/orcher-io/orcher/issues/386)) ([edbd524](https://github.com/orcher-io/orcher/commit/edbd524b37cbcf339201a6c03d142adf06646b1f))
+* **cluster:** a database check cut off connects afresh next time ([#402](https://github.com/orcher-io/orcher/issues/402)) ([7419c11](https://github.com/orcher-io/orcher/commit/7419c111ca7001c4ac904a5b065aac30b484da5b))
+* **cluster:** lock each shard on its own while acquiring it ([#381](https://github.com/orcher-io/orcher/issues/381)) ([33714b0](https://github.com/orcher-io/orcher/commit/33714b0af233757160fb68ac3f5408162ccbbd82))
+* **cluster:** release what an engine's earlier process claimed when it restarts in place ([#384](https://github.com/orcher-io/orcher/issues/384)) ([d5623ea](https://github.com/orcher-io/orcher/commit/d5623ead2dfa341dbcf6f13aed3951c1bee726d3))
+* **cluster:** split shards by the list of databases in use while engines get a new list ([#394](https://github.com/orcher-io/orcher/issues/394)) ([423471b](https://github.com/orcher-io/orcher/commit/423471b0932c03f75f1c5a4218743bc8b203a6dc))
+* **config:** refuse settings the engine cannot use ([#380](https://github.com/orcher-io/orcher/issues/380)) ([ce6116b](https://github.com/orcher-io/orcher/commit/ce6116bc21114a29b094c398226397d7176ac5ca))
+* **deps:** bump rsa from 0.9.9 to 0.9.10 ([#300](https://github.com/orcher-io/orcher/issues/300)) ([9152b7b](https://github.com/orcher-io/orcher/commit/9152b7b0047d2b9636d8beb3c90af54e48095d32))
+* **engine:** keep working on healthy shard databases through a long outage ([#379](https://github.com/orcher-io/orcher/issues/379)) ([5ac0ee2](https://github.com/orcher-io/orcher/commit/5ac0ee28c33fe2230fa06d33b08ee80ba6d1f9f9))
+* **events:** deliver a run's sends to a workflow in the order sent ([#392](https://github.com/orcher-io/orcher/issues/392)) ([230efef](https://github.com/orcher-io/orcher/commit/230efef9fc2ffc5c6911fee270a8b01175f7dbc7))
+* **storage:** say when the database server's connection limit is what requests wait on ([#382](https://github.com/orcher-io/orcher/issues/382)) ([898f112](https://github.com/orcher-io/orcher/commit/898f1127a229c0525fe0500380eb3bac1bca8c5f))
+* **tasks:** retry a task without a policy as the SDKs' default does ([#393](https://github.com/orcher-io/orcher/issues/393)) ([0c0b2bb](https://github.com/orcher-io/orcher/commit/0c0b2bb9493f8bf606d9edbf8de5a8f0bd86b214))
+* **worker-session:** let a worker go soon when it does not answer the drain request ([#383](https://github.com/orcher-io/orcher/issues/383)) ([e06e8c2](https://github.com/orcher-io/orcher/commit/e06e8c2b9709f0770a91b503826fb0216bd2e2c5))
+* **worker-session:** look for cancellations once per interval, not once per pushed task ([#377](https://github.com/orcher-io/orcher/issues/377)) ([3f67812](https://github.com/orcher-io/orcher/commit/3f67812a05bc11356c0c34e58da2bb7a0cc53bf4))
+* **workflows:** a poll from a worker at capacity waits for a permit ([#401](https://github.com/orcher-io/orcher/issues/401)) ([7c1339c](https://github.com/orcher-io/orcher/commit/7c1339c328352e0ba3110bd50f9cff5094ea4f4b))
+* **workflows:** a workflow completion takes effect whole or not at all ([#397](https://github.com/orcher-io/orcher/issues/397)) ([5802eb4](https://github.com/orcher-io/orcher/commit/5802eb4794033fce95e933fb2e1a8cc441660ae4))
+* **workflows:** answer a question from a history that has the update before it ([#389](https://github.com/orcher-io/orcher/issues/389)) ([80bb9a4](https://github.com/orcher-io/orcher/commit/80bb9a4b5a8f483126811c2d1973f76f54d7f22d))
+* **workflows:** choose the rows the answer sweeps delete once ([#400](https://github.com/orcher-io/orcher/issues/400)) ([3b06bdb](https://github.com/orcher-io/orcher/commit/3b06bdbf6f1b7692d29970e7768d5495abab147d))
+* **workflows:** relay queries and updates to the run's engine ([#390](https://github.com/orcher-io/orcher/issues/390)) ([282477c](https://github.com/orcher-io/orcher/commit/282477c68b6d444224e3d9785587e6b48b0c47f7))
+
+
+### Performance
+
+* **sessions:** ask every engine of the cluster for activations ([#399](https://github.com/orcher-io/orcher/issues/399)) ([b938129](https://github.com/orcher-io/orcher/commit/b93812999e8d39fc45ab904967aac4cbb9de9115))
+* **worker-session:** hand a completion's new tasks to its session against its credit ([#378](https://github.com/orcher-io/orcher/issues/378)) ([4e5ebe7](https://github.com/orcher-io/orcher/commit/4e5ebe7a259c351edded5f038a159a477b79d52a))
+
 ## [0.7.23](https://github.com/orcher-io/orcher/compare/v0.7.22...v0.7.23) (2026-12-29)
 
 
