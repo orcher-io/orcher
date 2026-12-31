@@ -82,9 +82,9 @@ struct Keys {
     set: Option<JwkSet>,
     /// When a fetch was last attempted, whether or not it succeeded.
     attempted_at: Option<Instant>,
-    /// Whether that attempt failed: until the next one, a token whose key is
-    /// not held may be signed with a key the provider has since published,
-    /// so it is answered "try again", not refused.
+    /// Whether that attempt failed, or has not ended: until the next one, a
+    /// token whose key is not held may be signed with a key the provider has
+    /// since published, so it is answered "try again", not refused.
     failed: bool,
 }
 
@@ -172,12 +172,19 @@ impl OidcAuthenticator {
         if let Some(key) = self.held_key(kid).await? {
             return Ok(key);
         }
-        if !self.attempted_recently().await {
+        {
+            // Taken before asking whether one was attempted recently: one under
+            // way may be fetching this very key.
             let _refreshing = self.refresh.lock().await;
             // A fetch that ran while this one waited has the keys it would
             // have fetched, or failed just now.
             if self.held_key(kid).await?.is_none() && !self.attempted_recently().await {
-                self.keys.write().await.attempted_at = Some(Instant::now());
+                {
+                    let mut keys = self.keys.write().await;
+                    keys.attempted_at = Some(Instant::now());
+                    // Until it succeeds: a fetch whose caller hung up ends here.
+                    keys.failed = true;
+                }
                 let fetched = self.fetch_keys().await;
                 let mut keys = self.keys.write().await;
                 // From the end of the attempt: a slow provider is not asked
@@ -674,6 +681,46 @@ mod tests {
             .authenticate(Credential::Bearer(&token))
             .await
             .is_ok());
+    }
+
+    /// A good token that arrives while the keys are being fetched waits for
+    /// that fetch, rather than being refused for a key not yet held.
+    #[tokio::test]
+    async fn a_token_arriving_during_a_fetch_waits_for_it() {
+        let (issuer, _) = provider(Duration::from_millis(300)).await;
+        let authenticator = Arc::new(trusting(&issuer));
+        let token = signed(serde_json::json!({"iss": issuer}));
+        let check = |after: u64| {
+            let (a, t) = (authenticator.clone(), token.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                a.authenticate(Credential::Bearer(&t))
+                    .await
+                    .map(|p| p.subject)
+            })
+        };
+        let (first, second) = (check(0), check(150));
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        assert!(first.is_ok() && second.is_ok());
+    }
+
+    /// When the caller that started a fetch goes away before it ends, the
+    /// next token is told to try again, not that its key is unknown.
+    #[tokio::test]
+    async fn a_fetch_its_caller_left_tells_the_next_token_to_try_again() {
+        let (issuer, _) = provider(Duration::from_millis(300)).await;
+        let authenticator = Arc::new(trusting(&issuer));
+        let token = signed(serde_json::json!({"iss": issuer}));
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            authenticator.authenticate(Credential::Bearer(&token)),
+        )
+        .await;
+        let next = authenticator
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .map(|p| p.subject);
+        assert!(!matches!(next, Err(AuthError::Unauthenticated(_))));
     }
 
     /// With the provider's keys held, a key id it never published is a bad
