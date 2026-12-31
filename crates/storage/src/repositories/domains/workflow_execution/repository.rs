@@ -2363,14 +2363,6 @@ pub fn start_dispatch_payload(
     })
 }
 
-/// Write a new run in `tx`: its row, its first dispatch and its first journal
-/// entry. Every start writes a run through this, a single one and each of a
-/// batch's, so a column added to a run is written by both or by neither.
-///
-/// The row persists the app-generated `id` (rather than letting the database
-/// default a random one) so it is known before the write and stays the
-/// stable shard-routing key for every later operation; `shard_id` is the
-/// shard that id resolves to, `None` without a resolver.
 /// A new run's `dispatch_step` payload: the caller's, with the run's
 /// organization (`null` for none), so that handling it says whose run is
 /// ready. A payload without the key, written before, leaves it unknown.
@@ -2388,6 +2380,14 @@ fn dispatch_payload(
     payload
 }
 
+/// Write a new run in `tx`: its row, its first dispatch and its first journal
+/// entry. Every start writes a run through this, a single one and each of a
+/// batch's, so a column added to a run is written by both or by neither.
+///
+/// The row persists the app-generated `id` (rather than letting the database
+/// default a random one) so it is known before the write and stays the
+/// stable shard-routing key for every later operation; `shard_id` is the
+/// shard that id resolves to, `None` without a resolver.
 async fn insert_new_run(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     execution: &WorkflowExecution,

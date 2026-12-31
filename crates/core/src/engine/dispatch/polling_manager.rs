@@ -1490,24 +1490,49 @@ impl PollingManager {
         namespace: &str,
         execution_id: &str,
     ) {
-        self.notify_run_ready_of(Some(organization_id), task_queue, namespace, execution_id)
-            .await;
+        let polled_here = self
+            .handoffs
+            .has_waiting(organization_id, task_queue, namespace);
+        self.mark_run_ready(
+            Some(organization_id),
+            task_queue,
+            namespace,
+            execution_id,
+            polled_here,
+        )
+        .await;
     }
 
-    /// As [`Self::notify_run_ready`], for a run whose organization may not be
-    /// known (`None`), such as one woken by a dispatch written before its
-    /// organization was recorded with it.
+    /// Tell this engine's polls that the new run `execution_id` is ready,
+    /// for its `dispatch_step`; its organization may not be known (`None`),
+    /// for a dispatch written before it was recorded with it.
     ///
     /// The run's database is marked, so of the polls that wake only the
     /// first of each kind reads it. A wake that does not say where the work
     /// is ([`Self::notify_work_available`]) has every poll woken read every
     /// database, and with many polls waiting that is many reads for one run.
-    pub async fn notify_run_ready_of(
+    /// It is announced to the other engines only when its database is not
+    /// claimed from here: the run's start told them already.
+    pub async fn notify_dispatched_run(
         &self,
         organization: Option<Option<uuid::Uuid>>,
         task_queue: &str,
         namespace: &str,
         execution_id: &str,
+    ) {
+        self.mark_run_ready(organization, task_queue, namespace, execution_id, true)
+            .await;
+    }
+
+    /// Mark the run's database for its queue's polls, and announce it
+    /// unless this engine claims from it, owns its shard and `polled_here`.
+    async fn mark_run_ready(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+        polled_here: bool,
     ) {
         let signals = self.execution_repo.work_signals();
         match (signals, uuid::Uuid::parse_str(execution_id)) {
@@ -1515,12 +1540,7 @@ impl PollingManager {
                 routing_id,
                 WorkKey::runs(namespace, task_queue),
                 organization,
-                // Not knowing whose run it is, it is announced: a poll
-                // waiting here may not be one that can take it.
-                organization.is_some_and(|organization_id| {
-                    self.handoffs
-                        .has_waiting(organization_id, task_queue, namespace)
-                }),
+                polled_here,
             ),
             _ => self.notify_work_available(task_queue, namespace).await,
         }

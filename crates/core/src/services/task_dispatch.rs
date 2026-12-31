@@ -139,13 +139,9 @@ impl TaskDispatchService {
         // The run is ready: its database is marked for the queue's polls.
         // Its organization is in the payload (`null` for none); a payload
         // written without it leaves it unknown.
-        let organization = payload.get("organization_id").map(|organization| {
-            organization
-                .as_str()
-                .and_then(|organization| uuid::Uuid::parse_str(organization).ok())
-        });
+        let organization = dispatched_organization(payload);
         self.polling_manager
-            .notify_run_ready_of(organization, task_queue, namespace, execution_id)
+            .notify_dispatched_run(organization, task_queue, namespace, execution_id)
             .await;
 
         debug!(
@@ -324,9 +320,37 @@ impl TaskDispatchService {
     }
 }
 
+/// Whose run a `dispatch_step` payload wakes: `Some(None)` for a run of no
+/// organization (`null`), `None` when the payload, written before it carried
+/// the field, does not say.
+fn dispatched_organization(payload: &serde_json::Value) -> Option<Option<uuid::Uuid>> {
+    payload.get("organization_id").map(|organization| {
+        organization
+            .as_str()
+            .and_then(|organization| uuid::Uuid::parse_str(organization).ok())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dispatch_says_whose_run_it_wakes_when_its_payload_does() {
+        let organization = uuid::Uuid::new_v4();
+        let of = |payload: serde_json::Value| dispatched_organization(&payload);
+        assert_eq!(
+            of(
+                serde_json::json!({"execution_id": "e", "organization_id": organization.to_string()})
+            ),
+            Some(Some(organization))
+        );
+        assert_eq!(
+            of(serde_json::json!({"execution_id": "e", "organization_id": null})),
+            Some(None)
+        );
+        assert_eq!(of(serde_json::json!({"execution_id": "e"})), None);
+    }
 
     #[test]
     fn test_task_dispatch_service_construction() {
