@@ -576,8 +576,9 @@ impl ActorReadyOperationRepository {
                                  AND d.last_heartbeat > NOW() - make_interval(secs => $2))))"
             )
         };
-        // The rows chosen once, as an array of their addresses: a plan made
-        // while the table was empty cannot run the choice again per row.
+        // The rows chosen once, as an array of their addresses, and planned
+        // on every call: a plan kept from while the tables were small reads
+        // the whole table against the chosen addresses, holding their locks.
         let sql = format!(
             "DELETE FROM actor_key_holders h \
              WHERE h.ctid = ANY(ARRAY( \
@@ -590,6 +591,7 @@ impl ActorReadyOperationRepository {
             locked = abandoned("h"),
         );
         let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .persistent(false)
             .bind(kept_for_secs)
             .bind(worker_silent_secs)
             .bind(batch)
