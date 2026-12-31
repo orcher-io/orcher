@@ -621,6 +621,9 @@ pub mod sql {
         /// the question waits, and the updates its activations carried.
         pub const V133_QUESTION_ANSWERS: &str =
             include_str!("sql/postgres/V133__question_answers.sql");
+        /// V134 — PROTOTYPE: a narrow claim table.
+        pub const V134_RUN_CLAIMS_PROTOTYPE: &str =
+            include_str!("sql/postgres/V134__run_claims_prototype.sql");
     }
 }
 

@@ -1219,7 +1219,7 @@ fn starvation_tier(oldest_tier_only: bool) -> String {
     format!(
         "AND priority = {}",
         crate::repositories::starvation::oldest_tier(
-            "workflow_executions",
+            "run_claims",
             "t",
             "t.priority",
             "t.submitted_at",
@@ -6445,11 +6445,23 @@ impl WorkflowExecutionRepository {
                     concat!(
                         r#"
             WITH next_execution AS (
-                SELECT id
-                FROM workflow_executions
-                WHERE task_queue = $3
-                  AND namespace = $4
-                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                SELECT workflow_executions.id
+                -- PROTOTYPE: candidates from the narrow claim table.
+                FROM (
+                      SELECT rc.id AS candidate FROM run_claims rc
+                      WHERE rc.task_queue = $3 AND rc.namespace = $4
+                        AND rc.status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                        AND rc.claimed_at IS NULL AND rc.cancelled_at IS NULL
+                        AND NOT rc.awaiting_start
+                      ORDER BY rc.priority DESC, rc.submitted_at
+                      LIMIT 16
+                ) candidates
+                JOIN workflow_executions ON workflow_executions.id = candidates.candidate
+                -- PROTOTYPE: queue and status checked again, in a form no
+                -- index of the wide table serves, so the join is by its key.
+                WHERE (task_queue || '') = $3
+                  AND (namespace || '') = $4
+                  AND (status || '') IN ('pending', 'queued', 'running', 'retrying', 'waiting')
                   AND claimed_at IS NULL
                   AND cancelled_at IS NULL
                   AND {due}
@@ -6477,7 +6489,7 @@ impl WorkflowExecutionRepository {
                   {tier}
                 ORDER BY priority DESC, submitted_at
                 LIMIT 1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF workflow_executions SKIP LOCKED
             )
             UPDATE workflow_executions we
             SET claimed_by = $1,
@@ -6774,17 +6786,17 @@ impl WorkflowExecutionRepository {
         let sql = format!(
             r#"
             WITH RECURSIVE keys(key) AS (
-                (SELECT {key} FROM workflow_executions t
+                (SELECT {key} FROM run_claims t
                  WHERE {claimable} {organization}
                  ORDER BY {key} LIMIT 1)
                 UNION ALL
-                SELECT (SELECT {key} FROM workflow_executions t
+                SELECT (SELECT {key} FROM run_claims t
                         WHERE {claimable} {organization} AND {key} > keys.key
                         ORDER BY {key} LIMIT 1)
                 FROM keys WHERE keys.key IS NOT NULL
             )
             SELECT k.key,
-                   (SELECT t.priority FROM workflow_executions t
+                   (SELECT t.priority FROM run_claims t
                     WHERE {claimable} {organization} AND {key} = k.key
                     ORDER BY t.priority DESC LIMIT 1)
             FROM keys k WHERE k.key IS NOT NULL
@@ -8034,11 +8046,23 @@ impl WorkflowExecutionRepository {
                 concat!(
                     r#"
             WITH next_executions AS (
-                SELECT id
-                FROM workflow_executions
-                WHERE task_queue = $3
-                  AND namespace = $4
-                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                SELECT workflow_executions.id
+                -- PROTOTYPE: candidates from the narrow claim table.
+                FROM (
+                      SELECT rc.id AS candidate FROM run_claims rc
+                      WHERE rc.task_queue = $3 AND rc.namespace = $4
+                        AND rc.status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                        AND rc.claimed_at IS NULL AND rc.cancelled_at IS NULL
+                        AND NOT rc.awaiting_start
+                      ORDER BY rc.priority DESC, rc.submitted_at
+                      LIMIT $5 + $6 + 16
+                ) candidates
+                JOIN workflow_executions ON workflow_executions.id = candidates.candidate
+                -- PROTOTYPE: queue and status checked again, in a form no
+                -- index of the wide table serves, so the join is by its key.
+                WHERE (task_queue || '') = $3
+                  AND (namespace || '') = $4
+                  AND (status || '') IN ('pending', 'queued', 'running', 'retrying', 'waiting')
                   AND claimed_at IS NULL
                   AND cancelled_at IS NULL
                   AND {due}
@@ -8058,7 +8082,7 @@ impl WorkflowExecutionRepository {
                 ORDER BY priority DESC, submitted_at
                 OFFSET $6
                 LIMIT $5
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF workflow_executions SKIP LOCKED
             )
             UPDATE workflow_executions we
             SET claimed_by = $1,
