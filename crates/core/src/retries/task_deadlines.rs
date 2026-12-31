@@ -50,9 +50,12 @@ pub(crate) fn set_heartbeat_grace(secs: u64) {
     HEARTBEAT_GRACE_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// An attempt to read when its deadline passes: its row's id and its
-/// workflow's, by which its database is found.
-pub(crate) type Due = (Uuid, Uuid);
+/// An attempt to read when its deadline passes: its row's id, its
+/// workflow's, by which its database is found, and the start the database
+/// returned when it was started here. A row handed back keeps its id and may
+/// be started again, elsewhere, under another engine's clock: its
+/// start-to-close deadline kept here holds only while the start is this one.
+pub(crate) type Due = (Uuid, Uuid, Timestamptz);
 
 struct Deadlines {
     /// Each deadline's attempts, and how many are kept in all.
@@ -122,7 +125,7 @@ pub fn started(task: &TaskExecution, auto_heartbeat_timeout_secs: Option<i32>) {
     let Some(started_at) = task.started_at else {
         return;
     };
-    let attempt = (task.id.as_uuid(), task.workflow_id.as_uuid());
+    let attempt = (task.id.as_uuid(), task.workflow_id.as_uuid(), started_at);
     if let Some(secs) = task.start_to_close_timeout_secs.filter(|s| *s > 0) {
         keep(
             instant_of(started_at + Duration::from_secs(secs as u64)),
@@ -193,7 +196,10 @@ mod tests {
     async fn the_nearest_deadlines_are_kept_and_taken_in_order() {
         // One process-wide set: only this test touches it in this binary.
         let now = Instant::now();
-        let ids: Vec<Due> = (0..3).map(|_| (Uuid::new_v4(), Uuid::new_v4())).collect();
+        let at = Timestamptz::now();
+        let ids: Vec<Due> = (0..3)
+            .map(|_| (Uuid::new_v4(), Uuid::new_v4(), at))
+            .collect();
         keep(now + Duration::from_secs(3600), ids[0]);
         keep(now, ids[1]);
         keep(now - Duration::from_millis(1), ids[2]);
@@ -212,11 +218,11 @@ mod tests {
             let mut times = times();
             times.1 = DEADLINES_KEPT;
         }
-        let near = (Uuid::new_v4(), Uuid::new_v4());
+        let near = (Uuid::new_v4(), Uuid::new_v4(), at);
         keep(now, near);
         keep(
             now + Duration::from_secs(7200),
-            (Uuid::new_v4(), Uuid::new_v4()),
+            (Uuid::new_v4(), Uuid::new_v4(), at),
         );
         assert_eq!(take_due(), vec![near]);
         assert_eq!(earliest(), None, "the farthest deadline was let go");
