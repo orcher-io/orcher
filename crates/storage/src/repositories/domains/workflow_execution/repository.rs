@@ -6804,23 +6804,43 @@ impl WorkflowExecutionRepository {
         };
         let sql = format!(
             r#"
-            WITH RECURSIVE organizations(o) AS (
+            WITH RECURSIVE after(o) AS (
                 (SELECT {of} FROM workflow_executions t
-                 WHERE {claimable} {organization}
+                 WHERE {claimable} {organization} AND {of} > $5
                  ORDER BY {of} LIMIT 1)
                 UNION ALL
                 SELECT (SELECT {of} FROM workflow_executions t
-                        WHERE {claimable} {organization} AND {of} > organizations.o
+                        WHERE {claimable} {organization} AND {of} > after.o
                         ORDER BY {of} LIMIT 1)
-                FROM organizations WHERE organizations.o IS NOT NULL
+                FROM after WHERE after.o IS NOT NULL
             ),
+            before(o) AS (
+                (SELECT {of} FROM workflow_executions t
+                 WHERE {claimable} {organization} AND {of} <= $5
+                 ORDER BY {of} LIMIT 1)
+                UNION ALL
+                SELECT (SELECT {of} FROM workflow_executions t
+                        WHERE {claimable} {organization} AND {of} > before.o AND {of} <= $5
+                        ORDER BY {of} LIMIT 1)
+                FROM before WHERE before.o IS NOT NULL
+            ),
+            -- The organizations after the one the last read stopped at, then
+            -- from the first, so that past MAX_KEYS of them each read lists
+            -- the next ones.
             listed AS (
-                SELECT o FROM organizations WHERE o IS NOT NULL LIMIT $4
+                SELECT o, round FROM (
+                    SELECT o, 0 AS round FROM after WHERE o IS NOT NULL
+                    UNION ALL
+                    SELECT o, 1 FROM before WHERE o IS NOT NULL
+                ) w
+                ORDER BY round, o
+                LIMIT $4
             ),
             part AS (
                 SELECT GREATEST(1, $4 / GREATEST(count(*), 1)) AS n FROM listed
             )
-            SELECT k.key, top.priority, NULLIF(l.o, '')::uuid
+            SELECT k.key, top.priority, NULLIF(l.o, '')::uuid, l.round, l.o,
+                   (SELECT count(*) FROM listed)
             FROM listed l
             CROSS JOIN part
             CROSS JOIN LATERAL (
@@ -6843,14 +6863,21 @@ impl WorkflowExecutionRepository {
             ) top ON true
             "#,
         );
+        // Where the last read stopped listing organizations, and where this
+        // one stops, if it lists as many as it may.
+        let from = self
+            .fair_turns
+            .organizations_from(organization_id, namespace, task_queue);
+        let mut last: Option<(i32, String)> = None;
         let mut found: std::collections::BTreeMap<(Option<Uuid>, String), i32> = Default::default();
         for &pool in pools {
-            let rows: Vec<(String, Option<i32>, Option<Uuid>)> =
+            let rows: Vec<crate::repositories::fair_turns::ListedKey> =
                 sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
                     .bind(task_queue)
                     .bind(namespace)
                     .bind(organization_id)
                     .bind(crate::repositories::fair_turns::MAX_KEYS)
+                    .bind(&from)
                     .fetch_all(pool)
                     .await
                     .map_err(|e| {
@@ -6858,7 +6885,10 @@ impl WorkflowExecutionRepository {
                             "Failed to read the queue's fairness keys: {e}"
                         ))
                     })?;
-            for (key, priority, organization) in rows {
+            for (key, priority, organization, round, listed_as, listed) in rows {
+                if listed >= crate::repositories::fair_turns::MAX_KEYS {
+                    last = last.max(Some((round, listed_as)));
+                }
                 let priority = priority.unwrap_or(0);
                 found
                     .entry((organization, key))
@@ -6866,6 +6896,12 @@ impl WorkflowExecutionRepository {
                     .or_insert(priority);
             }
         }
+        self.fair_turns.set_organizations_from(
+            organization_id,
+            namespace,
+            task_queue,
+            last.map(|(_, organization)| organization),
+        );
         Ok(found
             .into_iter()
             .map(|((organization, key), priority)| (key, priority, organization))

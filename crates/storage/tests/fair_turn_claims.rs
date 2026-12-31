@@ -652,3 +652,50 @@ async fn a_blocked_key_holds_back_only_its_own_organizations_runs() {
     );
     clean(&pool, &task_queue).await;
 }
+
+/// Past MAX_KEYS organizations with work waiting, each read of a queue's
+/// keys lists the organizations after the last one the read before listed,
+/// so that every organization comes to take turns.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn every_organization_is_listed_past_the_most_keys_read() {
+    let pool = pool().await;
+    let task_queue = queue("many-organizations");
+    let store = PgMatchingStore::new(pool.clone());
+    let organizations: Vec<Uuid> = (0..300).map(|_| Uuid::new_v4()).collect();
+    for (i, organization) in organizations.iter().enumerate() {
+        run_with(&pool, &task_queue, *organization, None, None, 0, i as f64).await;
+        store
+            .enqueue(&MatchTask {
+                task_id: Uuid::new_v4(),
+                namespace: NAMESPACE.to_string(),
+                task_queue: task_queue.clone(),
+                workflow_id: Uuid::new_v4(),
+                payload: serde_json::json!({}),
+                organization_id: Some(*organization),
+            })
+            .await
+            .expect("enqueue");
+    }
+    let repo = WorkflowExecutionRepository::new(pool.clone());
+
+    let mut runs = std::collections::HashSet::new();
+    let mut tasks = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let keys = repo
+            .ready_keys(&task_queue, NAMESPACE, None)
+            .await
+            .expect("read keys");
+        assert_eq!(keys.len(), 256);
+        runs.extend(keys.into_iter().map(|(_, _, organization)| organization));
+        let keys = store
+            .ready_keys(NAMESPACE, &task_queue, None)
+            .await
+            .expect("read keys");
+        assert_eq!(keys.len(), 256);
+        tasks.extend(keys.into_iter().map(|(_, _, organization)| organization));
+    }
+    assert_eq!(runs.len(), 300, "runs");
+    assert_eq!(tasks.len(), 300, "tasks");
+    clean(&pool, &task_queue).await;
+}

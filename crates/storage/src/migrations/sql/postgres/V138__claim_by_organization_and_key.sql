@@ -13,7 +13,12 @@
 -- dropped in a later release.
 --
 -- CONCURRENTLY, as in V109, so building them does not block writes; the
--- runner executes this outside a transaction, statement by statement.
+-- runner executes this outside a transaction, statement by statement. A
+-- build that fails leaves an invalid index, which is dropped first on a
+-- re-run.
+-- contract: only an invalid copy left by a failed run of this migration; no release has this index.
+DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_executions_claim_by_organization_key;
+
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_executions_claim_by_organization_key
     ON workflow_executions (task_queue, namespace,
                             (COALESCE(organization_id::text, '')),
@@ -23,6 +28,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_executions_claim_by_organiz
       AND claimed_at IS NULL
       AND cancelled_at IS NULL
       AND NOT awaiting_start;
+
+-- contract: only an invalid copy left by a failed run of this migration; no release has this index.
+DROP INDEX CONCURRENTLY IF EXISTS idx_matching_ready_by_organization_key;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_matching_ready_by_organization_key
     ON matching_partitions (namespace, task_queue,

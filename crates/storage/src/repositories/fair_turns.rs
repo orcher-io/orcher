@@ -49,7 +49,9 @@ pub const MAX_TRIES: usize = 4;
 /// read first, up to this many; then each one's keys, up to its even part
 /// of this many (at least one). An organization with more keys than its
 /// part takes turns among its first ones, by key order, and serves the
-/// rest in its plain order.
+/// rest in its plain order. Where more organizations than this have ready
+/// work, each read starts after the last one the read before listed, so
+/// that all of them take turns, a list at a time.
 pub const MAX_KEYS: i64 = 256;
 
 /// How many keys of each organization a queue's list holds, with
@@ -70,6 +72,12 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// the organization it belongs to (`None` for work of none).
 pub type ReadyKey = (String, i32, Option<Uuid>);
 
+/// A key as a read of a queue's keys returns it: its name, highest ready
+/// priority and organization; then the read's round (0 for organizations
+/// after where the last read stopped, 1 for those from the first), the
+/// organization as text, and how many organizations the read listed.
+pub type ListedKey = (String, Option<i32>, Option<Uuid>, i32, String, i64);
+
 /// A turn: a key of one organization.
 pub type Turn = (Option<Uuid>, String);
 
@@ -78,6 +86,9 @@ pub type Turn = (Option<Uuid>, String);
 struct Queue {
     keys: Vec<ReadyKey>,
     read_at: Option<Instant>,
+    /// The organization, as text, after which the next read starts listing
+    /// organizations: empty to start at the first.
+    organizations_from: String,
 }
 
 /// Each turn's and each organization's virtual clock on one queue.
@@ -233,7 +244,17 @@ impl FairTurns {
             ))
             .or_default();
         let turns: Vec<Turn> = keys.iter().map(|(k, _, o)| (*o, k.clone())).collect();
-        let key_floor = floor(&clocks.by_key, turns.iter().cloned());
+        // A new key starts at the lowest clock of its own organization's
+        // keys, which are the only ones it takes turns with.
+        let mut key_floors: HashMap<Option<Uuid>, f64> = HashMap::new();
+        for turn in &turns {
+            if let Some(clock) = clocks.by_key.get(turn) {
+                key_floors
+                    .entry(turn.0)
+                    .and_modify(|f| *f = f.min(*clock))
+                    .or_insert(*clock);
+            }
+        }
         let organization_floor = floor(&clocks.by_organization, keys.iter().map(|(_, _, o)| *o));
         clocks.by_key.retain(|turn, _| turns.contains(turn));
         clocks
@@ -244,10 +265,51 @@ impl FairTurns {
                 .by_organization
                 .entry(turn.0)
                 .or_insert(organization_floor);
+            let key_floor = key_floors.get(&turn.0).copied().unwrap_or(0.0);
             clocks.by_key.entry(turn).or_insert(key_floor);
         }
         queue.keys = keys;
         queue.read_at = Some(Instant::now());
+    }
+
+    /// Where the next read of this queue's keys starts listing
+    /// organizations: after this one, as text; empty for the first.
+    pub fn organizations_from(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+    ) -> String {
+        let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        queues
+            .get(&(
+                organization_id,
+                namespace.to_string(),
+                task_queue.to_string(),
+            ))
+            .map(|(queue, _)| queue.organizations_from.clone())
+            .unwrap_or_default()
+    }
+
+    /// The read just made listed as many organizations as it may, the last
+    /// being `last`: the next starts after it. `None` where it listed every
+    /// one: the next starts at the first.
+    pub fn set_organizations_from(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        last: Option<String>,
+    ) {
+        let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        let (queue, _) = queues
+            .entry((
+                organization_id,
+                namespace.to_string(),
+                task_queue.to_string(),
+            ))
+            .or_default();
+        queue.organizations_from = last.unwrap_or_default();
     }
 
     /// The candidates of this queue, leaving out `blocked`, in no order;
@@ -682,5 +744,42 @@ mod tests {
         assert_eq!(keys_per_organization(1), MAX_KEYS);
         assert_eq!(keys_per_organization(2), MAX_KEYS / 2);
         assert_eq!(keys_per_organization(1000), 1);
+    }
+
+    #[test]
+    fn a_new_key_starts_level_with_its_own_organizations_keys() {
+        let turns = FairTurns::default();
+        turns.set_ready_keys(None, "ns", "q", owned(&[("a", 0, 1), ("b", 0, 2)]));
+        // Both organizations served alike; organization 2's key by a heavy
+        // weight, so its clock is far behind organization 1's key's.
+        for _ in 0..50 {
+            serve(&turns, &of(1, "a"), None);
+            serve(&turns, &of(2, "b"), Some(1000.0));
+        }
+        turns.set_ready_keys(
+            None,
+            "ns",
+            "q",
+            owned(&[("a", 0, 1), ("b", 0, 2), ("new", 0, 1)]),
+        );
+        // Of organization 1's next turns, the new key takes every other one,
+        // not the next 50.
+        let mut of_new = 0;
+        for _ in 0..8 {
+            let next = take(&turns);
+            of_new += usize::from(next == of(1, "new"));
+        }
+        assert_eq!(of_new, 2);
+    }
+
+    #[test]
+    fn organizations_are_listed_on_from_where_the_last_read_stopped() {
+        let turns = FairTurns::default();
+        assert_eq!(turns.organizations_from(None, "ns", "q"), "");
+        turns.set_ready_keys(None, "ns", "q", owned(&[("a", 0, 1), ("b", 0, 2)]));
+        turns.set_organizations_from(None, "ns", "q", Some("x".to_string()));
+        assert_eq!(turns.organizations_from(None, "ns", "q"), "x");
+        turns.set_organizations_from(None, "ns", "q", None);
+        assert_eq!(turns.organizations_from(None, "ns", "q"), "");
     }
 }
