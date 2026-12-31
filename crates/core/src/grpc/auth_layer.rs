@@ -183,91 +183,46 @@ where
                     let mut inner = self.inner.clone();
 
                     Box::pin(async move {
-                        // Validate the API key
-                        match authenticator.authenticate(Credential::Bearer(&key)).await {
-                            Ok(principal) => {
-                                // What the call needs, against what the
-                                // credential grants. A method the engine does
-                                // not know needs a scope nothing has.
-                                let also = crate::auth::scope::also_granted_by(&method);
-                                match crate::auth::scope::for_grpc_method(&method) {
-                                    Some(scope) if principal.scopes.allows(scope) => {}
-                                    Some(_)
-                                        if also
-                                            .is_some_and(|also| principal.scopes.allows(also)) => {}
-                                    Some(scope) => {
-                                        let needed = match also {
-                                            Some(also) => format!("'{scope}' or '{also}' scope"),
-                                            None => format!("'{scope}' scope"),
-                                        };
-                                        return Ok(tonic::Status::permission_denied(format!(
-                                            "The credential does not grant the {needed} this \
-                                             call needs"
-                                        ))
-                                        .into_http());
-                                    }
-                                    None => {
-                                        return Ok(tonic::Status::permission_denied(format!(
-                                            "{method} is not open to credentials"
-                                        ))
-                                        .into_http());
-                                    }
-                                }
-                                let identity = principal.service_identity();
-                                debug!(
-                                    service_id = %identity.service_id,
-                                    service_name = %identity.service_name,
-                                    namespace = %identity.namespace,
-                                    "Request authenticated"
-                                );
+                        let recheck = Recheck {
+                            authenticator,
+                            tenancy,
+                            key,
+                            method,
+                            claimed: org_id,
+                        };
+                        let (principal, organization_id) = match recheck.authorize().await {
+                            Ok(authorized) => authorized,
+                            Err(status) => return Ok(status.into_http()),
+                        };
+                        let identity = principal.service_identity();
+                        debug!(
+                            service_id = %identity.service_id,
+                            service_name = %identity.service_name,
+                            namespace = %identity.namespace,
+                            "Request authenticated"
+                        );
 
-                                let organization_id =
-                                    match organization_for(&principal, org_id, tenancy) {
-                                        Ok(organization_id) => organization_id,
-                                        Err(error) => {
-                                            return Ok(tonic::Status::permission_denied(
-                                                error.to_string(),
-                                            )
-                                            .into_http())
-                                        }
-                                    };
-
-                                let mut req = req;
-                                // The handlers read the tenant from the
-                                // request metadata. Writing the authenticated
-                                // organisation there means they need no second
-                                // path for "what the credential says".
-                                if let Some(organization_id) = organization_id {
-                                    if let Ok(value) = organization_id.to_string().parse() {
-                                        req.headers_mut().insert(
-                                            crate::grpc::tenant::ORGANIZATION_METADATA_KEY,
-                                            value,
-                                        );
-                                    }
-                                }
-                                req.extensions_mut().insert(identity);
-                                req.extensions_mut().insert(principal);
-                                req.extensions_mut()
-                                    .insert(TenantContext { organization_id });
-
-                                // Call the inner service
-                                inner.call(req).await
-                            }
-                            Err(AuthError::Forbidden(message)) => {
-                                Ok(tonic::Status::permission_denied(message).into_http())
-                            }
-                            Err(AuthError::Unauthenticated(message)) => {
-                                Ok(tonic::Status::unauthenticated(format!(
-                                    "Authentication failed: {message}"
-                                ))
-                                .into_http())
-                            }
-                            // Not a bad credential: the caller retries, as it
-                            // would any call the engine could not serve.
-                            Err(AuthError::Unavailable(message)) => {
-                                Ok(tonic::Status::unavailable(message).into_http())
+                        let mut req = req;
+                        // The handlers read the tenant from the request
+                        // metadata. Writing the authenticated organisation
+                        // there means they need no second path for "what the
+                        // credential says".
+                        if let Some(organization_id) = organization_id {
+                            if let Ok(value) = organization_id.to_string().parse() {
+                                req.headers_mut()
+                                    .insert(crate::grpc::tenant::ORGANIZATION_METADATA_KEY, value);
                             }
                         }
+                        req.extensions_mut().insert(identity);
+                        req.extensions_mut().insert(principal);
+                        req.extensions_mut()
+                            .insert(TenantContext { organization_id });
+                        // A call that lasts, such as a worker session, asks
+                        // again while it is open.
+                        req.extensions_mut().insert(recheck);
+
+                        // Call the inner service
+                        inner.call(req).await
                     })
                 }
                 None => {
@@ -288,6 +243,84 @@ where
             let future = self.inner.call(req);
             Box::pin(future)
         }
+    }
+}
+
+/// How a call's credential was checked, kept with the call so that one that
+/// lasts, such as a worker session, can check it again the same way: a key
+/// revoked or expired, or whose grants changed, then ends it, as it would
+/// refuse the caller's next call.
+#[derive(Clone)]
+pub struct Recheck {
+    authenticator: Arc<dyn Authenticator>,
+    tenancy: Option<Tenancy>,
+    key: String,
+    method: String,
+    claimed: Option<uuid::Uuid>,
+}
+
+impl std::fmt::Debug for Recheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the key.
+        f.debug_struct("Recheck")
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Recheck {
+    /// Check the credential for the call: who it is, that it grants the
+    /// scope the call needs, and the organisation the call acts for.
+    /// UNAVAILABLE when the check could not be made.
+    #[allow(clippy::result_large_err)]
+    pub async fn authorize(
+        &self,
+    ) -> Result<(crate::auth::Principal, Option<uuid::Uuid>), tonic::Status> {
+        let principal = match self
+            .authenticator
+            .authenticate(Credential::Bearer(&self.key))
+            .await
+        {
+            Ok(principal) => principal,
+            Err(AuthError::Forbidden(message)) => {
+                return Err(tonic::Status::permission_denied(message))
+            }
+            Err(AuthError::Unauthenticated(message)) => {
+                return Err(tonic::Status::unauthenticated(format!(
+                    "Authentication failed: {message}"
+                )))
+            }
+            // Not a bad credential: the caller retries, as it would any call
+            // the engine could not serve.
+            Err(AuthError::Unavailable(message)) => {
+                return Err(tonic::Status::unavailable(message))
+            }
+        };
+        // What the call needs, against what the credential grants. A method
+        // the engine does not know needs a scope nothing has.
+        let also = crate::auth::scope::also_granted_by(&self.method);
+        match crate::auth::scope::for_grpc_method(&self.method) {
+            Some(scope) if principal.scopes.allows(scope) => {}
+            Some(_) if also.is_some_and(|also| principal.scopes.allows(also)) => {}
+            Some(scope) => {
+                let needed = match also {
+                    Some(also) => format!("'{scope}' or '{also}' scope"),
+                    None => format!("'{scope}' scope"),
+                };
+                return Err(tonic::Status::permission_denied(format!(
+                    "The credential does not grant the {needed} this call needs"
+                )));
+            }
+            None => {
+                return Err(tonic::Status::permission_denied(format!(
+                    "{} is not open to credentials",
+                    self.method
+                )))
+            }
+        }
+        let organization_id = organization_for(&principal, self.claimed, self.tenancy)
+            .map_err(|error| tonic::Status::permission_denied(error.to_string()))?;
+        Ok((principal, organization_id))
     }
 }
 

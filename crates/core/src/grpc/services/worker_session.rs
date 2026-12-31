@@ -132,6 +132,41 @@ const OUTBOUND_BUFFER: usize = 256;
 /// How long a stream may stay open before it says hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most of a worker's messages a session answers at once. At it, or at
+/// [`MAX_ANSWER_BYTES`], the session reads no more from the worker until an
+/// answer is done; it still hears the engine stop, cancels and its answers.
+const MAX_ANSWERS: usize = 1024;
+
+/// The most bytes of the worker's messages a session holds while it answers
+/// them (see [`MAX_ANSWERS`]). One message may take it past.
+const MAX_ANSWER_BYTES: usize = 128 << 20;
+
+/// The most task queues, of every kind of work, one session may take work
+/// from. Each is served by requests of its own.
+const MAX_SESSION_QUEUES: usize = 256;
+
+/// The longest task queue name a session takes, in bytes.
+const MAX_QUEUE_BYTES: usize = 256;
+
+/// The most runs a worker may say it holds on one session, and the most
+/// tasks or activations one message may say it holds.
+const MAX_HELD: usize = 100_000;
+
+/// The longest run id, task token or execution id a worker may say it
+/// holds, in bytes.
+const MAX_HELD_ID_BYTES: usize = 1024;
+
+/// How long a credential check of an open session may take before it counts
+/// as one that could not be made.
+const CREDENTIAL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How soon a credential check that could not be made is tried again.
+const CREDENTIAL_CHECK_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
+
 /// How a session is served.
 #[derive(Debug, Clone)]
 pub struct SessionSettings {
@@ -175,6 +210,9 @@ pub struct SessionSettings {
     /// The requests all of this engine's sessions keep on the other engines,
     /// bounded per engine and queue.
     pub asked_elsewhere: AskedElsewhere,
+    /// How often an open session checks its credential again, as the
+    /// worker's next call would (and at its expiry, if it has one).
+    pub credential_check: Duration,
 }
 
 /// The most requests this engine's sessions keep at once on one other engine
@@ -271,6 +309,7 @@ impl Default for SessionSettings {
             move_timeout: Duration::from_secs(10),
             drain_answer_timeout: crate::grpc::connections::QUIET,
             asked_elsewhere: AskedElsewhere::default(),
+            credential_check: Duration::from_secs(30),
         }
     }
 }
@@ -2092,6 +2131,121 @@ struct Session<S> {
     replies_at_stop: JoinSet<()>,
     /// Tokens of the session's tasks a cancellation stopped.
     stopped: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Bytes of the worker's messages being answered (see [`MAX_ANSWER_BYTES`]).
+    answering: Arc<std::sync::atomic::AtomicUsize>,
+    /// The session's credential, checked again while it is open; `None`
+    /// where calls carry none to check.
+    credential: Option<Credential>,
+}
+
+/// What the credential a session opened with granted, checked again while
+/// the session is open.
+struct Credential {
+    recheck: crate::grpc::auth_layer::Recheck,
+    granted: Granted,
+    /// When it is checked next.
+    next_check: tokio::time::Instant,
+    /// When it stops being valid, if it says.
+    valid_until: Option<tokio::time::Instant>,
+}
+
+/// What a credential grants a session: anything else on a later check ends
+/// the session, which the worker opens again under what it grants then.
+#[derive(Debug, PartialEq, Eq)]
+struct Granted {
+    organization_id: Option<Uuid>,
+    namespace: Option<String>,
+    task_queues: Vec<String>,
+    scopes: crate::auth::scope::Scopes,
+    can_act_for_any_organization: bool,
+}
+
+impl Granted {
+    fn of(principal: &crate::auth::Principal, organization_id: Option<Uuid>) -> Self {
+        Self {
+            organization_id,
+            namespace: principal.namespace.clone(),
+            task_queues: principal.task_queues.clone(),
+            scopes: principal.scopes.clone(),
+            can_act_for_any_organization: principal.can_act_for_any_organization,
+        }
+    }
+}
+
+/// `at` on the session's clock.
+fn instant_of(at: std::time::SystemTime) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    match at.duration_since(std::time::SystemTime::now()) {
+        Ok(ahead) => now + ahead,
+        Err(_) => now,
+    }
+}
+
+impl Credential {
+    fn of(caller: &Caller, every: Duration) -> Option<Self> {
+        let recheck = caller
+            .extensions
+            .get::<crate::grpc::auth_layer::Recheck>()?;
+        let principal = caller.extensions.get::<crate::auth::Principal>()?;
+        let organization_id = caller
+            .extensions
+            .get::<crate::grpc::auth_layer::TenantContext>()
+            .and_then(|tenant| tenant.organization_id);
+        let valid_until = principal.valid_until.map(instant_of);
+        let next_check = tokio::time::Instant::now() + every;
+        Some(Self {
+            recheck: recheck.clone(),
+            granted: Granted::of(principal, organization_id),
+            next_check: valid_until.map_or(next_check, |until| until.min(next_check)),
+            valid_until,
+        })
+    }
+
+    /// Check the credential again, as the worker's next call would be: an
+    /// error ends the session. One that could not be made is tried again
+    /// soon, until the credential's expiry.
+    #[allow(clippy::result_large_err)]
+    async fn check(&mut self, every: Duration) -> Result<(), Status> {
+        let checked = tokio::time::timeout(CREDENTIAL_CHECK_TIMEOUT, self.recheck.authorize())
+            .await
+            .unwrap_or_else(|_| Err(Status::unavailable("the credential check timed out")));
+        let now = tokio::time::Instant::now();
+        let expired = || Status::unauthenticated("the session's credential has expired");
+        match checked {
+            Ok((principal, organization_id)) => {
+                if Granted::of(&principal, organization_id) != self.granted {
+                    return Err(Status::permission_denied(
+                        "what the session's credential grants has changed: open the session \
+                         again",
+                    ));
+                }
+                if principal
+                    .valid_until
+                    .is_some_and(|at| at <= std::time::SystemTime::now())
+                {
+                    return Err(expired());
+                }
+                self.valid_until = principal.valid_until.map(instant_of);
+                self.next_check = self
+                    .valid_until
+                    .map_or(now + every, |until| until.min(now + every));
+                Ok(())
+            }
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                if self.valid_until.is_some_and(|until| until <= now) {
+                    return Err(expired());
+                }
+                debug!(error = %status, "worker session: the credential could not be checked; trying again soon");
+                self.next_check = self
+                    .valid_until
+                    .map_or(now + CREDENTIAL_CHECK_RETRY, |until| {
+                        until.min(now + CREDENTIAL_CHECK_RETRY)
+                    });
+                Ok(())
+            }
+            Err(status) => Err(status),
+        }
+    }
 }
 
 impl<S> Session<S>
@@ -2130,6 +2284,7 @@ where
             ));
         };
         let hello = accept_hello(&caller, hello)?;
+        let credential = Credential::of(&caller, settings.credential_check);
         let engine_stop = settings.stop.subscribe();
         let actor_registration = delivery.register_handlers(&caller, &hello).await?;
         let (stopped_tasks, stopped) = mpsc::unbounded_channel();
@@ -2186,6 +2341,8 @@ where
             drain_sent: false,
             replies_at_stop: JoinSet::new(),
             stopped,
+            answering: Arc::default(),
+            credential,
         })
     }
 
@@ -2239,7 +2396,21 @@ where
                 _ = actor_heartbeat.tick() => {
                     self.shared.keep_actor_registration().await;
                 }
-                message = self.inbound.next() => match message {
+                () = sleep_until_or_never(self.credential.as_ref().map(|c| c.next_check)) => {
+                    let every = self.shared.settings.credential_check;
+                    if let Some(credential) = self.credential.as_mut() {
+                        if let Err(status) = credential.check(every).await {
+                            info!(
+                                identity = %self.shared.hello.identity,
+                                worker_instance_id = %self.shared.hello.worker_instance_id,
+                                error = %status,
+                                "worker session: its credential no longer holds; ending it"
+                            );
+                            break Some(status);
+                        }
+                    }
+                }
+                message = self.inbound.next(), if self.takes_more() => match message {
                     Some(Ok(message)) => {
                         if let Err(status) = self.receive(message).await {
                             break Some(status);
@@ -2361,6 +2532,14 @@ where
         );
     }
 
+    /// Whether the session reads another of the worker's messages: not while
+    /// it answers [`MAX_ANSWERS`] of them, or holds [`MAX_ANSWER_BYTES`] of
+    /// those it answers.
+    fn takes_more(&self) -> bool {
+        self.replies.len() + self.replies_at_stop.len() < MAX_ANSWERS
+            && self.answering.load(std::sync::atomic::Ordering::Relaxed) < MAX_ANSWER_BYTES
+    }
+
     /// Handle one message from the worker. An error ends the session.
     async fn receive(&mut self, message: WorkerMessage) -> Result<(), Status> {
         use worker_message::Message as M;
@@ -2385,6 +2564,7 @@ where
                 Ok(())
             }
             M::Held(held) => {
+                check_held(&held)?;
                 {
                     let mut runs = self.shared.held_runs.lock().expect("held runs lock");
                     if held.replace {
@@ -2394,6 +2574,11 @@ where
                         runs.remove(&run);
                     }
                     runs.extend(held.runs_held);
+                    if runs.len() > MAX_HELD {
+                        return Err(Status::resource_exhausted(format!(
+                            "a session may hold at most {MAX_HELD} runs"
+                        )));
+                    }
                 }
                 if let Some(tasks) = held.tasks_held {
                     self.replies
@@ -2461,7 +2646,9 @@ where
                 }
                 let scheduled = self.credit_for_scheduled_tasks(&mut message);
                 let shared = Arc::clone(&self.shared);
+                let answering = Answering::new(&self.answering, message.encoded_len());
                 self.replies.spawn(async move {
+                    let _answering = answering;
                     let answer = match fill_from_session(&shared.hello, &mut message) {
                         Ok(()) => shared.delivery.handle(&shared.caller, message).await,
                         Err(status) => Err(status),
@@ -2549,6 +2736,11 @@ where
                 if credit.task_queue.is_empty() {
                     return Err(Status::invalid_argument("credit: task_queue is required"));
                 }
+                if credit.task_queue.len() > MAX_QUEUE_BYTES {
+                    return Err(Status::invalid_argument(format!(
+                        "credit: task_queue is at most {MAX_QUEUE_BYTES} bytes"
+                    )));
+                }
                 credit.task_queue
             }
         };
@@ -2570,6 +2762,11 @@ where
         let key = (kind, task_queue);
         let ledger = match self.ledgers.get(&key) {
             Some(ledger) => Arc::clone(ledger),
+            None if self.ledgers.len() >= MAX_SESSION_QUEUES => {
+                return Err(Status::resource_exhausted(format!(
+                    "a session takes work from at most {MAX_SESSION_QUEUES} task queues"
+                )));
+            }
             None => {
                 let ledger = Arc::new(Ledger::default());
                 let asks_elsewhere = kind == WorkKind::WorkflowActivation
@@ -2626,6 +2823,63 @@ where
         }
         Ok(())
     }
+}
+
+/// Bytes of a worker's message held while the session answers it, given
+/// back when the answer is done or given up.
+struct Answering {
+    total: Arc<std::sync::atomic::AtomicUsize>,
+    bytes: usize,
+}
+
+impl Answering {
+    fn new(total: &Arc<std::sync::atomic::AtomicUsize>, bytes: usize) -> Self {
+        total.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            total: Arc::clone(total),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.total
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Refuse a held-work message past what a session keeps.
+#[allow(clippy::result_large_err)]
+fn check_held(held: &orcher_proto::orcher::v1::HeldWork) -> Result<(), Status> {
+    let tasks = held
+        .tasks_held
+        .as_ref()
+        .map(|t| &t.task_tokens[..])
+        .unwrap_or(&[]);
+    let activations = held
+        .activations_held
+        .as_ref()
+        .map(|a| &a.execution_ids[..])
+        .unwrap_or(&[]);
+    if held.runs_held.len() > MAX_HELD || tasks.len() > MAX_HELD || activations.len() > MAX_HELD {
+        return Err(Status::resource_exhausted(format!(
+            "held work: at most {MAX_HELD} runs, tasks and activations each"
+        )));
+    }
+    let too_long = held
+        .runs_held
+        .iter()
+        .chain(&held.runs_dropped)
+        .chain(activations)
+        .any(|id| id.len() > MAX_HELD_ID_BYTES)
+        || tasks.iter().any(|token| token.len() > MAX_HELD_ID_BYTES);
+    if too_long {
+        return Err(Status::invalid_argument(format!(
+            "held work: ids and tokens are at most {MAX_HELD_ID_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// The task an outcome reports the end of, if it reports one.
