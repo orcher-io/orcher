@@ -81,8 +81,17 @@ struct Engine {
 }
 
 async fn engine(pool: &PgPool, shards: Option<Arc<dyn ShardPoolResolver>>) -> Engine {
-    let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
-    let exec_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
+    engine_with_runs_on(pool, pool, shards).await
+}
+
+/// [`engine`], with its runs and their journals read from `runs`.
+async fn engine_with_runs_on(
+    pool: &PgPool,
+    runs: &PgPool,
+    shards: Option<Arc<dyn ShardPoolResolver>>,
+) -> Engine {
+    let journal_repo = Arc::new(JournalRepository::new(runs.clone()));
+    let exec_repo = Arc::new(WorkflowExecutionRepository::new(runs.clone()));
     let task_execution_repo = Arc::new(TaskExecutionRepository::new(pool.clone()));
     if let Some(router) = shards {
         journal_repo.set_shard_resolver(router.clone());
@@ -1096,6 +1105,69 @@ async fn runs_held_for_saved_completions_do_not_block_the_runs_behind_them() {
         single.map(|run| run.execution_id),
         Some(second.1),
         "and so does a single claim"
+    );
+}
+
+/// A completion that cannot reach its run's database, while a database is
+/// down, gives back the permit its activation was handed out with: the
+/// worker is told to retry, and its capacity is not held until the claim
+/// expires. Only the completing worker's own permit is touched, and a
+/// completion that fails for another reason gives nothing back.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_that_cannot_reach_a_down_database_gives_its_permit_back() {
+    use orcher_storage::sharding::database_health::{mark_down_for_test, mark_up_for_test};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::str::FromStr;
+
+    let pool = pool().await;
+    let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
+        "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
+    });
+    // Nothing listens on port 1: every request to it fails on its connection.
+    let unreachable = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_lazy_with(
+            PgConnectOptions::from_str(&url)
+                .expect("TEST_DATABASE_URL")
+                .host("127.0.0.1")
+                .port(1),
+        );
+    let engine = engine_with_runs_on(&pool, &unreachable, None).await;
+    let capacity = engine.service.capacity_registry();
+    let ours = capacity.register(None, "sent-events", NAMESPACE, WORKER, 2);
+    let other = capacity.register(None, "sent-events", NAMESPACE, "worker-b", 2);
+    let id = Uuid::new_v4();
+    let execution_id = Uuid::new_v4().to_string();
+    let token = orcher_core::grpc::activation_token::encode(&execution_id, 1);
+    for permits in [&ours, &other] {
+        permits
+            .try_acquire_guard()
+            .expect("a permit")
+            .keep_activation(&execution_id, 1);
+    }
+
+    let refused = complete(&engine, id, &execution_id, &token, vec![]).await;
+    assert!(refused.is_err(), "the run's database does not answer");
+    assert_eq!(
+        (ours.used(), other.used()),
+        (1, 1),
+        "no database is counted down: nothing given back"
+    );
+
+    let place = "elsewhere.invalid:5432/down";
+    mark_down_for_test(place);
+    let refused = complete(&engine, id, &execution_id, &token, vec![]).await;
+    let again = complete(&engine, id, &execution_id, &token, vec![]).await;
+    mark_up_for_test(place);
+    assert!(
+        refused.is_err() && again.is_err(),
+        "still refused, to be retried"
+    );
+    assert_eq!(
+        (ours.used(), other.used()),
+        (0, 1),
+        "the completing worker's permit came back, once, and only its own"
     );
 }
 
