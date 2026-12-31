@@ -2794,7 +2794,7 @@ async fn held_work_waits_past_the_bytes_a_session_holds() {
 async fn a_session_takes_the_longest_names_and_tokens_polling_takes() {
     let fake = Arc::new(Fake::default());
     let (mut worker, _) = open(&fake, hello()).await;
-    let name: String = std::iter::repeat('\u{9601}').take(255).collect();
+    let name = "\u{9601}".repeat(255);
     assert!(name.len() > 256);
     worker.grant(vec![tasks(&name, 1)]).await;
     worker
