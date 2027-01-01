@@ -2675,6 +2675,9 @@ where
                 () = self.shared.out.closed() => break None,
             }
         };
+        // The stream was dropped, not ended by the worker or the engine: the
+        // process may be back within the grace, on this engine or another.
+        let dropped = ended.is_none() && !self.draining && !cut_off;
         session_metrics::record_session_ended(match (&ended, self.draining) {
             (Some(_), _) => SessionEnd::Error,
             (None, true) => SessionEnd::Shutdown,
@@ -2710,10 +2713,28 @@ where
             .expect("running tasks lock")
             .clear();
         if let Some(registration_id) = self.take_actor_registration() {
-            self.shared
-                .delivery
-                .deregister_handlers(&self.shared.caller, &self.shared.hello, &registration_id)
-                .await;
+            let grace = self.shared.settings.resume_window;
+            if dropped && !grace.is_zero() {
+                // Kept for the grace, as what the process holds is: ended at
+                // once, a live worker whose connection was cut is without a
+                // registration until it is back, and calls in that time find
+                // no handler, or what it is running is taken for lost. If it
+                // is back, under a registration of its own, this ends only
+                // the old one, which nothing uses any more.
+                let shared = Arc::clone(&self.shared);
+                tokio::spawn(async move {
+                    tokio::time::sleep(grace).await;
+                    shared
+                        .delivery
+                        .deregister_handlers(&shared.caller, &shared.hello, &registration_id)
+                        .await;
+                });
+            } else {
+                self.shared
+                    .delivery
+                    .deregister_handlers(&self.shared.caller, &self.shared.hello, &registration_id)
+                    .await;
+            }
         }
         if let Some(registration_id) = &self.registration_id {
             self.shared

@@ -1316,6 +1316,32 @@ async fn actors_poll_under_the_sessions_registration() {
     );
 }
 
+/// A session whose stream is dropped keeps its actor registration for the
+/// disconnect grace, as what its process holds is kept: a live worker whose
+/// connection was cut has its handlers registered while it comes back.
+/// Then the registration ends.
+#[tokio::test]
+async fn a_dropped_sessions_actor_registration_ends_only_after_the_grace() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, with_actors()).await;
+    let dropped = Instant::now();
+    drop(worker);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        fake.handlers_ended.lock().unwrap().is_empty(),
+        "ended within the grace"
+    );
+    until("the registration was not ended after the grace", || {
+        !fake.handlers_ended.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(dropped.elapsed() >= Duration::from_secs(2));
+    assert_eq!(
+        *fake.handlers_ended.lock().unwrap(),
+        vec!["actors-1".to_string()]
+    );
+}
+
 fn with_actors() -> SessionHello {
     SessionHello {
         actor_handlers: vec![orcher_proto::orcher::v1::ActorHandler {
