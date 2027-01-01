@@ -808,3 +808,156 @@ async fn an_event_with_start_reuses_a_closed_id() {
 
     forget(&pool, &workflow_id).await;
 }
+
+/// A run of `workflow_id` in `organization`, as a start makes one, not
+/// written: what a start whose look at the id is already behind it writes.
+fn run_of(
+    organization: Uuid,
+    workflow_id: &str,
+) -> orcher_storage::schema::types::execution::WorkflowExecution {
+    let mut run = orcher_storage::schema::types::execution::WorkflowExecution::builder()
+        .workflow_name("orders".to_string())
+        .workflow_version("1".to_string())
+        .namespace(NAMESPACE.to_string())
+        .parameters(serde_json::json!({}))
+        .build();
+    run.task_queue = "q".to_string();
+    run.workflow_id = Some(workflow_id.to_string());
+    run.holds_workflow_id = true;
+    run.status = "running".to_string();
+    run.organization_id = Some(organization);
+    run
+}
+
+/// Two starts of one id at the same moment: both look and find it free, the
+/// first's run is written and closes, then the second writes its run. The
+/// second is refused as its run is written, under a lock on the id, as its
+/// policy says, and not only by the look it made before.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_start_whose_look_is_behind_it_is_refused_as_its_run_is_written() {
+    use orcher_storage::repositories::domains::workflow_execution::{
+        is_workflow_id_held, EarlierRuns,
+    };
+    let pool = pool().await;
+    let service = service(&pool);
+    let runs = WorkflowExecutionRepository::new(pool.clone());
+    let organization = organization(&pool).await;
+    let workflow_id = format!("late-{}", Uuid::new_v4().simple());
+
+    // The second start's look happens here: nothing holds the id yet.
+    let late = run_of(organization, &workflow_id);
+
+    // The first start's run is written and completes.
+    let first = start(&service, start_as(organization, &workflow_id))
+        .await
+        .expect("the first start");
+    set_status(&pool, &first.execution_id, "completed").await;
+
+    let write = |earlier: EarlierRuns| {
+        let runs = &runs;
+        let mut run = late.clone();
+        async move {
+            let id = Uuid::new_v4();
+            run.id = orcher_common::types::identifiers::ExecutionId::from_uuid(id);
+            run.execution_id = id.to_string();
+            runs.create_with_outbox_task_unless(
+                &run,
+                serde_json::json!({ "execution_id": run.execution_id }),
+                format!("late:{}", run.execution_id),
+                "q",
+                earlier,
+            )
+            .await
+        }
+    };
+
+    let refused = write(EarlierRuns::Refused).await.expect_err("refused");
+    assert!(is_workflow_id_held(&refused), "{refused}");
+    let refused = write(EarlierRuns::RefusedUnlessLatestFailed)
+        .await
+        .expect_err("a completed run refuses it");
+    assert!(is_workflow_id_held(&refused), "{refused}");
+    let refused = runs
+        .batch_create_with_outbox_unless(
+            &[{
+                let mut run = late.clone();
+                let id = Uuid::new_v4();
+                run.id = orcher_common::types::identifiers::ExecutionId::from_uuid(id);
+                run.execution_id = id.to_string();
+                run
+            }],
+            &[EarlierRuns::Refused],
+        )
+        .await
+        .expect_err("a batch is refused too");
+    assert!(is_workflow_id_held(&refused), "{refused}");
+    assert_eq!(executions_of(&pool, organization, &workflow_id).await, 1);
+
+    // After a failure, a start that allows a rerun of one gets it.
+    set_status(&pool, &first.execution_id, "failed").await;
+    sqlx::query(
+        "UPDATE workflow_executions SET retries_settled_at = NOW() WHERE execution_id = $1",
+    )
+    .bind(&first.execution_id)
+    .execute(&pool)
+    .await
+    .expect("settle the retries");
+    write(EarlierRuns::RefusedUnlessLatestFailed)
+        .await
+        .expect("a failed run lets it start");
+    assert_eq!(executions_of(&pool, organization, &workflow_id).await, 2);
+
+    // And the start itself, refused, names the run in its way.
+    let refused = start(&service, start_as(organization, &workflow_id))
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code(), Code::AlreadyExists);
+    forget(&pool, &workflow_id).await;
+}
+
+/// Starts of one id at once, whose runs close at once: however many, the id
+/// runs once.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn starts_at_once_whose_runs_close_at_once_run_the_id_once() {
+    let pool = pool().await;
+    let service = Arc::new(service(&pool));
+    let organization = organization(&pool).await;
+    let workflow_id = format!("burst-{}", Uuid::new_v4().simple());
+    // Closes every run of the id as soon as it is written.
+    let closer = {
+        let pool = pool.clone();
+        let workflow_id = workflow_id.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = sqlx::query(
+                    "UPDATE workflow_executions SET status = 'completed', completed_at = NOW() \
+                     WHERE workflow_id = $1 AND status <> 'completed'",
+                )
+                .bind(&workflow_id)
+                .execute(&pool)
+                .await;
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let starts: Vec<_> = (0..32)
+        .map(|_| {
+            let service = service.clone();
+            let request = start_as(organization, &workflow_id);
+            tokio::spawn(async move { start(&service, request).await })
+        })
+        .collect();
+    let mut started = 0;
+    for s in starts {
+        match s.await.expect("start task") {
+            Ok(_) => started += 1,
+            Err(status) => assert_eq!(status.code(), Code::AlreadyExists, "{status}"),
+        }
+    }
+    closer.abort();
+    assert_eq!(started, 1);
+    assert_eq!(executions_of(&pool, organization, &workflow_id).await, 1);
+    forget(&pool, &workflow_id).await;
+}
