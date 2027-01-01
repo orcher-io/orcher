@@ -1048,6 +1048,84 @@ async fn a_worker_that_moves_to_another_engine_keeps_its_activation() {
     cleanup(&pool, &[id], &[&a]).await;
 }
 
+/// A killed worker that also had polls open on another engine, relayed there
+/// by the engine it was connected to: those polls end only once that engine
+/// lets them go, after the worker went. Their ending is not a sighting, so
+/// the activation is still released within the grace, not a lapse later.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_killed_worker_whose_relayed_polls_end_later_is_released_within_the_grace() {
+    let pool = pool().await;
+    let first = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let second = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&first.service, &task_queue, &a, 5).await;
+    assert_eq!(held.execution_id, execution_id);
+    let pollers = keep_polling(first.service.clone(), task_queue.clone(), a.clone());
+    // Its relayed polls reach the second engine over that engine's
+    // connection, not its own.
+    let mut relayed = a.clone();
+    relayed.connection = None;
+    let relays = keep_polling(second.service.clone(), task_queue.clone(), relayed);
+    first.warmed_up().await;
+    second.warmed_up().await;
+    // Both engines have recorded it, with its polls open.
+    tokio::time::sleep(REFRESH * 2).await;
+
+    // Killed: its polls end and its connection closes. The relayed polls
+    // end a moment later, when the first engine drops them.
+    pollers.abort();
+    let _ = pollers.await;
+    first
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let killed = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    relays.abort();
+    let _ = relays.await;
+
+    let b = process(None);
+    let handed = poll(&first.service, &task_queue, &b, 30).await;
+    let waited = killed.elapsed();
+    eprintln!("the activation reached another worker {waited:?} after the first died");
+    assert_eq!(handed.execution_id, execution_id);
+    let bound = DISCONNECT_GRACE + REFRESH + Duration::from_secs(1);
+    assert!(
+        waited <= bound && waited < lapse(),
+        "the activation reached the second worker {waited:?} after the first died; expected \
+         within {bound:?}, well before the {:?} lapse",
+        lapse()
+    );
+
+    engine_finish(&first, &b, id, &execution_id, &handed.stream_entry_id).await;
+    cleanup(&pool, &[id], &[&a, &b]).await;
+}
+
+async fn engine_finish(
+    engine: &Engine,
+    worker: &Process,
+    id: Uuid,
+    execution_id: &str,
+    stream_entry_id: &str,
+) {
+    engine
+        .service
+        .complete_workflow_execution(finish(
+            worker,
+            id,
+            execution_id,
+            stream_entry_id,
+            r#"{"by":"b"}"#,
+        ))
+        .await
+        .expect("the second worker finishes the workflow");
+}
+
 /// A live worker whose connection breaks polls again over another one: it
 /// keeps its activation.
 #[tokio::test]

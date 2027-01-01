@@ -92,7 +92,10 @@ struct QueueSighting {
 struct Sighting {
     /// Polls from the process open on this engine now.
     open: usize,
-    /// When one of its polls last began or ended here.
+    /// When it was last seen here: when one of its polls began, or when a
+    /// record found one open. Not when one ended: a poll ends when the
+    /// process hangs up too, and one relayed by another engine ends when that
+    /// engine lets it go, long after the process may have gone.
     last: Instant,
     /// The identity it last polled under.
     identity: String,
@@ -173,7 +176,6 @@ impl Drop for PollPresence {
     fn drop(&mut self) {
         if let Some(mut sighting) = self.liveness.seen.get_mut(&self.key) {
             sighting.open = sighting.open.saturating_sub(1);
-            sighting.last = Instant::now();
         }
         if let Some(mut sighting) = self.liveness.queues.get_mut(&self.queue) {
             sighting.open = sighting.open.saturating_sub(1);
@@ -443,11 +445,13 @@ impl WorkerLiveness {
             .remove_if(&key, |_, sighting| sighting.disconnected_at.is_some());
     }
 
-    /// The processes seen since `since`: with a poll open now, or with one
-    /// that began or ended since. A process seen only before `since` was
-    /// reported by the call that took it then, and is forgotten here.
+    /// The processes seen since `since`, each with how long ago: with a poll
+    /// open now (seen now), or with one that began since. A process seen only
+    /// before `since` was reported by the call that took it then, and is
+    /// forgotten here.
     pub fn take_seen(&self, since: Instant) -> Vec<SeenInstance> {
         let mut seen = Vec::new();
+        let now = Instant::now();
         self.seen.retain(|key, sighting| {
             // A process whose connections have all closed was last seen when
             // the last one closed, not now: it is kept, for `disconnected`,
@@ -456,7 +460,10 @@ impl WorkerLiveness {
             if sighting.disconnected_at.is_some() && sighting.open == 0 {
                 return true;
             }
-            let current = sighting.open > 0 || sighting.last >= since;
+            if sighting.open > 0 {
+                sighting.last = now;
+            }
+            let current = sighting.last >= since;
             // Kept while a connection it was seen over is open, unreported
             // unless current, so that the connection closing is noticed.
             let connected = !sighting.connections.is_empty();
@@ -466,6 +473,11 @@ impl WorkerLiveness {
                     namespace: key.namespace.clone(),
                     worker_instance_id: key.instance.clone(),
                     identity: sighting.identity.clone(),
+                    seen_ago_ms: now
+                        .saturating_duration_since(sighting.last)
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(i64::MAX),
                 });
             }
             current || connected
