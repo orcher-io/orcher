@@ -25,7 +25,9 @@ use orcher_core::workflows::WorkflowExecutionService;
 use orcher_core::workflows::{CommandProcessor, JournalService};
 use orcher_events::bus::EventBusConfig;
 use orcher_proto::orcher::v1::execution_service_server::ExecutionService as ExecutionServiceTrait;
-use orcher_proto::orcher::v1::{CancelTaskExecutionRequest, FailTaskExecutionRequest, Failure};
+use orcher_proto::orcher::v1::{
+    CancelTaskExecutionRequest, CompleteTaskExecutionRequest, FailTaskExecutionRequest, Failure,
+};
 use orcher_storage::repositories::domains::{
     child_workflow::ChildWorkflowRepository, coordination::OutboxRepository,
     journal::JournalRepository, task_execution::TaskExecutionRepository,
@@ -315,6 +317,101 @@ async fn a_task_failure_is_recorded_whole_and_once() {
     assert_eq!(count(&engine.pool, TASKS, id, task_id).await - 1, retries);
 
     engine.cleanup(&[id]).await;
+}
+
+/// Whatever characters a task's failure holds, it is recorded: text
+/// Postgres cannot keep is kept with a replacement character instead.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn any_text_in_a_task_failure_is_recorded() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("task-failure-text").await;
+    let task_id = "flaky_0";
+    let token = started_task(&engine, id, &execution_id, task_id).await;
+    let mut report = fail_request(&token);
+    let failure = report.get_mut().failure.as_mut().unwrap();
+    failure.message = "bad input: a\0b".to_string();
+    failure.stack_trace = "at \0".to_string();
+    failure.failure_type = "Bad\0".to_string();
+
+    engine
+        .service
+        .fail_task_execution(report)
+        .await
+        .expect("report the failure");
+    assert_eq!(count(&engine.pool, FAILED, id, task_id).await, 1);
+    assert_eq!(count(&engine.pool, TASK_FAILED, id, task_id).await, 1);
+    let recorded: String = sqlx::query_scalar(
+        "SELECT error_message FROM task_executions \
+         WHERE workflow_id = $1 AND task_id = $2 AND status = 'failed'",
+    )
+    .bind(id)
+    .bind(task_id)
+    .fetch_one(&engine.pool)
+    .await
+    .expect("the failed attempt");
+    assert_eq!(recorded, "bad input: a\u{FFFD}b");
+
+    engine.cleanup(&[id]).await;
+}
+
+/// A task result that cannot be kept as it is (a NUL as JSON, or a raw one in
+/// bytes that are not JSON, which are kept as their text) fails the task,
+/// for good, saying why, and is never stored changed.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_result_that_cannot_be_kept_fails_the_task() {
+    let engine = Engine::new().await;
+    for (case, result) in [
+        ("json", br#"{"x":"a\u0000b","k\u0000":1}"#.to_vec()),
+        ("raw", b"raw\0bytes".to_vec()),
+    ] {
+        let (id, execution_id) = engine
+            .claimed_workflow(&format!("task-result-{case}"))
+            .await;
+        let task_id = "echo_0";
+        let token = started_task(&engine, id, &execution_id, task_id).await;
+        let refused = engine
+            .service
+            .complete_task_execution(Request::new(CompleteTaskExecutionRequest {
+                task_token: token.clone(),
+                namespace: NAMESPACE.to_string(),
+                identity: WORKER.to_string(),
+                result,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            refused.code(),
+            tonic::Code::InvalidArgument,
+            "{case}: {refused}"
+        );
+        assert!(refused.message().contains("NUL"), "{case}: {refused}");
+        assert_eq!(count(&engine.pool, FAILED, id, task_id).await, 1, "{case}");
+        assert_eq!(
+            count(&engine.pool, TASK_FAILED, id, task_id).await,
+            1,
+            "{case}"
+        );
+        let (kind, stored): (Option<String>, Option<Vec<u8>>) = sqlx::query_as(
+            "SELECT error_type, result FROM task_executions \
+             WHERE workflow_id = $1 AND task_id = $2 AND status = 'failed'",
+        )
+        .bind(id)
+        .bind(task_id)
+        .fetch_one(&engine.pool)
+        .await
+        .expect("the failed attempt");
+        assert_eq!(kind.as_deref(), Some("PayloadNotStorable"), "{case}");
+        assert!(
+            stored.is_none(),
+            "{case}: nothing of the result is kept: {stored:?}"
+        );
+        // Not retried: the same code returns the same.
+        assert_eq!(count(&engine.pool, TASKS, id, task_id).await, 1, "{case}");
+        engine.cleanup(&[id]).await;
+    }
 }
 
 #[tokio::test]
