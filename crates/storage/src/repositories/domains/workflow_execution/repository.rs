@@ -2422,14 +2422,6 @@ pub fn start_dispatch_payload(
     })
 }
 
-/// Write a new run in `tx`: its row, its first dispatch and its first journal
-/// entry. Every start writes a run through this, a single one and each of a
-/// batch's, so a column added to a run is written by both or by neither.
-///
-/// The row persists the app-generated `id` (rather than letting the database
-/// default a random one) so it is known before the write and stays the
-/// stable shard-routing key for every later operation; `shard_id` is the
-/// shard that id resolves to, `None` without a resolver.
 /// Which earlier runs of a new run's workflow id refuse it, decided as the
 /// run is written, under a lock on the id: two starts at once can't both find
 /// the id free. The unique index refuses a run while another holding the id
@@ -2438,7 +2430,8 @@ pub fn start_dispatch_payload(
 /// the start looks at the id again and names the run in its way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EarlierRuns {
-    /// No closed run refuses it.
+    /// No closed run refuses it. The id is locked all the same, so such a
+    /// run is not written between a refusing start's read and its write.
     #[default]
     Allowed,
     /// Any earlier run refuses it.
@@ -2465,6 +2458,7 @@ fn latest_earlier_run_sql() -> String {
 
 /// Refuse `execution` in `tx`, on its own database, when `earlier` says an
 /// earlier run of its workflow id is in its way. Locks the id in `tx` first,
+/// whatever `earlier` says, for every run that holds its id,
 /// so a start at the same moment waits for this one to commit and then sees
 /// its run. `elsewhere` is the latest earlier run on the id's other
 /// databases, read under [`WorkflowIdHold`], if any.
@@ -2474,7 +2468,7 @@ async fn refuse_if_earlier_runs(
     earlier: EarlierRuns,
     elsewhere: Option<&(i64, String)>,
 ) -> OrcherResult<()> {
-    if earlier == EarlierRuns::Allowed || !execution.holds_workflow_id {
+    if !execution.holds_workflow_id {
         return Ok(());
     }
     let Some(workflow_id) = execution.workflow_id.as_deref() else {
@@ -2496,6 +2490,11 @@ async fn refuse_if_earlier_runs(
     .execute(&mut **tx)
     .await
     .map_err(failed)?;
+    if earlier == EarlierRuns::Allowed {
+        // Locked all the same, so a run that allows reuse is not written
+        // between a refusing start's read and its write.
+        return Ok(());
+    }
     let here: Option<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(latest_earlier_run_sql()))
         .bind(execution.organization_id)
         .bind(&execution.namespace)
@@ -2528,6 +2527,14 @@ async fn refuse_if_earlier_runs(
     Ok(())
 }
 
+/// Write a new run in `tx`: its row, its first dispatch and its first journal
+/// entry. Every start writes a run through this, a single one and each of a
+/// batch's, so a column added to a run is written by both or by neither.
+///
+/// The row persists the app-generated `id` (rather than letting the database
+/// default a random one) so it is known before the write and stays the
+/// stable shard-routing key for every later operation; `shard_id` is the
+/// shard that id resolves to, `None` without a resolver.
 async fn insert_new_run(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     execution: &WorkflowExecution,
@@ -3650,6 +3657,20 @@ impl WorkflowExecutionRepository {
             .hold_across_databases(&executions.iter().collect::<Vec<_>>(), earlier)
             .await?;
 
+        // Every database's transaction is opened, checked and written before
+        // any commits, so a refusal on one leaves nothing on another; only a
+        // failed commit can, as above. In the order of the databases, not of
+        // the batch, so two batches never wait on each other.
+        let position = |i: usize| -> usize {
+            let pool = self.pool_for(None, executions[i].id.as_uuid());
+            self.shard_resolver
+                .get()
+                .and_then(|r| r.all_pools().iter().position(|p| std::ptr::eq(*p, pool)))
+                .unwrap_or(0)
+        };
+        let mut groups = groups;
+        groups.sort_by_key(|idxs| position(idxs[0]));
+        let mut written = Vec::with_capacity(groups.len());
         for idxs in &groups {
             // Re-resolve the pool from the first execution in this group.
             let pool = self.pool_for(None, executions[idxs[0]].id.as_uuid());
@@ -3659,11 +3680,7 @@ impl WorkflowExecutionRepository {
 
             // The ids locked in one order, so two batches never wait on each
             // other.
-            let mut checked: Vec<usize> = idxs
-                .iter()
-                .copied()
-                .filter(|&i| earlier.get(i).copied().unwrap_or_default() != EarlierRuns::Allowed)
-                .collect();
+            let mut checked: Vec<usize> = idxs.clone();
             checked.sort_by(|&a, &b| {
                 let key = |e: &WorkflowExecution| {
                     (
@@ -3678,7 +3695,7 @@ impl WorkflowExecutionRepository {
                 refuse_if_earlier_runs(
                     &mut tx,
                     &executions[i],
-                    earlier[i],
+                    earlier.get(i).copied().unwrap_or_default(),
                     hold.as_ref()
                         .and_then(|h| h.elsewhere.get(&executions[i].execution_id)),
                 )
@@ -3705,14 +3722,14 @@ impl WorkflowExecutionRepository {
 
                 ordered[i] = Some((created, task_id));
             }
-
+            written.push((tx, idxs[0]));
+        }
+        for (tx, first) in written {
             // One COMMIT per pool group.
             tx.commit().await.map_err(|e| {
                 OrcherError::internal(format!("Failed to commit batch transaction: {}", e))
             })?;
-            if let Some(&first) = idxs.first() {
-                self.outbox_written(executions[first].id.as_uuid());
-            }
+            self.outbox_written(executions[first].id.as_uuid());
         }
         if let Some(hold) = hold {
             // Only lets the ids go: the runs are written.
