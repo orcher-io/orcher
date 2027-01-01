@@ -99,7 +99,9 @@ use std::time::{Duration, Instant};
 use orcher_common::OrcherResult;
 use orcher_storage::repositories::domains::matching::PgMatchingStore;
 use orcher_storage::repositories::domains::task_execution::TaskExecutionRepository;
-use orcher_storage::repositories::domains::worker::{LapsedInstance, WorkerInstanceRepository};
+use orcher_storage::repositories::domains::worker::{
+    AskingEngine, LapsedInstance, WorkerInstanceRepository,
+};
 use orcher_storage::repositories::domains::workflow_execution::WorkflowExecutionRepository;
 use tracing::{debug, info, warn};
 
@@ -169,7 +171,20 @@ struct Recording {
     since: Instant,
     /// Since when every record has succeeded, if the last one did.
     watching_since: Option<Instant>,
+    /// Whether the connections recorded for this engine before it started
+    /// have been removed.
+    connections_cleared: bool,
+    /// When the connections recorded for stopped engines were last removed.
+    stopped_cleared_at: Option<Instant>,
 }
+
+/// How long an engine goes without a heartbeat before the connections it
+/// recorded are removed. They stop counting once its heartbeat is stale;
+/// this only keeps the table from growing.
+const CLEAR_CONNECTIONS_OF_ENGINES_STOPPED_FOR: Duration = Duration::from_secs(600);
+
+/// How often the connections of stopped engines are looked for.
+const CLEAR_STOPPED_EVERY: Duration = Duration::from_secs(60);
 
 /// Where tasks are claimed, where their state is, and who to tell when one
 /// is offered again.
@@ -191,6 +206,11 @@ pub struct LapsedWorkerClaims {
     settings: LivenessSettings,
     releasing: bool,
     disconnect_grace: Option<Duration>,
+    /// This engine, when it records which processes are connected to it.
+    engine: Option<AskingEngine>,
+    /// Held while connection changes are written, so that two writes of one
+    /// process's changes never land out of order.
+    connection_writes: tokio::sync::Mutex<()>,
     recording: Mutex<Recording>,
 }
 
@@ -215,9 +235,13 @@ impl LapsedWorkerClaims {
             settings,
             releasing: true,
             disconnect_grace: None,
+            engine: None,
+            connection_writes: tokio::sync::Mutex::new(()),
             recording: Mutex::new(Recording {
                 since: Instant::now(),
                 watching_since: None,
+                connections_cleared: false,
+                stopped_cleared_at: None,
             }),
         }
     }
@@ -351,6 +375,78 @@ impl LapsedWorkerClaims {
         self
     }
 
+    /// Record, as the engine `node_id`, which processes have a connection
+    /// open to this engine, and count a process another engine records as
+    /// connected, while that engine's heartbeat is no older than
+    /// `live_within`, as alive when this one's connections to it close.
+    /// Without it, a process is judged by sightings alone, which another
+    /// engine writes only every refresh.
+    pub fn with_engine(mut self, node_id: impl Into<String>, live_within: Duration) -> Self {
+        self.engine = Some(AskingEngine {
+            node_id: node_id.into(),
+            live_within_secs: live_within.as_secs_f64(),
+        });
+        self
+    }
+
+    /// Write which processes' first connection to this engine opened, and
+    /// whose last closed, since the last write. The first write removes what
+    /// was recorded for this engine before it started.
+    pub async fn record_connections(&self) -> OrcherResult<()> {
+        let Some(engine) = &self.engine else {
+            return Ok(());
+        };
+        let _writing = self.connection_writes.lock().await;
+        if !self.lock().connections_cleared {
+            self.instances.clear_connections_of(&engine.node_id).await?;
+            self.lock().connections_cleared = true;
+        }
+        let (opened, closed) = self.liveness.take_connection_changes();
+        if opened.is_empty() && closed.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self
+            .instances
+            .record_connections(&engine.node_id, &opened, &closed)
+            .await
+        {
+            self.liveness.restore_connection_changes(opened, closed);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Remove, at most every minute, the connections recorded for engines
+    /// stopped a while.
+    async fn clear_connections_of_stopped_engines(&self) {
+        if self.engine.is_none() {
+            return;
+        }
+        {
+            let mut recording = self.lock();
+            if recording
+                .stopped_cleared_at
+                .is_some_and(|at| at.elapsed() < CLEAR_STOPPED_EVERY)
+            {
+                return;
+            }
+            recording.stopped_cleared_at = Some(Instant::now());
+        }
+        match self
+            .instances
+            .clear_connections_of_stopped_engines(
+                CLEAR_CONNECTIONS_OF_ENGINES_STOPPED_FOR.as_secs_f64(),
+            )
+            .await
+        {
+            Ok(0) => {}
+            Ok(removed) => debug!(removed, "Removed the worker connections of stopped engines"),
+            Err(e) => {
+                debug!(error = %e, "Could not remove the worker connections of stopped engines")
+            }
+        }
+    }
+
     /// The settings this runs under.
     pub fn settings(&self) -> LivenessSettings {
         self.settings
@@ -359,6 +455,11 @@ impl LapsedWorkerClaims {
     /// Write the processes seen polling this engine since the last record.
     /// Returns how many.
     pub async fn record(&self) -> OrcherResult<usize> {
+        // Kept apart from the sightings: a failed write of these is tried
+        // again on the next record, and holds nothing back.
+        if let Err(e) = self.record_connections().await {
+            warn!(error = %e, "Could not record which worker processes are connected here");
+        }
         let began = Instant::now();
         let since = self.lock().since;
         let seen = self.liveness.take_seen(since);
@@ -490,7 +591,10 @@ impl LapsedWorkerClaims {
                 )
             })
             .collect();
-        let gone = self.instances.not_seen_since(&candidates).await?;
+        let gone = self
+            .instances
+            .not_seen_since(&candidates, self.engine.as_ref())
+            .await?;
         // Either released below or alive on another engine: not looked at
         // again from here unless it polls here again.
         for process in &due {
@@ -561,6 +665,7 @@ impl LapsedWorkerClaims {
 
     /// Record, then sweep: one tick of [`run`](Self::run).
     pub async fn tick(&self) -> LapsedSwept {
+        self.clear_connections_of_stopped_engines().await;
         if let Err(e) = self.record().await {
             warn!(error = %e, "Could not record the worker processes seen polling");
             return LapsedSwept::default();
@@ -608,6 +713,11 @@ impl LapsedWorkerClaims {
                     let grace = self.disconnect_grace.unwrap_or_default();
                     let at = tokio::time::Instant::now() + grace;
                     check_at = Some(check_at.map_or(at, |c| c.min(at)));
+                    // Told at once, so that another engine whose connection
+                    // from the process closed too finds none left here.
+                    if let Err(e) = self.record_connections().await {
+                        debug!(error = %e, "Could not record a worker process disconnected here");
+                    }
                 }
                 _ = self.liveness.reconnected(), if watching => {
                     if let Err(e) = self.record().await {
