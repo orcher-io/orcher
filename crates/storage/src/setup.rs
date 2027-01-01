@@ -103,7 +103,8 @@ use crate::migrations::sql::postgres::{
     V124_JOURNAL_SEND_LOOKUP, V125_JOURNAL_RUN_STATISTICS, V126_ACTOR_KEY_HOLDERS,
     V127_DATABASE_LAYOUTS, V128_DATABASE_LIST_NUMBERS, V129_ACTOR_TAKERS_GONE,
     V130_JOURNAL_LAST_UPDATE_COMPLETED, V131_EVENT_SEND_ORDER, V132_UNFINISHED_COMPLETIONS,
-    V133_QUESTION_ANSWERS, V134_HELD_RUNS_OUT_OF_CLAIMS, V136_ACTOR_HEARTBEAT_INTERVALS,
+    V133_QUESTION_ANSWERS, V134_HELD_RUNS_OUT_OF_CLAIMS, V135_JOURNAL_UPDATE_COMPLETED_BY_ID,
+    V136_ACTOR_HEARTBEAT_INTERVALS,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -1048,6 +1049,11 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 134,
             description: "held_runs_out_of_claims",
             sql: V134_HELD_RUNS_OUT_OF_CLAIMS,
+        },
+        MigrationDef {
+            version: 135,
+            description: "journal_update_completed_by_id",
+            sql: V135_JOURNAL_UPDATE_COMPLETED_BY_ID,
         },
         MigrationDef {
             version: 136,

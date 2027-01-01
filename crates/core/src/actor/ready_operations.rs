@@ -498,6 +498,21 @@ fn taken_from_row(row: ReadyOperationRow) -> Taken {
 /// announcement of an offer was missed.
 const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(1);
 
+/// How long the record of the operation an actor instance last took is kept
+/// once no live worker holds it: far past the time an operation may run (its
+/// completion timeout is 5 minutes), so no earlier operation on the instance
+/// is still writing when it goes.
+const HOLDERS_KEPT_FOR: Duration = Duration::from_secs(3600);
+
+/// A worker not heard from for this long holds no actor operation, for the
+/// sweep of those records: well past the time after which its operations
+/// are failed (twice its heartbeat timeout).
+const HOLDER_WORKER_SILENT_FOR: Duration = Duration::from_secs(600);
+
+/// Records deleted by one statement of that sweep, and statements per sweep.
+const HOLDER_BATCH: i64 = 1000;
+const HOLDER_BATCHES_PER_SWEEP: usize = 20;
+
 /// Admitted operations kept in the database, where a poll on any engine
 /// claims them.
 pub struct DbReadyOperations {
@@ -537,6 +552,29 @@ impl DbReadyOperations {
     /// Returns how many were deleted.
     pub async fn forget_gone_owners(&self) -> OrcherResult<u64> {
         self.repository.forget_all_but(&self.live_owners()).await
+    }
+
+    /// Forget the records of the operation each actor instance last took
+    /// whose holder is gone, in batches: see
+    /// `ActorReadyOperationRepository::forget_abandoned_holders`. Returns how
+    /// many were forgotten.
+    pub async fn forget_abandoned_holders(&self) -> OrcherResult<u64> {
+        let mut forgotten = 0;
+        for _ in 0..HOLDER_BATCHES_PER_SWEEP {
+            let batch = self
+                .repository
+                .forget_abandoned_holders(
+                    HOLDERS_KEPT_FOR.as_secs_f64(),
+                    HOLDER_WORKER_SILENT_FOR.as_secs_f64(),
+                    HOLDER_BATCH,
+                )
+                .await?;
+            forgotten += batch;
+            if batch < HOLDER_BATCH as u64 {
+                break;
+            }
+        }
+        Ok(forgotten)
     }
 
     /// The nodes whose offers may be handed out: the live ones, and this one,

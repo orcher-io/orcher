@@ -538,6 +538,74 @@ impl ActorReadyOperationRepository {
         Ok(marked)
     }
 
+    /// Delete up to `batch` records of the operation each actor instance
+    /// last took (V126) whose holder is gone: taken over `kept_for_secs`
+    /// ago, by an operation no live worker holds. A worker holds it while
+    /// the operation's taker is recorded, not seen gone, and its worker, or
+    /// the registration it drains under, has heartbeated within
+    /// `worker_silent_secs`. A record the claim of the instance's next
+    /// operation, or a state write, holds is passed over (`SKIP LOCKED`) and
+    /// read again under its lock, so one taken meanwhile is never deleted.
+    /// Returns how many were deleted.
+    ///
+    /// Without this a record stayed until its instance took another
+    /// operation, so the table grew with every instance ever used. An
+    /// instance with no record accepts its next operation's writes as one
+    /// whose holder is that operation does; `kept_for_secs` is far past the
+    /// time an operation may run, so no older operation is still writing.
+    pub async fn forget_abandoned_holders(
+        &self,
+        kept_for_secs: f64,
+        worker_silent_secs: f64,
+        batch: i64,
+    ) -> OrcherResult<u64> {
+        let abandoned = |h: &str| {
+            format!(
+                "{h}.taken_at < NOW() - make_interval(secs => $1) \
+                 AND NOT EXISTS ( \
+                     SELECT 1 FROM actor_operation_takers t \
+                     WHERE t.operation_id = {h}.operation_id \
+                       AND t.gone_at IS NULL \
+                       AND (EXISTS ( \
+                               SELECT 1 FROM actor_services s \
+                               WHERE s.organization_id = t.organization_id \
+                                 AND s.service_id = t.service_id \
+                                 AND s.last_heartbeat > NOW() - make_interval(secs => $2)) \
+                            OR EXISTS ( \
+                               SELECT 1 FROM actor_draining_registrations d \
+                               WHERE d.organization_id = t.organization_id \
+                                 AND d.service_id = t.service_id \
+                                 AND d.registration_id = t.registration_id \
+                                 AND d.last_heartbeat > NOW() - make_interval(secs => $2))))"
+            )
+        };
+        // The rows chosen once, as an array of their addresses, and planned
+        // on every call: a plan kept from while the tables were small reads
+        // the whole table against the chosen addresses, holding their locks.
+        let sql = format!(
+            "DELETE FROM actor_key_holders h \
+             WHERE h.ctid = ANY(ARRAY( \
+                     SELECT c.ctid FROM actor_key_holders c \
+                     WHERE {chosen} \
+                     LIMIT $3 \
+                     FOR UPDATE SKIP LOCKED)) \
+               AND {locked}",
+            chosen = abandoned("c"),
+            locked = abandoned("h"),
+        );
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .persistent(false)
+            .bind(kept_for_secs)
+            .bind(worker_silent_secs)
+            .bind(batch)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!("Failed to forget abandoned actor key holders: {e}"))
+            })?;
+        Ok(deleted.rows_affected())
+    }
+
     /// Delete every operation `owner_node` offered: no one there waits for
     /// them any more.
     pub async fn forget_owner(&self, owner_node: &str) -> OrcherResult<u64> {
