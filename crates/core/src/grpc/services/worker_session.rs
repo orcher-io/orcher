@@ -490,14 +490,14 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         held: &[String],
     ) -> Result<usize, Status>;
 
-    /// Count the worker process as polling `task_queue` for `kind` until the
-    /// returned presence is dropped.
+    /// Count the worker process as polling `queue` (a task queue, and what
+    /// for) until the returned presence is dropped; with no queue, as polling
+    /// none, for a session that serves actor operations.
     fn presence(
         &self,
         caller: &Caller,
         hello: &SessionHello,
-        task_queue: &str,
-        kind: PollKind,
+        queue: Option<(&str, PollKind)>,
     ) -> Option<PollPresence>;
 
     /// The session was ended because its credential no longer holds: its
@@ -996,19 +996,28 @@ impl Delivery for Engine {
         &self,
         caller: &Caller,
         hello: &SessionHello,
-        task_queue: &str,
-        kind: PollKind,
+        queue: Option<(&str, PollKind)>,
     ) -> Option<PollPresence> {
         let connection = caller.request(()).remote_addr();
-        self.execution.worker_liveness().polling(
-            caller.organization_id(),
-            &hello.namespace,
-            task_queue,
-            kind,
-            &hello.worker_instance_id,
-            &hello.identity,
-            connection,
-        )
+        let liveness = self.execution.worker_liveness();
+        match queue {
+            Some((task_queue, kind)) => liveness.polling(
+                caller.organization_id(),
+                &hello.namespace,
+                task_queue,
+                kind,
+                &hello.worker_instance_id,
+                &hello.identity,
+                connection,
+            ),
+            None => liveness.present(
+                caller.organization_id(),
+                &hello.namespace,
+                &hello.worker_instance_id,
+                &hello.identity,
+                connection,
+            ),
+        }
     }
 
     fn handed_work(&self, caller: &Caller, hello: &SessionHello) {
@@ -2440,6 +2449,18 @@ where
             return Err(Status::cancelled("the worker went away"));
         }
         session_metrics::record_session_opened(resumed);
+        // A session serving actors polls no queue for them: it counts as
+        // present for as long as it is open, so that a live process serving
+        // only actors is not taken for gone, and resumes as others do.
+        let presences: Vec<PollPresence> = shared
+            .actor_registration()
+            .and_then(|_| {
+                shared
+                    .delivery
+                    .presence(&shared.caller, &shared.hello, None)
+            })
+            .into_iter()
+            .collect();
         Ok(Self {
             shared,
             inbound,
@@ -2447,7 +2468,7 @@ where
             registered: false,
             ledgers: HashMap::new(),
             asked_elsewhere: 0,
-            presences: Vec::new(),
+            presences,
             serving: JoinSet::new(),
             replies: JoinSet::new(),
             draining: false,
@@ -3022,8 +3043,7 @@ where
                     self.shared.delivery.presence(
                         &self.shared.caller,
                         &self.shared.hello,
-                        &key.1,
-                        poll_kind,
+                        Some((&key.1, poll_kind)),
                     )
                 }) {
                     self.presences.push(presence);

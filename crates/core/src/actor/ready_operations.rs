@@ -79,6 +79,19 @@ pub trait ReadyOperations: Send + Sync {
     /// when a worker took it, or it is not known.
     async fn withdraw(&self, operation_id: &str) -> bool;
 
+    /// Record, for the other engines, that the workers `written` poll over a
+    /// connection open to this engine, and that `closed` have none left
+    /// here, for [`mark_gone`](Self::mark_gone) on those engines to tell a
+    /// worker that went on through this one from one that is gone. Nothing
+    /// to do where there are no other engines.
+    async fn record_connections(
+        &self,
+        _written: &[ActorTaker],
+        _closed: &[ActorTaker],
+    ) -> OrcherResult<()> {
+        Ok(())
+    }
+
     /// Record that `taker`, whose every connection to this engine closed
     /// `disconnected` ago, and that has not heartbeated for `quiet` either,
     /// has gone: the operations this engine's polls took for it will get no
@@ -513,6 +526,16 @@ const HOLDER_WORKER_SILENT_FOR: Duration = Duration::from_secs(600);
 const HOLDER_BATCH: i64 = 1000;
 const HOLDER_BATCHES_PER_SWEEP: usize = 20;
 
+/// How recently an engine must have written which actor workers poll over
+/// its connections to count as keeping those records. Engines write them
+/// every two seconds.
+const CONNECTIONS_RECORDED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long an engine goes without a heartbeat before the actor worker
+/// connections it recorded are removed. They stop counting as soon as it
+/// leaves the live set; this only keeps the table from growing.
+const CLEAR_CONNECTIONS_OF_ENGINES_STOPPED_FOR: Duration = Duration::from_secs(600);
+
 /// Admitted operations kept in the database, where a poll on any engine
 /// claims them.
 pub struct DbReadyOperations {
@@ -520,6 +543,9 @@ pub struct DbReadyOperations {
     membership: Arc<dyn Membership>,
     /// Woken when any engine offers an operation.
     offered: Arc<Notify>,
+    /// Whether the connections recorded for this engine before it started
+    /// have been removed.
+    connections_cleared: std::sync::atomic::AtomicBool,
 }
 
 impl DbReadyOperations {
@@ -545,7 +571,18 @@ impl DbReadyOperations {
             repository,
             membership,
             offered,
+            connections_cleared: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Remove at most a batch of the actor worker connections recorded by
+    /// engines stopped a while. Returns how many.
+    pub async fn forget_connections_of_stopped_engines(&self) -> OrcherResult<u64> {
+        self.repository
+            .clear_taker_connections_of_stopped_engines(
+                CLEAR_CONNECTIONS_OF_ENGINES_STOPPED_FOR.as_secs_f64(),
+            )
+            .await
     }
 
     /// Delete the operations offered by nodes that have left the cluster.
@@ -732,6 +769,36 @@ impl ReadyOperations for DbReadyOperations {
         }
     }
 
+    async fn record_connections(
+        &self,
+        written: &[ActorTaker],
+        closed: &[ActorTaker],
+    ) -> OrcherResult<()> {
+        use std::sync::atomic::Ordering;
+        let key = |t: &ActorTaker| {
+            (
+                t.organization_id,
+                t.service_id.clone(),
+                t.registration_id.clone(),
+            )
+        };
+        let written: Vec<_> = written.iter().map(key).collect();
+        let closed: Vec<_> = closed.iter().map(key).collect();
+        let clear = !self.connections_cleared.load(Ordering::Acquire);
+        self.repository
+            .record_taker_connections(
+                self.membership.this_node().as_str(),
+                &written,
+                &closed,
+                clear,
+            )
+            .await?;
+        if clear {
+            self.connections_cleared.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     async fn mark_gone(&self, taker: &ActorTaker, disconnected: Duration, quiet: Duration) -> u64 {
         match self
             .repository
@@ -742,6 +809,8 @@ impl ReadyOperations for DbReadyOperations {
                 &taker.registration_id,
                 disconnected.as_secs_f64(),
                 quiet.as_secs_f64(),
+                &self.live_owners(),
+                CONNECTIONS_RECORDED_WITHIN.as_secs_f64(),
             )
             .await
         {

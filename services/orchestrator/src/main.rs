@@ -2650,20 +2650,49 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             .saturating_mul(2);
         let disconnect_grace = (config.worker_liveness.disconnect_grace_ms > 0)
             .then(|| Duration::from_millis(config.worker_liveness.disconnect_grace_ms));
+        // With the operations in the database, the engines of the cluster
+        // record which workers poll over their connections, so that one
+        // whose connections to an engine closed is known to have gone on
+        // through another, rather than waiting out a heartbeat window.
+        let shared_ready = actor_ready.clone().filter(|_| disconnect_grace.is_some());
+        let polls = actor_router.poll_connections();
         if disconnect_grace.is_some() {
-            let polls = actor_router.poll_connections();
             polls.enable();
+            if shared_ready.is_some() {
+                polls.tell_connections();
+            }
+            let closed = polls.clone();
             execution_service
                 .worker_liveness()
-                .on_connection_closed(Arc::new(move |peer| polls.connection_closed(peer)));
+                .on_connection_closed(Arc::new(move |peer| closed.connection_closed(peer)));
         }
         let mut stop = shutdown.subscribe();
         engine_loops.spawn("lost actor operations", async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             interval.tick().await;
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
+                    // Told at once, so that another engine whose connection
+                    // from the worker closed finds it here.
+                    _ = polls.changed(), if shared_ready.is_some() => {
+                        if let Err(e) = router.record_poll_connections(false).await {
+                            debug!(error = %e, "Could not record which actor workers are connected here");
+                        }
+                    }
                     _ = interval.tick() => {
+                        ticks += 1;
+                        if let Some(ready) = &shared_ready {
+                            if let Err(e) = router.record_poll_connections(true).await {
+                                warn!(error = %e, "Could not record which actor workers are connected here");
+                            }
+                            // About once a minute.
+                            if ticks % 30 == 0 {
+                                if let Err(e) = ready.forget_connections_of_stopped_engines().await {
+                                    debug!(error = %e, "Could not remove the actor worker connections of stopped engines");
+                                }
+                            }
+                        }
                         if let Some(grace) = disconnect_grace {
                             let marked = router
                                 .mark_gone_workers(grace, ACTOR_WORKER_QUIET)
