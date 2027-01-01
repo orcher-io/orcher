@@ -92,10 +92,11 @@ struct QueueSighting {
 struct Sighting {
     /// Polls from the process open on this engine now.
     open: usize,
-    /// When it was last seen here: when one of its polls began, or when a
-    /// record found one open. Not when one ended: a poll ends when the
-    /// process hangs up too, and one relayed by another engine ends when that
-    /// engine lets it go, long after the process may have gone.
+    /// When it was last seen here: when one of its polls began or handed it
+    /// work, or when a record found one open. Not when one merely ended: a
+    /// poll ends when the process hangs up too, and one relayed by another
+    /// engine ends when that engine lets it go, after the process may have
+    /// gone.
     last: Instant,
     /// The identity it last polled under.
     identity: String,
@@ -170,6 +171,16 @@ pub struct PollPresence {
     liveness: Arc<WorkerLiveness>,
     key: Key,
     queue: QueueKey,
+}
+
+impl PollPresence {
+    /// The poll handed out work: the process was seen now, as it claimed it.
+    /// What it claims until it is next recorded is judged by this.
+    pub fn handed_work(&self) {
+        if let Some(mut sighting) = self.liveness.seen.get_mut(&self.key) {
+            sighting.last = Instant::now();
+        }
+    }
 }
 
 impl Drop for PollPresence {
@@ -522,6 +533,39 @@ impl WorkerLiveness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A poll that hands out work is a sighting when it does; one that is
+    /// dropped or ends empty is not, since a poll ends when its process hangs
+    /// up too.
+    #[test]
+    fn a_poll_that_hands_out_work_is_a_sighting_and_one_that_ends_is_not() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        let handing = liveness.polling(None, "default", "q", PollKind::Task, "p", "w", None);
+        let ending = liveness.polling(None, "default", "q", PollKind::Task, "e", "w", None);
+        // Recorded with their polls open: seen now.
+        let seen = liveness.take_seen(Instant::now());
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|s| s.seen_ago_ms == 0));
+
+        std::thread::sleep(Duration::from_millis(60));
+        let recorded = Instant::now();
+        std::thread::sleep(Duration::from_millis(60));
+        handing.as_ref().expect("tracked").handed_work();
+        drop(handing);
+        drop(ending);
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Only the one that handed out work was seen since the record, and
+        // then, not when its poll ended or now.
+        let seen = liveness.take_seen(recorded);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].worker_instance_id, "p");
+        assert!(
+            (50..1_000).contains(&seen[0].seen_ago_ms),
+            "seen {} ms before the record",
+            seen[0].seen_ago_ms
+        );
+    }
 
     #[test]
     fn a_queue_is_reported_with_its_poller_while_polled_and_once_after() {
