@@ -2970,10 +2970,29 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             ttl: Duration::from_secs(config.security.api_key_cache_ttl_secs),
             max_entries: config.security.api_key_cache_max_entries,
         };
-        let tokens: Option<Arc<dyn Authenticator>> = config.security.oidc.clone().map(|oidc| {
+        let provider: Option<Arc<OidcAuthenticator>> = config.security.oidc.clone().map(|oidc| {
             info!(issuer = %oidc.issuer, audience = %oidc.audience, "Accepting OIDC tokens");
-            Arc::new(OidcAuthenticator::new(oidc)) as Arc<dyn Authenticator>
+            let provider = Arc::new(OidcAuthenticator::new(oidc));
+            // Its keys are fetched again within the age the provider gives
+            // them, also while no token arrives.
+            OidcAuthenticator::spawn_refresh(&provider);
+            provider
         });
+        let tokens: Option<Arc<dyn Authenticator>> = provider
+            .clone()
+            .map(|provider| provider as Arc<dyn Authenticator>);
+        // A key the provider withdraws or changes no longer vouches for the
+        // callers remembered with it, nor for open sessions.
+        let follow_provider = |cached: &Arc<CachedAuthenticator>| {
+            if let Some(provider) = &provider {
+                let cached = Arc::downgrade(cached);
+                provider.on_keys_withdrawn(Arc::new(move || {
+                    if let Some(cached) = cached.upgrade() {
+                        cached.check_everyone_again();
+                    }
+                }));
+            }
+        };
         // Unset, a deployment serves one tenant. Refused when its own data
         // says it serves several: then every caller without an organization
         // would see every tenant's runs.
@@ -2983,10 +3002,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         }
 
         let authenticator: Arc<dyn Authenticator> = match &auth_mode {
-            AuthMode::Oidc => Arc::new(CachedAuthenticator::with_config(
-                tokens.clone().expect("validated: oidc mode has a provider"),
-                cache.clone(),
-            )),
+            AuthMode::Oidc => {
+                let cached = Arc::new(CachedAuthenticator::with_config(
+                    tokens.clone().expect("validated: oidc mode has a provider"),
+                    cache.clone(),
+                ));
+                follow_provider(&cached);
+                cached
+            }
             AuthMode::ApiKey | AuthMode::ApiKeyAndMtls => {
                 // Keys live in the `api_keys` table of the primary database.
                 warn_of_unscoped_keys(&pool).await;
@@ -2997,6 +3020,7 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
                     None => keys,
                 };
                 let cached = Arc::new(CachedAuthenticator::with_config(accepted, cache.clone()));
+                follow_provider(&cached);
                 // A key revoked anywhere is forgotten here at once, rather
                 // than accepted until its cache entry expires.
                 orcher_core::auth::keys::follow_revocations(pool.clone(), cached.clone());

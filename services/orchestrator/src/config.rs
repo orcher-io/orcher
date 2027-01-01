@@ -2336,6 +2336,7 @@ mod section_defaults {
             organization_claim: Some("org_id".into()),
             scopes_claim: None,
             leeway_secs: 60,
+            stale_keys_secs: 3600,
         };
         let mut config = OrchestratorConfig::default();
         config.security.auth_mode = super::AuthMode::Oidc;

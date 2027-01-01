@@ -131,6 +131,14 @@ impl CachedAuthenticator {
         self.forgotten.fetch_add(1, Ordering::SeqCst);
         self.cache.invalidate_all();
     }
+
+    /// Forget every caller, and have every open session check its
+    /// credential again now: what vouched for the credentials may have
+    /// changed, as when an identity provider withdraws a signing key.
+    pub fn check_everyone_again(&self) {
+        self.invalidate_all();
+        self.signals.everyone();
+    }
 }
 
 #[async_trait]

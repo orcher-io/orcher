@@ -275,6 +275,7 @@ collect_every_secs = 900
 # audience = "orcher"                              # must be in the tokens' `aud`
 # organization_claim = "org_id"                    # claim naming the caller's organization
 # leeway_secs = 60                                 # allowed clock difference
+# stale_keys_secs = 3600                           # keys used this long after the last fetch that worked
 #
 # TLS for the gRPC API. With auth_mode = "mtls" or "api-key-and-mtls" the
 # client certificate is the credential, so require_client_cert must be true and

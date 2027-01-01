@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 /// Which identity provider to trust, and how to read its tokens.
@@ -44,10 +44,19 @@ pub struct OidcConfig {
     /// token's expiry and not-before times, in seconds.
     #[serde(default = "default_leeway_secs")]
     pub leeway_secs: u64,
+    /// How long the provider's keys are still used after they could last be
+    /// fetched, while fetching them fails, in seconds. Past it, callers are
+    /// told to try again (`UNAVAILABLE`), never that their token is bad.
+    #[serde(default = "default_stale_keys_secs")]
+    pub stale_keys_secs: u64,
 }
 
 fn default_leeway_secs() -> u64 {
     60
+}
+
+fn default_stale_keys_secs() -> u64 {
+    60 * 60
 }
 
 /// Asymmetric algorithms only: a token signed with a shared secret could be
@@ -75,8 +84,24 @@ const MIN_REFETCH: Duration = Duration::from_secs(30);
 /// is asked again sooner.
 const MIN_REFETCH_WITHOUT_KEYS: Duration = Duration::from_secs(5);
 
+/// How long the provider's keys are held before they are fetched again, at
+/// least, at most, and when the provider says nothing (its `Cache-Control`
+/// `max-age`): a key the provider withdraws is no longer trusted once this
+/// has passed.
+const MIN_KEYS_AGE: Duration = Duration::from_secs(5 * 60);
+const MAX_KEYS_AGE: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_KEYS_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// How often the background refresh looks at the keys' age, at most.
+#[cfg(not(test))]
+const REFRESH_LOOK: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const REFRESH_LOOK: Duration = Duration::from_millis(200);
+
+/// The age of the provider's keys, as this engine holds them.
+const KEYS_AGE_METRIC: &str = "orcher_oidc_keys_age_seconds";
+
 /// The provider's published keys, and the last attempt to fetch them.
-#[derive(Default)]
 struct Keys {
     /// The keys last fetched, if any fetch has succeeded.
     set: Option<JwkSet>,
@@ -86,7 +111,61 @@ struct Keys {
     /// token whose key is not held may be signed with a key the provider has
     /// since published, so it is answered "try again", not refused.
     failed: bool,
+    /// When a fetch last succeeded.
+    fetched_at: Option<Instant>,
+    /// How long the keys fetched then are held before they are fetched
+    /// again.
+    max_age: Duration,
+    /// Whether refreshing has been failing since it last worked: warned of
+    /// once, and once more when it works again.
+    failing: bool,
 }
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            set: None,
+            attempted_at: None,
+            failed: false,
+            fetched_at: None,
+            max_age: DEFAULT_KEYS_AGE,
+            failing: false,
+        }
+    }
+}
+
+/// The `max-age` a `Cache-Control` header gives, kept between
+/// [`MIN_KEYS_AGE`] and [`MAX_KEYS_AGE`]; [`DEFAULT_KEYS_AGE`] without one.
+fn keys_age(cache_control: Option<&str>) -> Duration {
+    cache_control
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .filter_map(|directive| directive.trim().strip_prefix("max-age="))
+        .find_map(|secs| secs.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_KEYS_AGE)
+        .clamp(MIN_KEYS_AGE, MAX_KEYS_AGE)
+}
+
+/// Whether `new` leaves out, or changes, a key `old` held: a token signed
+/// with it may be one the provider no longer vouches for.
+fn withdraws_a_key(old: &JwkSet, new: &JwkSet) -> bool {
+    let new: Vec<serde_json::Value> = new
+        .keys
+        .iter()
+        .filter_map(|jwk| serde_json::to_value(jwk).ok())
+        .collect();
+    old.keys.iter().any(|jwk| {
+        serde_json::to_value(jwk)
+            .map(|held| !new.contains(&held))
+            .unwrap_or(true)
+    })
+}
+
+/// Called when the provider has withdrawn or changed a key this engine held:
+/// callers identified with it are to be forgotten, and open sessions are to
+/// check their credential again.
+pub type KeysWithdrawn = Arc<dyn Fn() + Send + Sync>;
 
 /// Accepts access tokens the configured provider issued for this engine.
 ///
@@ -101,8 +180,11 @@ pub struct OidcAuthenticator {
     /// whose key is held is checked while the provider is slow.
     keys: RwLock<Keys>,
     /// Held across a fetch, so tokens with a key not held at the same time
-    /// wait for one fetch instead of each starting its own.
+    /// wait for one fetch instead of each starting its own, and so does the
+    /// background refresh.
     refresh: Mutex<()>,
+    /// Told when a held key is withdrawn or changed.
+    withdrawn: std::sync::OnceLock<KeysWithdrawn>,
 }
 
 impl OidcAuthenticator {
@@ -117,12 +199,137 @@ impl OidcAuthenticator {
             http,
             keys: RwLock::new(Keys::default()),
             refresh: Mutex::new(()),
+            withdrawn: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Call `withdrawn` each time a fetch finds that the provider withdrew
+    /// or changed a key this engine held. Set once.
+    pub fn on_keys_withdrawn(&self, withdrawn: KeysWithdrawn) {
+        let _ = self.withdrawn.set(withdrawn);
+    }
+
+    /// Fetch the provider's keys again before they are held longer than the
+    /// provider allows, for as long as `this` is used, whether or not tokens
+    /// arrive: a key the provider withdrew is then no longer trusted within
+    /// that age. Also keeps [`KEYS_AGE_METRIC`].
+    pub fn spawn_refresh(this: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let this = Arc::downgrade(this);
+        tokio::spawn(async move {
+            loop {
+                let Some(authenticator) = this.upgrade() else {
+                    return;
+                };
+                let wait = authenticator.refresh_in().await;
+                if wait.is_zero() {
+                    authenticator.refresh_for(None).await;
+                }
+                let age = authenticator.keys.read().await.fetched_at;
+                metrics::gauge!(KEYS_AGE_METRIC)
+                    .set(age.map_or(f64::NAN, |at| at.elapsed().as_secs_f64()));
+                let wait = authenticator.refresh_in().await.min(REFRESH_LOOK);
+                drop(authenticator);
+                tokio::time::sleep(wait.max(Duration::from_millis(100))).await;
+            }
+        })
+    }
+
+    /// How long until the keys are to be fetched again: three quarters
+    /// into their age after a fetch that worked, and after the wait between
+    /// attempts after one that failed.
+    async fn refresh_in(&self) -> Duration {
+        let keys = self.keys.read().await;
+        let due = match (keys.failed, keys.fetched_at, keys.attempted_at) {
+            (false, Some(at), _) => at + keys.max_age * 3 / 4,
+            (_, _, None) => return Duration::ZERO,
+            (_, held, Some(at)) => {
+                at + if held.is_some() {
+                    MIN_REFETCH
+                } else {
+                    MIN_REFETCH_WITHOUT_KEYS
+                }
+            }
+        };
+        due.saturating_duration_since(Instant::now())
+    }
+
+    /// Fetch the keys now, after any fetch under way. With `missing`, the
+    /// key a token names, only if that fetch did not bring it and none was
+    /// attempted too recently. Whether this call fetched.
+    async fn refresh_for(&self, missing: Option<Option<&str>>) -> bool {
+        let _refreshing = self.refresh.lock().await;
+        if let Some(kid) = missing {
+            // A fetch that ran while this one waited has the keys it would
+            // have fetched, or failed just now.
+            if matches!(self.held_key(kid).await, Ok(Some(_))) || self.attempted_recently().await {
+                return false;
+            }
+        }
+        {
+            let mut keys = self.keys.write().await;
+            keys.attempted_at = Some(Instant::now());
+            // Until it succeeds: a fetch whose caller hung up ends here.
+            keys.failed = true;
+        }
+        let fetched = self.fetch_keys().await;
+        let withdrawn = {
+            let mut keys = self.keys.write().await;
+            // From the end of the attempt: a slow provider is not asked
+            // again as soon as it answers.
+            keys.attempted_at = Some(Instant::now());
+            match fetched {
+                Ok((set, max_age)) => {
+                    if set.keys.is_empty() {
+                        warn!("The identity provider publishes no keys: every token is refused");
+                    } else {
+                        debug!(
+                            keys = set.keys.len(),
+                            "Fetched the identity provider's keys"
+                        );
+                    }
+                    if keys.failing {
+                        info!("Fetching the identity provider's keys works again");
+                    }
+                    let withdrawn = keys
+                        .set
+                        .as_ref()
+                        .is_some_and(|held| withdraws_a_key(held, &set));
+                    // The whole set, as the provider publishes it now.
+                    keys.set = Some(set);
+                    keys.failed = false;
+                    keys.failing = false;
+                    keys.fetched_at = Some(Instant::now());
+                    keys.max_age = max_age;
+                    withdrawn
+                }
+                Err(e) => {
+                    if keys.failing {
+                        debug!(error = %e, "Could not fetch the identity provider's keys");
+                    } else {
+                        warn!(
+                            error = %e,
+                            "Could not fetch the identity provider's keys; the keys held are used \
+                             for at most security.oidc.stale_keys_secs after they were fetched"
+                        );
+                    }
+                    keys.failed = true;
+                    keys.failing = true;
+                    false
+                }
+            }
+        };
+        if withdrawn {
+            info!("The identity provider withdrew or changed a key: callers are checked again");
+            if let Some(withdrawn) = self.withdrawn.get() {
+                withdrawn();
+            }
+        }
+        true
     }
 
     /// The provider's keys, fetched now: its discovery document, which must
     /// name the configured issuer, then the key set it points to.
-    async fn fetch_keys(&self) -> Result<JwkSet, String> {
+    async fn fetch_keys(&self) -> Result<(JwkSet, Duration), String> {
         #[derive(Deserialize)]
         struct Discovery {
             issuer: String,
@@ -148,22 +355,35 @@ impl OidcAuthenticator {
                 discovery.issuer, self.config.issuer
             ));
         }
-        self.http
+        let response = self
+            .http
             .get(&discovery.jwks_uri)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| format!("fetching {}: {e}", discovery.jwks_uri))?
+            .map_err(|e| format!("fetching {}: {e}", discovery.jwks_uri))?;
+        let max_age = keys_age(
+            response
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+        );
+        let set = response
             .json()
             .await
-            .map_err(|e| format!("reading {}: {e}", discovery.jwks_uri))
+            .map_err(|e| format!("reading {}: {e}", discovery.jwks_uri))?;
+        Ok((set, max_age))
     }
 
     /// The key a token signed with `kid` (or with no key id) verifies with,
     /// fetching the provider's keys when none are held or `kid` is not among
     /// them and no fetch was attempted within [`MIN_REFETCH`] (or
-    /// [`MIN_REFETCH_WITHOUT_KEYS`] while none are held). When `kid` is
-    /// not held and the last fetch failed, the caller is told to try again.
+    /// [`MIN_REFETCH_WITHOUT_KEYS`] while none are held).
+    ///
+    /// A `kid` not held is refused as unknown only when this call fetched
+    /// the keys and found it missing. Otherwise the caller is told to try
+    /// again: the last fetch failed, or was too recent to repeat, and the
+    /// provider may have published the key since (a rotation).
     ///
     /// The keys are fetched with no lock on them held, so tokens whose key is
     /// held are checked meanwhile; tokens that need a fetch at the same time
@@ -172,49 +392,24 @@ impl OidcAuthenticator {
         if let Some(key) = self.held_key(kid).await? {
             return Ok(key);
         }
-        {
-            // Taken before asking whether one was attempted recently: one under
-            // way may be fetching this very key.
-            let _refreshing = self.refresh.lock().await;
-            // A fetch that ran while this one waited has the keys it would
-            // have fetched, or failed just now.
-            if self.held_key(kid).await?.is_none() && !self.attempted_recently().await {
-                {
-                    let mut keys = self.keys.write().await;
-                    keys.attempted_at = Some(Instant::now());
-                    // Until it succeeds: a fetch whose caller hung up ends here.
-                    keys.failed = true;
-                }
-                let fetched = self.fetch_keys().await;
-                let mut keys = self.keys.write().await;
-                // From the end of the attempt: a slow provider is not asked
-                // again as soon as it answers.
-                keys.attempted_at = Some(Instant::now());
-                match fetched {
-                    Ok(set) => {
-                        debug!(
-                            keys = set.keys.len(),
-                            "Fetched the identity provider's keys"
-                        );
-                        keys.set = Some(set);
-                        keys.failed = false;
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Could not fetch the identity provider's keys");
-                        keys.failed = true;
-                    }
-                }
-            }
-        }
+        let arrived = Instant::now();
+        let fetched = self.refresh_for(Some(kid)).await || self.fetched_since(arrived).await;
         if let Some(key) = self.held_key(kid).await? {
             return Ok(key);
         }
-        if self.keys.read().await.failed {
+        if !fetched || self.keys.read().await.failed {
             return Err(AuthError::unavailable());
         }
         Err(AuthError::Unauthenticated(
             "token signed with an unknown key".into(),
         ))
+    }
+
+    /// Whether a fetch that worked ended after `arrived`: one this token
+    /// waited for, which would have brought its key.
+    async fn fetched_since(&self, arrived: Instant) -> bool {
+        let keys = self.keys.read().await;
+        !keys.failed && keys.attempted_at.is_some_and(|at| at >= arrived)
     }
 
     /// Whether a fetch was attempted too recently to try again: within
@@ -231,11 +426,18 @@ impl OidcAuthenticator {
 
     /// The held key for `kid`: the one with that id, or, for a token with no
     /// key id, the only key when there is exactly one.
+    ///
+    /// Keys last fetched longer ago than `stale_keys_secs` are not used:
+    /// the caller is told to try again.
     async fn held_key(&self, kid: Option<&str>) -> Result<Option<DecodingKey>, AuthError> {
         let keys = self.keys.read().await;
         let Some(set) = keys.set.as_ref() else {
             return Ok(None);
         };
+        let stale = Duration::from_secs(self.config.stale_keys_secs);
+        if keys.fetched_at.is_some_and(|at| at.elapsed() > stale) {
+            return Err(AuthError::unavailable());
+        }
         let jwk = match kid {
             Some(kid) => set.find(kid),
             None if set.keys.len() == 1 => set.keys.first(),
@@ -438,6 +640,7 @@ mod tests {
             organization_claim: organization_claim.map(str::to_string),
             scopes_claim: None,
             leeway_secs: 60,
+            stale_keys_secs: 3600,
         })
     }
 
@@ -502,6 +705,7 @@ mod tests {
             organization_claim: None,
             scopes_claim: None,
             leeway_secs: 60,
+            stale_keys_secs: 3600,
         });
         let token = shaped_token(
             serde_json::json!({"alg": "RS256", "kid": "k1"}),
@@ -541,9 +745,11 @@ mod tests {
             serde_json::json!({"alg": "EdDSA", "kid": "never"}),
             serde_json::json!({"sub": "x"}),
         );
+        // Not fetched again so soon, and the provider may have published
+        // the key since: try again, not refused.
         assert!(matches!(
             held.authenticate(Credential::Bearer(&token)).await,
-            Err(AuthError::Unauthenticated(_))
+            Err(AuthError::Unavailable(_))
         ));
         assert_eq!(
             held.keys.read().await.attempted_at,
@@ -605,6 +811,7 @@ mod tests {
             organization_claim: None,
             scopes_claim: None,
             leeway_secs: 60,
+            stale_keys_secs: 3600,
         })
     }
 
@@ -617,7 +824,8 @@ mod tests {
         *held.keys.write().await = Keys {
             set: holding_the_test_key().await.keys.into_inner().set,
             attempted_at: Instant::now().checked_sub(MIN_REFETCH),
-            failed: false,
+            fetched_at: Some(Instant::now()),
+            ..Keys::default()
         };
         let rotated = shaped_token(
             serde_json::json!({"alg": "EdDSA", "kid": "rotated"}),
@@ -670,10 +878,15 @@ mod tests {
         }
         // The discovery document and the keys, once.
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Later, within MIN_REFETCH: told to try again, as the key may have
+        // been published since, and the provider is not asked.
         for _ in 0..20 {
-            let _ = authenticator
-                .authenticate(Credential::Bearer(&rotated))
-                .await;
+            assert!(matches!(
+                authenticator
+                    .authenticate(Credential::Bearer(&rotated))
+                    .await,
+                Err(AuthError::Unavailable(_))
+            ));
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
         let token = signed(serde_json::json!({"iss": issuer}));
@@ -727,13 +940,13 @@ mod tests {
     /// token, not a reason to try again.
     #[tokio::test]
     async fn a_key_the_provider_never_published_is_refused() {
+        let (issuer, _) = provider(Duration::ZERO).await;
         let token = shaped_token(
             serde_json::json!({"alg": "EdDSA", "kid": "never"}),
             serde_json::json!({"sub": "x"}),
         );
         assert!(matches!(
-            holding_the_test_key()
-                .await
+            trusting(&issuer)
                 .authenticate(Credential::Bearer(&token))
                 .await,
             Err(AuthError::Unauthenticated(_))
@@ -803,7 +1016,8 @@ mod tests {
         *authenticator.keys.write().await = Keys {
             set: Some(set),
             attempted_at: Some(Instant::now()),
-            failed: false,
+            fetched_at: Some(Instant::now()),
+            ..Keys::default()
         };
         authenticator
     }
@@ -896,5 +1110,196 @@ mod tests {
             .authenticate(Credential::Bearer(&parts.join(".")))
             .await
             .is_err());
+    }
+
+    /// A provider whose key set can be changed while it runs, and which
+    /// sends `cache_control` with it. Counts the requests for keys.
+    async fn changing_provider(
+        cache_control: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<serde_json::Value>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let keys = Arc::new(std::sync::Mutex::new(test_key_set()));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (served, published, counted) = (issuer.clone(), keys.clone(), asked.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (issuer, published, asked) =
+                    (served.clone(), published.clone(), counted.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let body = if String::from_utf8_lossy(&request).contains("openid-configuration")
+                    {
+                        serde_json::json!({"issuer": issuer, "jwks_uri": format!("{issuer}/keys")})
+                    } else {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        published.lock().unwrap().clone()
+                    }
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncache-control: {cache_control}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (issuer, keys, asked)
+    }
+
+    fn test_key_set() -> serde_json::Value {
+        serde_json::json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": TEST_PUBLIC_KEY_X,
+            "kid": "test", "alg": "EdDSA", "use": "sig",
+        }]})
+    }
+
+    #[test]
+    fn the_keys_age_comes_from_the_provider_within_bounds() {
+        assert_eq!(keys_age(None), DEFAULT_KEYS_AGE);
+        assert_eq!(
+            keys_age(Some("public, max-age=420")),
+            Duration::from_secs(420)
+        );
+        assert_eq!(keys_age(Some("max-age=10")), MIN_KEYS_AGE);
+        assert_eq!(keys_age(Some("max-age=86400")), MAX_KEYS_AGE);
+        assert_eq!(keys_age(Some("no-cache")), DEFAULT_KEYS_AGE);
+    }
+
+    /// A key the provider withdraws is refused once the keys are fetched
+    /// again, without any new key id arriving; callers remembered with it
+    /// are forgotten and open sessions told to check again.
+    #[tokio::test]
+    async fn a_withdrawn_key_is_refused_also_for_a_remembered_token_and_a_session() {
+        let (issuer, published, _) = changing_provider("max-age=600").await;
+        let provider = Arc::new(trusting(&issuer));
+        let cached = Arc::new(crate::auth::CachedAuthenticator::new(provider.clone()));
+        {
+            let cached = Arc::downgrade(&cached);
+            provider.on_keys_withdrawn(Arc::new(move || {
+                if let Some(cached) = cached.upgrade() {
+                    cached.check_everyone_again();
+                }
+            }));
+        }
+        let token = signed(serde_json::json!({"iss": issuer}));
+        assert!(cached
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .is_ok());
+        assert!(cached.remembers(&token).await);
+        let session = cached.credential_signals().expect("signals").listen("u-1");
+
+        *published.lock().unwrap() = serde_json::json!({"keys": []});
+        assert!(provider.refresh_for(None).await);
+        assert!(!cached.remembers(&token).await, "still remembered");
+        assert!(session.everyone.has_changed().unwrap(), "sessions not told");
+        assert!(cached
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .is_err());
+        assert!(provider
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .is_err());
+    }
+
+    /// The same key id with new material counts as a withdrawn key.
+    #[tokio::test]
+    async fn a_key_id_with_new_material_is_a_withdrawn_key() {
+        let (issuer, published, _) = changing_provider("max-age=600").await;
+        let provider = trusting(&issuer);
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let told = told.clone();
+            provider.on_keys_withdrawn(Arc::new(move || {
+                told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        assert!(provider.refresh_for(None).await);
+        // The same keys again: nothing withdrawn.
+        assert!(provider.refresh_for(None).await);
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 0);
+        *published.lock().unwrap() = serde_json::json!({"keys": [{
+            "kty": "RSA", "n": TEST_RSA_MODULUS, "e": "AQAB",
+            "kid": "test", "alg": "RS256", "use": "sig",
+        }]});
+        assert!(provider.refresh_for(None).await);
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let token = signed(serde_json::json!({"iss": issuer}));
+        assert!(provider
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .is_err());
+    }
+
+    /// While fetching fails, the held keys serve for `stale_keys_secs` after
+    /// they were last fetched; past it, callers are told to try again, never
+    /// that their token is bad.
+    #[tokio::test]
+    async fn held_keys_serve_through_a_short_outage_and_not_a_long_one() {
+        let held = holding_the_test_key().await;
+        let token = signed(serde_json::json!({"iss": held.config.issuer}));
+        {
+            let mut keys = held.keys.write().await;
+            keys.failed = true;
+            keys.failing = true;
+            keys.fetched_at = Instant::now().checked_sub(Duration::from_secs(30 * 60));
+        }
+        assert!(held.authenticate(Credential::Bearer(&token)).await.is_ok());
+        held.keys.write().await.fetched_at =
+            Instant::now().checked_sub(Duration::from_secs(61 * 60));
+        assert!(matches!(
+            held.authenticate(Credential::Bearer(&token)).await,
+            Err(AuthError::Unavailable(_))
+        ));
+    }
+
+    /// The keys are fetched again by themselves once three quarters of
+    /// their age have passed, with no token arriving.
+    #[tokio::test]
+    async fn the_keys_are_fetched_again_before_their_age_without_any_token() {
+        let (issuer, _, asked) = changing_provider("max-age=600").await;
+        let provider = Arc::new(trusting(&issuer));
+        let refreshing = OidcAuthenticator::spawn_refresh(&provider);
+        let until = |n: usize| {
+            let asked = asked.clone();
+            async move {
+                for _ in 0..100 {
+                    if asked.load(std::sync::atomic::Ordering::SeqCst) >= n {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("the keys were not fetched a {n}. time");
+            }
+        };
+        // At once: none are held.
+        until(1).await;
+        assert_eq!(provider.keys.read().await.max_age, Duration::from_secs(600));
+        // Not again before they are due.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Due: 450 s of their 600 have passed.
+        provider.keys.write().await.fetched_at =
+            Instant::now().checked_sub(Duration::from_secs(451));
+        until(2).await;
+        refreshing.abort();
     }
 }
