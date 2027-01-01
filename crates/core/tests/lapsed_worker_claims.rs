@@ -41,7 +41,7 @@ use orcher_proto::orcher::v1::{
     command, Command, CommandType, CompleteWorkflowCommandAttributes,
     CompleteWorkflowExecutionRequest, PollTaskExecutionRequest, PollTaskExecutionResponse,
     PollWorkflowExecutionRequest, PollWorkflowExecutionResponse, RecordTaskHeartbeatRequest,
-    StartTimerCommandAttributes, TaskCapabilities,
+    ScheduleTaskCommandAttributes, StartTimerCommandAttributes, TaskCapabilities,
 };
 use orcher_storage::repositories::domains::matching::{MatchTask, MatchingStore, PgMatchingStore};
 use orcher_storage::repositories::domains::worker::WorkerInstanceRepository;
@@ -1601,4 +1601,88 @@ async fn every_task_a_dead_worker_was_running_is_timed_out_not_just_one_batch() 
     assert_eq!(still_running(&pool, lapsed_id).await, 0);
 
     cleanup(&pool, &[id, lapsed_id], &[&disconnected, &lapsed]).await;
+}
+
+/// A worker on an SDK before sdk-core 0.29 names its process on its polls but
+/// not on its completions. The task handed back with such a completion is
+/// still recorded against the process holding the run's claim, so it is timed
+/// out as soon as that process drops its connection, not at its own timeout.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_handed_back_to_a_worker_naming_no_process_goes_to_the_claims_process() {
+    use orcher_common::types::time::Timestamptz;
+    use orcher_storage::repositories::domains::worker::LapsedInstance;
+
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let a = process(None);
+
+    let activation = poll(&engine.service, &task_queue, &a, 5).await;
+    assert_eq!(activation.execution_id, execution_id);
+    // The SDK completes under its worker identity, without the poller's
+    // suffix, and names no process.
+    let identity = a
+        .poller
+        .strip_suffix("-wf-driver-poller-0")
+        .expect("a poller identity")
+        .to_string();
+    let handed = engine
+        .service
+        .complete_workflow_execution(Request::new(CompleteWorkflowExecutionRequest {
+            workflow_id: id.to_string(),
+            execution_id: execution_id.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity,
+            stream_entry_id: activation.stream_entry_id.clone(),
+            commands: vec![Command {
+                command_type: CommandType::ScheduleTask as i32,
+                attributes: Some(command::Attributes::ScheduleTask(
+                    ScheduleTaskCommandAttributes {
+                        task_id: "charge".to_string(),
+                        task_type: "Charge".to_string(),
+                        task_queue: task_queue.clone(),
+                        input: b"null".to_vec(),
+                        ..Default::default()
+                    },
+                )),
+            }],
+            eager_task_slots: 1,
+            ..Default::default()
+        }))
+        .await
+        .expect("answer the activation")
+        .into_inner()
+        .eager_tasks;
+    assert_eq!(handed.len(), 1, "the task did not go back with the answer");
+
+    let recorded: Option<String> =
+        sqlx::query_scalar("SELECT worker_instance_id FROM task_executions WHERE workflow_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the task's process");
+    assert_eq!(recorded.as_deref(), Some(a.instance.as_str()));
+
+    let watcher = TimeoutWatcher::new(
+        pool.clone(),
+        TimeoutWatcherConfig {
+            grace_period_secs: 0,
+            ..TimeoutWatcherConfig::default()
+        },
+    );
+    let gone = LapsedInstance {
+        organization_id: Uuid::nil(),
+        namespace: NAMESPACE.to_string(),
+        worker_instance_id: a.instance.clone(),
+        last_seen: Timestamptz::now(),
+    };
+    let timed_out = watcher
+        .time_out_tasks_of_disconnected_workers(&[(gone, 0.0)])
+        .await
+        .expect("time out the disconnected worker's tasks");
+    assert_eq!(timed_out, 1, "the task was not timed out with its process");
+
+    cleanup(&pool, &[id], &[&a]).await;
 }
