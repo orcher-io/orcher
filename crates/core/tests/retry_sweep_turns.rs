@@ -32,6 +32,11 @@ async fn pool() -> PgPool {
         .execute(&pool)
         .await
         .expect("no scheduled retries");
+    // Nor the index entries of the rows an earlier test deleted.
+    sqlx::query("VACUUM task_executions")
+        .execute(&pool)
+        .await
+        .expect("vacuum");
     pool
 }
 
@@ -179,4 +184,51 @@ async fn a_ready_retry_among_many_organizations_not_due_is_found_at_once() {
         .execute(&pool)
         .await
         .unwrap();
+}
+
+/// Once more are ready than the budget, every sweep still hands out the
+/// whole budget, whatever the list of organizations holds: organizations
+/// with nothing ready, exactly as many busy ones as a list takes, or more.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn every_sweep_hands_out_the_budget_while_more_are_ready() {
+    for (case, not_due, busy) in [
+        ("1 busy, 3,000 not due", 3_000, 1usize),
+        ("exactly 100 busy", 0, 100),
+        ("200 busy", 0, 200),
+    ] {
+        let pool = pool().await;
+        let scheduler = TaskRetryScheduler::new(pool.clone());
+        sqlx::query(
+            "INSERT INTO task_executions (id, task_id, task_type, workflow_id, execution_id, \
+             task_queue, namespace, attempt_number, status, scheduled_at, organization_id) \
+             SELECT gen_random_uuid(), 'step', 'Echo', gen_random_uuid(), gen_random_uuid(), \
+                    'sweep-turns', 'default', 2, 'scheduled', NOW() + interval '1 hour', \
+                    gen_random_uuid() \
+             FROM generate_series(1, $1::int4)",
+        )
+        .bind(not_due)
+        .execute(&pool)
+        .await
+        .expect("retries due in an hour");
+        for _ in 0..busy {
+            ready(&pool, Some(Uuid::new_v4()), 10_000 / busy, 60_000).await;
+        }
+        let mut handed = Vec::new();
+        for _ in 0..40 {
+            let found = scheduler.find_ready_retries().await.expect("sweep");
+            handed.push(found.len());
+            let ids: Vec<Uuid> = found.iter().map(|t| t.id.as_uuid()).collect();
+            sqlx::query("DELETE FROM task_executions WHERE id = ANY($1)")
+                .bind(&ids)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert!(handed.iter().all(|n| *n == 100), "{case}: {handed:?}");
+        sqlx::query("DELETE FROM task_executions WHERE task_queue = 'sweep-turns'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }

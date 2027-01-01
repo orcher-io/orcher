@@ -809,7 +809,7 @@ impl TaskRetryScheduler {
             }
             OrcherError::internal(format!("Failed to find ready retries: {}", e))
         };
-        let mut rows: Vec<TaskExecutionRow> = Vec::new();
+        let mut earliest_rows: Vec<TaskExecutionRow> = Vec::new();
         let mut full = false;
         for &pool in &pools {
             let query = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*earliest))
@@ -824,11 +824,11 @@ impl TaskRetryScheduler {
             let batch = query.fetch_all(&mut *tx).await.map_err(fail)?;
             tx.commit().await.map_err(fail)?;
             full |= batch.len() >= SWEEP_BUDGET;
-            rows.extend(batch);
+            earliest_rows.extend(batch);
         }
-        if !full && rows.len() <= SWEEP_BUDGET {
-            rows.sort_by_key(|a| a.scheduled_at);
-            return Ok(rows.into_iter().map(TaskExecution::from).collect());
+        earliest_rows.sort_by_key(|a| a.scheduled_at);
+        if !full && earliest_rows.len() <= SWEEP_BUDGET {
+            return Ok(earliest_rows.into_iter().map(TaskExecution::from).collect());
         }
 
         // More are ready than the budget: turns. Each database's
@@ -838,22 +838,41 @@ impl TaskRetryScheduler {
         let mut lists: Vec<(Vec<String>, bool)> = Vec::new();
         for (p, &pool) in pools.iter().enumerate() {
             let after = self.sweep_after(pool);
-            let sql = list(after.is_some());
-            let mut query = sqlx::query_as::<_, (String, i32)>(sqlx::AssertSqlSafe(&*sql))
-                .bind(now)
-                .bind(lease_cutoff)
-                .bind(FINISHED_WORKFLOW_STATUSES)
-                .bind(los.clone())
-                .bind(his.clone())
-                .bind(min)
-                .bind(max)
-                .bind(SWEEP_ORGANIZATIONS as i32);
-            if let Some(after) = after {
-                query = query.bind(after);
+            let list_from = |after: Option<String>, at_most: usize| {
+                let sql = list(after.is_some());
+                let (los, his) = (los.clone(), his.clone());
+                async move {
+                    let mut query = sqlx::query_as::<_, (String, i32)>(sqlx::AssertSqlSafe(&*sql))
+                        .bind(now)
+                        .bind(lease_cutoff)
+                        .bind(FINISHED_WORKFLOW_STATUSES)
+                        .bind(los)
+                        .bind(his)
+                        .bind(min)
+                        .bind(max)
+                        .bind(at_most as i32);
+                    if let Some(after) = after {
+                        query = query.bind(after);
+                    }
+                    let mut tx = read_in_index_order(pool).await?;
+                    let organizations = query.fetch_all(&mut *tx).await?;
+                    tx.commit().await?;
+                    Ok::<_, sqlx::Error>(organizations)
+                }
+            };
+            let mut organizations = list_from(after.clone(), SWEEP_ORGANIZATIONS)
+                .await
+                .map_err(fail)?;
+            // A list that reached the end goes on from the beginning, up to
+            // where it started, so that no sweep is spent on the end alone.
+            if let Some(after) = &after {
+                if organizations.len() < SWEEP_ORGANIZATIONS {
+                    let more = list_from(None, SWEEP_ORGANIZATIONS - organizations.len())
+                        .await
+                        .map_err(fail)?;
+                    organizations.extend(more.into_iter().take_while(|(o, _)| o <= after));
+                }
             }
-            let mut tx = read_in_index_order(pool).await.map_err(fail)?;
-            let organizations = query.fetch_all(&mut *tx).await.map_err(fail)?;
-            tx.commit().await.map_err(fail)?;
             lists.push((
                 organizations.iter().map(|(o, _)| o.clone()).collect(),
                 organizations.len() >= SWEEP_ORGANIZATIONS,
@@ -899,6 +918,19 @@ impl TaskRetryScheduler {
             let batch = batch.fetch_all(&mut *tx).await.map_err(fail)?;
             tx.commit().await.map_err(fail)?;
             rows.extend(batch);
+        }
+        // What the turns leave unspent, as when an organization listed had
+        // fewer ready than counted, goes to the earliest: a sweep never hands
+        // out fewer than the earliest first would.
+        if rows.len() < SWEEP_BUDGET {
+            let taken: std::collections::HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
+            let left = SWEEP_BUDGET - rows.len();
+            rows.extend(
+                earliest_rows
+                    .into_iter()
+                    .filter(|r| !taken.contains(&r.id))
+                    .take(left),
+            );
         }
         // Merge across shards: earliest-scheduled first.
         rows.sort_by_key(|a| a.scheduled_at);
