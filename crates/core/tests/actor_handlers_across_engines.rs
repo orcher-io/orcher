@@ -22,7 +22,7 @@ use orcher_proto::orcher::v1::actor_service_server::ActorService;
 use orcher_proto::orcher::v1::{
     ActorHandler, ActorOperation, CompleteActorOperationRequest, ExecutionStatus, HeartbeatRequest,
     InvokeOperationRequest, InvokeOperationResponse, OperationMode, PollActorOperationRequest,
-    RegisterHandlersRequest, WorkerStatus,
+    RegisterHandlersRequest, RegisterHandlersResponse, WorkerStatus,
 };
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -95,7 +95,23 @@ impl Tenant {
         service_id: &str,
         operations: &[(&str, OperationMode)],
     ) {
-        let registered = engine
+        let registered = self
+            .try_register_operations(engine, service_id, operations)
+            .await
+            .expect("register handlers");
+        assert!(registered.success, "{}", registered.error_message);
+    }
+
+    /// Register `operations` of the actor for `service_id`, as the engine
+    /// answers it.
+    #[allow(clippy::result_large_err)] // tonic's own Status, as the call returns it.
+    async fn try_register_operations(
+        &self,
+        engine: &ActorServiceImpl,
+        service_id: &str,
+        operations: &[(&str, OperationMode)],
+    ) -> Result<RegisterHandlersResponse, tonic::Status> {
+        engine
             .register_handlers(
                 self.request(RegisterHandlersRequest {
                     service_id: service_id.to_string(),
@@ -112,9 +128,7 @@ impl Tenant {
                 }),
             )
             .await
-            .expect("register handlers")
-            .into_inner();
-        assert!(registered.success, "{}", registered.error_message);
+            .map(tonic::Response::into_inner)
     }
 
     /// Invoke `operation` on `engine` in the background.
@@ -241,12 +255,15 @@ async fn a_heartbeat_on_another_engine_keeps_the_registration() {
     assert!(!answer.re_register, "the registration is known here");
 
     // The heartbeat counted: a worker heard from 45 seconds ago would no
-    // longer vote on an operation's mode.
+    // longer vote on an operation's mode, nor make another mode's
+    // registration a conflict.
     let directory =
         DbHandlerDirectory::with_heartbeat_timeout(tenant.pool.clone(), HEARTBEAT_TIMEOUT);
-    tenant
-        .register(&a, "other-worker", OperationMode::Shared)
-        .await;
+    let refused = tenant
+        .try_register_operations(&a, "other-worker", &[(OPERATION, OperationMode::Shared)])
+        .await
+        .expect_err("the live worker's mode stands");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
         directory
             .operation_mode(Some(tenant.organization), "default", ACTOR, OPERATION)
@@ -272,50 +289,93 @@ async fn a_heartbeat_on_another_engine_keeps_the_registration() {
     tenant.cleanup().await;
 }
 
-/// An operation's mode is decided by every engine's registrations: one
-/// worker declaring it exclusive anywhere makes it exclusive.
+/// An operation registered with another mode than a live registration on
+/// any engine gives it is refused, naming the other service: an actor name is
+/// one actor across the namespace, and mixed modes would break exclusive
+/// access. Once the other is gone, the new mode is accepted.
 #[tokio::test]
 #[ignore = "requires a live database"]
-async fn the_mode_is_decided_by_the_registrations_on_every_engine() {
+async fn an_operation_registered_with_another_mode_is_refused_while_the_other_lives() {
     let tenant = Tenant::new().await;
     let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
     tenant
-        .register(&a, "new-worker", OperationMode::Shared)
-        .await;
-    tenant
         .register(&b, "old-worker", OperationMode::Exclusive)
         .await;
+    let refused = tenant
+        .try_register_operations(&a, "new-worker", &[(OPERATION, OperationMode::Shared)])
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(refused.message().contains("old-worker"), "{refused}");
+    // The same service registering again is not its own conflict.
+    tenant
+        .register(&b, "old-worker", OperationMode::Shared)
+        .await;
+    tenant
+        .register(&a, "new-worker", OperationMode::Shared)
+        .await;
 
-    let invocation = tenant.invoke(&a, OPERATION);
-    let taken = tenant.poll(&a, "new-worker").await;
-    assert_eq!(taken.len(), 1);
-    assert_eq!(
-        taken[0].mode,
-        OperationMode::Exclusive as i32,
-        "the other engine's exclusive declaration counts"
-    );
-    tenant.complete(&a, &taken[0].operation_id, b"ok").await;
-    invocation.await.expect("invocation task");
-
-    // Once the exclusive worker is gone, the shared declaration decides.
-    let directory =
-        DbHandlerDirectory::with_heartbeat_timeout(tenant.pool.clone(), HEARTBEAT_TIMEOUT);
+    // Once the other is gone, another mode is accepted again.
     sqlx::query(
-        "UPDATE actor_services SET last_heartbeat = NOW() - interval '45 seconds' \
-         WHERE organization_id = $1 AND service_id = 'old-worker'",
+        "UPDATE actor_services SET last_heartbeat = NOW() - interval '1 hour' \
+         WHERE organization_id = $1",
     )
     .bind(tenant.organization)
     .execute(&tenant.pool)
     .await
-    .expect("age the old worker");
-    assert_eq!(
-        directory
-            .operation_mode(Some(tenant.organization), "default", ACTOR, OPERATION)
-            .await
-            .expect("mode"),
-        Some(OperationMode::Shared),
-        "a worker past the heartbeat timeout does not vote"
+    .expect("age the workers");
+    tenant
+        .register(&a, "newer-worker", OperationMode::Exclusive)
+        .await;
+    tenant.cleanup().await;
+}
+
+/// A service serving an actor that another live service serves with none of
+/// the same operations is registered, with a warning that names the other;
+/// one that shares an operation, as a rolling deploy that adds one does, is
+/// not warned about. Another organization's services are not compared.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_service_sharing_no_operation_of_an_actor_is_warned_about() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    tenant
+        .register_operations(&b, "java", &[("credit", OperationMode::Exclusive)])
+        .await;
+    let warned = tenant
+        .try_register_operations(&a, "rust", &[("deposit", OperationMode::Exclusive)])
+        .await
+        .expect("registered");
+    assert!(warned.success);
+    assert_eq!(warned.warnings.len(), 1, "{:?}", warned.warnings);
+    assert_eq!(warned.warnings[0].code, "ACTOR_NAME_SHARED");
+    assert_eq!(warned.warnings[0].actor_name, ACTOR);
+    assert_eq!(warned.warnings[0].other_service_id, "java");
+
+    let deploy = tenant
+        .try_register_operations(
+            &a,
+            "java-v2",
+            &[
+                ("credit", OperationMode::Exclusive),
+                ("debit", OperationMode::Exclusive),
+            ],
+        )
+        .await
+        .expect("registered");
+    assert!(
+        deploy.warnings.iter().all(|w| w.other_service_id != "java"),
+        "a deploy that adds an operation was warned about: {:?}",
+        deploy.warnings
     );
+
+    let elsewhere = Tenant::new().await;
+    let other = elsewhere
+        .try_register_operations(&a, "another", &[("transfer", OperationMode::Shared)])
+        .await
+        .expect("registered");
+    assert!(other.warnings.is_empty(), "{:?}", other.warnings);
+    elsewhere.cleanup().await;
     tenant.cleanup().await;
 }
 

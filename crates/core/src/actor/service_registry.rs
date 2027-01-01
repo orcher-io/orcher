@@ -673,6 +673,51 @@ impl ServiceRegistry {
             .await
     }
 
+    /// The handlers of `actor_names` that live services other than
+    /// `service_id` declare in `namespace`, whose operations a caller of
+    /// `organization_id` could be handed.
+    pub async fn handlers_of_others_for(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        actor_names: &[String],
+    ) -> Vec<crate::actor::name_checks::OtherHandler> {
+        let mut others: Vec<_> = self
+            .services
+            .iter()
+            .filter(|entry| {
+                let (registered, in_namespace, id) = entry.key();
+                in_namespace == namespace
+                    && id != service_id
+                    && (registered.is_none() || *registered == organization_id)
+            })
+            .flat_map(|entry| {
+                let id = entry.key().2.clone();
+                entry
+                    .value()
+                    .handlers
+                    .iter()
+                    .filter(|h| actor_names.contains(&h.actor_name))
+                    .map(|h| crate::actor::name_checks::OtherHandler {
+                        service_id: id.clone(),
+                        actor_name: h.actor_name.clone(),
+                        operation: h.operation.clone(),
+                        mode: h.mode,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        others.sort_by(|a, b| {
+            (&a.service_id, &a.actor_name, &a.operation).cmp(&(
+                &b.service_id,
+                &b.actor_name,
+                &b.operation,
+            ))
+        });
+        others
+    }
+
     /// Check if a handler is registered by a service that takes the
     /// operations a caller of `organization_id` invokes
     pub async fn has_handler_for(

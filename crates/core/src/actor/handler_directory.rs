@@ -21,6 +21,8 @@ use async_trait::async_trait;
 use jiff::SignedDuration;
 use orcher_common::OrcherResult;
 use orcher_proto::orcher::v1::{OperationMode, WorkerMetrics, WorkerStatus};
+
+use crate::actor::name_checks::OtherHandler;
 use orcher_storage::repositories::domains::actor::{ActorHandlerRepository, HandlerRow};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -68,6 +70,18 @@ pub trait HandlerDirectory: Send + Sync {
     /// Forget the services gone twice the heartbeat timeout without a
     /// heartbeat. Returns how many were forgotten.
     async fn forget_gone(&self) -> OrcherResult<usize>;
+
+    /// The handlers of `actor_names` that live services other than
+    /// `service_id` declare in `namespace`, whose operations a caller of
+    /// `organization_id` could be handed: what a new registration of those
+    /// names is checked against ([`crate::actor::name_checks`]).
+    async fn handlers_of_others(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        actor_names: &[String],
+    ) -> OrcherResult<Vec<OtherHandler>>;
 
     /// The service's current registration; none when it is not registered.
     async fn registration_of(
@@ -153,6 +167,18 @@ impl HandlerDirectory for ServiceRegistry {
 
     async fn forget_gone(&self) -> OrcherResult<usize> {
         Ok(self.cleanup_stale_services().await)
+    }
+
+    async fn handlers_of_others(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        actor_names: &[String],
+    ) -> OrcherResult<Vec<OtherHandler>> {
+        Ok(self
+            .handlers_of_others_for(organization_id, namespace, service_id, actor_names)
+            .await)
     }
 
     async fn registration_of(
@@ -328,6 +354,39 @@ impl HandlerDirectory for DbHandlerDirectory {
             .repository
             .forget_older_than(self.gone_after_secs())
             .await? as usize)
+    }
+
+    async fn handlers_of_others(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        service_id: &str,
+        actor_names: &[String],
+    ) -> OrcherResult<Vec<OtherHandler>> {
+        // As `operation_mode` reads them: the caller's own services and
+        // those that name no organization.
+        let mut organizations = vec![Uuid::nil()];
+        if let Some(organization_id) = organization_id {
+            organizations.push(organization_id);
+        }
+        Ok(self
+            .repository
+            .handlers_of_others(
+                &organizations,
+                namespace,
+                service_id,
+                actor_names,
+                self.gone_after_secs(),
+            )
+            .await?
+            .into_iter()
+            .map(|(service_id, h)| OtherHandler {
+                service_id,
+                actor_name: h.actor_name,
+                operation: h.operation,
+                mode: OperationMode::try_from(h.mode).unwrap_or(OperationMode::Exclusive),
+            })
+            .collect())
     }
 
     async fn registration_of(

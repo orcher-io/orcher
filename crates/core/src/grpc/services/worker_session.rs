@@ -396,7 +396,7 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         &self,
         caller: &Caller,
         hello: &SessionHello,
-    ) -> Result<Option<String>, Status>;
+    ) -> Result<Option<ActorRegistration>, Status>;
 
     /// Keep the actor handler registration `registration_id` alive, as a
     /// polling worker's heartbeat does. False when it is no longer
@@ -722,7 +722,7 @@ impl Delivery for Engine {
         &self,
         caller: &Caller,
         hello: &SessionHello,
-    ) -> Result<Option<String>, Status> {
+    ) -> Result<Option<ActorRegistration>, Status> {
         if hello.actor_handlers.is_empty() {
             return Ok(None);
         }
@@ -738,7 +738,12 @@ impl Delivery for Engine {
             }))
             .await?
             .into_inner();
-        Ok(Some(registered.registration_id).filter(|id| registered.success && !id.is_empty()))
+        Ok(Some(registered.registration_id)
+            .filter(|id| registered.success && !id.is_empty())
+            .map(|id| ActorRegistration {
+                id,
+                warnings: registered.warnings,
+            }))
     }
 
     async fn heartbeat_handlers(
@@ -990,6 +995,16 @@ impl Delivery for Engine {
             connection,
         )
     }
+}
+
+/// A session's actor handler registration: its id, and what the engine
+/// accepted it with a warning for, which the session's answer passes on.
+#[derive(Debug, Clone, Default)]
+pub struct ActorRegistration {
+    /// The registration's id.
+    pub id: String,
+    /// What it was accepted with a warning for.
+    pub warnings: Vec<orcher_proto::orcher::v1::RegistrationWarning>,
 }
 
 /// The `WorkerSession` service.
@@ -1557,7 +1572,10 @@ impl Shared {
             .register_handlers(&self.caller, &self.hello)
             .await
         {
-            Ok(Some(registration_id)) => {
+            Ok(Some(ActorRegistration {
+                id: registration_id,
+                ..
+            })) => {
                 info!(
                     worker_instance_id = %self.hello.worker_instance_id,
                     "worker session: actor handlers registered again"
@@ -2312,7 +2330,11 @@ where
         let hello = accept_hello(&caller, hello)?;
         let credential = Credential::of(&caller, settings.credential_check);
         let engine_stop = settings.stop.subscribe();
-        let actor_registration = delivery.register_handlers(&caller, &hello).await?;
+        let (actor_registration, actor_warnings) =
+            match delivery.register_handlers(&caller, &hello).await? {
+                Some(ActorRegistration { id, warnings }) => (Some(id), warnings),
+                None => (None, Vec::new()),
+            };
         let (stopped_tasks, stopped) = mpsc::unbounded_channel();
         let (session_id, resumed) = delivery.open_session(&caller, &hello).await;
         let accepted = SessionAccepted {
@@ -2321,6 +2343,7 @@ where
             resume_window: prost_types::Duration::try_from(settings.resume_window).ok(),
             keepalive_interval: prost_types::Duration::try_from(settings.keepalive).ok(),
             session_version: hello.session_version,
+            actor_warnings,
         };
         info!(
             session_id = %accepted.session_id,

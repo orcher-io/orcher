@@ -147,3 +147,14 @@ mod tests {
             .any(|f| f.get_name() == names::workflows::EXECUTING));
     }
 }
+
+/// A registration of actor handlers was refused (`code` "MODE_CONFLICT") or
+/// accepted with a warning (its warning's code) for an actor name another
+/// live service serves.
+pub fn actor_registration_flagged(namespace: &str, code: &str) {
+    metrics::counter!(names::actors::REGISTRATIONS_FLAGGED_TOTAL,
+        "namespace" => namespace.to_string(),
+        "code" => code.to_string()
+    )
+    .increment(1);
+}

@@ -292,6 +292,56 @@ impl ActorHandlerRepository {
             .collect())
     }
 
+    /// Every handler of one of `actor_names` in `namespace` that a live
+    /// service of one of `organizations` other than `service_id` declares:
+    /// the service's id with the handler. A service heard from within
+    /// `gone_after_secs` is live.
+    pub async fn handlers_of_others(
+        &self,
+        organizations: &[Uuid],
+        namespace: &str,
+        service_id: &str,
+        actor_names: &[String],
+        gone_after_secs: f64,
+    ) -> OrcherResult<Vec<(String, HandlerRow)>> {
+        let rows: Vec<(String, String, String, i32)> = sqlx::query_as(
+            r#"
+            SELECT s.service_id, h.actor_name, h.operation, h.mode
+            FROM actor_service_handlers h
+            JOIN actor_services s USING (organization_id, namespace, service_id)
+            WHERE h.organization_id = ANY($1)
+              AND h.namespace = $2
+              AND h.actor_name = ANY($4)
+              AND h.service_id <> $3
+              AND s.last_heartbeat >= NOW() - make_interval(secs => $5)
+            ORDER BY s.service_id, h.actor_name, h.operation
+            "#,
+        )
+        .bind(organizations)
+        .bind(namespace)
+        .bind(service_id)
+        .bind(actor_names)
+        .bind(gone_after_secs)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to read who else handles these actors: {e}"))
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|(service, actor_name, operation, mode)| {
+                (
+                    service,
+                    HandlerRow {
+                        actor_name,
+                        operation,
+                        mode,
+                    },
+                )
+            })
+            .collect())
+    }
+
     /// Every declaration of `actor_name`.`operation` by a worker in
     /// `namespace` of one of `organizations` heard from within `gone_after_secs`, with whether that
     /// worker heartbeated within `healthy_within_secs` reporting

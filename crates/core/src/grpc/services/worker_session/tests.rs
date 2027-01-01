@@ -56,6 +56,8 @@ struct Fake {
     /// answered at once with nothing, as the engine answers them. Emptied
     /// to have it lapse.
     actor_registration: Mutex<String>,
+    /// What each actor registration is accepted with.
+    actor_warnings: Mutex<Vec<orcher_proto::orcher::v1::RegistrationWarning>>,
     /// How many actor registrations were made.
     actor_registrations: std::sync::atomic::AtomicUsize,
     /// The registration id of every actor heartbeat.
@@ -114,6 +116,7 @@ impl Default for Fake {
             actor_polls: Default::default(),
             actor_registration: Default::default(),
             actor_registrations: Default::default(),
+            actor_warnings: Default::default(),
             actor_heartbeats: Default::default(),
             cancels: cancels::CancelWatch::with(stopped.clone(), Duration::from_millis(10)),
             stopped,
@@ -285,7 +288,7 @@ impl Delivery for Fake {
         &self,
         _caller: &Caller,
         hello: &SessionHello,
-    ) -> Result<Option<String>, Status> {
+    ) -> Result<Option<ActorRegistration>, Status> {
         if hello.actor_handlers.is_empty() {
             return Ok(None);
         }
@@ -295,7 +298,10 @@ impl Delivery for Fake {
             + 1;
         let id = format!("actors-{n}");
         *self.actor_registration.lock().unwrap() = id.clone();
-        Ok(Some(id))
+        Ok(Some(ActorRegistration {
+            id,
+            warnings: self.actor_warnings.lock().unwrap().clone(),
+        }))
     }
 
     async fn heartbeat_handlers(
@@ -1277,6 +1283,25 @@ async fn actors_poll_under_the_sessions_registration() {
         *fake.handlers_ended.lock().unwrap(),
         vec!["actors-1".to_string()]
     );
+}
+
+/// What the actor registration was accepted with reaches the worker in the
+/// session's answer, for it to log.
+#[tokio::test]
+async fn the_session_answer_carries_its_actor_warnings() {
+    let fake = Arc::new(Fake::default());
+    let warning = orcher_proto::orcher::v1::RegistrationWarning {
+        code: "ACTOR_NAME_SHARED".into(),
+        message: "shared".into(),
+        actor_name: "Cart".into(),
+        other_service_id: "java".into(),
+    };
+    *fake.actor_warnings.lock().unwrap() = vec![warning.clone()];
+    let client = serve(Arc::clone(&fake)).await;
+    let (_worker, accepted) = open_on(client.clone(), with_actors()).await;
+    assert_eq!(accepted.actor_warnings, vec![warning]);
+    let (_plain, accepted) = open_on(client, hello()).await;
+    assert!(accepted.actor_warnings.is_empty());
 }
 
 fn with_actors() -> SessionHello {

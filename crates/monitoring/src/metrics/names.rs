@@ -2,6 +2,9 @@
 
 pub mod actors {
     pub const OPERATIONS_TOTAL: &str = "orcher_actor_operations_total";
+    /// Registrations of actor handlers refused or warned about for an actor
+    /// name another live service serves, by `code`.
+    pub const REGISTRATIONS_FLAGGED_TOTAL: &str = "orcher_actor_registrations_flagged_total";
     pub const OPERATIONS_FAILED_TOTAL: &str = "orcher_actor_operations_failed_total";
     pub const OPERATIONS_EXECUTING: &str = "orcher_actor_operations_executing";
     pub const OPERATION_DURATION_SECONDS: &str = "orcher_actor_operation_duration_seconds";

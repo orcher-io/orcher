@@ -2,6 +2,7 @@
 
 pub mod allowance;
 pub mod handler_directory;
+pub mod name_checks;
 pub mod poll_connections;
 pub mod ready_operations;
 pub mod router;
