@@ -1204,9 +1204,35 @@ impl JournalRepository {
         Ok(last)
     }
 
+    /// The type of the run's last journal entry, `None` when it has none.
+    /// Read from the end of the journal by index, however long it is.
+    pub async fn last_entry_type(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+    ) -> OrcherResult<Option<String>> {
+        let mut conn = self.acquire_for(workflow_id).await?;
+        let last: Option<String> = retry_on_stale_plan!("journal read", conn => {
+            sqlx::query_scalar(
+                r#"
+                SELECT event_type FROM workflow_execution_journal
+                WHERE workflow_id = $1 AND execution_id = $2
+                ORDER BY event_id DESC LIMIT 1
+                "#,
+            )
+            .bind(workflow_id)
+            .bind(execution_id)
+            .fetch_optional(&mut *conn)
+            .await
+        })
+        .map_err(|e| OrcherError::internal(format!("Failed to read the journal: {}", e)))?;
+        Ok(last)
+    }
+
     /// The event id and payload of the run's `UpdateCompleted` entry for the
     /// update `update_id`, `None` when it has none: the update was answered, and
-    /// its answer journaled, on whichever engine it was.
+    /// its answer journaled, on whichever engine it was. Found by its id
+    /// (V135), however many updates the run has answered.
     pub async fn update_completed(
         &self,
         workflow_id: &str,
@@ -1221,6 +1247,8 @@ impl JournalRepository {
                 SELECT event_id, payload FROM workflow_execution_journal
                 WHERE workflow_id = $1 AND execution_id = $2
                   AND event_type = 'UpdateCompleted' AND payload->>'update_id' = $3
+                  -- As V135's index holds them; a longer id is refused first.
+                  AND octet_length(payload->>'update_id') <= 1024
                 ORDER BY event_id DESC LIMIT 1
                 "#,
                 )

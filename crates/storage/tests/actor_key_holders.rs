@@ -412,7 +412,7 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     let nil = Uuid::nil();
     for service in [&stopping, &ended] {
         handlers
-            .register(nil, NAMESPACE, service, "r", 1, &[])
+            .register(nil, NAMESPACE, service, "r", 1, &[], None)
             .await
             .expect("register");
     }
@@ -490,4 +490,343 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
         .await
         .expect("lost");
     assert_eq!(lost, vec![of_stopping]);
+}
+
+/// A worker that named a longer heartbeat interval is taken for gone after
+/// the waits scaled by it; one that named a shorter one or none, after the
+/// waits as they were.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_is_lost_after_waits_scaled_by_its_heartbeat_interval() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("interval-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    // (interval named, seconds since its last heartbeat, lost at 60 s)
+    let workers = [
+        (None, 40.0, false),
+        (None, 70.0, true),
+        (Some(2.0), 40.0, false),
+        (Some(2.0), 70.0, true),
+        (Some(60.0), 300.0, false),
+        (Some(60.0), 400.0, true),
+    ];
+    let mut expected = Vec::new();
+    let mut waiting = Vec::new();
+    for (n, (interval, ago, gone)) in workers.into_iter().enumerate() {
+        let service = format!("w{n}-{}", Uuid::new_v4().simple());
+        handlers
+            .register(nil, NAMESPACE, &service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(ago)
+        .execute(&pool)
+        .await
+        .expect("age");
+        let taken = take_for(&repo, &actor, &owner, &service, "node-a").await;
+        if gone {
+            expected.push(taken.clone());
+        }
+        waiting.push(taken);
+    }
+    let live = vec![owner.clone(), "node-a".to_string()];
+    let mut lost = repo
+        .lost(&owner, &waiting, &live, 60.0)
+        .await
+        .expect("lost");
+    lost.sort();
+    expected.sort();
+    assert_eq!(lost, expected);
+}
+
+/// The interval goes with a registration ended for a worker finishing what
+/// it holds, and its forgetting is scaled too.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_stopping_worker_keeps_its_heartbeat_interval() {
+    let pool = pool().await;
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let nil = Uuid::nil();
+    let slow = format!("slow-{}", Uuid::new_v4().simple());
+    let quick = format!("quick-{}", Uuid::new_v4().simple());
+    for (service, interval) in [(&slow, Some(60.0)), (&quick, Some(1.0))] {
+        handlers
+            .register(nil, NAMESPACE, service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        assert!(handlers
+            .deregister(nil, NAMESPACE, service, "r", true)
+            .await
+            .expect("deregister"));
+    }
+    let kept: Vec<(String, Option<f64>)> = sqlx::query_as(
+        "SELECT service_id, heartbeat_interval_secs FROM actor_draining_registrations \
+         WHERE service_id = ANY($1) ORDER BY service_id",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(
+        kept,
+        vec![(quick.clone(), Some(1.0)), (slow.clone(), Some(60.0))]
+    );
+    sqlx::query(
+        "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '150 seconds' \
+         WHERE service_id = ANY($1)",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .execute(&pool)
+    .await
+    .expect("age");
+    handlers.forget_older_than(120.0).await.expect("forget");
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT service_id FROM actor_draining_registrations WHERE service_id = ANY($1)",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(
+        left,
+        vec![slow],
+        "the quick one gets 120 s, as one naming none; the slow one 720 s"
+    );
+}
+
+/// A worker whose connections closed is marked gone after the quiet time
+/// moved by two of its own intervals, as the engine counts it in memory.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_disconnected_worker_is_marked_gone_after_its_own_quiet_time() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("quiet-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    // (interval named, seconds silent, marked): quiet 25 s is 7 s at 1 s,
+    // 25 s with none, 125 s at 60 s.
+    for (interval, silent, marked) in [
+        (Some(1.0), 10.0, 1),
+        (Some(1.0), 5.0, 0),
+        (None, 10.0, 0),
+        (None, 30.0, 1),
+        (Some(60.0), 100.0, 0),
+        (Some(60.0), 130.0, 1),
+    ] {
+        let service = format!("w-{}", Uuid::new_v4().simple());
+        handlers
+            .register(nil, NAMESPACE, &service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        take_for(&repo, &actor, &owner, &service, "node-a").await;
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent)
+        .execute(&pool)
+        .await
+        .expect("age");
+        sqlx::query(
+            "UPDATE actor_operation_takers SET taken_at = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent + 1.0)
+        .execute(&pool)
+        .await
+        .expect("age the take");
+        assert_eq!(
+            repo.mark_gone("node-a", nil, &service, "r", 2.0, 25.0)
+                .await
+                .expect("mark"),
+            marked,
+            "interval {interval:?}, silent {silent} s"
+        );
+    }
+}
+
+/// Whether the instance record naming `operation_id` as its holder is
+/// still there.
+async fn holder_kept(pool: &PgPool, operation_id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM actor_key_holders WHERE operation_id = $1)")
+        .bind(operation_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the holder")
+}
+
+/// Make the records of `operations` as if taken `secs_ago`.
+async fn age_holders(pool: &PgPool, operations: &[&str], secs_ago: f64) {
+    sqlx::query(
+        "UPDATE actor_key_holders SET taken_at = NOW() - make_interval(secs => $2) \
+         WHERE operation_id = ANY($1)",
+    )
+    .bind(operations.iter().map(|o| o.to_string()).collect::<Vec<_>>())
+    .bind(secs_ago)
+    .execute(pool)
+    .await
+    .expect("age the holders");
+}
+
+/// Kept for this long once no live worker holds them, in these tests.
+const KEPT_FOR: f64 = 600.0;
+/// A worker silent for this long holds nothing, in these tests.
+const SILENT_FOR: f64 = 120.0;
+
+/// The sweep of abandoned instance records deletes those whose operation no
+/// live worker holds, once old enough, and keeps every record a live worker
+/// may still write under: its worker heartbeats, or drains a registration
+/// that does.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn records_no_live_worker_holds_are_swept_and_the_rest_kept() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("swept-{}", Uuid::new_v4().simple());
+    let owner = format!("owner-{}", Uuid::new_v4().simple());
+    let alive = format!("alive-{}", Uuid::new_v4().simple());
+    let dead = format!("dead-{}", Uuid::new_v4().simple());
+    let draining = format!("draining-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &alive, 1.0).await;
+    heartbeat(&pool, &dead, 3600.0).await;
+    heartbeat(&pool, &draining, 3600.0).await;
+    sqlx::query(
+        "INSERT INTO actor_draining_registrations \
+             (organization_id, namespace, service_id, registration_id, last_heartbeat) \
+         VALUES ('00000000-0000-0000-0000-000000000000', $1, $2, 'r', NOW())",
+    )
+    .bind(NAMESPACE)
+    .bind(&draining)
+    .execute(&pool)
+    .await
+    .expect("a draining registration");
+
+    let running = take_for(&repo, &actor, &owner, &alive, "node-a").await;
+    let stopping = take_for(&repo, &actor, &owner, &draining, "node-a").await;
+    let worker_died = take_for(&repo, &actor, &owner, &dead, "node-a").await;
+    let seen_gone = take_for(&repo, &actor, &owner, &alive, "node-a").await;
+    sqlx::query("UPDATE actor_operation_takers SET gone_at = NOW() WHERE operation_id = $1")
+        .bind(&seen_gone)
+        .execute(&pool)
+        .await
+        .expect("seen gone");
+    let finished = take_for(&repo, &actor, &owner, &alive, "node-a").await;
+    sqlx::query("DELETE FROM actor_operation_takers WHERE operation_id = $1")
+        .bind(&finished)
+        .execute(&pool)
+        .await
+        .expect("no longer waited for");
+    let young = take_for(&repo, &actor, &owner, &dead, "node-a").await;
+    age_holders(
+        &pool,
+        &[&running, &stopping, &worker_died, &seen_gone, &finished],
+        2.0 * KEPT_FOR,
+    )
+    .await;
+
+    // In small batches, as many as it takes.
+    while repo
+        .forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 2)
+        .await
+        .expect("sweep")
+        > 0
+    {}
+
+    for (operation, kept) in [
+        (&running, true),
+        (&stopping, true),
+        (&young, true),
+        (&worker_died, false),
+        (&seen_gone, false),
+        (&finished, false),
+    ] {
+        assert_eq!(holder_kept(&pool, operation).await, kept, "{operation}");
+    }
+}
+
+/// A record a state write or the claim of the instance's next operation
+/// holds is passed over, not waited for, and swept once free.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_record_held_by_a_write_is_passed_over() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("held-sweep-{}", Uuid::new_v4().simple());
+    let owner = format!("owner-{}", Uuid::new_v4().simple());
+    let dead = format!("dead-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &dead, 3600.0).await;
+    let operation = take_for(&repo, &actor, &owner, &dead, "node-a").await;
+    age_holders(&pool, &[&operation], 2.0 * KEPT_FOR).await;
+
+    // As a state write holds it.
+    let mut write = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM actor_key_holders WHERE operation_id = $1 FOR SHARE")
+        .bind(&operation)
+        .execute(&mut *write)
+        .await
+        .expect("hold");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        repo.forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 1000),
+    )
+    .await
+    .expect("the sweep does not wait for the write")
+    .expect("sweep");
+    assert!(holder_kept(&pool, &operation).await, "passed over");
+    write.rollback().await.expect("roll back");
+
+    repo.forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 1000)
+        .await
+        .expect("sweep");
+    assert!(!holder_kept(&pool, &operation).await, "swept once free");
+}
+
+/// An instance whose record was swept takes its next operation as before:
+/// that operation holds it, and an earlier one's write is refused.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_instance_swept_holds_its_next_operation() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let writes = HeldStateWrites::new(pool.clone());
+    let actor = format!("next-{}", Uuid::new_v4().simple());
+    let first = take(&repo, &actor, "k", EXCLUSIVE).await;
+    age_holders(&pool, &[&first], 2.0 * KEPT_FOR).await;
+    repo.forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 1000)
+        .await
+        .expect("sweep");
+    assert!(
+        !holder_kept(&pool, &first).await,
+        "swept: no taker recorded"
+    );
+
+    let second = take(&repo, &actor, "k", EXCLUSIVE).await;
+    let refused = writes
+        .upsert(
+            &write(&actor, "k", &first),
+            state_key(&actor, "k"),
+            b"1".to_vec(),
+        )
+        .await
+        .expect_err("the earlier operation's write is refused");
+    assert!(is_superseded(&refused), "{refused}");
+    writes
+        .upsert(
+            &write(&actor, "k", &second),
+            state_key(&actor, "k"),
+            b"2".to_vec(),
+        )
+        .await
+        .expect("the holder writes");
 }

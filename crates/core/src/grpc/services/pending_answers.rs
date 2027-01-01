@@ -73,6 +73,11 @@ struct Pending<Q, A> {
     /// The journal entry of the run's last answered update when this was
     /// asked: the activation that carries it must reach that entry.
     asked_after: i64,
+    /// Asked under an id the run may know already, and not yet looked up
+    /// ([`join_to_look_up`](PendingAnswers::join_to_look_up)): it goes out
+    /// with no activation, asks for none and does not move, until the
+    /// lookup tells whether it is new.
+    looking_up: bool,
 }
 
 /// The questions of every run waiting on this engine.
@@ -188,9 +193,68 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
                     leaving: false,
                     answer: Arc::new(answer),
                     asked_after,
+                    looking_up: false,
                 });
                 receiver
             }
+        }
+    }
+
+    /// [`join`](Self::join), for a question asked under an id its run may
+    /// know already: a new entry is held as being looked up, and so is one
+    /// still being looked up for an earlier caller. `true` with the receiver
+    /// when this caller must look it up, then end that with
+    /// [`answer`](Self::answer), [`carried_elsewhere`](Self::carried_elsewhere)
+    /// or [`looked_up`](Self::looked_up). Joined before the lookup, a caller
+    /// cannot miss the answer of an earlier one: answered and gone before
+    /// this joins, it is in the journal the lookup reads; answered after, it
+    /// reaches this entry.
+    pub fn join_to_look_up(
+        &self,
+        execution_id: &str,
+        id: &str,
+        workflow_id: &str,
+        asked_after: i64,
+        ask: impl FnOnce() -> Q,
+    ) -> (watch::Receiver<Option<A>>, bool) {
+        match self
+            .entries
+            .entry((execution_id.to_string(), id.to_string()))
+        {
+            Entry::Occupied(mut entry) => {
+                let pending = entry.get_mut();
+                pending.waiters += 1;
+                let look_up = pending.looking_up && !pending.answered;
+                (pending.answer.subscribe(), look_up)
+            }
+            Entry::Vacant(entry) => {
+                let (answer, receiver) = watch::channel(None);
+                entry.insert(Pending {
+                    request: ask(),
+                    workflow_id: workflow_id.to_string(),
+                    answered: false,
+                    carried_in: None,
+                    carried_once: false,
+                    carries: 0,
+                    waiters: 1,
+                    leaving: false,
+                    answer: Arc::new(answer),
+                    asked_after,
+                    looking_up: true,
+                });
+                (receiver, true)
+            }
+        }
+    }
+
+    /// `id` of the run `execution_id` was looked up and is new to the run:
+    /// it goes out as any question does.
+    pub fn looked_up(&self, execution_id: &str, id: &str) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            pending.looking_up = false;
         }
     }
 
@@ -260,7 +324,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         let mut questions = Vec::new();
         let mut held_back = false;
         for entry in self.entries.iter() {
-            if entry.key().0 != execution_id || entry.value().answered {
+            if entry.key().0 != execution_id || entry.value().answered || entry.value().looking_up {
                 continue;
             }
             if entry.value().asked_after > history_reaches {
@@ -298,6 +362,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         for mut entry in self.entries.iter_mut() {
             if entry.key().0 != execution_id
                 || entry.value().answered
+                || entry.value().looking_up
                 || entry.value().leaving
                 || except.contains(&entry.key().1)
             {
@@ -325,6 +390,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
             let pending = entry.value();
             entry.key().0 == execution_id
                 && !pending.answered
+                && !pending.looking_up
                 && match (pending.carried_in, activation) {
                     (None, _) => true,
                     (Some(carried), Some(completed)) => carried != completed,
@@ -444,7 +510,9 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
     pub fn waits_uncarried(&self, execution_id: &str, id: &str) -> bool {
         self.entries
             .get(&(execution_id.to_string(), id.to_string()))
-            .is_some_and(|pending| !pending.answered && pending.carried_in.is_none())
+            .is_some_and(|pending| {
+                !pending.answered && !pending.looking_up && pending.carried_in.is_none()
+            })
     }
 
     /// Stop waiting on `id` of the run `execution_id` here, so that its one
@@ -460,6 +528,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         {
             Entry::Occupied(entry)
                 if !entry.get().answered
+                    && !entry.get().looking_up
                     && entry.get().carried_in.is_none()
                     && entry.get().waiters == 1 =>
             {
@@ -486,6 +555,7 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         {
             Entry::Occupied(mut entry)
                 if !entry.get().answered
+                    && !entry.get().looking_up
                     && entry.get().carried_in.is_none()
                     && !entry.get().carried_once =>
             {
@@ -518,6 +588,29 @@ impl<Q: Clone, A: Clone> PendingAnswers<Q, A> {
         {
             pending.carried_once = true;
             pending.carries += 1;
+        }
+    }
+
+    /// `id` of the run `execution_id`, just asked here again, is recorded
+    /// with the run as carried by an activation, `activation` when one
+    /// carries it still (see `carried_update`): an earlier caller asked it,
+    /// here or on another engine, and its worker may have it. It waits for
+    /// that activation's answer rather than going out with another, and it
+    /// does not move.
+    pub fn carried_elsewhere(&self, execution_id: &str, id: &str, activation: Option<i64>) {
+        if let Some(mut pending) = self
+            .entries
+            .get_mut(&(execution_id.to_string(), id.to_string()))
+        {
+            pending.looking_up = false;
+            if pending.answered {
+                return;
+            }
+            pending.carried_once = true;
+            pending.carries += 1;
+            if pending.carried_in.is_none() {
+                pending.carried_in = activation;
+            }
         }
     }
 
@@ -782,6 +875,41 @@ mod carried_tests {
         let answering = pending.answer("other", "a").expect("waits");
         assert!(!pending.take_back("other", "a"), "answered");
         answering.deliver("x".to_string());
+    }
+
+    /// A question joined to be looked up goes out with no activation, asks
+    /// for none and does not move until the lookup ends; a caller joining it
+    /// meanwhile looks it up too, and one joining after does not.
+    #[test]
+    fn a_question_being_looked_up_stays_out_until_it_is() {
+        let pending: PendingAnswers<String, String> = PendingAnswers::default();
+        let (_first, look_up) = pending.join_to_look_up("run", "u", "wf", 0, || "u".to_string());
+        assert!(look_up, "new: looked up");
+        let (_second, look_up) = pending.join_to_look_up("run", "u", "wf", 0, || "u".to_string());
+        assert!(look_up, "still being looked up");
+        assert!(pending.questions_for("run", i64::MAX).0.is_empty());
+        assert!(
+            pending.carry("run", i64::MAX, 1).0.is_empty(),
+            "not carried"
+        );
+        assert!(
+            !pending.has_uncarried("run", None),
+            "asks for no activation"
+        );
+        assert!(!pending.waits_uncarried("run", "u"));
+        pending.leave("run", "u");
+        assert!(!pending.take_back("run", "u"), "does not move");
+
+        pending.looked_up("run", "u");
+        let (_third, look_up) = pending.join_to_look_up("run", "u", "wf", 0, || "u".to_string());
+        assert!(!look_up, "looked up already");
+        assert_eq!(pending.carry("run", i64::MAX, 2).0, vec!["u".to_string()]);
+
+        // Found carried by an activation out now: it waits for that one.
+        let (_c, _) = pending.join_to_look_up("run", "c", "wf", 0, || "c".to_string());
+        pending.carried_elsewhere("run", "c", Some(3));
+        assert_eq!(pending.carried_in("run", "c"), Some(3));
+        assert!(!pending.take_back("run", "c"));
     }
 
     /// A question carried once is told apart until that is forgotten.

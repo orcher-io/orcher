@@ -2432,6 +2432,23 @@ pub fn start_dispatch_payload(
     })
 }
 
+/// A new run's `dispatch_step` payload: the caller's, with the run's
+/// organization (`null` for none), so that handling it says whose run is
+/// ready. A payload without the key, written before, leaves it unknown.
+fn dispatch_payload(
+    payload: &serde_json::Value,
+    organization_id: Option<Uuid>,
+) -> serde_json::Value {
+    let mut payload = payload.clone();
+    if let Some(fields) = payload.as_object_mut() {
+        fields.insert(
+            "organization_id".to_string(),
+            serde_json::to_value(organization_id).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    payload
+}
+
 /// Write a new run in `tx`: its row, its first dispatch and its first journal
 /// entry. Every start writes a run through this, a single one and each of a
 /// batch's, so a column added to a run is written by both or by neither.
@@ -2551,7 +2568,10 @@ async fn insert_new_run(
     .bind(task_id)
     .bind(created.id.as_uuid())
     .bind("dispatch_step") // OutboxTaskType::DispatchStep (using Display trait format)
-    .bind(outbox_task_payload)
+    .bind(dispatch_payload(
+        outbox_task_payload,
+        execution.organization_id,
+    ))
     .bind(idempotency_key)
     .bind("pending") // TaskStatus::Pending (using Display trait format)
     .bind(Timestamptz::now())
@@ -7042,9 +7062,18 @@ impl WorkflowExecutionRepository {
                     claim_renewed_at = NULL,
                     claimed_on_node = NULL,
                     updated_at = NOW()
-                WHERE claimed_at IS NOT NULL
+                -- Chosen and locked first, skipping rows another statement
+                -- holds, as reclaim_expired chooses them: two sweeps, or a
+                -- sweep and a claim, taking the same rows in different
+                -- orders deadlock. A row skipped here is left for the next.
+                WHERE ctid = ANY(ARRAY(
+                    SELECT ctid FROM workflow_executions
+                    WHERE claimed_at IS NOT NULL
+                      AND claim_timeout_at < NOW()
+                      AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
+                    FOR UPDATE SKIP LOCKED))
+                  AND claimed_at IS NOT NULL
                   AND claim_timeout_at < NOW()
-                  AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting')
                 "#,
             )
             .execute(pool)
@@ -7259,6 +7288,31 @@ impl WorkflowExecutionRepository {
             .await
             .map_err(|e| OrcherError::internal(format!("Failed to record carried updates: {e}")))?;
         carry_updates_on(&mut conn, execution_id, activation, updates).await
+    }
+
+    /// The record of the update `update_id` of the run `execution_id` as
+    /// carried (V133): `None` when there is none, else the last activation
+    /// that carried it, `None` inside once that one was handed back unrun
+    /// and an earlier one may still run it.
+    pub async fn carried_update(
+        &self,
+        execution_id: &str,
+        update_id: &str,
+    ) -> OrcherResult<Option<Option<i64>>> {
+        for pool in self.pools_for_execution(execution_id) {
+            let found: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT activation FROM carried_updates WHERE execution_id = $1 AND update_id = $2",
+            )
+            .bind(execution_id)
+            .bind(update_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to read carried updates: {e}")))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// The database that holds the run `execution_id`, where its records go:
@@ -10157,6 +10211,18 @@ impl WorkflowExecutionRepository {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_new_runs_dispatch_says_whose_run_it_is() {
+        let organization = Uuid::new_v4();
+        let payload = serde_json::json!({"execution_id": "e", "task_queue": "q"});
+        let with = super::dispatch_payload(&payload, Some(organization));
+        assert_eq!(with["organization_id"], organization.to_string());
+        assert_eq!(with["execution_id"], "e");
+        let without = super::dispatch_payload(&payload, None);
+        assert!(without["organization_id"].is_null());
+        assert!(without.as_object().unwrap().contains_key("organization_id"));
+    }
     use super::*;
     use jiff::SignedDuration;
     use sqlx::PgPool;
@@ -10785,7 +10851,10 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(task_payload, payload, "Task payload should match");
+        // The caller's payload, with the run's organization added: none here.
+        let mut expected = payload.clone();
+        expected["organization_id"] = serde_json::Value::Null;
+        assert_eq!(task_payload, expected, "Task payload should match");
     }
 
     #[tokio::test]
@@ -11445,6 +11514,81 @@ mod tests {
         assert!(first.contains(&ids[1]), "the free row is reclaimed");
         assert!(!first.contains(&ids[0]), "the held row is skipped");
         assert!(second.contains(&ids[0]), "and taken by the next sweep");
+    }
+
+    /// release_stale_claims skips a row another statement holds rather than
+    /// waiting for it, and the next sweep takes it.
+    #[tokio::test]
+    #[ignore] // Requires database
+    async fn release_stale_claims_skips_rows_another_statement_holds() {
+        let queue = format!("test-queue-{}", Uuid::new_v4().simple());
+        let pool = create_test_pool().await;
+        let repo = WorkflowExecutionRepository::new(pool.clone());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut execution = WorkflowExecution::builder()
+                .execution_id(format!("test_exec_{}", Uuid::new_v4()))
+                .workflow_name("test_workflow".to_string())
+                .workflow_version("v1.0".to_string())
+                .namespace("test".to_string())
+                .parameters(serde_json::json!({}))
+                .build();
+            execution.task_queue = queue.clone();
+            execution.status = "running".to_string();
+            let created = repo.create(&execution).await.unwrap();
+            sqlx::query(
+                "UPDATE workflow_executions SET claimed_by = 'crashed-service', \
+                 claimed_at = NOW() - INTERVAL '2 hours', \
+                 claim_timeout_at = NOW() - INTERVAL '1 hour' WHERE execution_id = $1",
+            )
+            .bind(&created.execution_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            ids.push(created.execution_id);
+        }
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM workflow_executions WHERE execution_id = $1 FOR UPDATE")
+            .bind(&ids[0])
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            repo.release_stale_claims(),
+        )
+        .await
+        .expect("not waiting for the held row")
+        .unwrap();
+        let claimed_by = |id: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT claimed_by FROM workflow_executions WHERE execution_id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(
+            claimed_by(ids[1].clone()).await,
+            None,
+            "the free row is released"
+        );
+        holder.rollback().await.unwrap();
+        assert!(
+            claimed_by(ids[0].clone()).await.is_some(),
+            "the held row is skipped"
+        );
+        repo.release_stale_claims().await.unwrap();
+        assert_eq!(
+            claimed_by(ids[0].clone()).await,
+            None,
+            "and taken by the next sweep"
+        );
     }
 
     #[tokio::test]

@@ -41,6 +41,8 @@ pub struct CachedAuthenticator {
     /// while it asked does not remember its answer: a revocation may have
     /// arrived after the answer was read and before it was stored.
     forgotten: AtomicU64,
+    /// Sessions told when a credential is forgotten, or every one may be.
+    signals: Arc<super::signals::CredentialSignals>,
 }
 
 impl CachedAuthenticator {
@@ -61,6 +63,7 @@ impl CachedAuthenticator {
             cache,
             trusted: AtomicBool::new(true),
             forgotten: AtomicU64::new(0),
+            signals: Arc::default(),
         }
     }
 
@@ -68,13 +71,22 @@ impl CachedAuthenticator {
     /// not be reaching this engine. Until [`trust`](Self::trust) is called,
     /// every request is asked about.
     pub fn distrust(&self) {
-        self.trusted.store(false, Ordering::SeqCst);
+        let was = self.trusted.swap(false, Ordering::SeqCst);
         self.invalidate_all();
+        if was {
+            // Revocations may be missed from now: sessions check afresh.
+            self.signals.everyone();
+        }
     }
 
     /// Answer from memory again: revocations are shown to reach this engine.
     pub fn trust(&self) {
-        self.trusted.store(true, Ordering::SeqCst);
+        let was = self.trusted.swap(true, Ordering::SeqCst);
+        if !was {
+            // Revocations sent while they were not heard were missed: every
+            // session checks afresh.
+            self.signals.everyone();
+        }
     }
 
     /// Whether `token`'s caller is remembered.
@@ -98,6 +110,7 @@ impl CachedAuthenticator {
     /// Forget every token that identified `subject`, so a revoked credential
     /// is asked about again, and refused, on its next request.
     pub fn invalidate_subject(&self, subject: &str) {
+        let subject_for_signal = subject.to_string();
         self.forgotten.fetch_add(1, Ordering::SeqCst);
         let subject = subject.to_string();
         if let Err(e) = self
@@ -109,6 +122,8 @@ impl CachedAuthenticator {
             debug!(error = %e, "Forgetting every cached caller instead");
             self.cache.invalidate_all();
         }
+        // Once forgotten, so the sessions' checks ask afresh.
+        self.signals.revoked(&subject_for_signal);
     }
 
     /// Forget every caller.
@@ -120,6 +135,10 @@ impl CachedAuthenticator {
 
 #[async_trait]
 impl Authenticator for CachedAuthenticator {
+    fn credential_signals(&self) -> Option<Arc<super::signals::CredentialSignals>> {
+        Some(self.signals.clone())
+    }
+
     async fn authenticate(&self, credential: Credential<'_>) -> Result<Principal, AuthError> {
         let Credential::Bearer(token) = credential else {
             return self.inner.authenticate(credential).await;
