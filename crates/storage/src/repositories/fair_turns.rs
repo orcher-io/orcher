@@ -39,6 +39,11 @@ pub const MAX_TRIES: usize = 4;
 /// its plain order.
 pub const MAX_KEYS: i64 = 256;
 
+/// How long the turns of a queue no claim reads are kept: past this, its
+/// workers are gone, and a queue's turns start afresh, at level clocks, when
+/// one comes back.
+pub const QUEUE_IDLE: Duration = Duration::from_secs(300);
+
 /// A queue's keys with ready work, with the highest priority each has ready.
 #[derive(Debug, Default)]
 struct Queue {
@@ -66,7 +71,12 @@ impl Clocks {
 #[derive(Debug, Default)]
 pub struct FairTurns {
     queues: Mutex<HashMap<QueueId, (Queue, Clocks)>>,
+    /// When queues idle past [`QUEUE_IDLE`] were last forgotten.
+    swept: Mutex<Option<Instant>>,
 }
+
+/// How often queues idle past [`QUEUE_IDLE`] are looked for.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// A queue as a claim sees it: the organization the poll is scoped to
 /// (`None` for any), its namespace and its name.
@@ -102,7 +112,19 @@ impl FairTurns {
         task_queue: &str,
         keys: Vec<(String, i32)>,
     ) {
+        let sweep = {
+            let mut swept = self.swept.lock().unwrap_or_else(|p| p.into_inner());
+            let due = swept.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+            if due {
+                *swept = Some(Instant::now());
+            }
+            due
+        };
         let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        if sweep {
+            queues
+                .retain(|_, (queue, _)| queue.read_at.is_some_and(|at| at.elapsed() < QUEUE_IDLE));
+        }
         let (queue, clocks) = queues
             .entry((
                 organization_id,
@@ -166,6 +188,62 @@ impl FairTurns {
         )
     }
 
+    /// How a claim of up to `n` pieces at once splits them between the keys,
+    /// as `n` claims of one piece each would take their turns: each piece
+    /// goes to the key [`order`](Self::order) would name first, whose clock
+    /// then moves on by `1 / weight`, at weight 1 for each key. The keys are
+    /// those `order` gives, in its order; one given no piece is left out.
+    /// Each comes with the priority that won the key its turns, the highest
+    /// it has ready: a claim should take only that key's work at that
+    /// priority, or its lower-priority work would ride on the higher one's
+    /// turn. `None` where `order` gives none. Nothing is moved on here: that
+    /// is for [`served`](Self::served), with what was taken.
+    pub fn shares(
+        &self,
+        organization_id: Option<uuid::Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        blocked: &[String],
+        n: usize,
+    ) -> Option<Vec<(String, usize, i32)>> {
+        let keys = self.order(organization_id, namespace, task_queue, blocked)?;
+        let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        let (queue, clocks) = queues.get(&(
+            organization_id,
+            namespace.to_string(),
+            task_queue.to_string(),
+        ))?;
+        let mut keys: Vec<(String, i32, f64, usize)> = keys
+            .into_iter()
+            .map(|key| {
+                let priority = queue
+                    .keys
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(0, |(_, p)| *p);
+                let clock = clocks.by_key.get(&key).copied().unwrap_or(0.0);
+                (key, priority, clock, 0)
+            })
+            .collect();
+        for _ in 0..n {
+            let Some(next) = keys.iter_mut().min_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then(a.2.total_cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            }) else {
+                break;
+            };
+            next.2 += 1.0;
+            next.3 += 1;
+        }
+        Some(
+            keys.into_iter()
+                .filter(|(_, _, _, share)| *share > 0)
+                .map(|(key, priority, _, share)| (key, share, priority))
+                .collect(),
+        )
+    }
+
     /// One piece of `key`'s work, at `weight`, was handed out from this
     /// queue: its clock moves on by `1 / weight`. A key whose last ready
     /// piece this was keeps its place until the list is read again.
@@ -224,6 +302,43 @@ mod tests {
         let turns = FairTurns::default();
         turns.set_keys(None, "ns", "q", keys(&["a"]));
         assert_eq!(turns.order(None, "ns", "q", &[]), None);
+    }
+
+    #[test]
+    fn a_claim_of_several_splits_them_as_that_many_turns_would() {
+        let turns = FairTurns::default();
+        turns.set_keys(None, "ns", "q", keys(&["a", "b"]));
+        assert_eq!(
+            turns.shares(None, "ns", "q", &[], 5),
+            Some(vec![("a".to_string(), 3, 0), ("b".to_string(), 2, 0)])
+        );
+        // b was served less: it catches up first.
+        turns.served(None, "ns", "q", "a", None);
+        turns.served(None, "ns", "q", "a", None);
+        assert_eq!(
+            turns.shares(None, "ns", "q", &[], 2),
+            Some(vec![("b".to_string(), 2, 0)])
+        );
+        // A blocked key is given none.
+        assert_eq!(
+            turns.shares(None, "ns", "q", &["b".to_string()], 2),
+            Some(vec![("a".to_string(), 2, 0)])
+        );
+    }
+
+    #[test]
+    fn a_claim_of_several_gives_the_higher_priority_all_it_can() {
+        let turns = FairTurns::default();
+        turns.set_keys(
+            None,
+            "ns",
+            "q",
+            vec![("low".to_string(), 0), ("high".to_string(), 5)],
+        );
+        assert_eq!(
+            turns.shares(None, "ns", "q", &[], 4),
+            Some(vec![("high".to_string(), 4, 5)])
+        );
     }
 
     #[test]

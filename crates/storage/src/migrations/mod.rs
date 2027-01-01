@@ -631,6 +631,12 @@ pub mod sql {
         /// V136 — the heartbeat interval an actor worker named.
         pub const V136_ACTOR_HEARTBEAT_INTERVALS: &str =
             include_str!("sql/postgres/V136__actor_heartbeat_intervals.sql");
+
+        /// V137 — actor operations waiting for a worker, by organization,
+        /// for the turns a worker serving every organization takes between
+        /// them.
+        pub const V137_ACTOR_OPERATIONS_BY_ORGANIZATION: &str =
+            include_str!("sql/postgres/V137__actor_operations_by_organization.sql");
     }
 }
 
