@@ -56,6 +56,26 @@ async fn ready(pool: &PgPool, organization: Option<Uuid>, count: usize, ago_ms: 
     ids
 }
 
+/// How many sequential scans of task_executions there have been, and how
+/// many index entries of it have been read, once this session's counts are
+/// in.
+async fn table_reads(pool: &PgPool) -> (i64, i64) {
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await
+        .ok();
+    sqlx::query_as(
+        "SELECT seq_scan, COALESCE(idx_tup_fetch, 0) + \
+                (SELECT COALESCE(sum(idx_tup_read), 0)::int8 FROM pg_stat_user_indexes \
+                 WHERE relname = 'task_executions') \
+         FROM pg_stat_user_tables WHERE relname = 'task_executions'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("table statistics")
+}
+
 /// Another organization's few retries, due after a large backlog of one
 /// organization's, are in the first sweep all the same, and so are the
 /// retries of rows stamped with no organization.
@@ -72,18 +92,27 @@ async fn one_organizations_backlog_does_not_hold_back_anothers_retries() {
         .is_empty());
 
     let busy = Some(Uuid::new_v4());
-    ready(&pool, busy, 20_000, 60_000).await;
+    ready(&pool, busy, 200_000, 400_000).await;
     let theirs = ready(&pool, Some(Uuid::new_v4()), 5, 1_000).await;
     let unstamped = ready(&pool, None, 3, 1_000).await;
 
+    // No ANALYZE since: the plans still take the table for empty.
+    let before = table_reads(&pool).await;
     let started = Instant::now();
     let found = scheduler.find_ready_retries().await.expect("sweep");
     let took = started.elapsed();
+    let after = table_reads(&pool).await;
     let ids: Vec<Uuid> = found.iter().map(|t| t.id.as_uuid()).collect();
     assert_eq!(ids.len(), 100);
     for id in theirs.iter().chain(&unstamped) {
         assert!(ids.contains(id), "{id} waits behind the backlog");
     }
+    assert_eq!(after.0, before.0, "no sequential scan of task_executions");
+    assert!(
+        after.1 - before.1 < 5_000,
+        "the sweep read {} index entries",
+        after.1 - before.1
+    );
     assert!(took < Duration::from_millis(500), "the sweep took {took:?}");
     sqlx::query("DELETE FROM task_executions WHERE task_queue = 'sweep-turns'")
         .execute(&pool)
@@ -114,6 +143,38 @@ async fn organizations_past_one_sweeps_list_are_reached_by_the_next() {
     seen.dedup();
     all.sort();
     assert_eq!(seen, all, "two sweeps reach all 150 organizations");
+    sqlx::query("DELETE FROM task_executions WHERE task_queue = 'sweep-turns'")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// With many organizations whose retries are not due yet, a retry that is
+/// ready is found by the next sweep, not after the sweep has listed them
+/// all: while fewer than the budget are ready, the sweep takes them as they
+/// come.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_ready_retry_among_many_organizations_not_due_is_found_at_once() {
+    let pool = pool().await;
+    let scheduler = TaskRetryScheduler::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO task_executions (id, task_id, task_type, workflow_id, execution_id, \
+         task_queue, namespace, attempt_number, status, scheduled_at, organization_id) \
+         SELECT gen_random_uuid(), 'step', 'Echo', gen_random_uuid(), gen_random_uuid(), \
+                'sweep-turns', 'default', 2, 'scheduled', NOW() + interval '1 hour', \
+                gen_random_uuid() \
+         FROM generate_series(1, 3000)",
+    )
+    .execute(&pool)
+    .await
+    .expect("retries due in an hour");
+    let one = ready(&pool, Some(Uuid::from_u128(u128::MAX - 1)), 1, 1_000).await;
+    let found = scheduler.find_ready_retries().await.expect("sweep");
+    assert_eq!(
+        found.iter().map(|t| t.id.as_uuid()).collect::<Vec<_>>(),
+        one
+    );
     sqlx::query("DELETE FROM task_executions WHERE task_queue = 'sweep-turns'")
         .execute(&pool)
         .await

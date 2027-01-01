@@ -42,30 +42,59 @@ pub const SWEEP_ORGANIZATIONS: usize = 100;
 
 /// The budget shared out between `listed`, each an organization with its
 /// ready retries on a database: one retry each in turn, until the budget or
-/// the retries run out. An organization's shares on several databases count
-/// together, so it gets no more turns for spreading over more of them.
+/// the retries run out. Organizations take their turns in the order they
+/// were listed, the databases' lists taken one entry from each in turn, so
+/// no database's organizations wait behind another's. An organization's
+/// shares on several databases count together, its turns going to each of
+/// them in turn, so it gets no more turns for spreading over more of them.
 fn shares_in_turns(listed: &[(usize, String, usize)]) -> Vec<usize> {
     let mut shares = vec![0usize; listed.len()];
     let mut left = SWEEP_BUDGET;
-    // Each organization's entries, in the order they were listed.
-    let mut organizations: Vec<(&str, Vec<usize>)> = Vec::new();
-    for (i, (_, organization, _)) in listed.iter().enumerate() {
-        match organizations.iter_mut().find(|(o, _)| *o == organization) {
-            Some((_, entries)) => entries.push(i),
-            None => organizations.push((organization, vec![i])),
+    // The listing order, the databases' lists interleaved.
+    let databases = listed.iter().map(|(p, _, _)| *p + 1).max().unwrap_or(0);
+    let mut by_database: Vec<std::collections::VecDeque<usize>> =
+        vec![Default::default(); databases];
+    for (i, (p, _, _)) in listed.iter().enumerate() {
+        by_database[*p].push_back(i);
+    }
+    let mut order = Vec::with_capacity(listed.len());
+    while order.len() < listed.len() {
+        for entries in &mut by_database {
+            if let Some(i) = entries.pop_front() {
+                order.push(i);
+            }
+        }
+    }
+    // Each organization's entries, in that order, and whose turn is next.
+    let mut organizations: Vec<(&str, Vec<usize>, usize)> = Vec::new();
+    for i in order {
+        let organization = listed[i].1.as_str();
+        match organizations
+            .iter_mut()
+            .find(|(o, _, _)| *o == organization)
+        {
+            Some((_, entries, _)) => entries.push(i),
+            None => organizations.push((organization, vec![i], 0)),
         }
     }
     while left > 0 {
         let mut any = false;
-        for (_, entries) in &organizations {
+        for (_, entries, next) in &mut organizations {
             if left == 0 {
                 break;
             }
-            // This organization's first database with retries not yet shared.
-            if let Some(&i) = entries.iter().find(|&&i| shares[i] < listed[i].2) {
-                shares[i] += 1;
-                left -= 1;
-                any = true;
+            // This organization's next database with retries not yet shared.
+            let count = entries.len();
+            for step in 0..count {
+                let e = (*next + step) % count;
+                let i = entries[e];
+                if shares[i] < listed[i].2 {
+                    shares[i] += 1;
+                    left -= 1;
+                    any = true;
+                    *next = (e + 1) % count;
+                    break;
+                }
             }
         }
         if !any {
@@ -75,17 +104,55 @@ fn shares_in_turns(listed: &[(usize, String, usize)]) -> Vec<usize> {
     shares
 }
 
-/// A transaction on `pool` whose reads of one organization's retries walk
-/// the sweep index in due order and stop at their limit. A bitmap scan would
-/// read every one of the organization's index entries first, and the
-/// planner picks one when it takes the table for small, as a plan made on
-/// an empty table does: one organization's backlog would then be read whole
+/// Where the next sweep's list goes on, on database `p`, whose list
+/// started after `started_after` and listed `list` (`full` when it listed
+/// as many as it may). When an organization there with ready retries got no
+/// share, after the last one there that got one, so that it is first next
+/// time, or where this list started when none got one. Otherwise after the
+/// last one listed, or from the beginning when the list reached the end.
+fn goes_on_after(
+    p: usize,
+    started_after: Option<String>,
+    list: &[String],
+    full: bool,
+    listed: &[(usize, String, usize)],
+    shares: &[usize],
+) -> Option<String> {
+    let here: Vec<(&str, usize)> = listed
+        .iter()
+        .zip(shares)
+        .filter(|((q, _, _), _)| *q == p)
+        .map(|((_, o, _), share)| (o.as_str(), *share))
+        .collect();
+    if here.iter().any(|(_, share)| *share == 0) {
+        return here
+            .iter()
+            .filter(|(_, share)| *share > 0)
+            .map(|(o, _)| o.to_string())
+            .next_back()
+            .or(started_after);
+    }
+    if full {
+        list.last().cloned()
+    } else {
+        None
+    }
+}
+
+/// A transaction on `pool` whose reads of retries walk the sweep indexes in
+/// due order and stop at their limit. A bitmap scan would read every one of
+/// an organization's index entries first, and a sequential scan the whole
+/// table; the planner picks them when it takes the table for small, as a
+/// plan made on an empty table does, and a backlog would then be read whole
 /// on every sweep.
 async fn read_in_index_order(
     pool: &PgPool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL enable_bitmapscan = off")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL enable_seqscan = off")
         .execute(&mut *tx)
         .await?;
     Ok(tx)
@@ -702,6 +769,29 @@ impl TaskRetryScheduler {
             ) r
             "#
         );
+        // The earliest ready retries, whoever's they are. Fewer than the
+        // budget are all there are, and go as they are.
+        let earliest = format!(
+            r#"
+            SELECT id,
+                   COALESCE(
+                       (SELECT w.organization_id FROM workflow_executions w
+                        WHERE w.id = t.workflow_id),
+                       t.organization_id
+                   ) AS organization_id,
+                   task_id, task_type, workflow_id, execution_id,
+                   task_queue, namespace, service_identity, attempt_number, status,
+                   scheduled_at, started_at, completed_at, task_token,
+                   schedule_to_start_timeout_secs, start_to_close_timeout_secs,
+                   heartbeat_timeout_secs, input, result, error_message, error_type,
+                   error_details, retry_policy, headers, metadata,
+                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
+            FROM task_executions t
+            WHERE {ready}
+            ORDER BY t.scheduled_at ASC
+            LIMIT {SWEEP_BUDGET}
+            "#
+        );
         let now = Timestamptz::now();
         // How long a row waits before this sweep looks at it again. Long enough
         // that a worker has a fair chance to claim it first, short enough that a
@@ -719,8 +809,33 @@ impl TaskRetryScheduler {
             }
             OrcherError::internal(format!("Failed to find ready retries: {}", e))
         };
-        // Each database's organizations with ready retries, and how many.
+        let mut rows: Vec<TaskExecutionRow> = Vec::new();
+        let mut full = false;
+        for &pool in &pools {
+            let query = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*earliest))
+                .bind(now)
+                .bind(lease_cutoff)
+                .bind(FINISHED_WORKFLOW_STATUSES)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max);
+            let mut tx = read_in_index_order(pool).await.map_err(fail)?;
+            let batch = query.fetch_all(&mut *tx).await.map_err(fail)?;
+            tx.commit().await.map_err(fail)?;
+            full |= batch.len() >= SWEEP_BUDGET;
+            rows.extend(batch);
+        }
+        if !full && rows.len() <= SWEEP_BUDGET {
+            rows.sort_by_key(|a| a.scheduled_at);
+            return Ok(rows.into_iter().map(TaskExecution::from).collect());
+        }
+
+        // More are ready than the budget: turns. Each database's
+        // organizations with ready retries, and how many; and what each
+        // database listed.
         let mut listed: Vec<(usize, String, usize)> = Vec::new();
+        let mut lists: Vec<(Vec<String>, bool)> = Vec::new();
         for (p, &pool) in pools.iter().enumerate() {
             let after = self.sweep_after(pool);
             let sql = list(after.is_some());
@@ -739,12 +854,10 @@ impl TaskRetryScheduler {
             let mut tx = read_in_index_order(pool).await.map_err(fail)?;
             let organizations = query.fetch_all(&mut *tx).await.map_err(fail)?;
             tx.commit().await.map_err(fail)?;
-            // A full list goes on after its last next time; a shorter one
-            // reached the end, so the next starts from the beginning.
-            let next = (organizations.len() >= SWEEP_ORGANIZATIONS)
-                .then(|| organizations.last().map(|(o, _)| o.clone()))
-                .flatten();
-            self.set_sweep_after(pool, next);
+            lists.push((
+                organizations.iter().map(|(o, _)| o.clone()).collect(),
+                organizations.len() >= SWEEP_ORGANIZATIONS,
+            ));
             listed.extend(
                 organizations
                     .into_iter()
@@ -753,6 +866,14 @@ impl TaskRetryScheduler {
             );
         }
         let shares = shares_in_turns(&listed);
+        for (p, &pool) in pools.iter().enumerate() {
+            let (list, full) = &lists[p];
+            let started_after = self.sweep_after(pool);
+            self.set_sweep_after(
+                pool,
+                goes_on_after(p, started_after, list, *full, &listed, &shares),
+            );
+        }
         let mut rows: Vec<TaskExecutionRow> = Vec::new();
         for (p, &pool) in pools.iter().enumerate() {
             let (organizations, share): (Vec<String>, Vec<i32>) = listed
@@ -1168,6 +1289,40 @@ mod tests {
         assert_eq!(shares[2] + shares[3], 48, "spread counts as one");
         assert_eq!(shares_in_turns(&[(0, "one".to_string(), 7)]), vec![7]);
         assert!(shares_in_turns(&[]).is_empty());
+    }
+
+    /// Organizations on two databases take turns as one list: a hundred on
+    /// the first leave the second's fifty their turns, and one with retries
+    /// on both gets some on each. The next sweep goes on after the last
+    /// organization served on each database, not the last listed.
+    #[test]
+    fn databases_take_turns_and_the_next_sweep_goes_on_after_the_last_served() {
+        let mut listed: Vec<(usize, String, usize)> =
+            (0..100).map(|i| (0, format!("a{i:03}"), 1)).collect();
+        listed.extend((0..50).map(|i| (1, format!("b{i:03}"), 1)));
+        let shares = shares_in_turns(&listed);
+        assert_eq!(shares[..100].iter().sum::<usize>(), 50);
+        assert_eq!(shares[100..].iter().sum::<usize>(), 50);
+        let first: Vec<String> = listed[..100].iter().map(|(_, o, _)| o.clone()).collect();
+        let second: Vec<String> = listed[100..].iter().map(|(_, o, _)| o.clone()).collect();
+        assert_eq!(
+            goes_on_after(0, None, &first, true, &listed, &shares),
+            Some("a049".to_string()),
+            "the first unserved is next"
+        );
+        assert_eq!(
+            goes_on_after(1, None, &second, false, &listed, &shares),
+            None,
+            "all served and the end reached"
+        );
+        assert_eq!(
+            goes_on_after(1, None, &second, true, &listed, &shares),
+            Some("b049".to_string())
+        );
+
+        let both = vec![(0, "one".to_string(), 100), (1, "one".to_string(), 5)];
+        let shares = shares_in_turns(&both);
+        assert_eq!(shares, vec![95, 5], "its turns go to each database");
     }
 
     use super::*;
