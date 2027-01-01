@@ -42,7 +42,10 @@ impl HandoutGate for LimitGate {
     fn blocked(&self, _organization_id: Option<Uuid>, _namespace: &str) -> Vec<String> {
         Vec::new()
     }
-    fn blocked_anywhere(&self, _organization_id: Option<Uuid>) -> Vec<(String, String)> {
+    fn blocked_anywhere(
+        &self,
+        _organization_id: Option<Uuid>,
+    ) -> Vec<(Option<Uuid>, String, String)> {
         Vec::new()
     }
     fn handed_out(&self, _organization_id: Option<Uuid>, _ns: &str, _key: &str, _weight: f32) {}
@@ -79,7 +82,10 @@ impl HandoutGate for FillingGate {
     fn blocked(&self, _organization_id: Option<Uuid>, _namespace: &str) -> Vec<String> {
         Vec::new()
     }
-    fn blocked_anywhere(&self, _organization_id: Option<Uuid>) -> Vec<(String, String)> {
+    fn blocked_anywhere(
+        &self,
+        _organization_id: Option<Uuid>,
+    ) -> Vec<(Option<Uuid>, String, String)> {
         Vec::new()
     }
     fn handed_out(&self, _organization_id: Option<Uuid>, _ns: &str, _key: &str, _weight: f32) {}

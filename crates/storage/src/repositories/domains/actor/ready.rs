@@ -122,7 +122,7 @@ enum Pick<'a> {
     /// Oldest first, whatever the priority.
     Oldest,
     /// So many of each organization's, by its key, at the priority given
-    /// or above.
+    /// or above (any, for turns between organizations).
     Shares(&'a [(String, usize, i32)]),
 }
 
@@ -273,10 +273,10 @@ impl ActorReadyOperationRepository {
         let mut served: Vec<String> = Vec::new();
         if organization_id.is_none() && !oldest_first {
             // Each round takes the shares of the organizations whose turn
-            // it is, each only at the priority that won its turn. What they
-            // did not find (an organization had fewer at that priority, or
-            // they were being claimed) is shared again from a fresh read of
-            // the organizations, so the next priority takes its turns too.
+            // it is, each organization's own operations highest priority
+            // first. What they did not find (an organization had fewer than
+            // its share, or they were being claimed) is shared again from a
+            // fresh read of the organizations.
             for _ in 0..SHARE_ROUNDS {
                 let left = limit - rows.len() as i64;
                 if left <= 0 {
@@ -348,7 +348,9 @@ impl ActorReadyOperationRepository {
         // The turns move on for what was taken, once it is.
         if organization_id.is_none() {
             for key in &served {
-                self.turns.served(None, namespace, &turns_of, key, None);
+                let organization = Uuid::parse_str(key).ok();
+                self.turns
+                    .served(None, namespace, &turns_of, organization, key, None);
             }
         }
         // RETURNING keeps no order.
@@ -450,22 +452,36 @@ impl ActorReadyOperationRepository {
                     "Failed to read which organizations have actor operations waiting: {e}"
                 ))
             })?;
-            self.turns.set_keys(
+            // Each key is an organization, so turns go between
+            // organizations alone, and priority orders only each one's own
+            // operations.
+            self.turns.set_ready_keys(
                 None,
                 namespace,
                 turns_of,
                 keys.into_iter()
-                    .filter_map(|(key, priority)| priority.map(|p| (key, p)))
+                    .filter_map(|(key, priority)| {
+                        let organization = Uuid::parse_str(&key).ok();
+                        priority.map(|p| (key, p, organization))
+                    })
                     .collect(),
             );
         }
-        Ok(self.turns.shares(
-            None,
-            namespace,
-            turns_of,
-            &[],
-            usize::try_from(limit).unwrap_or(0),
-        ))
+        Ok(self
+            .turns
+            .shares(
+                None,
+                namespace,
+                turns_of,
+                &[],
+                usize::try_from(limit).unwrap_or(0),
+            )
+            .map(|shares| {
+                shares
+                    .into_iter()
+                    .map(|((_, key), n, priority)| (key, n, priority))
+                    .collect()
+            }))
     }
 
     /// Claim, by `pick`, up to `limit` of the operations `claim` may take.
@@ -494,8 +510,8 @@ impl ActorReadyOperationRepository {
             }
         }
         let picked = match pick {
-            // Each organization's share, at the priority that won its turn
-            // or above, highest first, then oldest. Its candidates are read
+            // Each organization's share, at its lowest priority given or
+            // above, highest first, then oldest. Its candidates are read
             // without a lock, through its own part of the index for each
             // handler, a few more than its share; only the rows it takes are
             // locked, at the share's limit, as the plain pick locks. Locking

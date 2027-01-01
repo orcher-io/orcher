@@ -638,6 +638,12 @@ pub mod sql {
         pub const V137_ACTOR_OPERATIONS_BY_ORGANIZATION: &str =
             include_str!("sql/postgres/V137__actor_operations_by_organization.sql");
 
+        /// V138 — a queue's ready work indexed by organization, then
+        /// fairness key, for the turns a worker serving every organization
+        /// takes between organizations and their keys.
+        pub const V138_CLAIM_BY_ORGANIZATION_AND_KEY: &str =
+            include_str!("sql/postgres/V138__claim_by_organization_and_key.sql");
+
         /// V140 — which engine each worker process has a connection open to.
         pub const V140_WORKER_CONNECTIONS_PER_ENGINE: &str =
             include_str!("sql/postgres/V140__worker_connections_per_engine.sql");
