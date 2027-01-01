@@ -8,10 +8,11 @@
   V142, tables `actor_taker_connections` and `actor_connection_recorders`),
   and writes them all again every two seconds. When a polling actor
   worker's connections to an engine close, that engine fails the
-  operations it took for the worker before then after the disconnect grace
-  (2 seconds by default), unless another live engine records a connection
-  from it. Before, it also waited until the worker had been silent for 25
-  seconds, so the callers of a killed worker's operations waited up to
-  about a minute. While any live engine does not record connections (one
+  operations it took for the worker before then once the worker has been
+  disconnected for its heartbeat interval and 3 seconds more (13 seconds by
+  default) without a heartbeat, unless another live engine records a
+  connection from it. Before, it waited until the worker had been silent
+  for 25 seconds, and the callers of a killed worker's operations waited up
+  to about a minute. While any live engine does not record connections (one
   from before V142), every engine waits the 25 seconds, as before. One
   engine alone, with the operations in memory, is unchanged.

@@ -860,12 +860,13 @@ async fn an_instance_swept_holds_its_next_operation() {
 
 /// Once every live engine records which actor workers poll over its
 /// connections, a worker whose connections to one engine closed is gone
-/// after the grace alone, though it heartbeated a moment before, unless
-/// another live engine records a connection from it. Only operations taken
+/// once it has been silent since for its heartbeat interval and 3 seconds,
+/// not the longer quiet window, unless another live engine records a
+/// connection from it. Only operations taken
 /// before the disconnect are marked.
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
-async fn a_worker_no_live_engine_records_is_gone_after_the_grace_alone() {
+async fn a_worker_no_live_engine_records_is_gone_after_its_heartbeat_interval() {
     let pool = pool().await;
     let repo = ActorReadyOperationRepository::new(pool.clone());
     let actor = format!("taken-{}", Uuid::new_v4().simple());
@@ -905,8 +906,48 @@ async fn a_worker_no_live_engine_records_is_gone_after_the_grace_alone() {
         repo.mark_gone(&a, nil, &killed, "r", 2.0, 25.0, &live, 10.0)
             .await
             .expect("mark"),
+        0,
+        "disconnected 2 s: a live worker with every slot busy is silent as long"
+    );
+    assert_eq!(
+        repo.mark_gone(&a, nil, &killed, "r", 5.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
+        0,
+        "disconnected 5 s, silent since: still within its heartbeat interval"
+    );
+    assert_eq!(
+        repo.mark_gone(&a, nil, &killed, "r", 13.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
+        0,
+        "it heartbeated 5 s ago, after the close 13 s ago"
+    );
+    // Both silent since 14 s ago, their takes from before that.
+    sqlx::query(
+        "UPDATE actor_services SET last_heartbeat = NOW() - interval '14 seconds' \
+         WHERE service_id = ANY($1)",
+    )
+    .bind(vec![killed.clone(), elsewhere.clone()])
+    .execute(&pool)
+    .await
+    .expect("age the heartbeats");
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '20 seconds' \
+         WHERE service_id = ANY($1) AND operation_id <> $2",
+    )
+    .bind(vec![killed.clone(), elsewhere.clone()])
+    .bind(&late)
+    .execute(&pool)
+    .await
+    .expect("age the takes");
+    assert_eq!(
+        repo.mark_gone(&a, nil, &killed, "r", 13.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
         1,
-        "every engine records: the grace alone, and only what was taken before"
+        "every engine records: its interval and 3 s, not the 25 s window, \
+         and only what was taken before"
     );
     let late_gone: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT gone_at FROM actor_operation_takers WHERE operation_id = $1")
@@ -919,7 +960,7 @@ async fn a_worker_no_live_engine_records_is_gone_after_the_grace_alone() {
         "an operation taken after the disconnect was marked"
     );
     assert_eq!(
-        repo.mark_gone(&a, nil, &elsewhere, "r", 2.0, 25.0, &live, 10.0)
+        repo.mark_gone(&a, nil, &elsewhere, "r", 13.0, 25.0, &live, 10.0)
             .await
             .expect("mark"),
         0,
@@ -953,7 +994,7 @@ async fn a_worker_no_live_engine_records_is_gone_after_the_grace_alone() {
             nil,
             &elsewhere,
             "r",
-            2.0,
+            13.0,
             25.0,
             std::slice::from_ref(&a),
             10.0

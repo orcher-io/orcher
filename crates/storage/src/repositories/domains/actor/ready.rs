@@ -926,7 +926,11 @@ impl ActorReadyOperationRepository {
     /// on through that engine.
     ///
     /// Once every one of `live_nodes` has recorded its connections within
-    /// `recorded_within_secs`, nothing more is asked. Until then, as while
+    /// `recorded_within_secs`, the worker is gone once it has been
+    /// disconnected for its heartbeat interval and 3 seconds more (13 for
+    /// the default 10) with no heartbeat since: a live worker with every
+    /// slot busy has no poll open, and after its connection is recycled
+    /// sends nothing until its next heartbeat. Until then, as while
     /// engines from before V142 run, the worker is also left alone if it
     /// heartbeated within the last `quiet_secs`: a live worker whose
     /// connection here closed (a load balancer recycling it) and that went
@@ -982,11 +986,18 @@ impl ActorReadyOperationRepository {
                   WHERE s.organization_id = t.organization_id
                     AND s.service_id = t.service_id
                     AND s.registration_id = t.registration_id
-                    AND s.last_heartbeat
-                        > NOW() - make_interval(secs => CASE WHEN e.yes THEN $5
-                            ELSE GREATEST(
-                                $5, $6 + 2 * (COALESCE(s.heartbeat_interval_secs, 10.0) - 10.0))
-                            END)
+                    AND (
+                        -- Heard from since its connections here closed.
+                        s.last_heartbeat > NOW() - make_interval(secs => $5)
+                        -- Every engine records: a live worker with no poll
+                        -- open (every slot busy) or between polls sends
+                        -- nothing for up to its heartbeat interval, and
+                        -- retries a lost heartbeat a second later.
+                        OR (e.yes AND $5 < COALESCE(s.heartbeat_interval_secs, 10.0) + 3.0)
+                        OR (NOT e.yes AND s.last_heartbeat > NOW() - make_interval(secs =>
+                            GREATEST(
+                                $5, $6 + 2 * (COALESCE(s.heartbeat_interval_secs, 10.0) - 10.0))))
+                    )
               )
               -- A worker stopping gracefully closes its polls and finishes
               -- what it holds: its heartbeats, in lost(), say when it went.
