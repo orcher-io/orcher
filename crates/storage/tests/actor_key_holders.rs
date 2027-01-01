@@ -491,3 +491,178 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
         .expect("lost");
     assert_eq!(lost, vec![of_stopping]);
 }
+
+/// Whether the instance record naming `operation_id` as its holder is
+/// still there.
+async fn holder_kept(pool: &PgPool, operation_id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM actor_key_holders WHERE operation_id = $1)")
+        .bind(operation_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the holder")
+}
+
+/// Make the records of `operations` as if taken `secs_ago`.
+async fn age_holders(pool: &PgPool, operations: &[&str], secs_ago: f64) {
+    sqlx::query(
+        "UPDATE actor_key_holders SET taken_at = NOW() - make_interval(secs => $2) \
+         WHERE operation_id = ANY($1)",
+    )
+    .bind(operations.iter().map(|o| o.to_string()).collect::<Vec<_>>())
+    .bind(secs_ago)
+    .execute(pool)
+    .await
+    .expect("age the holders");
+}
+
+/// Kept for this long once no live worker holds them, in these tests.
+const KEPT_FOR: f64 = 600.0;
+/// A worker silent for this long holds nothing, in these tests.
+const SILENT_FOR: f64 = 120.0;
+
+/// The sweep of abandoned instance records deletes those whose operation no
+/// live worker holds, once old enough, and keeps every record a live worker
+/// may still write under: its worker heartbeats, or drains a registration
+/// that does.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn records_no_live_worker_holds_are_swept_and_the_rest_kept() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("swept-{}", Uuid::new_v4().simple());
+    let owner = format!("owner-{}", Uuid::new_v4().simple());
+    let alive = format!("alive-{}", Uuid::new_v4().simple());
+    let dead = format!("dead-{}", Uuid::new_v4().simple());
+    let draining = format!("draining-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &alive, 1.0).await;
+    heartbeat(&pool, &dead, 3600.0).await;
+    heartbeat(&pool, &draining, 3600.0).await;
+    sqlx::query(
+        "INSERT INTO actor_draining_registrations \
+             (organization_id, namespace, service_id, registration_id, last_heartbeat) \
+         VALUES ('00000000-0000-0000-0000-000000000000', $1, $2, 'r', NOW())",
+    )
+    .bind(NAMESPACE)
+    .bind(&draining)
+    .execute(&pool)
+    .await
+    .expect("a draining registration");
+
+    let running = take_for(&repo, &actor, &owner, &alive, "node-a").await;
+    let stopping = take_for(&repo, &actor, &owner, &draining, "node-a").await;
+    let worker_died = take_for(&repo, &actor, &owner, &dead, "node-a").await;
+    let seen_gone = take_for(&repo, &actor, &owner, &alive, "node-a").await;
+    sqlx::query("UPDATE actor_operation_takers SET gone_at = NOW() WHERE operation_id = $1")
+        .bind(&seen_gone)
+        .execute(&pool)
+        .await
+        .expect("seen gone");
+    let finished = take_for(&repo, &actor, &owner, &alive, "node-a").await;
+    sqlx::query("DELETE FROM actor_operation_takers WHERE operation_id = $1")
+        .bind(&finished)
+        .execute(&pool)
+        .await
+        .expect("no longer waited for");
+    let young = take_for(&repo, &actor, &owner, &dead, "node-a").await;
+    age_holders(
+        &pool,
+        &[&running, &stopping, &worker_died, &seen_gone, &finished],
+        2.0 * KEPT_FOR,
+    )
+    .await;
+
+    // In small batches, as many as it takes.
+    while repo
+        .forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 2)
+        .await
+        .expect("sweep")
+        > 0
+    {}
+
+    for (operation, kept) in [
+        (&running, true),
+        (&stopping, true),
+        (&young, true),
+        (&worker_died, false),
+        (&seen_gone, false),
+        (&finished, false),
+    ] {
+        assert_eq!(holder_kept(&pool, operation).await, kept, "{operation}");
+    }
+}
+
+/// A record a state write or the claim of the instance's next operation
+/// holds is passed over, not waited for, and swept once free.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_record_held_by_a_write_is_passed_over() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("held-sweep-{}", Uuid::new_v4().simple());
+    let owner = format!("owner-{}", Uuid::new_v4().simple());
+    let dead = format!("dead-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &dead, 3600.0).await;
+    let operation = take_for(&repo, &actor, &owner, &dead, "node-a").await;
+    age_holders(&pool, &[&operation], 2.0 * KEPT_FOR).await;
+
+    // As a state write holds it.
+    let mut write = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM actor_key_holders WHERE operation_id = $1 FOR SHARE")
+        .bind(&operation)
+        .execute(&mut *write)
+        .await
+        .expect("hold");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        repo.forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 1000),
+    )
+    .await
+    .expect("the sweep does not wait for the write")
+    .expect("sweep");
+    assert!(holder_kept(&pool, &operation).await, "passed over");
+    write.rollback().await.expect("roll back");
+
+    repo.forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 1000)
+        .await
+        .expect("sweep");
+    assert!(!holder_kept(&pool, &operation).await, "swept once free");
+}
+
+/// An instance whose record was swept takes its next operation as before:
+/// that operation holds it, and an earlier one's write is refused.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_instance_swept_holds_its_next_operation() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let writes = HeldStateWrites::new(pool.clone());
+    let actor = format!("next-{}", Uuid::new_v4().simple());
+    let first = take(&repo, &actor, "k", EXCLUSIVE).await;
+    age_holders(&pool, &[&first], 2.0 * KEPT_FOR).await;
+    repo.forget_abandoned_holders(KEPT_FOR, SILENT_FOR, 1000)
+        .await
+        .expect("sweep");
+    assert!(
+        !holder_kept(&pool, &first).await,
+        "swept: no taker recorded"
+    );
+
+    let second = take(&repo, &actor, "k", EXCLUSIVE).await;
+    let refused = writes
+        .upsert(
+            &write(&actor, "k", &first),
+            state_key(&actor, "k"),
+            b"1".to_vec(),
+        )
+        .await
+        .expect_err("the earlier operation's write is refused");
+    assert!(is_superseded(&refused), "{refused}");
+    writes
+        .upsert(
+            &write(&actor, "k", &second),
+            state_key(&actor, "k"),
+            b"2".to_vec(),
+        )
+        .await
+        .expect("the holder writes");
+}
