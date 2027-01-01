@@ -1293,7 +1293,7 @@ impl ActorService for ActorServiceImpl {
             Default::default()
         } else {
             self.registry
-                .served_by_others(caller, &namespace, &req.service_id, &actor_names)
+                .served_by_others(caller, &namespace, &req.service_id, &handlers)
                 .await
                 .map_err(|e| Status::unavailable(format!("could not check the actor names: {e}")))?
         };

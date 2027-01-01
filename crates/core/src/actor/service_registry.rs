@@ -676,15 +676,18 @@ impl ServiceRegistry {
     }
 
     /// What live services other than `service_id` declare in `namespace` for
-    /// `actor_names`, of those whose operations a caller of `organization_id`
-    /// could be handed, grouped as the database answers it.
+    /// the actors of `handlers`, of those whose operations a caller of
+    /// `organization_id` could be handed, as the database answers it: the
+    /// modes that differ from those of `handlers`, and the sets of
+    /// operations.
     pub async fn served_by_others_for(
         &self,
         organization_id: Option<Uuid>,
         namespace: &str,
         service_id: &str,
-        actor_names: &[String],
+        handlers: &[HandlerInfo],
     ) -> ServedByOthers {
+        let actor_names: Vec<&str> = handlers.iter().map(|h| h.actor_name.as_str()).collect();
         use std::collections::BTreeMap;
         // (actor, operation, mode, operator) -> first service
         let mut modes: BTreeMap<(String, String, i32, bool), String> = BTreeMap::new();
@@ -701,7 +704,19 @@ impl ServiceRegistry {
             let operator = registered.is_none();
             let mut served: BTreeMap<&str, Vec<String>> = BTreeMap::new();
             for h in entry.value().handlers.iter() {
-                if !actor_names.contains(&h.actor_name) {
+                if !actor_names.contains(&h.actor_name.as_str()) {
+                    continue;
+                }
+                served
+                    .entry(&h.actor_name)
+                    .or_default()
+                    .push(h.operation.clone());
+                let conflicts = handlers.iter().any(|mine| {
+                    mine.actor_name == h.actor_name
+                        && mine.operation == h.operation
+                        && mine.mode != h.mode
+                });
+                if !conflicts {
                     continue;
                 }
                 let first = modes

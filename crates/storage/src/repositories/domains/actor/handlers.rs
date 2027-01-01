@@ -40,7 +40,8 @@ pub struct Declaration {
 /// [`ActorHandlerRepository::served_by_others`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServedByOthers {
-    /// Each mode an operation is given.
+    /// Each mode an operation is given that differs from the one the
+    /// registration checked gives it: a conflict.
     pub modes: Vec<ModeServed>,
     /// Each set of operations services serve an actor with.
     pub groups: Vec<OperationsServed>,
@@ -333,44 +334,52 @@ impl ActorHandlerRepository {
     }
 
     /// What live services other than `service_id`, of one of `organizations`,
-    /// declare for `actor_names` in `namespace`, as a registration of those
-    /// names is checked against it: each mode an operation is given, and each
-    /// set of operations services serve an actor with. Grouped, so however
-    /// many services there are, the answer is bounded by `at_most` rows of
-    /// each. A service heard from within `gone_after_secs` is live.
+    /// declare in `namespace` for the actors of `handlers`, the registration
+    /// checked, as `(actor_name, operation, mode)`: the first operation they
+    /// give another mode, if any, and each set of operations services serve
+    /// an actor with. Grouped, so however many services there are, the sets
+    /// are bounded by `at_most` rows; past it only sets are left out, never
+    /// a conflict. A service heard from within `gone_after_secs` is live.
     #[allow(clippy::too_many_arguments)]
     pub async fn served_by_others(
         &self,
         organizations: &[Uuid],
         namespace: &str,
         service_id: &str,
-        actor_names: &[String],
+        handlers: &[(String, String, i32)],
         gone_after_secs: f64,
         at_most: i64,
     ) -> OrcherResult<ServedByOthers> {
+        let mut actor_names: Vec<String> = handlers.iter().map(|h| h.0.clone()).collect();
+        actor_names.sort();
+        actor_names.dedup();
+        let operations: Vec<String> = handlers.iter().map(|h| h.1.clone()).collect();
+        let my_modes: Vec<i32> = handlers.iter().map(|h| h.2).collect();
         let modes: Vec<(String, String, i32, String, bool)> = sqlx::query_as(
             r#"
-            SELECT h.actor_name, h.operation, h.mode,
-                   min(s.service_id), bool_and(s.organization_id = '00000000-0000-0000-0000-000000000000'::uuid)
-            FROM actor_service_handlers h
+            SELECT h.actor_name, h.operation, h.mode, s.service_id,
+                   s.organization_id = '00000000-0000-0000-0000-000000000000'::uuid
+            FROM UNNEST($4::text[], $6::text[], $7::int4[]) AS mine(actor_name, operation, mode)
+            JOIN actor_service_handlers h
+              ON h.actor_name = mine.actor_name
+             AND h.operation = mine.operation
+             AND h.mode <> mine.mode
             JOIN actor_services s USING (organization_id, namespace, service_id)
             WHERE h.organization_id = ANY($1)
               AND h.namespace = $2
-              AND h.actor_name = ANY($4)
               AND h.service_id <> $3
               AND s.last_heartbeat >= NOW() - make_interval(secs => $5)
-            GROUP BY h.actor_name, h.operation, h.mode,
-                     s.organization_id = '00000000-0000-0000-0000-000000000000'::uuid
-            ORDER BY h.actor_name, h.operation, h.mode
-            LIMIT $6
+            ORDER BY h.actor_name, h.operation, s.service_id
+            LIMIT 1
             "#,
         )
         .bind(organizations)
         .bind(namespace)
         .bind(service_id)
-        .bind(actor_names)
+        .bind(handlers.iter().map(|h| h.0.clone()).collect::<Vec<_>>())
         .bind(gone_after_secs)
-        .bind(at_most)
+        .bind(&operations)
+        .bind(&my_modes)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
@@ -401,7 +410,7 @@ impl ActorHandlerRepository {
         .bind(organizations)
         .bind(namespace)
         .bind(service_id)
-        .bind(actor_names)
+        .bind(&actor_names)
         .bind(gone_after_secs)
         .bind(at_most)
         .fetch_all(&self.pool)

@@ -406,6 +406,41 @@ fn registration(
     request
 }
 
+/// A conflict is found however many operations of the actor the other
+/// service declares, agreeing or not shared, and wherever it sorts.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn a_conflict_behind_many_agreeing_operations_is_refused() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    let names: Vec<String> = (0..600).map(|i| format!("op{i:03}")).collect();
+    let mut theirs: Vec<(&str, OperationMode)> = names
+        .iter()
+        .map(|o| (o.as_str(), OperationMode::Exclusive))
+        .collect();
+    theirs.push(("unshared", OperationMode::Shared));
+    theirs.push(("zzz-last", OperationMode::Exclusive));
+    tenant.register_operations(&b, "big", &theirs).await;
+
+    let mut mine: Vec<(&str, OperationMode)> = names
+        .iter()
+        .take(550)
+        .map(|o| (o.as_str(), OperationMode::Exclusive))
+        .collect();
+    mine.push(("zzz-last", OperationMode::Shared));
+    let refused = tenant
+        .try_register_operations(&a, "mine", &mine)
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        refused.message().contains("zzz-last"),
+        "{}",
+        refused.message()
+    );
+    tenant.cleanup().await;
+}
+
 /// However many replicas of another program serve an actor, a registration
 /// is warned once about them, in a short message.
 #[tokio::test]

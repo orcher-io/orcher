@@ -22,6 +22,7 @@ use jiff::SignedDuration;
 use orcher_common::OrcherResult;
 use orcher_proto::orcher::v1::{OperationMode, WorkerMetrics, WorkerStatus};
 
+use crate::actor::service_registry::HandlerInfo;
 use orcher_storage::repositories::domains::actor::ServedByOthers;
 use orcher_storage::repositories::domains::actor::{ActorHandlerRepository, HandlerRow};
 use sqlx::PgPool;
@@ -72,15 +73,17 @@ pub trait HandlerDirectory: Send + Sync {
     async fn forget_gone(&self) -> OrcherResult<usize>;
 
     /// What live services other than `service_id` declare in `namespace` for
-    /// `actor_names`, of those whose operations a caller of `organization_id`
-    /// could be handed, grouped and bounded: what a new registration of those
-    /// names is checked against ([`crate::actor::name_checks`]).
+    /// the actors of `handlers`, of those whose operations a caller of
+    /// `organization_id` could be handed: the first operation of `handlers`
+    /// they give another mode, and the sets of operations they serve each
+    /// actor with, bounded. What a new registration of `handlers` is checked
+    /// against ([`crate::actor::name_checks`]).
     async fn served_by_others(
         &self,
         organization_id: Option<Uuid>,
         namespace: &str,
         service_id: &str,
-        actor_names: &[String],
+        handlers: &[HandlerInfo],
     ) -> OrcherResult<ServedByOthers>;
 
     /// The service's current registration; none when it is not registered.
@@ -174,10 +177,10 @@ impl HandlerDirectory for ServiceRegistry {
         organization_id: Option<Uuid>,
         namespace: &str,
         service_id: &str,
-        actor_names: &[String],
+        handlers: &[HandlerInfo],
     ) -> OrcherResult<ServedByOthers> {
         Ok(self
-            .served_by_others_for(organization_id, namespace, service_id, actor_names)
+            .served_by_others_for(organization_id, namespace, service_id, handlers)
             .await)
     }
 
@@ -361,7 +364,7 @@ impl HandlerDirectory for DbHandlerDirectory {
         organization_id: Option<Uuid>,
         namespace: &str,
         service_id: &str,
-        actor_names: &[String],
+        handlers: &[HandlerInfo],
     ) -> OrcherResult<ServedByOthers> {
         // As `operation_mode` reads them: the caller's own services and
         // those that name no organization.
@@ -374,7 +377,10 @@ impl HandlerDirectory for DbHandlerDirectory {
                 &organizations,
                 namespace,
                 service_id,
-                actor_names,
+                &handlers
+                    .iter()
+                    .map(|h| (h.actor_name.clone(), h.operation.clone(), h.mode as i32))
+                    .collect::<Vec<_>>(),
                 self.gone_after_secs(),
                 crate::actor::name_checks::MAX_ROWS_READ,
             )
