@@ -94,6 +94,8 @@ struct Fake {
     elsewhere_most: std::sync::atomic::AtomicUsize,
     /// Requests made on other engines, in all.
     elsewhere_asked: std::sync::atomic::AtomicUsize,
+    /// Who the session's presences count as polling.
+    liveness: Arc<crate::worker::liveness::WorkerLiveness>,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -137,6 +139,7 @@ impl Default for Fake {
             elsewhere_now: Default::default(),
             elsewhere_most: Default::default(),
             elsewhere_asked: Default::default(),
+            liveness: Default::default(),
         }
     }
 }
@@ -385,11 +388,27 @@ impl Delivery for Fake {
     fn presence(
         &self,
         _caller: &Caller,
-        _hello: &SessionHello,
-        _task_queue: &str,
-        _kind: PollKind,
+        hello: &SessionHello,
+        queue: Option<(&str, PollKind)>,
     ) -> Option<PollPresence> {
-        None
+        match queue {
+            Some((task_queue, kind)) => self.liveness.polling(
+                None,
+                &hello.namespace,
+                task_queue,
+                kind,
+                &hello.worker_instance_id,
+                &hello.identity,
+                None,
+            ),
+            None => self.liveness.present(
+                None,
+                &hello.namespace,
+                &hello.worker_instance_id,
+                &hello.identity,
+                None,
+            ),
+        }
     }
 
     fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {
@@ -1314,6 +1333,31 @@ async fn until(what: &str, done: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A session serving only actors polls no queue, yet its process counts as
+/// seen for as long as it is open, and not after: otherwise a live process
+/// serving only actors is taken for gone a lapse after it connects.
+#[tokio::test]
+async fn a_session_serving_only_actors_counts_as_seen_while_open() {
+    let fake = Arc::new(Fake::default());
+    let seen_now = |fake: &Fake| {
+        let since = Instant::now();
+        fake.liveness
+            .take_seen(since)
+            .iter()
+            .any(|s| s.worker_instance_id == "instance-1" && s.seen_ago_ms == 0)
+    };
+    let (worker, _) = open(&fake, with_actors()).await;
+    until("not seen while open", || seen_now(&fake)).await;
+    assert!(fake.liveness.take_pollers(Instant::now()).is_empty());
+    drop(worker);
+    until("still seen once closed", || !seen_now(&fake)).await;
+
+    // A session with no actors is not counted for them.
+    let (_worker, _) = open(&fake, hello()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!seen_now(&fake));
 }
 
 /// While the stream is open, the session keeps its actor registration
