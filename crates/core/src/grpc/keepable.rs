@@ -12,8 +12,9 @@
 //! Only what is text to read is changed: messages, stack traces, types,
 //! labels, identities. Names and ids (of runs, tasks, timers, queues,
 //! updates) are left as they are, since changing one could make it another's;
-//! one Postgres cannot keep fails as before. Payloads are bytes, and the
-//! journal makes its own JSON storable.
+//! one Postgres cannot keep is refused ([`unstorable`]). Payloads are the
+//! workflow's data and are never changed either: one that holds a NUL as JSON
+//! fails its run or task once, for good, saying why.
 //!
 //! Each message is taken apart field by field, with no `..`: a field added
 //! to one of them does not compile here until it is considered.
@@ -22,8 +23,9 @@ use orcher_common::storable;
 use orcher_proto::orcher::v1::{
     command, query_result, update_result, AppendRunStreamRequest,
     CancelChildWorkflowCommandAttributes, CancelTaskExecutionRequest, CancelTimerCommandAttributes,
-    Command, CompleteTaskExecutionRequest, CompleteWorkflowExecutionRequest,
-    FailTaskExecutionRequest, FailWorkflowCommandAttributes, FailWorkflowExecutionRequest, Failure,
+    CancelWorkflowCommandAttributes, Command, CompleteTaskExecutionRequest,
+    CompleteWorkflowCommandAttributes, CompleteWorkflowExecutionRequest, FailTaskExecutionRequest,
+    FailWorkflowCommandAttributes, FailWorkflowExecutionRequest, Failure,
     QueryChildWorkflowCommandAttributes, QueryResult, RecordPatchCommandAttributes,
     RecordStepResultCommandAttributes, RequestCancellationCommandAttributes,
     RespondUpdateTaskRequest, RestartFreshCommandAttributes, RetryPolicy, RunStreamAppend,
@@ -356,6 +358,177 @@ pub fn stream_appends(report: &mut AppendRunStreamRequest) {
         data: _,
     } in appends
     {}
+}
+
+/// Why `completion` cannot be kept as the worker sent it, if it cannot: a
+/// name or id with a NUL in it, or a payload holding one as JSON. Neither is
+/// changed, since a changed id could be another's and a changed payload is
+/// not what the workflow made: the run is failed instead, for good, as the
+/// same code would make the same again.
+pub fn unstorable(completion: &CompleteWorkflowExecutionRequest) -> Option<String> {
+    completion
+        .commands
+        .iter()
+        .find_map(unstorable_in)
+        .map(|what| {
+            format!(
+                "the workflow's {what} holds a NUL character (\\u0000), which cannot be stored; \
+                 the run is failed rather than retried, as the same code would send it again"
+            )
+        })
+}
+
+fn has_nul(s: &str) -> bool {
+    s.contains('\0')
+}
+
+fn payload_has_nul(payload: &[u8]) -> bool {
+    storable::json_holds_nul(payload)
+}
+
+fn headers_have_nul(headers: &HashMap<String, Vec<u8>>) -> bool {
+    headers
+        .iter()
+        .any(|(key, value)| has_nul(key) || payload_has_nul(value))
+}
+
+/// What in `command` cannot be kept as it is, if anything.
+fn unstorable_in(command: &Command) -> Option<&'static str> {
+    let Command {
+        command_type: _,
+        attributes,
+    } = command;
+    use command::Attributes as A;
+    let first = |checks: &[(bool, &'static str)]| {
+        checks.iter().find(|(bad, _)| *bad).map(|(_, what)| *what)
+    };
+    match attributes.as_ref()? {
+        A::ScheduleTask(ScheduleTaskCommandAttributes {
+            task_id,
+            task_type,
+            task_queue,
+            input,
+            schedule_to_start_timeout: _,
+            start_to_close_timeout: _,
+            heartbeat_timeout: _,
+            retry_policy: _,
+            headers,
+            priority: _,
+            rate_limit,
+        }) => first(&[
+            (has_nul(task_id), "task id"),
+            (has_nul(task_type), "task type"),
+            (has_nul(task_queue), "task queue"),
+            (payload_has_nul(input), "task input"),
+            (headers_have_nul(headers), "task headers"),
+            (
+                rate_limit.as_ref().is_some_and(|r| has_nul(&r.key)),
+                "rate limit key",
+            ),
+        ]),
+        A::StartTimer(StartTimerCommandAttributes {
+            timer_id,
+            start_to_fire_timeout: _,
+        }) => first(&[(has_nul(timer_id), "timer id")]),
+        A::CancelTimer(CancelTimerCommandAttributes { timer_id }) => {
+            first(&[(has_nul(timer_id), "timer id")])
+        }
+        A::CompleteWorkflow(CompleteWorkflowCommandAttributes { result }) => {
+            first(&[(payload_has_nul(result), "result")])
+        }
+        A::FailWorkflow(_) => None,
+        // Its details are journaled as bytes; the reason read from them is
+        // the workflow's text, made storable where it is read.
+        A::CancelWorkflow(CancelWorkflowCommandAttributes { details: _ }) => None,
+        A::RestartFresh(RestartFreshCommandAttributes {
+            workflow_type,
+            task_queue,
+            input,
+            execution_timeout: _,
+            run_timeout: _,
+            task_timeout: _,
+            retry_policy: _,
+            annotations: _,
+            labels: _,
+        }) => first(&[
+            (has_nul(workflow_type), "workflow type"),
+            (has_nul(task_queue), "task queue"),
+            (payload_has_nul(input), "input"),
+        ]),
+        A::RequestCancelTask(_) => None,
+        A::StartChildWorkflow(StartChildWorkflowCommandAttributes {
+            workflow_id,
+            workflow_type,
+            task_queue,
+            input,
+            execution_timeout: _,
+            run_timeout: _,
+            task_timeout: _,
+            orphan_policy: _,
+            retry_policy: _,
+            namespace,
+            annotations: _,
+            labels: _,
+            priority: _,
+            fairness_key,
+            fairness_weight: _,
+        }) => first(&[
+            (has_nul(workflow_id), "child workflow id"),
+            (has_nul(workflow_type), "child workflow type"),
+            (has_nul(task_queue), "child task queue"),
+            (payload_has_nul(input), "child input"),
+            (has_nul(namespace), "child namespace"),
+            (has_nul(fairness_key), "child fairness key"),
+        ]),
+        A::CancelChildWorkflow(CancelChildWorkflowCommandAttributes {
+            workflow_id,
+            run_id,
+        }) => first(&[
+            (has_nul(workflow_id), "child workflow id"),
+            (has_nul(run_id), "child run id"),
+        ]),
+        A::SendEvent(SendEventCommandAttributes {
+            workflow_id,
+            run_id,
+            event_name,
+            payload,
+            headers,
+            step_id,
+        }) => first(&[
+            (has_nul(workflow_id), "event's workflow id"),
+            (has_nul(run_id), "event's run id"),
+            (has_nul(event_name), "event name"),
+            (payload_has_nul(payload), "event payload"),
+            (headers_have_nul(headers), "event headers"),
+            (has_nul(step_id), "step id"),
+        ]),
+        A::RequestCancellation(_) => None,
+        A::QueryChildWorkflow(QueryChildWorkflowCommandAttributes {
+            workflow_id,
+            run_id,
+            query_type,
+            query_args,
+        }) => first(&[
+            (has_nul(workflow_id), "child workflow id"),
+            (has_nul(run_id), "child run id"),
+            (has_nul(query_type), "query type"),
+            (payload_has_nul(query_args), "query arguments"),
+        ]),
+        A::RecordStepResult(RecordStepResultCommandAttributes {
+            step_name,
+            step_type: _,
+            result,
+            failure: _,
+            execution_attempt: _,
+        }) => first(&[
+            (has_nul(step_name), "step name"),
+            (payload_has_nul(result), "step result"),
+        ]),
+        A::UpsertLabels(_) => None,
+        A::RecordPatch(RecordPatchCommandAttributes { patch_id }) => {
+            first(&[(has_nul(patch_id), "patch id")])
+        }
+    }
 }
 
 #[cfg(test)]

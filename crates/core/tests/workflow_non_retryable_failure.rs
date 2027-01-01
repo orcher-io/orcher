@@ -417,6 +417,85 @@ async fn any_text_in_a_workflow_failure_is_recorded() {
     engine.cleanup().await;
 }
 
+/// A completion whose data cannot be kept as it is (a result, a task's input,
+/// a child's id holding a NUL) fails its run once, for good, saying what;
+/// nothing is changed to fit, and a worker of any protocol version gets the
+/// same.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_completion_that_cannot_be_kept_fails_its_run_once() {
+    use orcher_proto::orcher::v1::{
+        CompleteWorkflowCommandAttributes, ScheduleTaskCommandAttributes,
+        StartChildWorkflowCommandAttributes,
+    };
+    let engine = Engine::new().await;
+    let cases: Vec<(&str, command::Attributes)> = vec![
+        (
+            "result",
+            command::Attributes::CompleteWorkflow(CompleteWorkflowCommandAttributes {
+                result: br#"{"echo":"a\u0000b"}"#.to_vec(),
+            }),
+        ),
+        (
+            "task input",
+            command::Attributes::ScheduleTask(ScheduleTaskCommandAttributes {
+                task_id: "t-0".to_string(),
+                task_type: "charge".to_string(),
+                task_queue: engine.task_queue.clone(),
+                input: br#"{"k\u0000":1}"#.to_vec(),
+                ..Default::default()
+            }),
+        ),
+        (
+            "child workflow id",
+            command::Attributes::StartChildWorkflow(StartChildWorkflowCommandAttributes {
+                workflow_id: "child-a\0b".to_string(),
+                workflow_type: "orders".to_string(),
+                task_queue: engine.task_queue.clone(),
+                ..Default::default()
+            }),
+        ),
+    ];
+    let mut runs = 0;
+    for (what, attributes) in cases {
+        for protocol_version in [0, MEANT] {
+            let run = engine.start(3).await;
+            runs += 1;
+            let activation = engine.activation().await;
+            assert_eq!(activation.execution_id, run.execution_id);
+            engine
+                .execution
+                .complete_workflow_execution(Request::new(CompleteWorkflowExecutionRequest {
+                    workflow_id: activation.workflow_id.clone(),
+                    execution_id: activation.execution_id.clone(),
+                    namespace: NAMESPACE.to_string(),
+                    identity: WORKER.to_string(),
+                    stream_entry_id: activation.stream_entry_id.clone(),
+                    commands: vec![Command {
+                        command_type: 0,
+                        attributes: Some(attributes.clone()),
+                    }],
+                    protocol_version,
+                    ..Default::default()
+                }))
+                .await
+                .expect("the completion is applied");
+            let failed = engine.run(&run.execution_id).await;
+            assert_eq!(failed.status, "failed", "{what}");
+            let error = failed.error.clone().unwrap_or_default();
+            assert!(error.contains(what), "{what}: {error}");
+            assert!(run_is_final(&failed), "{what}: the failure is final");
+            assert!(failed.next_retry_at.is_none(), "{what}: no retry");
+            assert!(
+                engine.poll(Duration::from_millis(300)).await.is_none(),
+                "{what}: no retry was started"
+            );
+        }
+    }
+    assert_eq!(engine.run_count().await, runs, "each failed once");
+    engine.cleanup().await;
+}
+
 /// A failure not raised as non-retryable is retried as the policy says:
 /// `maximum_attempts = 2` is two runs.
 #[tokio::test]

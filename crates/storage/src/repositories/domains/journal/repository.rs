@@ -378,13 +378,7 @@ impl JournalRepository {
             entries.iter().map(|e| e.organization_id).collect();
         let event_types: Vec<&str> = entries.iter().map(|e| e.event_type.as_str()).collect();
         let timestamps: Vec<Timestamptz> = entries.iter().map(|e| e.timestamp).collect();
-        // As Postgres can keep them: a NUL anywhere in the worker's text
-        // would have the whole statement refused.
-        let kept: Vec<std::borrow::Cow<'_, serde_json::Value>> = entries
-            .iter()
-            .map(|e| orcher_common::storable::json(&e.payload))
-            .collect();
-        let payloads: Vec<&serde_json::Value> = kept.iter().map(|p| p.as_ref()).collect();
+        let payloads: Vec<&serde_json::Value> = entries.iter().map(|e| &e.payload).collect();
         let versions: Vec<i32> = entries.iter().map(|e| e.version).collect();
         let task_ids: Vec<i64> = entries.iter().map(|e| e.task_id).collect();
         // The first id is allocated inside the insert, once, by a CTE that
@@ -476,9 +470,7 @@ impl JournalRepository {
         })
         .bind(&entry.event_type)
         .bind(entry.timestamp)
-        // As Postgres can keep it: a NUL in the worker's text would have
-        // the entry refused.
-        .bind(orcher_common::storable::json(&entry.payload).as_ref())
+        .bind(&entry.payload)
         .bind(entry.version)
         .bind(entry.task_id)
         .fetch_one(&mut *conn)
@@ -547,13 +539,8 @@ impl JournalRepository {
                 .map(|&i| entries[i].event_type.as_str())
                 .collect();
             let timestamps: Vec<Timestamptz> = idxs.iter().map(|&i| entries[i].timestamp).collect();
-            // As Postgres can keep them: a NUL anywhere in the worker's text
-            // would have the whole statement refused.
-            let kept: Vec<std::borrow::Cow<'_, serde_json::Value>> = idxs
-                .iter()
-                .map(|&i| orcher_common::storable::json(&entries[i].payload))
-                .collect();
-            let payload: Vec<&serde_json::Value> = kept.iter().map(|p| p.as_ref()).collect();
+            let payload: Vec<&serde_json::Value> =
+                idxs.iter().map(|&i| &entries[i].payload).collect();
             let versions: Vec<i32> = idxs.iter().map(|&i| entries[i].version).collect();
             let task_ids: Vec<i64> = idxs.iter().map(|&i| entries[i].task_id).collect();
 

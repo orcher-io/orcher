@@ -1,16 +1,14 @@
 //! Text as Postgres can keep it.
 //!
 //! Postgres keeps no NUL character in `text` or `jsonb`: a value with one is
-//! refused, whatever else it holds. Text from workers and callers may carry
-//! one (a handler that echoes its input, say), so what is stored has each
-//! NUL replaced with U+FFFD, the replacement character, first. Nothing else
-//! changes.
+//! refused, whatever else it holds. Text a worker reports to be read (a
+//! failure's message, say) may carry one, taken from whatever the workflow
+//! was given, so [`text`] replaces each NUL with U+FFFD, the replacement
+//! character. Data is never changed: [`json_holds_nul`] tells of a payload
+//! that could not be kept as it is, for it to be refused instead.
 
 use serde_json::Value;
 use std::borrow::Cow;
-
-/// What stands in for a NUL.
-pub const REPLACEMENT: char = '\u{FFFD}';
 
 /// `text` as Postgres can keep it: borrowed as it is when it holds no NUL.
 pub fn text(text: &str) -> Cow<'_, str> {
@@ -21,19 +19,8 @@ pub fn text(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// `value` as Postgres can keep it in `jsonb`, keys included: borrowed as it
-/// is when no string in it holds a NUL.
-pub fn json(value: &Value) -> Cow<'_, Value> {
-    if holds_nul(value) {
-        let mut owned = value.clone();
-        replace_nul(&mut owned);
-        Cow::Owned(owned)
-    } else {
-        Cow::Borrowed(value)
-    }
-}
-
-fn holds_nul(value: &Value) -> bool {
+/// Whether a string in `value`, or a key, holds a NUL.
+pub fn holds_nul(value: &Value) -> bool {
     match value {
         Value::String(s) => s.contains('\0'),
         Value::Array(items) => items.iter().any(holds_nul),
@@ -44,35 +31,19 @@ fn holds_nul(value: &Value) -> bool {
     }
 }
 
-fn replace_nul(value: &mut Value) {
-    match value {
-        Value::String(s) => {
-            if s.contains('\0') {
-                *s = s.replace('\0', "\u{FFFD}");
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(replace_nul),
-        Value::Object(map) => {
-            if map.keys().any(|key| key.contains('\0')) {
-                let entries = std::mem::take(map);
-                for (key, mut value) in entries {
-                    replace_nul(&mut value);
-                    // Two keys that differ only there become one: the later
-                    // stands, as a repeated key would in JSON text.
-                    map.insert(key.replace('\0', "\u{FFFD}"), value);
-                }
-            } else {
-                map.values_mut().for_each(replace_nul);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
+/// Whether `payload`, read as JSON as the engine reads it to keep it, holds a
+/// NUL that `jsonb` would refuse. A payload that is not JSON is kept as bytes.
+pub fn json_holds_nul(payload: &[u8]) -> bool {
+    // A NUL in a JSON string is always written `\u0000`; most payloads have
+    // none, and are not parsed.
+    const ESCAPED: &[u8] = b"\\u0000";
+    payload.windows(ESCAPED.len()).any(|w| w == ESCAPED)
+        && serde_json::from_slice::<Value>(payload).is_ok_and(|value| holds_nul(&value))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn text_without_nul_is_borrowed_and_with_it_replaced() {
@@ -81,13 +52,13 @@ mod tests {
     }
 
     #[test]
-    fn every_string_in_a_value_is_replaced_keys_included() {
-        let clean = json!({"a": [1, "b", {"c": null}]});
-        assert!(matches!(json(&clean), Cow::Borrowed(_)));
-        let dirty = json!({"failure": {"message": "x\0y"}, "k\0": ["\0", 2, true]});
-        assert_eq!(
-            json(&dirty).into_owned(),
-            json!({"failure": {"message": "x\u{FFFD}y"}, "k\u{FFFD}": ["\u{FFFD}", 2, true]})
-        );
+    fn a_payload_holding_a_nul_as_json_is_told_apart() {
+        assert!(json_holds_nul(br#"{"x":"a\u0000b"}"#));
+        assert!(json_holds_nul(br#"{"k\u0000":1}"#));
+        // An escaped backslash before it: text, not a NUL.
+        assert!(!json_holds_nul(br#"{"x":"a\\u0000b"}"#));
+        // Not JSON: kept as bytes.
+        assert!(!json_holds_nul(b"a\0b\\u0000"));
+        assert!(!json_holds_nul(br#"{"x":1}"#));
     }
 }

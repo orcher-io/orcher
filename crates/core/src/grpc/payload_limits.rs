@@ -71,6 +71,10 @@ pub fn max_message_bytes_from_env() -> usize {
 /// retry policy can name it.
 pub const PAYLOAD_TOO_LARGE: &str = "PayloadTooLarge";
 
+/// The failure type a payload that cannot be stored as it is (it holds a NUL
+/// character, as JSON) is reported under, so a retry policy can name it.
+pub const PAYLOAD_NOT_STORABLE: &str = "PayloadNotStorable";
+
 /// The two limits, as configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PayloadLimits {

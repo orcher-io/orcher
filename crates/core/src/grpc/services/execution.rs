@@ -1362,12 +1362,25 @@ impl ExecutionService {
         request: Request<CompleteTaskExecutionRequest>,
         reason: String,
     ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
+        self.refuse_task_result(request, reason, PAYLOAD_TOO_LARGE)
+            .await
+    }
+
+    /// Fail the task whose completion carries a result that cannot be kept,
+    /// as [`refuse_oversized_task_result`](Self::refuse_oversized_task_result)
+    /// does, under `failure_type`.
+    async fn refuse_task_result(
+        &self,
+        request: Request<CompleteTaskExecutionRequest>,
+        reason: String,
+        failure_type: &str,
+    ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
         let (metadata, extensions, req) = request.into_parts();
         warn!(
             namespace = %req.namespace,
             identity = %req.identity,
             reason = %reason,
-            "Task result over the payload limit; failing the task"
+            "Task result that cannot be kept; failing the task"
         );
         let failure = FailTaskExecutionRequest {
             // Failed by the engine, not refused by a provider; what the task
@@ -1381,7 +1394,7 @@ impl ExecutionService {
             failure: Some(orcher_proto::orcher::v1::Failure {
                 message: reason.clone(),
                 source: "engine".to_string(),
-                failure_type: PAYLOAD_TOO_LARGE.to_string(),
+                failure_type: failure_type.to_string(),
                 non_retryable: true,
                 ..Default::default()
             }),
@@ -4717,6 +4730,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // What Postgres could not keep, it never sees: see `keepable`.
         let mut request = request;
         crate::grpc::keepable::workflow_completion(request.get_mut());
+        let unstorable = crate::grpc::keepable::unstorable(request.get_ref());
         authorize_op(
             &request,
             ServiceOperation::CompleteWorkflowStep,
@@ -4736,6 +4750,32 @@ impl ExecutionServiceTrait for ExecutionService {
         let receive_limit = self.payload_limits.receive_limit(request.metadata());
         let mut req = request.into_inner();
         ignore_unmeant_non_retryable_commands(req.protocol_version, &mut req.commands);
+        // After the worker's own marks are weighed: this one is the engine's.
+        if let Some(reason) = unstorable {
+            // Nothing the workflow asked is done: the run fails, for good,
+            // and says why. Answers to its updates and queries still go out.
+            warn!(
+                workflow_id = %req.workflow_id,
+                execution_id = %req.execution_id,
+                reason = %reason,
+                "Workflow completion that cannot be kept; failing the workflow"
+            );
+            req.commands = vec![orcher_proto::orcher::v1::Command {
+                command_type: CommandType::FailWorkflow as i32,
+                attributes: Some(orcher_proto::orcher::v1::command::Attributes::FailWorkflow(
+                    orcher_proto::orcher::v1::FailWorkflowCommandAttributes {
+                        failure: Some(orcher_proto::orcher::v1::Failure {
+                            message: reason,
+                            source: "engine".to_string(),
+                            failure_type: crate::grpc::payload_limits::PAYLOAD_NOT_STORABLE
+                                .to_string(),
+                            non_retryable: true,
+                            ..Default::default()
+                        }),
+                    },
+                )),
+            }];
+        }
 
         debug!(
             workflow_id = %req.workflow_id,
@@ -5495,6 +5535,18 @@ impl ExecutionServiceTrait for ExecutionService {
             .check(&what, request.get_ref().result.len())
         {
             return self.refuse_oversized_task_result(request, reason).await;
+        }
+        // Data is never changed to fit: a result `jsonb` would refuse fails
+        // the task, for good, as the same code would return it again.
+        if orcher_common::storable::json_holds_nul(&request.get_ref().result) {
+            let reason = format!("{what} holds a NUL character (\\u0000), which cannot be stored");
+            return self
+                .refuse_task_result(
+                    request,
+                    reason,
+                    crate::grpc::payload_limits::PAYLOAD_NOT_STORABLE,
+                )
+                .await;
         }
 
         // Before `into_inner()`, which drops the metadata the tenant lives in.
