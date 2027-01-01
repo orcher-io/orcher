@@ -628,6 +628,9 @@ pub mod sql {
         /// index.
         pub const V135_JOURNAL_UPDATE_COMPLETED_BY_ID: &str =
             include_str!("sql/postgres/V135__journal_update_completed_by_id.sql");
+        /// V136 — the heartbeat interval an actor worker named.
+        pub const V136_ACTOR_HEARTBEAT_INTERVALS: &str =
+            include_str!("sql/postgres/V136__actor_heartbeat_intervals.sql");
     }
 }
 
