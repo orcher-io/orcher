@@ -66,10 +66,25 @@ async fn ready(pool: &PgPool, organization: Option<Uuid>, count: usize, ago_ms: 
 /// in.
 async fn table_reads(pool: &PgPool) -> (i64, i64) {
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    sqlx::query("SELECT pg_stat_force_next_flush()")
-        .execute(pool)
-        .await
-        .ok();
+    // Every connection's counts, not only one's: an idle connection sends
+    // its own only every few seconds, so what it did before (the clean-up
+    // in `pool`, the inserts) could otherwise be counted as the sweep's.
+    let mut connections = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        connections.push(pool.acquire().await.expect("connection"));
+    }
+    for connection in &mut connections {
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&mut **connection)
+            .await
+            .ok();
+        // The flush happens as the next statement ends.
+        sqlx::query("SELECT 1")
+            .execute(&mut **connection)
+            .await
+            .ok();
+    }
+    drop(connections);
     sqlx::query_as(
         "SELECT seq_scan, COALESCE(idx_tup_fetch, 0) + \
                 (SELECT COALESCE(sum(idx_tup_read), 0)::int8 FROM pg_stat_user_indexes \
