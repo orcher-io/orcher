@@ -213,6 +213,13 @@ async fn an_unpolled_queue_reads_as_empty() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::InvalidArgument);
+
+    // Nor is a name longer than a queue name may be.
+    let refused = service
+        .describe_task_queue(asked_by(Uuid::new_v4(), "default", &"q".repeat(1_025)))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
 }
 
 /// An engine built without the poller records says the call is not served,
@@ -276,6 +283,27 @@ async fn a_caller_held_to_a_namespace_reads_only_it() {
         "svc".into(),
         "billing".into(),
         Vec::new(),
+        ServicePermissions::default(),
+    ));
+    let refused = service(&pool)
+        .describe_task_queue(request)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+}
+
+/// A caller held to some queues is refused another's, in its own namespace.
+#[tokio::test]
+#[ignore]
+async fn a_caller_held_to_some_queues_reads_only_those() {
+    use orcher_core::grpc::service_auth::{ServiceIdentity, ServicePermissions};
+    let pool = pool().await;
+    let theirs = queue("held-queue");
+    let mut request = asked_by(Uuid::new_v4(), "billing", &theirs);
+    request.extensions_mut().insert(ServiceIdentity::new(
+        "svc".into(),
+        "billing".into(),
+        vec![queue("another")],
         ServicePermissions::default(),
     ));
     let refused = service(&pool)

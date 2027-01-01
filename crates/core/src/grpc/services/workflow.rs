@@ -281,8 +281,8 @@ pub struct WorkflowService {
     /// How many queries and updates each organization may have waiting here.
     waiting_questions: Arc<crate::grpc::services::waiting_questions::WaitingQuestions>,
 
-    /// Who polls each task queue, and what waits on it, for
-    /// `DescribeTaskQueue`. Unset, the call is unimplemented here.
+    /// Who polls each task queue, for `DescribeTaskQueue`. Unset, the call
+    /// is unimplemented here.
     task_queues: Option<TaskQueueDirectory>,
 }
 
