@@ -2356,6 +2356,19 @@ async fn a_session_that_ends_with_a_request_out_leaves_no_run_claimed() {
 struct Keys {
     state: Mutex<KeyState>,
     checks: std::sync::atomic::AtomicUsize,
+    /// Keys revoked one by one, whatever `state` says.
+    revoked: Mutex<HashSet<String>>,
+    /// Where sessions hear to check their key again now.
+    signals: Arc<crate::auth::signals::CredentialSignals>,
+}
+
+impl Keys {
+    /// Revoke `key`, and tell its sessions, as the engine does when it hears
+    /// of a revocation.
+    fn revoke(&self, key: &str) {
+        self.revoked.lock().unwrap().insert(key.to_string());
+        self.signals.revoked(&format!("key_{key}"));
+    }
 }
 
 #[derive(Default, Clone)]
@@ -2374,14 +2387,24 @@ enum KeyState {
 
 #[async_trait]
 impl crate::auth::Authenticator for Keys {
+    fn credential_signals(&self) -> Option<Arc<crate::auth::signals::CredentialSignals>> {
+        Some(self.signals.clone())
+    }
+
     async fn authenticate(
         &self,
-        _credential: crate::auth::Credential<'_>,
+        credential: crate::auth::Credential<'_>,
     ) -> Result<crate::auth::Principal, crate::auth::AuthError> {
         use crate::auth::AuthError;
         self.checks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut principal = crate::auth::Principal::anonymous();
+        if let crate::auth::Credential::Bearer(key) = credential {
+            if self.revoked.lock().unwrap().contains(key) {
+                return Err(AuthError::Unauthenticated("revoked".into()));
+            }
+            principal.subject = format!("key_{key}");
+        }
         let state = self.state.lock().unwrap().clone();
         match state {
             KeyState::Valid => {}
@@ -2447,7 +2470,15 @@ async fn serve_with_keys_to(
 }
 
 /// Open a session with a key, and read its acceptance.
-async fn open_with_key(mut client: WorkerSessionClient<tonic::transport::Channel>) -> Worker {
+async fn open_with_key(client: WorkerSessionClient<tonic::transport::Channel>) -> Worker {
+    open_with(client, "key").await
+}
+
+/// Open a session with `key`, and read its acceptance.
+async fn open_with(
+    mut client: WorkerSessionClient<tonic::transport::Channel>,
+    key: &str,
+) -> Worker {
     let (send, rx) = mpsc::channel(16);
     send.send(WorkerMessage {
         request_id: 0,
@@ -2458,7 +2489,7 @@ async fn open_with_key(mut client: WorkerSessionClient<tonic::transport::Channel
     let mut request = Request::new(receiver_stream(rx));
     request
         .metadata_mut()
-        .insert("authorization", "Bearer key".parse().unwrap());
+        .insert("authorization", format!("Bearer {key}").parse().unwrap());
     let receive = client.open(request).await.expect("open").into_inner();
     let mut worker = Worker { send, receive };
     assert!(matches!(
@@ -2544,6 +2575,133 @@ async fn a_revoked_worker_that_stopped_reading_is_cut_off() {
     })
     .await;
     drop(worker);
+}
+
+/// A revocation the engine hears of ends the key's sessions at once, well
+/// before their next check, and cuts their processes off; another key's
+/// session goes on.
+#[tokio::test]
+async fn a_revocation_heard_ends_that_keys_sessions_at_once() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut revoked = open_with(client.clone(), "a").await;
+    let mut other = open_with(client, "b").await;
+    let opened = Instant::now();
+    keys.revoke("a");
+    assert_eq!(
+        ended(&mut revoked).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(opened.elapsed() < Duration::from_secs(2));
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+
+    // The other key's session is still open and served.
+    fake.tasks
+        .lock()
+        .unwrap()
+        .push_back(PollTaskExecutionResponse {
+            task_token: task_token("after"),
+            ..Default::default()
+        });
+    other.grant(vec![tasks("orders", 1)]).await;
+    assert!(matches!(
+        other.next().await,
+        engine_message::Message::Task(_)
+    ));
+    assert_eq!(*fake.cut_off.lock().unwrap(), 1);
+}
+
+/// When revocations may have been missed, every session checks its key
+/// within a few seconds, rather than at its next check.
+#[tokio::test]
+async fn sessions_check_soon_when_revocations_may_have_been_missed() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    // Revoked, and the notice lost.
+    keys.revoked.lock().unwrap().insert("a".to_string());
+    let lost = Instant::now();
+    keys.signals.everyone();
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(
+        lost.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        lost.elapsed()
+    );
+}
+
+/// A request for work refused for its credential, as another engine that
+/// heard of the revocation first refuses it, ends the session once its own
+/// check agrees, with its process cut off.
+#[tokio::test]
+async fn a_refusal_for_a_revoked_key_is_checked_and_cuts_the_process_off() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    // Revoked where this engine has not heard of it: its check finds out.
+    keys.revoked.lock().unwrap().insert("a".to_string());
+    let refused = Instant::now();
+    worker.grant(vec![tasks("forbidden", 1)]).await;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(refused.elapsed() < Duration::from_secs(2));
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+}
+
+/// A queue the key may not poll ends the session with that refusal, as the
+/// poll would have answered, but the key still holds: its process is not
+/// cut off.
+#[tokio::test]
+async fn a_queue_refused_to_a_valid_key_does_not_cut_the_process_off() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    worker.grant(vec![tasks("forbidden", 1)]).await;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::PermissionDenied
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*fake.cut_off.lock().unwrap(), 0);
 }
 
 /// A credential that expires while its session is open ends the session at
