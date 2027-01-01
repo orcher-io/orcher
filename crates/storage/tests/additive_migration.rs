@@ -270,6 +270,7 @@ async fn run_the_engine(pool: &PgPool, repos: &Repositories, task_queue: &str, r
             namespace: NAMESPACE.to_string(),
             worker_instance_id: format!("additive-migration-{}", Uuid::new_v4()),
             identity: "additive-migration-worker".to_string(),
+            seen_ago_ms: 0,
         }])
         .await
         .unwrap_or_else(|e| panic!("{round}: record a worker process seen: {e}"));

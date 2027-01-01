@@ -41,7 +41,7 @@ use orcher_proto::orcher::v1::{
     command, Command, CommandType, CompleteWorkflowCommandAttributes,
     CompleteWorkflowExecutionRequest, PollTaskExecutionRequest, PollTaskExecutionResponse,
     PollWorkflowExecutionRequest, PollWorkflowExecutionResponse, RecordTaskHeartbeatRequest,
-    StartTimerCommandAttributes, TaskCapabilities,
+    ScheduleTaskCommandAttributes, StartTimerCommandAttributes, TaskCapabilities,
 };
 use orcher_storage::repositories::domains::matching::{MatchTask, MatchingStore, PgMatchingStore};
 use orcher_storage::repositories::domains::worker::WorkerInstanceRepository;
@@ -283,6 +283,8 @@ struct Process {
     /// The peer address its polls come over, as the server reports a TCP
     /// connection's; none for polls over no connection the engine watches.
     connection: Option<std::net::SocketAddr>,
+    /// The engine that relayed its polls, for polls another engine relayed.
+    relayed_by: Option<&'static str>,
 }
 
 fn process(organization: Option<Uuid>) -> Process {
@@ -292,6 +294,7 @@ fn process(organization: Option<Uuid>) -> Process {
         instance: Uuid::new_v4().to_string(),
         organization,
         connection: None,
+        relayed_by: None,
     }
 }
 
@@ -325,6 +328,12 @@ async fn poll(
         worker_instance_id: process.instance.clone(),
         ..Default::default()
     });
+    if let Some(node) = process.relayed_by {
+        request.metadata_mut().insert(
+            orcher_core::grpc::forward::FORWARDED_BY_HEADER,
+            node.parse().unwrap(),
+        );
+    }
     if let Some(peer) = process.connection {
         request
             .extensions_mut()
@@ -1048,6 +1057,163 @@ async fn a_worker_that_moves_to_another_engine_keeps_its_activation() {
     cleanup(&pool, &[id], &[&a]).await;
 }
 
+/// A killed worker that also had polls open on another engine, relayed there
+/// by the engine it was connected to: those polls end only once that engine
+/// lets them go, after the worker went. Their ending is not a sighting, so
+/// the activation is still released within the grace, not a lapse later.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_killed_worker_whose_relayed_polls_end_later_is_released_within_the_grace() {
+    let pool = pool().await;
+    let first = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let second = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&first.service, &task_queue, &a, 5).await;
+    assert_eq!(held.execution_id, execution_id);
+    let pollers = keep_polling(first.service.clone(), task_queue.clone(), a.clone());
+    // Its relayed polls reach the second engine over that engine's
+    // connection, not its own.
+    let mut relayed = a.clone();
+    relayed.connection = None;
+    relayed.relayed_by = Some("node-a");
+    let relays = keep_polling(second.service.clone(), task_queue.clone(), relayed);
+    first.warmed_up().await;
+    second.warmed_up().await;
+    // Both engines have recorded it, with its polls open.
+    tokio::time::sleep(REFRESH * 2).await;
+
+    // Killed: its polls end and its connection closes. The relayed polls
+    // end a moment later, when the first engine drops them.
+    pollers.abort();
+    let _ = pollers.await;
+    first
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let killed = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    relays.abort();
+    let _ = relays.await;
+
+    let b = process(None);
+    let handed = poll(&first.service, &task_queue, &b, 30).await;
+    let waited = killed.elapsed();
+    eprintln!("the activation reached another worker {waited:?} after the first died");
+    assert_eq!(handed.execution_id, execution_id);
+    let bound = DISCONNECT_GRACE + REFRESH + Duration::from_secs(1);
+    assert!(
+        waited <= bound && waited < lapse(),
+        "the activation reached the second worker {waited:?} after the first died; expected \
+         within {bound:?}, well before the {:?} lapse",
+        lapse()
+    );
+
+    engine_finish(&first, &b, id, &execution_id, &handed.stream_entry_id).await;
+    cleanup(&pool, &[id], &[&a, &b]).await;
+}
+
+async fn engine_finish(
+    engine: &Engine,
+    worker: &Process,
+    id: Uuid,
+    execution_id: &str,
+    stream_entry_id: &str,
+) {
+    engine
+        .service
+        .complete_workflow_execution(finish(
+            worker,
+            id,
+            execution_id,
+            stream_entry_id,
+            r#"{"by":"b"}"#,
+        ))
+        .await
+        .expect("the second worker finishes the workflow");
+}
+
+/// A poll relayed to another engine for a worker that has just been killed
+/// can still be out there, and hand out work there after the worker went.
+/// That is not a sighting of the worker: the engine it was connected to sees
+/// it, not the one relays reach. What it held, and what the relayed poll
+/// claimed for it, is released within the grace, not a lapse later.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn work_a_relayed_poll_hands_out_after_the_worker_died_keeps_it_no_longer() {
+    let pool = pool().await;
+    let first = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let second = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&first.service, &task_queue, &a, 5).await;
+    assert_eq!(held.execution_id, execution_id);
+    let pollers = keep_polling(first.service.clone(), task_queue.clone(), a.clone());
+    first.warmed_up().await;
+    second.warmed_up().await;
+    tokio::time::sleep(REFRESH * 2).await;
+
+    // Killed: its polls end and its connection closes.
+    pollers.abort();
+    let _ = pollers.await;
+    first
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let killed = Instant::now();
+    // A poll the first engine had relayed for it is still out on the second,
+    // and is handed a run that became ready.
+    let (late, late_execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut relayed = a.clone();
+    relayed.connection = None;
+    relayed.relayed_by = Some("node-a");
+    let claimed = poll(&second.service, &task_queue, &relayed, 5).await;
+    assert_eq!(claimed.execution_id, late_execution_id);
+    assert!(
+        second.service.worker_liveness().is_empty(),
+        "a relayed poll counted its process as seen"
+    );
+
+    // Both runs reach another worker within the grace.
+    let b = process(None);
+    let mut handed = Vec::new();
+    while handed.len() < 2 {
+        let got = poll(&first.service, &task_queue, &b, 30).await;
+        assert!(!got.execution_id.is_empty(), "nothing was handed out");
+        handed.push(got);
+    }
+    let waited = killed.elapsed();
+    eprintln!("both runs reached another worker {waited:?} after the first died");
+    let bound = DISCONNECT_GRACE + REFRESH + Duration::from_secs(1);
+    assert!(
+        waited <= bound && waited < lapse(),
+        "the runs reached the second worker {waited:?} after the first died; expected \
+         within {bound:?}, well before the {:?} lapse",
+        lapse()
+    );
+    let mut ids: Vec<&str> = handed.iter().map(|h| h.execution_id.as_str()).collect();
+    ids.sort();
+    let mut expected = vec![execution_id.as_str(), late_execution_id.as_str()];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    for h in &handed {
+        let run = if h.execution_id == execution_id {
+            id
+        } else {
+            late
+        };
+        engine_finish(&first, &b, run, &h.execution_id, &h.stream_entry_id).await;
+    }
+    cleanup(&pool, &[id, late], &[&a, &b]).await;
+}
+
 /// A live worker whose connection breaks polls again over another one: it
 /// keeps its activation.
 #[tokio::test]
@@ -1601,4 +1767,88 @@ async fn every_task_a_dead_worker_was_running_is_timed_out_not_just_one_batch() 
     assert_eq!(still_running(&pool, lapsed_id).await, 0);
 
     cleanup(&pool, &[id, lapsed_id], &[&disconnected, &lapsed]).await;
+}
+
+/// A worker on an SDK before sdk-core 0.29 names its process on its polls but
+/// not on its completions. The task handed back with such a completion is
+/// still recorded against the process holding the run's claim, so it is timed
+/// out as soon as that process drops its connection, not at its own timeout.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_task_handed_back_to_a_worker_naming_no_process_goes_to_the_claims_process() {
+    use orcher_common::types::time::Timestamptz;
+    use orcher_storage::repositories::domains::worker::LapsedInstance;
+
+    let pool = pool().await;
+    let engine = engine(&pool, None).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let a = process(None);
+
+    let activation = poll(&engine.service, &task_queue, &a, 5).await;
+    assert_eq!(activation.execution_id, execution_id);
+    // The SDK completes under its worker identity, without the poller's
+    // suffix, and names no process.
+    let identity = a
+        .poller
+        .strip_suffix("-wf-driver-poller-0")
+        .expect("a poller identity")
+        .to_string();
+    let handed = engine
+        .service
+        .complete_workflow_execution(Request::new(CompleteWorkflowExecutionRequest {
+            workflow_id: id.to_string(),
+            execution_id: execution_id.clone(),
+            namespace: NAMESPACE.to_string(),
+            identity,
+            stream_entry_id: activation.stream_entry_id.clone(),
+            commands: vec![Command {
+                command_type: CommandType::ScheduleTask as i32,
+                attributes: Some(command::Attributes::ScheduleTask(
+                    ScheduleTaskCommandAttributes {
+                        task_id: "charge".to_string(),
+                        task_type: "Charge".to_string(),
+                        task_queue: task_queue.clone(),
+                        input: b"null".to_vec(),
+                        ..Default::default()
+                    },
+                )),
+            }],
+            eager_task_slots: 1,
+            ..Default::default()
+        }))
+        .await
+        .expect("answer the activation")
+        .into_inner()
+        .eager_tasks;
+    assert_eq!(handed.len(), 1, "the task did not go back with the answer");
+
+    let recorded: Option<String> =
+        sqlx::query_scalar("SELECT worker_instance_id FROM task_executions WHERE workflow_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the task's process");
+    assert_eq!(recorded.as_deref(), Some(a.instance.as_str()));
+
+    let watcher = TimeoutWatcher::new(
+        pool.clone(),
+        TimeoutWatcherConfig {
+            grace_period_secs: 0,
+            ..TimeoutWatcherConfig::default()
+        },
+    );
+    let gone = LapsedInstance {
+        organization_id: Uuid::nil(),
+        namespace: NAMESPACE.to_string(),
+        worker_instance_id: a.instance.clone(),
+        last_seen: Timestamptz::now(),
+    };
+    let timed_out = watcher
+        .time_out_tasks_of_disconnected_workers(&[(gone, 0.0)])
+        .await
+        .expect("time out the disconnected worker's tasks");
+    assert_eq!(timed_out, 1, "the task was not timed out with its process");
+
+    cleanup(&pool, &[id], &[&a]).await;
 }

@@ -92,7 +92,11 @@ struct QueueSighting {
 struct Sighting {
     /// Polls from the process open on this engine now.
     open: usize,
-    /// When one of its polls last began or ended here.
+    /// When it was last seen here: when one of its polls began or handed it
+    /// work, or when a record found one open. Not when one merely ended: a
+    /// poll ends when the process hangs up too, and one relayed by another
+    /// engine ends when that engine lets it go, after the process may have
+    /// gone.
     last: Instant,
     /// The identity it last polled under.
     identity: String,
@@ -169,11 +173,20 @@ pub struct PollPresence {
     queue: QueueKey,
 }
 
+impl PollPresence {
+    /// The poll handed out work: the process was seen now, as it claimed it.
+    /// What it claims until it is next recorded is judged by this.
+    pub fn handed_work(&self) {
+        if let Some(mut sighting) = self.liveness.seen.get_mut(&self.key) {
+            sighting.last = Instant::now();
+        }
+    }
+}
+
 impl Drop for PollPresence {
     fn drop(&mut self) {
         if let Some(mut sighting) = self.liveness.seen.get_mut(&self.key) {
             sighting.open = sighting.open.saturating_sub(1);
-            sighting.last = Instant::now();
         }
         if let Some(mut sighting) = self.liveness.queues.get_mut(&self.queue) {
             sighting.open = sighting.open.saturating_sub(1);
@@ -338,6 +351,78 @@ impl WorkerLiveness {
         }
     }
 
+    /// As [`PollPresence::handed_work`], for work another engine claimed for
+    /// the process, as it is handed on here: what this engine relays is not
+    /// counted there, so what the process claims there is judged by this.
+    pub fn handed_work_to(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+    ) {
+        let Some(instance) = tracked_instance(worker_instance_id) else {
+            return;
+        };
+        let key = Key {
+            organization_id: organization_id.unwrap_or_else(Uuid::nil),
+            namespace: namespace.to_string(),
+            instance: instance.to_string(),
+        };
+        if let Some(mut sighting) = self.seen.get_mut(&key) {
+            sighting.last = Instant::now();
+        }
+    }
+
+    /// `worker_instance_id`, polling for `organization_id` in `namespace`, was
+    /// cut off over the connection from `peer`, which stays open: the
+    /// credential it used there no longer holds, so nothing it sends there
+    /// counts any more. That connection counts as closed for it, as in
+    /// [`connection_closed`](Self::connection_closed): with no other
+    /// connection and no poll open here, it is disconnected from now, and
+    /// what it held is released once the grace is up unless it polls again
+    /// first, as a worker given a new credential does. Anything else, a
+    /// connection left or a poll open, keeps it connected, and it is judged
+    /// by its lapse as before. Ignored for a process not seen over `peer`, and
+    /// with no `peer`.
+    pub fn cut_off(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+        peer: Option<SocketAddr>,
+    ) {
+        let Some(peer) = peer.filter(|_| self.watching_connections.load(Ordering::Relaxed)) else {
+            return;
+        };
+        let Some(instance) = tracked_instance(worker_instance_id) else {
+            return;
+        };
+        let key = Key {
+            organization_id: organization_id.unwrap_or_else(Uuid::nil),
+            namespace: namespace.to_string(),
+            instance: instance.to_string(),
+        };
+        let disconnected = {
+            let Some(mut sighting) = self.seen.get_mut(&key) else {
+                return;
+            };
+            if sighting.open > 0 || !sighting.connections.remove(&peer) {
+                return;
+            }
+            let disconnected = sighting.connections.is_empty();
+            if disconnected {
+                sighting.disconnected_at = Some(Instant::now());
+            }
+            disconnected
+        };
+        if let Some(mut keys) = self.connections.get_mut(&peer) {
+            keys.remove(&key);
+        }
+        if disconnected {
+            self.disconnects.notify_one();
+        }
+    }
+
     /// Also tell `listener` of each connection that closes, whether or not
     /// connections are watched here: what else tracks connections (actor
     /// polls) hears of them through the server's one report.
@@ -393,11 +478,13 @@ impl WorkerLiveness {
             .remove_if(&key, |_, sighting| sighting.disconnected_at.is_some());
     }
 
-    /// The processes seen since `since`: with a poll open now, or with one
-    /// that began or ended since. A process seen only before `since` was
-    /// reported by the call that took it then, and is forgotten here.
+    /// The processes seen since `since`, each with how long ago: with a poll
+    /// open now (seen now), or with one that began since. A process seen only
+    /// before `since` was reported by the call that took it then, and is
+    /// forgotten here.
     pub fn take_seen(&self, since: Instant) -> Vec<SeenInstance> {
         let mut seen = Vec::new();
+        let now = Instant::now();
         self.seen.retain(|key, sighting| {
             // A process whose connections have all closed was last seen when
             // the last one closed, not now: it is kept, for `disconnected`,
@@ -406,7 +493,10 @@ impl WorkerLiveness {
             if sighting.disconnected_at.is_some() && sighting.open == 0 {
                 return true;
             }
-            let current = sighting.open > 0 || sighting.last >= since;
+            if sighting.open > 0 {
+                sighting.last = now;
+            }
+            let current = sighting.last >= since;
             // Kept while a connection it was seen over is open, unreported
             // unless current, so that the connection closing is noticed.
             let connected = !sighting.connections.is_empty();
@@ -416,6 +506,11 @@ impl WorkerLiveness {
                     namespace: key.namespace.clone(),
                     worker_instance_id: key.instance.clone(),
                     identity: sighting.identity.clone(),
+                    seen_ago_ms: now
+                        .saturating_duration_since(sighting.last)
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(i64::MAX),
                 });
             }
             current || connected
@@ -460,6 +555,39 @@ impl WorkerLiveness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A poll that hands out work is a sighting when it does; one that is
+    /// dropped or ends empty is not, since a poll ends when its process hangs
+    /// up too.
+    #[test]
+    fn a_poll_that_hands_out_work_is_a_sighting_and_one_that_ends_is_not() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        let handing = liveness.polling(None, "default", "q", PollKind::Task, "p", "w", None);
+        let ending = liveness.polling(None, "default", "q", PollKind::Task, "e", "w", None);
+        // Recorded with their polls open: seen now.
+        let seen = liveness.take_seen(Instant::now());
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|s| s.seen_ago_ms == 0));
+
+        std::thread::sleep(Duration::from_millis(60));
+        let recorded = Instant::now();
+        std::thread::sleep(Duration::from_millis(60));
+        handing.as_ref().expect("tracked").handed_work();
+        drop(handing);
+        drop(ending);
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Only the one that handed out work was seen since the record, and
+        // then, not when its poll ended or now.
+        let seen = liveness.take_seen(recorded);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].worker_instance_id, "p");
+        assert!(
+            (50..1_000).contains(&seen[0].seen_ago_ms),
+            "seen {} ms before the record",
+            seen[0].seen_ago_ms
+        );
+    }
 
     #[test]
     fn a_queue_is_reported_with_its_poller_while_polled_and_once_after() {
@@ -649,6 +777,89 @@ mod tests {
         );
         assert!(liveness.disconnected(Duration::ZERO).is_empty());
         assert_eq!(liveness.take_seen(Instant::now()).len(), 1);
+    }
+
+    /// A process cut off over a connection that stays open is disconnected
+    /// all the same; a poll over that connection, as with a new credential,
+    /// brings it back. Another organization's process of the same id is not
+    /// touched.
+    #[test]
+    fn a_process_cut_off_is_disconnected_until_it_polls_again() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        liveness.watch_connections();
+        let org = Some(Uuid::new_v4());
+        for organization in [org, None] {
+            drop(liveness.polling(
+                organization,
+                "default",
+                "q",
+                PollKind::Workflow,
+                "process-a",
+                "worker-a",
+                peer(1),
+            ));
+        }
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+
+        // Not over a connection it was seen on, or with none: nothing.
+        liveness.cut_off(org, "default", "process-a", peer(9));
+        liveness.cut_off(org, "default", "process-a", None);
+        liveness.cut_off(org, "default", "not-seen", peer(1));
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+
+        liveness.cut_off(org, "default", "process-a", peer(1));
+        let gone = liveness.disconnected(Duration::ZERO);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(Some(gone[0].organization_id), org);
+
+        let _poll = liveness.polling(
+            org,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        );
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+    }
+
+    /// A process with another connection open, or a poll open, stays
+    /// connected when it is cut off over one connection: another session of
+    /// the same id, under another key, cannot have its work released.
+    #[test]
+    fn a_process_cut_off_with_a_connection_or_a_poll_left_stays_connected() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        liveness.watch_connections();
+        drop(liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        ));
+        liveness.sighted(None, "default", "process-a", "worker-a", peer(2));
+        liveness.cut_off(None, "default", "process-a", peer(1));
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+        // Its other connection closing then disconnects it.
+        liveness.connection_closed(peer(2).unwrap());
+        assert_eq!(liveness.disconnected(Duration::ZERO).len(), 1);
+
+        let liveness = Arc::new(WorkerLiveness::new());
+        liveness.watch_connections();
+        let _open = liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-b",
+            "worker-b",
+            peer(1),
+        );
+        liveness.cut_off(None, "default", "process-b", peer(1));
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
     }
 
     #[test]

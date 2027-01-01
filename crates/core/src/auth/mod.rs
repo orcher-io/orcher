@@ -15,6 +15,7 @@ mod cached;
 pub mod keys;
 mod oidc;
 pub mod scope;
+pub mod signals;
 
 pub use api_key::ApiKeyAuthenticator;
 pub use cached::{AuthCacheConfig, CachedAuthenticator};
@@ -186,6 +187,12 @@ impl AuthError {
 pub trait Authenticator: Send + Sync {
     /// The caller `credential` identifies, or why it is not accepted.
     async fn authenticate(&self, credential: Credential<'_>) -> Result<Principal, AuthError>;
+
+    /// Where open sessions hear to check their credential again now, if
+    /// this authenticator tells them.
+    fn credential_signals(&self) -> Option<std::sync::Arc<signals::CredentialSignals>> {
+        None
+    }
 }
 
 /// Accepts every request, as [`Principal::anonymous`]: local development and

@@ -164,6 +164,15 @@ const MAX_HELD_TOKEN_BYTES: usize = 4096;
 /// as one that could not be made.
 const CREDENTIAL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long after a check that finds a credential refused as revoked still
+/// valid it is checked once more, before the session ends with the refusal:
+/// time for this engine to hear of the revocation.
+const REFUSAL_RECHECK_AFTER: Duration = Duration::from_secs(1);
+
+/// Within how long every session checks its credential once revocations may
+/// have been missed.
+const EVERYONE_CHECKS_WITHIN: Duration = Duration::from_secs(3);
+
 /// How soon a credential check that could not be made is tried again.
 const CREDENTIAL_CHECK_RETRY: Duration = if cfg!(test) {
     Duration::from_millis(100)
@@ -490,6 +499,17 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         task_queue: &str,
         kind: PollKind,
     ) -> Option<PollPresence>;
+
+    /// The session was ended because its credential no longer holds: its
+    /// connection counts as closed for the worker process, so, with nothing
+    /// else keeping it connected, what it holds is released after the
+    /// disconnect grace rather than at its timeouts.
+    fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {}
+
+    /// Another engine claimed work for the session's worker process, which
+    /// is handed on to it now: the process is seen now. That engine does not
+    /// count what this one relays.
+    fn handed_work(&self, _caller: &Caller, _hello: &SessionHello) {}
 }
 
 /// The engine's services, as a session uses them.
@@ -990,6 +1010,23 @@ impl Delivery for Engine {
             connection,
         )
     }
+
+    fn handed_work(&self, caller: &Caller, hello: &SessionHello) {
+        self.execution.worker_liveness().handed_work_to(
+            caller.organization_id(),
+            &hello.namespace,
+            &hello.worker_instance_id,
+        );
+    }
+
+    fn cut_off(&self, caller: &Caller, hello: &SessionHello) {
+        self.execution.worker_liveness().cut_off(
+            caller.organization_id(),
+            &hello.namespace,
+            &hello.worker_instance_id,
+            caller.request(()).remote_addr(),
+        );
+    }
 }
 
 /// The `WorkerSession` service.
@@ -1417,6 +1454,9 @@ struct Shared {
     opened_at: Option<i64>,
     /// Where the watch sends the token of a task a cancellation stopped.
     stopped_tasks: mpsc::UnboundedSender<Vec<u8>>,
+    /// Where a request for work refused for its credential tells the
+    /// session, which checks the credential before it ends.
+    refused: mpsc::UnboundedSender<Status>,
 }
 
 impl Shared {
@@ -1626,10 +1666,22 @@ impl Shared {
                     );
                     tokio::time::sleep(self.settings.retry_after).await;
                 }
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+                    ) =>
+                {
+                    // Refused for the credential, perhaps by another engine
+                    // that heard of a revocation first, perhaps for a queue
+                    // it may not poll: the session checks the credential
+                    // itself, and ends either for it or with this.
+                    let _ = self.refused.send(status);
+                    return;
+                }
                 Err(status) => {
-                    // Refused for good (a queue the credential may not poll,
-                    // a malformed setting): end the session with it, as the
-                    // poll would have answered.
+                    // Refused for good (a malformed setting): end the
+                    // session with it, as the poll would have answered.
                     tokio::select! {
                         _ = self.out.send(Err(status)) => {}
                         () = engine_closed(&self.settings.stop) => {}
@@ -1823,6 +1875,7 @@ impl Shared {
             };
             let pushed = match answer {
                 Some(Ok(item)) if !item.execution_id.is_empty() => {
+                    self.delivery.handed_work(&self.caller, &self.hello);
                     busy.send_replace(true);
                     self.push_activations(&ledger, vec![item]).await
                 }
@@ -2142,6 +2195,17 @@ struct Session<S> {
     /// The session's credential, checked again while it is open; `None`
     /// where calls carry none to check.
     credential: Option<Credential>,
+    /// Requests for work refused for their credential.
+    refused: mpsc::UnboundedReceiver<Status>,
+    /// The first such refusal, while a check decides whether the session
+    /// ends for its credential or with this status.
+    refused_with: Option<Status>,
+    /// Whether a refusal as revoked has been checked once more.
+    refusal_rechecked: bool,
+    /// Moved on when the credential is revoked.
+    revoked: Option<watch::Receiver<u64>>,
+    /// Moved on when revocations may have been missed.
+    everyone: Option<watch::Receiver<u64>>,
 }
 
 /// What a credential check gives: who the credential is, and the
@@ -2159,6 +2223,11 @@ struct Credential {
     valid_until: Option<tokio::time::Instant>,
     /// The check under way, if one is.
     checking: Option<tokio::task::JoinHandle<Checked>>,
+    /// Asked to check while a check was under way, whose answer may be from
+    /// before: checked once more after it.
+    again: bool,
+    /// Who the credential is.
+    subject: String,
 }
 
 /// What a credential grants a session: anything else on a later check ends
@@ -2211,7 +2280,23 @@ impl Credential {
             next_check: valid_until.map_or(next_check, |until| until.min(next_check)),
             valid_until,
             checking: None,
+            again: false,
+            subject: principal.subject.clone(),
         })
+    }
+
+    /// Where this credential's session hears to check it again now.
+    fn listen(&self) -> Option<crate::auth::signals::CredentialSignal> {
+        self.recheck.listen(&self.subject)
+    }
+
+    /// Check by `at`, or once more after the check under way.
+    fn check_by(&mut self, at: tokio::time::Instant) {
+        if self.checking.is_some() {
+            self.again = true;
+        } else {
+            self.next_check = self.next_check.min(at);
+        }
     }
 
     /// Start checking the credential again, beside the session, so that a
@@ -2311,9 +2396,12 @@ where
         };
         let hello = accept_hello(&caller, hello)?;
         let credential = Credential::of(&caller, settings.credential_check);
+        // Told to check the credential again now; none where nothing tells.
+        let signal = credential.as_ref().and_then(|c| c.listen());
         let engine_stop = settings.stop.subscribe();
         let actor_registration = delivery.register_handlers(&caller, &hello).await?;
         let (stopped_tasks, stopped) = mpsc::unbounded_channel();
+        let (refused_tx, refused) = mpsc::unbounded_channel();
         let (session_id, resumed) = delivery.open_session(&caller, &hello).await;
         let accepted = SessionAccepted {
             session_id,
@@ -2342,6 +2430,7 @@ where
             running_tasks: Mutex::new(HashMap::new()),
             opened_at: session_id::opened_at(&accepted.session_id),
             stopped_tasks,
+            refused: refused_tx,
         });
         let resumed = accepted.resumed;
         if !shared
@@ -2369,6 +2458,11 @@ where
             stopped,
             answering: Arc::default(),
             credential,
+            refused,
+            refused_with: None,
+            refusal_rechecked: false,
+            revoked: signal.as_ref().map(|s| s.revoked.clone()),
+            everyone: signal.map(|s| s.everyone),
         })
     }
 
@@ -2395,6 +2489,8 @@ where
         if let Some(close_by) = stopping {
             self.engine_stopping(close_by).await;
         }
+        // Ended because the credential no longer holds.
+        let mut cut_off = false;
         let ended = loop {
             let close_by = self.close_by;
             tokio::select! {
@@ -2422,6 +2518,51 @@ where
                 _ = actor_heartbeat.tick() => {
                     self.shared.keep_actor_registration().await;
                 }
+                Some(status) = self.refused.recv() => {
+                    match self.credential.as_mut() {
+                        // Nothing to check: ended with it, as the poll would.
+                        None => break Some(status),
+                        Some(credential) => {
+                            self.refused_with.get_or_insert(status);
+                            credential.check_by(tokio::time::Instant::now());
+                        }
+                    }
+                }
+                changed = async {
+                    match self.revoked.as_mut() {
+                        Some(revoked) => revoked.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(credential) = self.credential.as_mut() {
+                        match changed {
+                            // Its credential was revoked: checked now.
+                            Ok(()) => credential.check_by(tokio::time::Instant::now()),
+                            Err(_) => self.revoked = None,
+                        }
+                    }
+                }
+                changed = async {
+                    match self.everyone.as_mut() {
+                        Some(everyone) => everyone.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(credential) = self.credential.as_mut() {
+                        match changed {
+                            // Revocations may have been missed: checked soon,
+                            // at a moment of its own so that not every session
+                            // asks at once.
+                            Ok(()) => {
+                                let spread = rand::random::<f64>() * EVERYONE_CHECKS_WITHIN.as_secs_f64();
+                                credential.check_by(
+                                    tokio::time::Instant::now() + Duration::from_secs_f64(spread),
+                                );
+                            }
+                            Err(_) => self.everyone = None,
+                        }
+                    }
+                }
                 () = sleep_until_or_never(
                     self.credential
                         .as_ref()
@@ -2444,6 +2585,9 @@ where
                         let checked = checked.unwrap_or_else(|_| {
                             Err(Status::unavailable("the credential check did not finish"))
                         });
+                        // Only a check that was answered says the credential
+                        // holds; one that could not be made says nothing.
+                        let answered = checked.is_ok();
                         if let Err(status) = credential.settle(checked, every) {
                             info!(
                                 identity = %self.shared.hello.identity,
@@ -2451,7 +2595,30 @@ where
                                 error = %status,
                                 "worker session: its credential no longer holds; ending it"
                             );
+                            cut_off = true;
                             break Some(status);
+                        }
+                        if std::mem::take(&mut credential.again) {
+                            // Its answer may be from before what asked.
+                            credential.next_check = tokio::time::Instant::now();
+                        } else if answered && self.refused_with.is_some() {
+                            let unauthenticated = self
+                                .refused_with
+                                .as_ref()
+                                .is_some_and(|s| s.code() == tonic::Code::Unauthenticated);
+                            if unauthenticated && !self.refusal_rechecked {
+                                // Refused as revoked where this engine may not
+                                // have heard yet, and remembered here as
+                                // valid: asked once more, a moment later.
+                                self.refusal_rechecked = true;
+                                credential.next_check =
+                                    tokio::time::Instant::now() + REFUSAL_RECHECK_AFTER;
+                            } else if let Some(status) = self.refused_with.take() {
+                                // The credential holds: refused for something
+                                // else (a queue it may not poll), as the poll
+                                // would have answered.
+                                break Some(status);
+                            }
                         }
                     }
                 }
@@ -2498,13 +2665,24 @@ where
         if let Some(checking) = self.credential.as_mut().and_then(|c| c.checking.take()) {
             checking.abort();
         }
+        // Before the status, which waits for as long as the worker does not
+        // read: its polls here are over, whether or not it reads.
+        self.presences.clear();
+        // Nothing the process sends under that credential counts now, so what
+        // it holds need not wait out its timeouts: it is released as a
+        // disconnected process's is, unless it is back with a credential that
+        // holds within the grace.
+        if cut_off {
+            self.shared
+                .delivery
+                .cut_off(&self.shared.caller, &self.shared.hello);
+        }
         if let Some(status) = ended {
             tokio::select! {
                 _ = self.shared.out.send(Err(status)) => {}
                 () = engine_closed(&self.shared.settings.stop) => {}
             }
         }
-        self.presences.clear();
         self.shared
             .running_tasks
             .lock()
