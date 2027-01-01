@@ -60,9 +60,42 @@ pub struct ExecuteWorkflowRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
 
+    /// What the start does when `workflowId` is already in use; unset, the
+    /// engine's default, which starts an id only once
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id_reuse_policy: Option<WorkflowIdReuse>,
+
     /// Labels for the execution
     #[serde(default)]
     pub tags: HashMap<String, String>,
+}
+
+/// What a start does when its workflow id is already in use. An id whose run
+/// is still open is refused under every policy but `TERMINATE_IF_RUNNING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkflowIdReuse {
+    /// Start once the previous run has closed, however it closed
+    AllowDuplicate,
+    /// Start once the previous run has closed without completing
+    AllowDuplicateFailedOnly,
+    /// Never start an id a run has carried before (the default)
+    RejectDuplicate,
+    /// Terminate the open run, if there is one, and start
+    TerminateIfRunning,
+}
+
+impl WorkflowIdReuse {
+    /// The policy as the engine's start request names it.
+    pub fn to_proto(self) -> orcher_proto::orcher::v1::WorkflowIdReusePolicy {
+        use orcher_proto::orcher::v1::WorkflowIdReusePolicy as P;
+        match self {
+            Self::AllowDuplicate => P::AllowDuplicate,
+            Self::AllowDuplicateFailedOnly => P::AllowDuplicateFailedOnly,
+            Self::RejectDuplicate => P::RejectDuplicate,
+            Self::TerminateIfRunning => P::TerminateIfRunning,
+        }
+    }
 }
 
 /// Response after submitting a workflow for execution
@@ -570,6 +603,32 @@ pub struct PendingTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_may_name_its_id_reuse_policy() {
+        let request: ExecuteWorkflowRequest = serde_json::from_value(serde_json::json!({
+            "workflowName": "order",
+            "workflowId": "order-42",
+            "workflowIdReusePolicy": "ALLOW_DUPLICATE_FAILED_ONLY"
+        }))
+        .unwrap();
+        assert_eq!(
+            request
+                .workflow_id_reuse_policy
+                .map(WorkflowIdReuse::to_proto),
+            Some(orcher_proto::orcher::v1::WorkflowIdReusePolicy::AllowDuplicateFailedOnly)
+        );
+        let unset: ExecuteWorkflowRequest =
+            serde_json::from_value(serde_json::json!({"workflowName": "order"})).unwrap();
+        assert_eq!(unset.workflow_id_reuse_policy, None);
+        assert!(
+            serde_json::from_value::<ExecuteWorkflowRequest>(serde_json::json!({
+                "workflowName": "order",
+                "workflowIdReusePolicy": "SOMETIMES"
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn an_execution_names_the_clients_workflow_id_only_when_there_is_one() {

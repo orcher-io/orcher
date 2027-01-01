@@ -223,6 +223,10 @@ impl WorkflowService {
                 // Checked by the engine, which refuses one out of range.
                 fairness_key: request.fairness_key.clone().unwrap_or_default(),
                 fairness_weight: request.fairness_weight.unwrap_or(0.0),
+                // Unset: the engine's default, which starts an id only once.
+                workflow_id_reuse_policy: request
+                    .workflow_id_reuse_policy
+                    .map_or(0, |policy| policy.to_proto() as i32),
                 ..Default::default()
             })
             .await
