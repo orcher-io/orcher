@@ -1157,8 +1157,13 @@ impl ActorService for ActorServiceImpl {
                     })) => {
                         let duration_ms = start_time.elapsed().as_millis() as u64;
                         info!(
-                            "Operation failed in its worker: actor={}, key={}, operation={}, execution_id={}, code={}, type={}",
-                            req.actor_name, req.key, req.operation, execution_id, code, error_type
+                            "Operation failed in its worker: actor={}, key={}, operation={}, execution_id={}, code={:?}, type={:?}",
+                            req.actor_name,
+                            req.key,
+                            req.operation,
+                            execution_id,
+                            crate::actor::router::for_log(&code),
+                            crate::actor::router::for_log(&error_type)
                         );
 
                         Ok(Response::new(InvokeOperationResponse {

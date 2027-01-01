@@ -146,11 +146,30 @@ impl std::fmt::Display for OperationFailure {
                 message,
                 code,
                 error_type,
-            } => write!(f, "{message} (code {code:?}, type {error_type:?})"),
+            } => write!(
+                f,
+                "{:?} (code {:?}, type {:?})",
+                for_log(message),
+                for_log(code),
+                for_log(error_type)
+            ),
             OperationFailure::Engine(error) => write!(f, "{error}"),
         }
     }
 }
+
+/// At most [`LOGGED_BYTES`] of `text`, a worker's own words, to log with
+/// `{:?}`: a worker can neither write long lines nor forge others.
+pub fn for_log(text: &str) -> &str {
+    let mut end = text.len().min(LOGGED_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// How much of a worker's own words [`for_log`] keeps.
+pub const LOGGED_BYTES: usize = 200;
 
 impl OperationFailure {
     /// Whether the operation was not run, or not waited for, as this engine

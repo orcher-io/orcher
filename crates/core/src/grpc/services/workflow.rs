@@ -200,8 +200,8 @@ fn update_response(
             warn!(
                 update_id = %update_id,
                 update_type = %update_type,
-                error = %msg,
-                error_type = %result.error_type,
+                error = ?crate::actor::router::for_log(&msg),
+                error_type = ?crate::actor::router::for_log(&result.error_type),
                 rejected,
                 "Update handler returned error"
             );
