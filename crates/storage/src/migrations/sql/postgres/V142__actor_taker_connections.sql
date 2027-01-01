@@ -9,8 +9,9 @@
 -- written when the first opens and removed when the last closes, and
 -- written again every few seconds. A worker with a row of another live
 -- engine is alive. Once every live engine keeps rows
--- (actor_connection_recorders), a worker with none is gone after the
--- disconnect grace alone.
+-- (actor_connection_recorders), a worker with none is gone once it has been
+-- disconnected for its heartbeat interval and 3 seconds more (13 seconds by
+-- default) without a heartbeat since.
 --
 -- Engines before this one ignore both tables; while they run, the others
 -- wait the heartbeat window, as before.
