@@ -40,7 +40,9 @@ pub mod ready;
 pub mod repository;
 pub mod streams;
 
-pub use handlers::{ActorHandlerRepository, Declaration, HandlerRow};
+pub use handlers::{
+    ActorHandlerRepository, Declaration, HandlerRow, ModeServed, OperationsServed, ServedByOthers,
+};
 pub use holders::{is_superseded, HeldStateWrites, WriteFor};
 pub use ready::{
     ActorReadyOperationRepository, ReadyOperationRow, TakenBy, ACTOR_READY_CHANNEL,

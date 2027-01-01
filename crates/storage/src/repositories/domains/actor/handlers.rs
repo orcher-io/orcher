@@ -36,6 +36,46 @@ pub struct Declaration {
     pub healthy: bool,
 }
 
+/// What other live services declare for some actor names: see
+/// [`ActorHandlerRepository::served_by_others`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServedByOthers {
+    /// Each mode an operation is given.
+    pub modes: Vec<ModeServed>,
+    /// Each set of operations services serve an actor with.
+    pub groups: Vec<OperationsServed>,
+}
+
+/// A mode other live services give an operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeServed {
+    /// Actor type name.
+    pub actor_name: String,
+    /// Operation name.
+    pub operation: String,
+    /// The mode, as the proto enum's value.
+    pub mode: i32,
+    /// The first of the services that give it, by id.
+    pub service_id: String,
+    /// Whether those services name no organization: the operator's.
+    pub operator: bool,
+}
+
+/// Services that serve an actor with the same set of operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationsServed {
+    /// Actor type name.
+    pub actor_name: String,
+    /// The operations, sorted.
+    pub operations: Vec<String>,
+    /// The first of the services, by id.
+    pub service_id: String,
+    /// How many services.
+    pub services: i64,
+    /// Whether those services name no organization: the operator's.
+    pub operator: bool,
+}
+
 /// Reads and writes actor handler registrations.
 #[derive(Debug, Clone)]
 pub struct ActorHandlerRepository {
@@ -292,21 +332,26 @@ impl ActorHandlerRepository {
             .collect())
     }
 
-    /// Every handler of one of `actor_names` in `namespace` that a live
-    /// service of one of `organizations` other than `service_id` declares:
-    /// the service's id with the handler. A service heard from within
-    /// `gone_after_secs` is live.
-    pub async fn handlers_of_others(
+    /// What live services other than `service_id`, of one of `organizations`,
+    /// declare for `actor_names` in `namespace`, as a registration of those
+    /// names is checked against it: each mode an operation is given, and each
+    /// set of operations services serve an actor with. Grouped, so however
+    /// many services there are, the answer is bounded by `at_most` rows of
+    /// each. A service heard from within `gone_after_secs` is live.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn served_by_others(
         &self,
         organizations: &[Uuid],
         namespace: &str,
         service_id: &str,
         actor_names: &[String],
         gone_after_secs: f64,
-    ) -> OrcherResult<Vec<(String, HandlerRow)>> {
-        let rows: Vec<(String, String, String, i32)> = sqlx::query_as(
+        at_most: i64,
+    ) -> OrcherResult<ServedByOthers> {
+        let modes: Vec<(String, String, i32, String, bool)> = sqlx::query_as(
             r#"
-            SELECT s.service_id, h.actor_name, h.operation, h.mode
+            SELECT h.actor_name, h.operation, h.mode,
+                   min(s.service_id), bool_and(s.organization_id = '00000000-0000-0000-0000-000000000000'::uuid)
             FROM actor_service_handlers h
             JOIN actor_services s USING (organization_id, namespace, service_id)
             WHERE h.organization_id = ANY($1)
@@ -314,7 +359,10 @@ impl ActorHandlerRepository {
               AND h.actor_name = ANY($4)
               AND h.service_id <> $3
               AND s.last_heartbeat >= NOW() - make_interval(secs => $5)
-            ORDER BY s.service_id, h.actor_name, h.operation
+            GROUP BY h.actor_name, h.operation, h.mode,
+                     s.organization_id = '00000000-0000-0000-0000-000000000000'::uuid
+            ORDER BY h.actor_name, h.operation, h.mode
+            LIMIT $6
             "#,
         )
         .bind(organizations)
@@ -322,24 +370,71 @@ impl ActorHandlerRepository {
         .bind(service_id)
         .bind(actor_names)
         .bind(gone_after_secs)
+        .bind(at_most)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
             OrcherError::internal(format!("Failed to read who else handles these actors: {e}"))
         })?;
-        Ok(rows
-            .into_iter()
-            .map(|(service, actor_name, operation, mode)| {
-                (
-                    service,
-                    HandlerRow {
+        let groups: Vec<(String, Vec<String>, String, i64, bool)> = sqlx::query_as(
+            r#"
+            WITH served AS (
+                SELECT h.actor_name, s.service_id,
+                       s.organization_id = '00000000-0000-0000-0000-000000000000'::uuid AS operator,
+                       array_agg(h.operation ORDER BY h.operation) AS operations
+                FROM actor_service_handlers h
+                JOIN actor_services s USING (organization_id, namespace, service_id)
+                WHERE h.organization_id = ANY($1)
+                  AND h.namespace = $2
+                  AND h.actor_name = ANY($4)
+                  AND h.service_id <> $3
+                  AND s.last_heartbeat >= NOW() - make_interval(secs => $5)
+                GROUP BY h.actor_name, s.organization_id, s.service_id
+            )
+            SELECT actor_name, operations, min(service_id), count(*), operator
+            FROM served
+            GROUP BY actor_name, operations, operator
+            ORDER BY actor_name, min(service_id)
+            LIMIT $6
+            "#,
+        )
+        .bind(organizations)
+        .bind(namespace)
+        .bind(service_id)
+        .bind(actor_names)
+        .bind(gone_after_secs)
+        .bind(at_most)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            OrcherError::internal(format!("Failed to read who else serves these actors: {e}"))
+        })?;
+        Ok(ServedByOthers {
+            modes: modes
+                .into_iter()
+                .map(
+                    |(actor_name, operation, mode, service_id, operator)| ModeServed {
                         actor_name,
                         operation,
                         mode,
+                        service_id,
+                        operator,
                     },
                 )
-            })
-            .collect())
+                .collect(),
+            groups: groups
+                .into_iter()
+                .map(
+                    |(actor_name, operations, service_id, services, operator)| OperationsServed {
+                        actor_name,
+                        operations,
+                        service_id,
+                        services,
+                        operator,
+                    },
+                )
+                .collect(),
+        })
     }
 
     /// Every declaration of `actor_name`.`operation` by a worker in

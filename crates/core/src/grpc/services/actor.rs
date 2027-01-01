@@ -1290,20 +1290,22 @@ impl ActorService for ActorServiceImpl {
         actor_names.sort();
         actor_names.dedup();
         let others = if actor_names.is_empty() {
-            Vec::new()
+            Default::default()
         } else {
             self.registry
-                .handlers_of_others(caller, &namespace, &req.service_id, &actor_names)
+                .served_by_others(caller, &namespace, &req.service_id, &actor_names)
                 .await
                 .map_err(|e| Status::unavailable(format!("could not check the actor names: {e}")))?
         };
-        if let Some(conflict) = crate::actor::name_checks::mode_conflict(&handlers, &others) {
+        use crate::actor::router::for_log;
+        if let Some(conflict) = crate::actor::name_checks::mode_conflict(&handlers, &others, caller)
+        {
             warn!(
-                service_id = %req.service_id,
-                namespace = %namespace,
-                actor_name = %conflict.actor_name,
-                operation = %conflict.operation,
-                other_service_id = %conflict.other_service_id,
+                service_id = ?for_log(&req.service_id),
+                namespace = ?for_log(&namespace),
+                actor_name = ?for_log(&conflict.actor_name),
+                operation = ?for_log(&conflict.operation),
+                other_service_id = ?conflict.other_service_id.as_deref().map(for_log),
                 "Refused an actor registration: an operation's mode differs from a live service's"
             );
             orcher_monitoring::metrics::lifecycle::actor_registration_flagged(
@@ -1312,13 +1314,13 @@ impl ActorService for ActorServiceImpl {
             );
             return Err(Status::failed_precondition(conflict.to_string()));
         }
-        let warnings = crate::actor::name_checks::shared_names(&handlers, &others);
+        let warnings = crate::actor::name_checks::shared_names(&handlers, &others, caller);
         for w in &warnings {
             warn!(
-                service_id = %req.service_id,
-                namespace = %namespace,
-                actor_name = %w.actor_name,
-                other_service_id = %w.other_service_id,
+                service_id = ?for_log(&req.service_id),
+                namespace = ?for_log(&namespace),
+                actor_name = ?for_log(&w.actor_name),
+                other_service_id = ?for_log(&w.other_service_id),
                 "Two live services serve one actor name with none of the same operations"
             );
             orcher_monitoring::metrics::lifecycle::actor_registration_flagged(&namespace, &w.code);

@@ -379,6 +379,131 @@ async fn a_service_sharing_no_operation_of_an_actor_is_warned_about() {
     tenant.cleanup().await;
 }
 
+/// A registration of `operations` of `actor` for `service_id`, of
+/// `organization` or, with none, of the operator.
+fn registration(
+    organization: Option<Uuid>,
+    actor: &str,
+    service_id: &str,
+    operations: &[(&str, OperationMode)],
+) -> Request<RegisterHandlersRequest> {
+    let mut request = Request::new(RegisterHandlersRequest {
+        service_id: service_id.to_string(),
+        handlers: operations
+            .iter()
+            .map(|(operation, mode)| ActorHandler {
+                actor_name: actor.to_string(),
+                operation: operation.to_string(),
+                mode: *mode as i32,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    if let Some(organization) = organization {
+        orcher_core::grpc::tenant::set_organization(&mut request, &organization);
+    }
+    request
+}
+
+/// However many replicas of another program serve an actor, a registration
+/// is warned once about them, in a short message.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn many_replicas_of_another_program_give_one_warning() {
+    let tenant = Tenant::new().await;
+    let (a, b) = (engine(&tenant.pool), engine(&tenant.pool));
+    let operations: Vec<String> = (0..12).map(|i| format!("credit{i:02}")).collect();
+    let operations: Vec<(&str, OperationMode)> = operations
+        .iter()
+        .map(|o| (o.as_str(), OperationMode::Exclusive))
+        .collect();
+    for replica in 0..200 {
+        tenant
+            .register_operations(&b, &format!("java-{replica:03}"), &operations)
+            .await;
+    }
+    let warned = tenant
+        .try_register_operations(&a, "rust", &[("deposit", OperationMode::Exclusive)])
+        .await
+        .expect("registered");
+    assert!(warned.success);
+    assert_eq!(warned.warnings.len(), 1, "{:?}", warned.warnings);
+    let w = &warned.warnings[0];
+    assert_eq!(w.other_service_id, "java-000");
+    assert!(w.message.contains("200 live services"), "{}", w.message);
+    assert!(w.message.contains("and 7 more"), "{}", w.message);
+    assert!(
+        w.message.len() < 600,
+        "{} bytes: {}",
+        w.message.len(),
+        w.message
+    );
+    tenant.cleanup().await;
+}
+
+/// The operator's services, which name no organization, are checked against
+/// but not named to an organization's caller.
+#[tokio::test]
+#[ignore = "requires a live database"]
+async fn an_organizations_caller_is_not_told_the_operators_services() {
+    let tenant = Tenant::new().await;
+    let a = engine(&tenant.pool);
+    let actor = format!("Operators{}", Uuid::new_v4().simple());
+    a.register_handlers(registration(
+        None,
+        &actor,
+        "platform-billing",
+        &[("settle", OperationMode::Exclusive)],
+    ))
+    .await
+    .expect("the operator's service registered");
+
+    let refused = a
+        .register_handlers(registration(
+            Some(tenant.organization),
+            &actor,
+            "tenant-app",
+            &[("settle", OperationMode::Shared)],
+        ))
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        refused.message().contains("a service of the operator"),
+        "{}",
+        refused.message()
+    );
+    assert!(
+        !refused.message().contains("platform-billing"),
+        "{}",
+        refused.message()
+    );
+
+    let warned = a
+        .register_handlers(registration(
+            Some(tenant.organization),
+            &actor,
+            "tenant-app",
+            &[("refund", OperationMode::Exclusive)],
+        ))
+        .await
+        .expect("registered")
+        .into_inner();
+    assert_eq!(warned.warnings.len(), 1, "{:?}", warned.warnings);
+    assert!(warned.warnings[0].other_service_id.is_empty());
+    assert!(!warned.warnings[0].message.contains("platform-billing"));
+    assert!(!warned.warnings[0].message.contains("settle"));
+
+    let _ =
+        sqlx::query("DELETE FROM actor_services WHERE organization_id = $1 AND service_id = $2")
+            .bind(Uuid::nil())
+            .bind("platform-billing")
+            .execute(&tenant.pool)
+            .await;
+    tenant.cleanup().await;
+}
+
 /// A worker gone twice the heartbeat timeout without a heartbeat no longer
 /// counts, on any engine, and is forgotten by the cleanup.
 #[tokio::test]

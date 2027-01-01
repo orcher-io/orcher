@@ -9,7 +9,9 @@ use jiff::SignedDuration;
 use orcher_common::types::time::Timestamptz;
 use orcher_common::OrcherResult;
 use orcher_proto::orcher::v1::{OperationMode, WorkerMetrics, WorkerStatus};
-use orcher_storage::repositories::domains::actor::DEFAULT_NAMESPACE;
+use orcher_storage::repositories::domains::actor::{
+    ModeServed, OperationsServed, ServedByOthers, DEFAULT_NAMESPACE,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -673,49 +675,91 @@ impl ServiceRegistry {
             .await
     }
 
-    /// The handlers of `actor_names` that live services other than
-    /// `service_id` declare in `namespace`, whose operations a caller of
-    /// `organization_id` could be handed.
-    pub async fn handlers_of_others_for(
+    /// What live services other than `service_id` declare in `namespace` for
+    /// `actor_names`, of those whose operations a caller of `organization_id`
+    /// could be handed, grouped as the database answers it.
+    pub async fn served_by_others_for(
         &self,
         organization_id: Option<Uuid>,
         namespace: &str,
         service_id: &str,
         actor_names: &[String],
-    ) -> Vec<crate::actor::name_checks::OtherHandler> {
-        let mut others: Vec<_> = self
-            .services
-            .iter()
-            .filter(|entry| {
-                let (registered, in_namespace, id) = entry.key();
-                in_namespace == namespace
-                    && id != service_id
-                    && (registered.is_none() || *registered == organization_id)
-            })
-            .flat_map(|entry| {
-                let id = entry.key().2.clone();
-                entry
-                    .value()
-                    .handlers
-                    .iter()
-                    .filter(|h| actor_names.contains(&h.actor_name))
-                    .map(|h| crate::actor::name_checks::OtherHandler {
-                        service_id: id.clone(),
-                        actor_name: h.actor_name.clone(),
-                        operation: h.operation.clone(),
-                        mode: h.mode,
-                    })
-                    .collect::<Vec<_>>()
-            })
+    ) -> ServedByOthers {
+        use std::collections::BTreeMap;
+        // (actor, operation, mode, operator) -> first service
+        let mut modes: BTreeMap<(String, String, i32, bool), String> = BTreeMap::new();
+        // (actor, operations, operator) -> (first service, services)
+        let mut groups: BTreeMap<(String, Vec<String>, bool), (String, i64)> = BTreeMap::new();
+        for entry in self.services.iter() {
+            let (registered, in_namespace, id) = entry.key();
+            if in_namespace != namespace
+                || id == service_id
+                || !(registered.is_none() || *registered == organization_id)
+            {
+                continue;
+            }
+            let operator = registered.is_none();
+            let mut served: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            for h in entry.value().handlers.iter() {
+                if !actor_names.contains(&h.actor_name) {
+                    continue;
+                }
+                let first = modes
+                    .entry((
+                        h.actor_name.clone(),
+                        h.operation.clone(),
+                        h.mode as i32,
+                        operator,
+                    ))
+                    .or_insert_with(|| id.clone());
+                if id < first {
+                    *first = id.clone();
+                }
+                served
+                    .entry(&h.actor_name)
+                    .or_default()
+                    .push(h.operation.clone());
+            }
+            for (actor, mut operations) in served {
+                operations.sort();
+                operations.dedup();
+                let group = groups
+                    .entry((actor.to_string(), operations, operator))
+                    .or_insert_with(|| (id.clone(), 0));
+                if id < &group.0 {
+                    group.0 = id.clone();
+                }
+                group.1 += 1;
+            }
+        }
+        let mut groups: Vec<OperationsServed> = groups
+            .into_iter()
+            .map(
+                |((actor_name, operations, operator), (service_id, services))| OperationsServed {
+                    actor_name,
+                    operations,
+                    service_id,
+                    services,
+                    operator,
+                },
+            )
             .collect();
-        others.sort_by(|a, b| {
-            (&a.service_id, &a.actor_name, &a.operation).cmp(&(
-                &b.service_id,
-                &b.actor_name,
-                &b.operation,
-            ))
-        });
-        others
+        groups.sort_by(|a, b| (&a.actor_name, &a.service_id).cmp(&(&b.actor_name, &b.service_id)));
+        ServedByOthers {
+            modes: modes
+                .into_iter()
+                .map(
+                    |((actor_name, operation, mode, operator), service_id)| ModeServed {
+                        actor_name,
+                        operation,
+                        mode,
+                        service_id,
+                        operator,
+                    },
+                )
+                .collect(),
+            groups,
+        }
     }
 
     /// Check if a handler is registered by a service that takes the
