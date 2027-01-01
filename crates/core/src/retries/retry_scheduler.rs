@@ -145,6 +145,14 @@ fn goes_on_after(
 /// table; the planner picks them when it takes the table for small, as a
 /// plan made on an empty table does, and a backlog would then be read whole
 /// on every sweep.
+///
+/// Nor does it sort. Two indexes hold the same scheduled retries: V039's in
+/// due order, for the earliest of all, and V139's by organization, then due
+/// order, for the turns. A planner that takes them both for empty, as a plan
+/// made with statistics from before a backlog does, costs them alike and may
+/// walk V039's for one organization's retries, reading every other
+/// organization's on the way. Each query orders by the columns of the index
+/// it is meant to walk, so that without sorting only that index serves it.
 async fn read_in_index_order(
     pool: &PgPool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
@@ -153,6 +161,9 @@ async fn read_in_index_order(
         .execute(&mut *tx)
         .await?;
     sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL enable_sort = off")
         .execute(&mut *tx)
         .await?;
     Ok(tx)
@@ -714,6 +725,12 @@ impl TaskRetryScheduler {
               AND {shard}"#,
             shard = workflow_shard_predicate("t.workflow_id", 4),
         );
+        // One organization's rows, as a range of the sweep index's first
+        // column rather than an equality: the planner drops a column that
+        // equals a value from the order a query asks for, so that V039's
+        // index, in due order only, would serve `ORDER BY {KEY}, scheduled_at`
+        // without a sort too.
+        let one_organization = format!("{KEY} >= o.organization AND {KEY} <= o.organization");
         let list = |after: bool| {
             format!(
                 r#"
@@ -736,8 +753,8 @@ impl TaskRetryScheduler {
             SELECT o.organization,
                    (SELECT count(*) FROM (
                         SELECT 1 FROM task_executions t
-                        WHERE {KEY} = o.organization AND {ready}
-                        ORDER BY t.scheduled_at
+                        WHERE {one_organization} AND {ready}
+                        ORDER BY {KEY}, t.scheduled_at
                         LIMIT {SWEEP_BUDGET}) r)::int4
             FROM organizations o
             WHERE o.organization IS NOT NULL
@@ -770,8 +787,8 @@ impl TaskRetryScheduler {
                        error_details, retry_policy, headers, metadata,
                        last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
                 FROM task_executions t
-                WHERE {KEY} = o.organization AND {ready}
-                ORDER BY t.scheduled_at
+                WHERE {one_organization} AND {ready}
+                ORDER BY {KEY}, t.scheduled_at
                 LIMIT o.share
             ) r
             "#

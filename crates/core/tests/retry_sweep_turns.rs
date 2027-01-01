@@ -102,7 +102,36 @@ async fn table_reads(pool: &PgPool) -> (i64, i64) {
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn one_organizations_backlog_does_not_hold_back_anothers_retries() {
+    backlog_of_one_organization(false).await;
+}
+
+/// The same, with the plans made from statistics of a table that holds
+/// other rows (first attempts) but no scheduled retries, as an engine's are once the table
+/// has been analyzed before a backlog builds up.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn one_organizations_backlog_is_read_in_turns_with_statistics_from_before_it() {
+    backlog_of_one_organization(true).await;
+}
+
+async fn backlog_of_one_organization(analyzed: bool) {
     let pool = pool().await;
+    if analyzed {
+        sqlx::query(
+            "INSERT INTO task_executions (id, task_id, task_type, workflow_id, execution_id, \
+             task_queue, namespace, attempt_number, status, scheduled_at, organization_id) \
+             SELECT gen_random_uuid(), 'step', 'Echo', gen_random_uuid(), gen_random_uuid(), \
+                    'sweep-turns', 'default', 1, 'scheduled', NOW(), gen_random_uuid() \
+             FROM generate_series(1, 20000)",
+        )
+        .execute(&pool)
+        .await
+        .expect("other rows");
+        sqlx::query("ANALYZE task_executions")
+            .execute(&pool)
+            .await
+            .expect("analyze");
+    }
     let scheduler = TaskRetryScheduler::new(pool.clone());
     // Planned while there is nothing to find.
     assert!(scheduler
