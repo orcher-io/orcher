@@ -2747,8 +2747,48 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
     }
     let execution_service = execution_service.with_actor_streams(actor_streams.clone());
 
+    // Calls made with an idempotency key run once: each is recorded where
+    // every engine reads it, and its answer is kept for the window for
+    // repeats. An engine no longer alive answers nothing it admitted.
+    let call_key_node = claim_node
+        .clone()
+        .unwrap_or_else(|| format!("solo-{}", uuid::Uuid::new_v4()));
+    let call_key_live: orcher_core::actor::call_keys::LiveNodes = match cluster_view.clone() {
+        Some(view) => Arc::new(move || {
+            view.live_nodes()
+                .into_iter()
+                .map(|node| node.as_str().to_string())
+                .collect()
+        }),
+        None => Arc::new(Vec::new),
+    };
+    // Checked at start (env_settings): a whole number of seconds above 0.
+    let call_key_window = env_settings::number::<u64>("ORCHER_ACTOR_IDEMPOTENCY_WINDOW_SECS")
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(orcher_core::actor::call_keys::DEFAULT_WINDOW);
+    let call_keys = Arc::new(
+        orcher_core::actor::CallKeys::new(pool.clone(), call_key_node, call_key_live)
+            .with_window(call_key_window),
+    );
+    {
+        let call_keys = call_keys.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                match call_keys.sweep(10).await {
+                    Ok(0) => {}
+                    Ok(deleted) => debug!(deleted, "Swept expired actor call idempotency keys"),
+                    Err(e) => warn!(error = %e, "Could not sweep actor call idempotency keys"),
+                }
+            }
+        });
+    }
+
     let actor_service = ActorServiceImpl::new(actor_router, actor_storage, actor_registry.clone())
-        .with_streams(actor_streams);
+        .with_streams(actor_streams)
+        .with_call_keys(call_keys);
     let actor_service = match owner_forwarder.clone() {
         Some(forwarder) => actor_service.with_owner_forwarder(forwarder),
         None => actor_service,

@@ -37,6 +37,9 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::actor::call_keys::KeyedCall;
+use orcher_storage::repositories::domains::actor::StoredAnswer;
+
 /// How long the dispatcher waits for a polled operation to be completed by a
 /// worker before failing it and unblocking the key. Without this backstop, a
 /// worker that polls an operation and then dies would wedge its actor key
@@ -107,21 +110,71 @@ struct PendingOperation {
 /// Where an operation's answer goes, with the operation's place in its
 /// organization's allowance: the place is given back when this is dropped,
 /// which is when the answer is sent or nobody can send it any more.
+///
+/// A call made with an idempotency key has its record ended with the
+/// answer: kept with it, recorded as unknown, or let go if the call never
+/// ran. Dropped unanswered, the record is let go.
 #[derive(Debug)]
 struct Responder {
     tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
     _place: Place,
+    keyed: Option<KeyedCall>,
 }
 
 impl Responder {
-    fn send(self, answer: OrcherResult<Vec<u8>>) -> Result<(), OrcherResult<Vec<u8>>> {
-        self.tx.send(answer)
+    /// Answer with the operation's own outcome, a worker's result or its
+    /// handler's error, which a repeat of a keyed call gets too. Whether
+    /// the caller still waited.
+    async fn answer(mut self, answer: OrcherResult<Vec<u8>>) -> bool {
+        if let Some(keyed) = self.keyed.take() {
+            keyed.answered(stored_answer(&answer)).await;
+        }
+        self.tx.send(answer).is_ok()
+    }
+
+    /// Answer a call that never reached a worker: a repeat runs it.
+    async fn not_run(mut self, answer: OrcherResult<Vec<u8>>) -> bool {
+        if let Some(keyed) = self.keyed.take() {
+            keyed.not_run().await;
+        }
+        self.tx.send(answer).is_ok()
+    }
+
+    /// Answer a call that may have run, in part or whole, and whose answer
+    /// is lost: a repeat of a keyed call is refused.
+    async fn unknown(mut self, answer: OrcherResult<Vec<u8>>) -> bool {
+        if let Some(keyed) = self.keyed.take() {
+            keyed.unknown().await;
+        }
+        self.tx.send(answer).is_ok()
     }
 
     fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
 }
+
+/// `answer` as the response a caller gets for it, and a repeat of a keyed
+/// call with it: see the actor service's `invoke_operation`.
+fn stored_answer(answer: &OrcherResult<Vec<u8>>) -> StoredAnswer {
+    match answer {
+        Ok(result) => StoredAnswer {
+            status: ExecutionStatus::Success as i32,
+            result: result.clone(),
+            error_message: String::new(),
+            error_code: String::new(),
+        },
+        Err(e) => StoredAnswer {
+            status: ExecutionStatus::Error as i32,
+            result: Vec::new(),
+            error_message: e.to_string(),
+            error_code: EXECUTION_ERROR.to_string(),
+        },
+    }
+}
+
+/// The code of a response whose operation's handler failed.
+pub const EXECUTION_ERROR: &str = "EXECUTION_ERROR";
 
 /// Completed operation result
 pub struct OperationResult {
@@ -581,6 +634,13 @@ impl ActorRouter {
         format!("{organization}{namespace}{actor_name}:{key}")
     }
 
+    /// A new operation's id, as [`invoke_operation_for`] would choose it.
+    ///
+    /// [`invoke_operation_for`]: Self::invoke_operation_for
+    pub fn new_operation_id(&self) -> String {
+        self.ready.new_operation_id()
+    }
+
     /// Invoke an operation (called by client via InvokeOperation RPC)
     ///
     /// Queues the operation under fair readers–writer scheduling for its key.
@@ -606,6 +666,7 @@ impl ActorRouter {
             execution_id,
             metadata,
             0,
+            None,
         )
         .await
     }
@@ -627,6 +688,7 @@ impl ActorRouter {
         execution_id: String,
         metadata: HashMap<String, String>,
         priority: u32,
+        keyed: Option<KeyedCall>,
     ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
         debug!(
             "Invoking operation: actor={}, key={}, operation={}, mode={:?}, execution_id={}",
@@ -644,9 +706,17 @@ impl ActorRouter {
                 &[namespace, &actor_name, &key, &operation],
             ),
         )?;
-        let operation_id = self.ready.new_operation_id();
+        // A keyed call was recorded under its operation id before it came.
+        let operation_id = match &keyed {
+            Some(keyed) => keyed.operation_id().to_string(),
+            None => self.ready.new_operation_id(),
+        };
         let (tx, response_rx) = oneshot::channel();
-        let response_tx = Responder { tx, _place: place };
+        let response_tx = Responder {
+            tx,
+            _place: place,
+            keyed,
+        };
 
         let pending_op = PendingOperation {
             operation_id: operation_id.clone(),
@@ -925,7 +995,7 @@ impl ActorRouter {
             )))
         };
 
-        if entry.response_tx.send(send_result).is_err() {
+        if !entry.response_tx.answer(send_result).await {
             warn!(
                 "Failed to send operation result, client may have disconnected: operation_id={}",
                 operation_id
@@ -1396,7 +1466,9 @@ impl ActorRouter {
         // began to stop: it never ran, and its caller may call again.
         if self.is_stopping() {
             undispatched.remove();
-            let _ = response_tx.send(Err(engine_stopped(&operation_id)));
+            let _ = response_tx
+                .not_run(Err(engine_stopped(&operation_id)))
+                .await;
             return futures::future::Either::Left(std::future::ready(()));
         }
 
@@ -1456,7 +1528,7 @@ impl ActorRouter {
             );
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 entry.gate.end().await;
-                let _ = entry.response_tx.send(Err(e));
+                let _ = entry.response_tx.not_run(Err(e)).await;
             }
         }
 
@@ -1499,13 +1571,13 @@ impl ActorRouter {
                         "Operation timed out awaiting completion: operation_id={}, actor_key={}, timeout={:?}",
                         operation_id, actor_key, completion_timeout
                     );
-                    let _ =
-                        entry
-                            .response_tx
-                            .send(Err(orcher_common::error::OrcherError::timeout(
-                                format!("actor operation {}", operation_id),
-                                completion_timeout,
-                            )));
+                    let _ = entry
+                        .response_tx
+                        .unknown(Err(orcher_common::error::OrcherError::timeout(
+                            format!("actor operation {}", operation_id),
+                            completion_timeout,
+                        )))
+                        .await;
                 }
             }
 
@@ -1585,10 +1657,11 @@ impl ActorRouter {
                 );
                 let _ = entry
                     .response_tx
-                    .send(Err(orcher_common::error::OrcherError::internal(format!(
+                    .unknown(Err(orcher_common::error::OrcherError::internal(format!(
                         "actor operation {operation_id} was lost: the engine or worker it was \
                          handed to is gone; call again"
-                    ))));
+                    ))))
+                    .await;
             }
         }
         failed
@@ -1651,7 +1724,11 @@ impl ActorRouter {
             }
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 failed += 1;
-                let _ = entry.response_tx.send(Err(engine_stopped(&operation_id)));
+                // Taken by a worker, or about to be: it may have run.
+                let _ = entry
+                    .response_tx
+                    .unknown(Err(engine_stopped(&operation_id)))
+                    .await;
             }
         }
         failed
@@ -2627,6 +2704,7 @@ mod tests {
                 Uuid::new_v4().to_string(),
                 HashMap::new(),
                 0,
+                None,
             )
             .await
     }
