@@ -35,6 +35,7 @@ const MISSES_FOR_DOWN: u32 = 2;
 const INTERNAL: &[u8] = b"13";
 const MESSAGE: &str = "the database does not answer; retry";
 const SHARD_MESSAGE: &str = "a shard database does not answer; retry";
+const CONNECTION_MESSAGE: &str = "a database connection failed; retry";
 
 /// Whether a call answered `status` failed because a shard database does not
 /// answer: one is down, and the call failed on a connection, as a request to
@@ -42,6 +43,12 @@ const SHARD_MESSAGE: &str = "a shard database does not answer; retry";
 /// or waited out the pool.
 fn failed_on_a_down_shard(status: &tonic::Status) -> bool {
     orcher_storage::sharding::database_health::failed_because_down(status.message())
+}
+
+/// Whether a call answered `status` failed on its connection to a database,
+/// or waiting for one, whether or not that database is found down yet.
+fn failed_on_a_connection(status: &tonic::Status) -> bool {
+    orcher_storage::sharding::database_health::failed_on_a_connection(status.message())
 }
 
 /// Whether the database answers, as last asked.
@@ -170,13 +177,25 @@ where
                 .get("grpc-status")
                 .map(HeaderValue::as_bytes)
                 == Some(INTERNAL);
-            if failed_inside {
+            // A handler's own error, whatever its text, is never a database's.
+            let from_a_handler = response
+                .headers()
+                .contains_key(orcher_core::grpc::services::workflow::FROM_HANDLER_MARKER);
+            if failed_inside && !from_a_handler {
                 let replace = if probe.is_some_and(|probe| probe.is_down()) {
                     Some(MESSAGE)
                 } else {
-                    tonic::Status::from_header_map(response.headers())
-                        .filter(failed_on_a_down_shard)
-                        .map(|_| SHARD_MESSAGE)
+                    tonic::Status::from_header_map(response.headers()).and_then(|status| {
+                        if failed_on_a_down_shard(&status) {
+                            Some(SHARD_MESSAGE)
+                        } else if failed_on_a_connection(&status) {
+                            // A database not yet found down: the second
+                            // before its health check notices.
+                            Some(CONNECTION_MESSAGE)
+                        } else {
+                            None
+                        }
+                    })
                 };
                 if let Some(message) = replace {
                     let headers = response.headers_mut();
@@ -203,6 +222,10 @@ fn unavailable<ResBody: Default>() -> http::Response<ResBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by each test that marks a database down, for its whole body:
+    /// the list of databases down is one for the whole process.
+    static MARKS_A_DATABASE_DOWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn answering(
         status: &'static str,
@@ -292,6 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_failed_by_a_down_shard_database_is_unavailable() {
+        let _marking = MARKS_A_DATABASE_DOWN.lock().await;
         use orcher_storage::sharding::database_health;
         let failed = "Failed to load run: error communicating with database: \
                       No such file or directory (os error 2)";
@@ -301,10 +325,20 @@ mod tests {
             let response = service.call(http::Request::new(())).await.unwrap();
             tonic::Status::from_header_map(response.headers()).unwrap()
         };
+        let before_it_is_noticed = through(failed).await;
         assert_eq!(
-            through(failed).await.code(),
-            tonic::Code::Internal,
-            "no database is down"
+            before_it_is_noticed.code(),
+            tonic::Code::Unavailable,
+            "a connection failure, before any database is found down"
+        );
+        assert_eq!(before_it_is_noticed.message(), CONNECTION_MESSAGE);
+        assert_eq!(
+            through(
+                "Failed to look up a start: error communicating with database: connection reset"
+            )
+            .await
+            .code(),
+            tonic::Code::Unavailable
         );
         database_health::mark_down_for_test("127.0.0.1:9/down_shard");
         let status = through(failed).await;
@@ -316,6 +350,49 @@ mod tests {
             "another failure stays as it was"
         );
         database_health::mark_up_for_test("127.0.0.1:9/down_shard");
+    }
+
+    #[tokio::test]
+    async fn a_handlers_error_keeps_its_code_and_message() {
+        let _marking = MARKS_A_DATABASE_DOWN.lock().await;
+        use orcher_storage::sharding::database_health;
+        let from_a_handler = |message: &'static str| {
+            tower::service_fn(move |_: http::Request<()>| {
+                let mut response = http::Response::new(());
+                let mut metadata = tonic::metadata::MetadataMap::new();
+                metadata.insert(
+                    orcher_core::grpc::services::workflow::FROM_HANDLER_MARKER,
+                    tonic::metadata::MetadataValue::from_static(
+                        orcher_core::grpc::services::workflow::FROM_A_HANDLER,
+                    ),
+                );
+                let _ = tonic::Status::with_metadata(tonic::Code::Internal, message, metadata)
+                    .add_header(response.headers_mut());
+                std::future::ready(Ok::<_, std::convert::Infallible>(response))
+            })
+        };
+        let texts = [
+            "Query handler error: No such file or directory",
+            "Query handler error: error communicating with database",
+            "Query handler error: pool timed out while waiting for an open connection",
+        ];
+        for down in [false, true] {
+            let probe = Arc::new(DatabaseProbe::default());
+            if down {
+                database_health::mark_down_for_test("127.0.0.1:9/handler_shard");
+            }
+            for text in texts {
+                let layer = DatabaseDownLayer::new(Some(probe.clone()));
+                let mut service = layer.layer(from_a_handler(text));
+                let response = service.call(http::Request::new(())).await.unwrap();
+                let status = tonic::Status::from_header_map(response.headers()).unwrap();
+                assert_eq!(status.code(), tonic::Code::Internal, "{text}, down: {down}");
+                assert_eq!(status.message(), text, "down: {down}");
+            }
+            if down {
+                database_health::mark_up_for_test("127.0.0.1:9/handler_shard");
+            }
+        }
     }
 
     #[tokio::test]
