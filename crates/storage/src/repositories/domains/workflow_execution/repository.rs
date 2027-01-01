@@ -1257,13 +1257,27 @@ const CLAIMABLE_ON_QUEUE: &str = "t.task_queue = $3 AND t.namespace = $4 \
      AND t.status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
      AND t.claimed_at IS NULL AND t.cancelled_at IS NULL AND NOT t.awaiting_start";
 
-/// The clause choosing which keys' runs a claim may take: one key's, on its
-/// turn, bound as the one element of `$13`; or any key's but the blocked
-/// ones in `$13`, in the queue's plain order.
+/// A blocked key as a claim by id passes over it: its namespace, and its
+/// key under its organization, as `organization/key` with the organization as
+/// text (empty for none), so that it blocks only that organization's runs.
+fn blocked_by_id(
+    (organization, namespace, key): (Option<Uuid>, String, String),
+) -> (String, String) {
+    let organization = organization.map(|o| o.to_string()).unwrap_or_default();
+    (namespace, format!("{organization}/{key}"))
+}
+
+/// The clause choosing which keys' runs a claim may take: one turn's, a key
+/// of one organization, bound as `$13` = `[key, organization]` (the
+/// organization as text, empty for none); or any key's but the blocked ones
+/// in `$13`, in the queue's plain order.
 fn key_filter(one_key: bool) -> String {
     let key = crate::repositories::handout_gate::effective_key_sql("");
     if one_key {
-        format!("{key} = ($13::text[])[1]")
+        format!(
+            "COALESCE(organization_id::text, '') = ($13::text[])[2] \
+             AND {key} = ($13::text[])[1]"
+        )
     } else {
         format!("{key} <> ALL($13::text[])")
     }
@@ -6519,7 +6533,7 @@ impl WorkflowExecutionRepository {
             // A guard turn takes the oldest tier in the queue's plain order;
             // any other tries the keys in turn, then the plain order, which
             // finds work of a key the list hasn't seen yet.
-            let mut tries: Vec<Option<String>> = Vec::new();
+            let mut tries: Vec<Option<crate::repositories::fair_turns::Turn>> = Vec::new();
             if !oldest_tier_only {
                 if let Some(keys) = &fair_order {
                     tries.extend(keys.iter().cloned().map(Some));
@@ -6656,7 +6670,10 @@ impl WorkflowExecutionRepository {
                         // the keys it must pass over, read afresh for a claim
                         // made again.
                         let keys = match &key {
-                            Some(key) => vec![key.clone()],
+                            Some((organization, key)) => vec![
+                                key.clone(),
+                                organization.map(|o| o.to_string()).unwrap_or_default(),
+                            ],
                             None if attempts == 1 => blocked.clone(),
                             None => self.handout_gate.blocked(organization_id, namespace),
                         };
@@ -6754,6 +6771,7 @@ impl WorkflowExecutionRepository {
                             organization_id,
                             namespace,
                             task_queue,
+                            execution_row.organization_id,
                             &claimed_key,
                             execution_row.fairness_weight,
                         );
@@ -6771,9 +6789,9 @@ impl WorkflowExecutionRepository {
                         read.found_nothing(pool);
                     }
                 }
-                if let Some(key) = &key {
+                if let Some(turn) = &key {
                     self.fair_turns
-                        .found_none(organization_id, namespace, task_queue, key);
+                        .found_none(organization_id, namespace, task_queue, turn);
                 }
             }
         }
@@ -6791,7 +6809,7 @@ impl WorkflowExecutionRepository {
         organization_id: Option<Uuid>,
         blocked: &[String],
         pools: &[&PgPool],
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<crate::repositories::fair_turns::Turn>> {
         if self
             .fair_turns
             .stale(organization_id, namespace, task_queue)
@@ -6805,9 +6823,10 @@ impl WorkflowExecutionRepository {
                 .ready_keys_in(task_queue, namespace, organization_id, pools)
                 .await
             {
-                Ok(keys) => self
-                    .fair_turns
-                    .set_keys(organization_id, namespace, task_queue, keys),
+                Ok(keys) => {
+                    self.fair_turns
+                        .set_ready_keys(organization_id, namespace, task_queue, keys)
+                }
                 // The plain order still serves every key; turns resume once
                 // the keys can be read.
                 Err(e) => {
@@ -6816,12 +6835,18 @@ impl WorkflowExecutionRepository {
                 }
             }
         }
+        // The gate's blocked keys are those of the poll's organization.
+        let blocked: Vec<_> = blocked
+            .iter()
+            .map(|key| (organization_id, key.clone()))
+            .collect();
         self.fair_turns
-            .order(organization_id, namespace, task_queue, blocked)
+            .order(organization_id, namespace, task_queue, &blocked)
     }
 
     /// The fairness keys with claimable runs on this queue, with the highest
-    /// priority each has ready, on every pool: a walk of
+    /// priority each has ready and the organization of that run, on every
+    /// pool: a walk of
     /// `idx_workflow_executions_claim_by_key` (V109) that reads one row per key, not
     /// the backlog.
     pub async fn ready_keys(
@@ -6829,7 +6854,7 @@ impl WorkflowExecutionRepository {
         task_queue: &str,
         namespace: &str,
         organization_id: Option<Uuid>,
-    ) -> OrcherResult<Vec<(String, i32)>> {
+    ) -> OrcherResult<Vec<crate::repositories::fair_turns::ReadyKey>> {
         self.ready_keys_in(
             task_queue,
             namespace,
@@ -6840,14 +6865,20 @@ impl WorkflowExecutionRepository {
     }
 
     /// [`Self::ready_keys`] on `pools` only.
+    ///
+    /// A walk of `idx_workflow_executions_claim_by_organization_key` (V138): one
+    /// row per organization, up to [`MAX_KEYS`](crate::repositories::fair_turns::MAX_KEYS),
+    /// then each one's keys, up to its even part of that many, then each
+    /// key's highest priority.
     async fn ready_keys_in(
         &self,
         task_queue: &str,
         namespace: &str,
         organization_id: Option<Uuid>,
         pools: &[&PgPool],
-    ) -> OrcherResult<Vec<(String, i32)>> {
+    ) -> OrcherResult<Vec<crate::repositories::fair_turns::ReadyKey>> {
         let key = crate::repositories::handout_gate::effective_key_sql("t.");
+        let of = "COALESCE(t.organization_id::text, '')";
         // The queue's claimable runs, numbered for this statement: the
         // queue $1, the namespace $2.
         let claimable = CLAIMABLE_ON_QUEUE.replace("$3", "$1").replace("$4", "$2");
@@ -6857,45 +6888,114 @@ impl WorkflowExecutionRepository {
         };
         let sql = format!(
             r#"
-            WITH RECURSIVE keys(key) AS (
-                (SELECT {key} FROM workflow_executions t
-                 WHERE {claimable} {organization}
-                 ORDER BY {key} LIMIT 1)
+            WITH RECURSIVE after(o) AS (
+                (SELECT {of} FROM workflow_executions t
+                 WHERE {claimable} {organization} AND {of} > $5
+                 ORDER BY {of} LIMIT 1)
                 UNION ALL
-                SELECT (SELECT {key} FROM workflow_executions t
-                        WHERE {claimable} {organization} AND {key} > keys.key
-                        ORDER BY {key} LIMIT 1)
-                FROM keys WHERE keys.key IS NOT NULL
+                SELECT (SELECT {of} FROM workflow_executions t
+                        WHERE {claimable} {organization} AND {of} > after.o
+                        ORDER BY {of} LIMIT 1)
+                FROM after WHERE after.o IS NOT NULL
+            ),
+            before(o) AS (
+                (SELECT {of} FROM workflow_executions t
+                 WHERE {claimable} {organization} AND {of} <= $5
+                 ORDER BY {of} LIMIT 1)
+                UNION ALL
+                SELECT (SELECT {of} FROM workflow_executions t
+                        WHERE {claimable} {organization} AND {of} > before.o AND {of} <= $5
+                        ORDER BY {of} LIMIT 1)
+                FROM before WHERE before.o IS NOT NULL
+            ),
+            -- The organizations after the one the last read stopped at, then
+            -- from the first, so that past MAX_KEYS of them each read lists
+            -- the next ones.
+            listed AS (
+                SELECT o, round FROM (
+                    (SELECT o, 0 AS round FROM after WHERE o IS NOT NULL LIMIT $4)
+                    UNION ALL
+                    (SELECT o, 1 FROM before WHERE o IS NOT NULL LIMIT $4)
+                ) w
+                ORDER BY round, o
+                LIMIT $4
+            ),
+            part AS (
+                SELECT GREATEST(1, $4 / GREATEST(count(*), 1)) AS n FROM listed
             )
-            SELECT k.key,
-                   (SELECT t.priority FROM workflow_executions t
-                    WHERE {claimable} {organization} AND {key} = k.key
-                    ORDER BY t.priority DESC LIMIT 1)
-            FROM keys k WHERE k.key IS NOT NULL
-            LIMIT $4
+            SELECT k.key, top.priority, NULLIF(l.o, '')::uuid, l.round, l.o,
+                   (SELECT count(*) FROM listed)
+            FROM listed l
+            CROSS JOIN part
+            CROSS JOIN LATERAL (
+                WITH RECURSIVE keys(key) AS (
+                    (SELECT {key} FROM workflow_executions t
+                     WHERE {claimable} AND {of} = l.o
+                     ORDER BY {key} LIMIT 1)
+                    UNION ALL
+                    SELECT (SELECT {key} FROM workflow_executions t
+                            WHERE {claimable} AND {of} = l.o AND {key} > keys.key
+                            ORDER BY {key} LIMIT 1)
+                    FROM keys WHERE keys.key IS NOT NULL
+                )
+                SELECT key FROM keys WHERE key IS NOT NULL LIMIT part.n
+            ) k
+            LEFT JOIN LATERAL (
+                SELECT t.priority FROM workflow_executions t
+                WHERE {claimable} AND {of} = l.o AND {key} = k.key
+                ORDER BY t.priority DESC LIMIT 1
+            ) top ON true
             "#,
         );
-        let mut found: std::collections::BTreeMap<String, i32> = Default::default();
+        // Where the last read stopped listing organizations, and where this
+        // one stops, if it lists as many as it may.
+        let from = self
+            .fair_turns
+            .organizations_from(organization_id, namespace, task_queue);
+        let mut last: Option<(i32, String)> = None;
+        let mut found: std::collections::BTreeMap<(Option<Uuid>, String), i32> = Default::default();
         for &pool in pools {
-            let rows: Vec<(String, Option<i32>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                .bind(task_queue)
-                .bind(namespace)
-                .bind(organization_id)
-                .bind(crate::repositories::fair_turns::MAX_KEYS)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    OrcherError::internal(format!("Failed to read the queue's fairness keys: {e}"))
-                })?;
-            for (key, priority) in rows {
+            let rows: Vec<crate::repositories::fair_turns::ListedKey> =
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                    .bind(task_queue)
+                    .bind(namespace)
+                    .bind(organization_id)
+                    .bind(crate::repositories::fair_turns::MAX_KEYS)
+                    .bind(&from)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| {
+                        OrcherError::internal(format!(
+                            "Failed to read the queue's fairness keys: {e}"
+                        ))
+                    })?;
+            let mut stopped: Option<(i32, String)> = None;
+            for (key, priority, organization, round, listed_as, listed) in rows {
+                if listed >= crate::repositories::fair_turns::MAX_KEYS {
+                    stopped = stopped.max(Some((round, listed_as)));
+                }
                 let priority = priority.unwrap_or(0);
                 found
-                    .entry(key)
+                    .entry((organization, key))
                     .and_modify(|p| *p = (*p).max(priority))
                     .or_insert(priority);
             }
+            // The earliest stop of any database, so that none is passed over.
+            last = match (last, stopped) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
-        Ok(found.into_iter().collect())
+        self.fair_turns.set_organizations_from(
+            organization_id,
+            namespace,
+            task_queue,
+            last.map(|(_, organization)| organization),
+        );
+        Ok(found
+            .into_iter()
+            .map(|((organization, key), priority)| (key, priority, organization))
+            .collect())
     }
 
     /// Release a claim on a workflow execution
@@ -7383,6 +7483,7 @@ impl WorkflowExecutionRepository {
             .handout_gate
             .blocked_anywhere(poll.organization_id)
             .into_iter()
+            .map(blocked_by_id)
             .unzip();
         let failed =
             |e: sqlx::Error| OrcherError::internal(format!("Failed to hand the run over: {e}"));
@@ -8562,7 +8663,7 @@ impl WorkflowExecutionRepository {
               AND status IN ('pending', 'queued', 'running', 'retrying', 'waiting') \
               AND {due} \
               AND ($6::uuid IS NULL OR organization_id = $6) \
-              AND (namespace, {open_key}) NOT IN ( \
+              AND (namespace, COALESCE(organization_id::text, '') || '/' || {open_key}) NOT IN ( \
                   SELECT b.namespace, b.key FROM unnest($9::text[], $10::text[]) AS b(namespace, key)) \
               AND {release} \
               AND {step_ids} \
@@ -8717,6 +8818,7 @@ impl WorkflowExecutionRepository {
             .handout_gate
             .blocked_anywhere(organization_id)
             .into_iter()
+            .map(blocked_by_id)
             .unzip();
 
         debug!(

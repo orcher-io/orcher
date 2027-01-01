@@ -39,9 +39,13 @@ pub trait HandoutGate: Send + Sync + Debug {
     fn blocked(&self, organization_id: Option<Uuid>, namespace: &str) -> Vec<String>;
 
     /// The blocked keys in every namespace of `organization_id` (every
-    /// organization's for `None`), as `(namespace, key)`: for a claim by id,
-    /// which learns the namespace only from the row it claims.
-    fn blocked_anywhere(&self, organization_id: Option<Uuid>) -> Vec<(String, String)>;
+    /// organization's for `None`), as `(organization, namespace, key)`: for
+    /// a claim by id, which learns the namespace only from the row it
+    /// claims. A key blocks only its own organization's work.
+    fn blocked_anywhere(
+        &self,
+        organization_id: Option<Uuid>,
+    ) -> Vec<(Option<Uuid>, String, String)>;
 
     /// One piece of work of `key`, at `weight`, was handed out.
     fn handed_out(&self, organization_id: Option<Uuid>, namespace: &str, key: &str, weight: f32);
@@ -114,7 +118,10 @@ impl GateSlot {
     }
 
     /// The blocked keys anywhere in the organization, or none without a gate.
-    pub fn blocked_anywhere(&self, organization_id: Option<Uuid>) -> Vec<(String, String)> {
+    pub fn blocked_anywhere(
+        &self,
+        organization_id: Option<Uuid>,
+    ) -> Vec<(Option<Uuid>, String, String)> {
         self.0
             .get()
             .map(|gate| gate.blocked_anywhere(organization_id))

@@ -57,10 +57,13 @@ impl HandoutGate for TestGate {
     fn blocked(&self, _organization_id: Option<Uuid>, _namespace: &str) -> Vec<String> {
         self.blocked.clone()
     }
-    fn blocked_anywhere(&self, _organization_id: Option<Uuid>) -> Vec<(String, String)> {
+    fn blocked_anywhere(
+        &self,
+        _organization_id: Option<Uuid>,
+    ) -> Vec<(Option<Uuid>, String, String)> {
         self.blocked
             .iter()
-            .map(|key| (NAMESPACE.to_string(), key.clone()))
+            .map(|key| (None, NAMESPACE.to_string(), key.clone()))
             .collect()
     }
     fn handed_out(&self, organization_id: Option<Uuid>, namespace: &str, key: &str, weight: f32) {
@@ -352,7 +355,10 @@ impl HandoutGate for PlacesGate {
     fn blocked(&self, _organization_id: Option<Uuid>, _namespace: &str) -> Vec<String> {
         Vec::new()
     }
-    fn blocked_anywhere(&self, _organization_id: Option<Uuid>) -> Vec<(String, String)> {
+    fn blocked_anywhere(
+        &self,
+        _organization_id: Option<Uuid>,
+    ) -> Vec<(Option<Uuid>, String, String)> {
         Vec::new()
     }
     fn handed_out(&self, _organization_id: Option<Uuid>, _ns: &str, _key: &str, _weight: f32) {
