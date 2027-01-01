@@ -234,6 +234,9 @@ impl Delivery for Fake {
         if poll.task_queue == "forbidden" {
             return Err(Status::permission_denied("not your queue"));
         }
+        if poll.task_queue == "revoked-elsewhere" {
+            return Err(Status::unauthenticated("revoked"));
+        }
         Ok(self.take(&self.tasks, max).await)
     }
 
@@ -2674,6 +2677,45 @@ async fn a_refusal_for_a_revoked_key_is_checked_and_cuts_the_process_off() {
         tonic::Code::Unauthenticated
     );
     assert!(refused.elapsed() < Duration::from_secs(2));
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+}
+
+/// A refusal as revoked, from an engine that heard first, while this one
+/// still takes the key for valid: the key is asked once more a moment later,
+/// and the session ends cut off once this engine agrees. A check that cannot
+/// be made decides nothing.
+#[tokio::test]
+async fn a_refusal_as_revoked_is_checked_again_before_it_is_believed_valid() {
+    let fake = Arc::new(Fake::default());
+    fake.tasks.lock().unwrap().clear();
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    *keys.state.lock().unwrap() = KeyState::Down;
+    worker.grant(vec![tasks("revoked-elsewhere", 1)]).await;
+    // Unavailable checks do not end it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*fake.cut_off.lock().unwrap(), 0);
+    // Valid here at first, revoked here a moment later.
+    *keys.state.lock().unwrap() = KeyState::Valid;
+    let keys_later = Arc::clone(&keys);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        keys_later.revoked.lock().unwrap().insert("a".to_string());
+    });
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
     until("the process is cut off", || {
         *fake.cut_off.lock().unwrap() == 1
     })

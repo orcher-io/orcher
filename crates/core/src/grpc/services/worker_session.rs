@@ -164,6 +164,11 @@ const MAX_HELD_TOKEN_BYTES: usize = 4096;
 /// as one that could not be made.
 const CREDENTIAL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long after a check that finds a credential refused as revoked still
+/// valid it is checked once more, before the session ends with the refusal:
+/// time for this engine to hear of the revocation.
+const REFUSAL_RECHECK_AFTER: Duration = Duration::from_secs(1);
+
 /// Within how long every session checks its credential once revocations may
 /// have been missed.
 const EVERYONE_CHECKS_WITHIN: Duration = Duration::from_secs(3);
@@ -2179,6 +2184,8 @@ struct Session<S> {
     /// The first such refusal, while a check decides whether the session
     /// ends for its credential or with this status.
     refused_with: Option<Status>,
+    /// Whether a refusal as revoked has been checked once more.
+    refusal_rechecked: bool,
     /// Moved on when the credential is revoked.
     revoked: Option<watch::Receiver<u64>>,
     /// Moved on when revocations may have been missed.
@@ -2437,6 +2444,7 @@ where
             credential,
             refused,
             refused_with: None,
+            refusal_rechecked: false,
             revoked: signal.as_ref().map(|s| s.revoked.clone()),
             everyone: signal.map(|s| s.everyone),
         })
@@ -2561,6 +2569,9 @@ where
                         let checked = checked.unwrap_or_else(|_| {
                             Err(Status::unavailable("the credential check did not finish"))
                         });
+                        // Only a check that was answered says the credential
+                        // holds; one that could not be made says nothing.
+                        let answered = checked.is_ok();
                         if let Err(status) = credential.settle(checked, every) {
                             info!(
                                 identity = %self.shared.hello.identity,
@@ -2574,11 +2585,24 @@ where
                         if std::mem::take(&mut credential.again) {
                             // Its answer may be from before what asked.
                             credential.next_check = tokio::time::Instant::now();
-                        } else if let Some(status) = self.refused_with.take() {
-                            // The credential holds: refused for something
-                            // else (a queue it may not poll), as the poll
-                            // would have answered.
-                            break Some(status);
+                        } else if answered && self.refused_with.is_some() {
+                            let unauthenticated = self
+                                .refused_with
+                                .as_ref()
+                                .is_some_and(|s| s.code() == tonic::Code::Unauthenticated);
+                            if unauthenticated && !self.refusal_rechecked {
+                                // Refused as revoked where this engine may not
+                                // have heard yet, and remembered here as
+                                // valid: asked once more, a moment later.
+                                self.refusal_rechecked = true;
+                                credential.next_check =
+                                    tokio::time::Instant::now() + REFUSAL_RECHECK_AFTER;
+                            } else if let Some(status) = self.refused_with.take() {
+                                // The credential holds: refused for something
+                                // else (a queue it may not poll), as the poll
+                                // would have answered.
+                                break Some(status);
+                            }
                         }
                     }
                 }
