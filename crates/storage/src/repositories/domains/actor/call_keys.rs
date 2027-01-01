@@ -5,7 +5,7 @@
 //! and gets the first's answer once it has ended. Records are kept for the
 //! engine's idempotency window after their call ended, then swept.
 
-use orcher_common::{error::OrcherError, OrcherResult};
+use orcher_common::{error::OrcherError, storable, OrcherResult};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -78,8 +78,10 @@ pub struct CallKeyRow {
     pub operation_id: String,
     /// The call's execution id, as its caller was told.
     pub execution_id: String,
-    /// The engine that admitted it.
+    /// The engine that admitted it, by node id.
     pub admitted_by: String,
+    /// Which start of that engine admitted it.
+    pub admitted_start: String,
     /// Where it stands.
     pub state: CallKeyState,
     /// Its answer, once it is [`CallKeyState::Answered`].
@@ -92,11 +94,12 @@ pub enum Claimed {
     /// No call had the key: this one has it now, and runs.
     New,
     /// A call has the key, or had it within the window.
-    Existing(CallKeyRow),
+    Existing(Box<CallKeyRow>),
 }
 
 type Row = (
     Vec<u8>,
+    String,
     String,
     String,
     String,
@@ -108,7 +111,18 @@ type Row = (
 );
 
 fn row(
-    (request_hash, operation_id, execution_id, admitted_by, state, status, result, message, code): Row,
+    (
+        request_hash,
+        operation_id,
+        execution_id,
+        admitted_by,
+        admitted_start,
+        state,
+        status,
+        result,
+        message,
+        code,
+    ): Row,
 ) -> CallKeyRow {
     let state = CallKeyState::parse(&state);
     let answer = (state == CallKeyState::Answered).then(|| StoredAnswer {
@@ -122,6 +136,7 @@ fn row(
         operation_id,
         execution_id,
         admitted_by,
+        admitted_start,
         state,
         answer,
     }
@@ -143,10 +158,11 @@ impl ActorCallKeyRepository {
         Self { pool }
     }
 
-    /// Record the call `operation_id`, admitted by `node` and asking for
-    /// `request_hash`, as the one that has `key`, unless another call has it
-    /// or had it within the window. A record past its window counts as none,
-    /// and is taken over. `window_secs` is how long the record is kept.
+    /// Record the call `operation_id`, admitted by the start `start` of the
+    /// engine `node` and asking for `request_hash`, as the one that has
+    /// `key`, unless another call has it, or had it within the window. A
+    /// record past its window counts as none, and is taken over; a running
+    /// one never is.
     #[allow(clippy::too_many_arguments)]
     pub async fn claim(
         &self,
@@ -155,22 +171,23 @@ impl ActorCallKeyRepository {
         operation_id: &str,
         execution_id: &str,
         node: &str,
-        window_secs: f64,
+        start: &str,
     ) -> OrcherResult<Claimed> {
         for _ in 0..CLAIM_TRIES {
             let taken: Option<(String,)> = sqlx::query_as(
                 r#"
                 INSERT INTO actor_call_keys (
                     organization_id, namespace, actor_name, instance_key, idempotency_key,
-                    request_hash, operation_id, execution_id, admitted_by, expires_at
+                    request_hash, operation_id, execution_id, admitted_by, admitted_start
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW() + make_interval(secs => $10))
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 ON CONFLICT (organization_id, namespace, actor_name, instance_key, idempotency_key)
                 DO UPDATE SET
                     request_hash = EXCLUDED.request_hash,
                     operation_id = EXCLUDED.operation_id,
                     execution_id = EXCLUDED.execution_id,
                     admitted_by = EXCLUDED.admitted_by,
+                    admitted_start = EXCLUDED.admitted_start,
                     state = 'running',
                     status = NULL,
                     result = NULL,
@@ -178,7 +195,7 @@ impl ActorCallKeyRepository {
                     error_code = NULL,
                     created_at = NOW(),
                     ended_at = NULL,
-                    expires_at = EXCLUDED.expires_at
+                    expires_at = NULL
                 WHERE actor_call_keys.expires_at <= NOW()
                 RETURNING operation_id
                 "#,
@@ -192,7 +209,7 @@ impl ActorCallKeyRepository {
             .bind(operation_id)
             .bind(execution_id)
             .bind(node)
-            .bind(window_secs)
+            .bind(start)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| failed("record an actor call's idempotency key", e))?;
@@ -200,7 +217,7 @@ impl ActorCallKeyRepository {
                 return Ok(Claimed::New);
             }
             if let Some(existing) = self.read(key).await? {
-                return Ok(Claimed::Existing(existing));
+                return Ok(Claimed::Existing(Box::new(existing)));
             }
             // Released, or past its window, between the two: try again.
         }
@@ -210,15 +227,16 @@ impl ActorCallKeyRepository {
     }
 
     /// The record of `key`, unless there is none or it is past its window.
+    /// A running record is never past it.
     pub async fn read(&self, key: &CallKey) -> OrcherResult<Option<CallKeyRow>> {
         let found: Option<Row> = sqlx::query_as(
             r#"
-            SELECT request_hash, operation_id, execution_id, admitted_by, state,
-                   status, result, error_message, error_code
+            SELECT request_hash, operation_id, execution_id, admitted_by, admitted_start,
+                   state, status, result, error_message, error_code
             FROM actor_call_keys
             WHERE organization_id = $1 AND namespace = $2 AND actor_name = $3
               AND instance_key = $4 AND idempotency_key = $5
-              AND expires_at > NOW()
+              AND (expires_at IS NULL OR expires_at > NOW())
             "#,
         )
         .bind(key.organization())
@@ -233,7 +251,10 @@ impl ActorCallKeyRepository {
     }
 
     /// Keep `answer` as the answer of the call `operation_id`, which has
-    /// `key` and is running, for `window_secs` from now. Whether it was.
+    /// `key`, for `window_secs` from now. Whether it was. A call recorded as
+    /// unknown gets its answer too, as one that another engine took for lost
+    /// while it ran: the answer is what happened. Text is kept as Postgres
+    /// can keep it.
     pub async fn answer(
         &self,
         key: &CallKey,
@@ -249,7 +270,7 @@ impl ActorCallKeyRepository {
                 expires_at = NOW() + make_interval(secs => $11)
             WHERE organization_id = $1 AND namespace = $2 AND actor_name = $3
               AND instance_key = $4 AND idempotency_key = $5
-              AND operation_id = $6 AND state = 'running'
+              AND operation_id = $6 AND state IN ('running', 'unknown')
             "#,
         )
         .bind(key.organization())
@@ -260,8 +281,8 @@ impl ActorCallKeyRepository {
         .bind(operation_id)
         .bind(answer.status)
         .bind(&answer.result)
-        .bind(&answer.error_message)
-        .bind(&answer.error_code)
+        .bind(storable::text(&answer.error_message).as_ref())
+        .bind(storable::text(&answer.error_code).as_ref())
         .bind(window_secs)
         .execute(&self.pool)
         .await
@@ -323,6 +344,39 @@ impl ActorCallKeyRepository {
         Ok(done.rows_affected() > 0)
     }
 
+    /// End as unknown each running call admitted by the engine `node` that
+    /// its start `start` no longer holds: those of an earlier start of it,
+    /// and those of `start` that are not in `held` and were admitted more
+    /// than a moment ago, whose end could not be written. Whether they ran
+    /// is not known, and nothing will answer them. Returns how many.
+    pub async fn settle(
+        &self,
+        node: &str,
+        start: &str,
+        held: &[String],
+        window_secs: f64,
+    ) -> OrcherResult<u64> {
+        let done = sqlx::query(
+            r#"
+            UPDATE actor_call_keys
+            SET state = 'unknown', ended_at = NOW(),
+                expires_at = NOW() + make_interval(secs => $4)
+            WHERE admitted_by = $1 AND state = 'running'
+              AND (admitted_start <> $2
+                   OR (NOT (operation_id = ANY($3))
+                       AND created_at < NOW() - INTERVAL '10 seconds'))
+            "#,
+        )
+        .bind(node)
+        .bind(start)
+        .bind(held)
+        .bind(window_secs)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| failed("end the actor calls an engine no longer holds", e))?;
+        Ok(done.rows_affected())
+    }
+
     /// Delete at most `limit` records past their window, whoever's they
     /// are, the longest past first. Returns how many.
     ///
@@ -353,6 +407,7 @@ impl ActorCallKeyRepository {
                 ORDER BY expires_at
                 LIMIT $1
             ))
+              AND expires_at <= NOW()
             "#,
         )
         .bind(limit)

@@ -9,7 +9,7 @@
 -- recorded as such, and a repeat is refused rather than run again. A call
 -- that never reached a worker leaves no row. Rows are kept for the
 -- engine's idempotency window (24 hours by default) after the call ended,
--- then swept.
+-- then swept; a running row is kept as long as it runs.
 --
 -- Engines before this one ignore the key and the table.
 
@@ -24,8 +24,11 @@ CREATE TABLE IF NOT EXISTS actor_call_keys (
     request_hash BYTEA NOT NULL,
     operation_id TEXT NOT NULL,
     execution_id TEXT NOT NULL,
-    -- The engine that admitted the call and waits for its answer.
+    -- The engine that admitted the call and waits for its answer: its node
+    -- id, and the id of the start of it that did, so that a restart under
+    -- the same node id is told apart from the engine that admitted it.
     admitted_by TEXT NOT NULL,
+    admitted_start TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'running'
         CHECK (state IN ('running', 'answered', 'unknown')),
     -- Once answered: the response the first caller got.
@@ -35,11 +38,18 @@ CREATE TABLE IF NOT EXISTS actor_call_keys (
     error_code TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     ended_at TIMESTAMPTZ,
-    -- When the row is swept; a running row's is its admission plus the
-    -- window, moved to its end plus the window when it ends.
-    expires_at TIMESTAMPTZ NOT NULL,
+    -- When the row is swept: its call's end plus the window. None while
+    -- the call runs, so that a running row never expires; a running row
+    -- whose engine is gone is ended as unknown instead.
+    expires_at TIMESTAMPTZ,
     PRIMARY KEY (organization_id, namespace, actor_name, instance_key, idempotency_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_actor_call_keys_expires_at
-    ON actor_call_keys (expires_at);
+    ON actor_call_keys (expires_at)
+    WHERE expires_at IS NOT NULL;
+
+-- Each engine's running calls, for it to end those it no longer holds.
+CREATE INDEX IF NOT EXISTS idx_actor_call_keys_running
+    ON actor_call_keys (admitted_by, admitted_start)
+    WHERE state = 'running';

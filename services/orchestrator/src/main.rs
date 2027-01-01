@@ -2749,10 +2749,10 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
 
     // Calls made with an idempotency key run once: each is recorded where
     // every engine reads it, and its answer is kept for the window for
-    // repeats. An engine no longer alive answers nothing it admitted.
-    let call_key_node = claim_node
-        .clone()
-        .unwrap_or_else(|| format!("solo-{}", uuid::Uuid::new_v4()));
+    // repeats. An engine no longer alive answers nothing it admitted. One
+    // with no node id is the only engine: its earlier starts went under the
+    // same name, so that it ends the calls they left running.
+    let call_key_node = claim_node.clone().unwrap_or_else(|| "solo".to_string());
     let call_key_live: orcher_core::actor::call_keys::LiveNodes = match cluster_view.clone() {
         Some(view) => Arc::new(move || {
             view.live_nodes()
@@ -2770,6 +2770,17 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
         orcher_core::actor::CallKeys::new(pool.clone(), call_key_node, call_key_live)
             .with_window(call_key_window),
     );
+    // The calls an earlier start of this engine left running are ended as
+    // unknown before any repeat waits on them, and, once a minute, those
+    // whose end could not be written.
+    match call_keys.settle().await {
+        Ok(0) => {}
+        Ok(ended) => info!(
+            ended,
+            "Ended as unknown the keyed actor calls an earlier start of this engine left running"
+        ),
+        Err(e) => warn!(error = %e, "Could not end the keyed actor calls of an earlier start"),
+    }
     {
         let call_keys = call_keys.clone();
         tokio::spawn(async move {
@@ -2777,7 +2788,15 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 every.tick().await;
-                match call_keys.sweep(10).await {
+                match call_keys.settle().await {
+                    Ok(0) => {}
+                    Ok(ended) => warn!(
+                        ended,
+                        "Ended as unknown keyed actor calls whose end could not be written"
+                    ),
+                    Err(e) => warn!(error = %e, "Could not end keyed actor calls no longer held"),
+                }
+                match call_keys.sweep().await {
                     Ok(0) => {}
                     Ok(deleted) => debug!(deleted, "Swept expired actor call idempotency keys"),
                     Err(e) => warn!(error = %e, "Could not sweep actor call idempotency keys"),

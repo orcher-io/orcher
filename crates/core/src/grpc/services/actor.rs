@@ -207,6 +207,8 @@ impl ActorServiceImpl {
         execution_id: &str,
         wait: Option<std::time::Duration>,
         start_time: std::time::Instant,
+        caller: Option<uuid::Uuid>,
+        bytes: usize,
     ) -> Result<First, Status> {
         use crate::actor::call_keys::{Claim, Waited};
         // A call that let the key go is claimed again, a few times at most.
@@ -229,6 +231,13 @@ impl ActorServiceImpl {
                     )),
                     Claim::Same(row) => row,
                 };
+            // A repeat waiting for the first holds a place in its
+            // organization's allowance, as the call itself would.
+            let _place = self
+                .router
+                .allowance()
+                .take(caller, bytes)
+                .map_err(|e| over_allowance(&e))?;
             // As long as this caller waits; with no timeout of its own, as
             // long as the first call can run.
             let left = wait
@@ -1184,6 +1193,8 @@ impl ActorService for ActorServiceImpl {
                         &execution_id,
                         wait,
                         start_time,
+                        caller,
+                        invoke_bytes(&req, &namespace),
                     )
                     .await?
                 {

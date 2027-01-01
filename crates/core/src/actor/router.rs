@@ -113,7 +113,8 @@ struct PendingOperation {
 ///
 /// A call made with an idempotency key has its record ended with the
 /// answer: kept with it, recorded as unknown, or let go if the call never
-/// ran. Dropped unanswered, the record is let go.
+/// ran. Dropped unanswered, the record is let go if the call was never
+/// offered to workers, and ended as unknown if it was.
 #[derive(Debug)]
 struct Responder {
     tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
@@ -147,6 +148,31 @@ impl Responder {
             keyed.unknown().await;
         }
         self.tx.send(answer).is_ok()
+    }
+
+    /// The call is about to be offered to workers: from now on it may run.
+    fn offered(&mut self) {
+        if let Some(keyed) = &mut self.keyed {
+            keyed.offered();
+        }
+    }
+
+    /// The call never ran, and its caller no longer waits: a repeat runs
+    /// it.
+    async fn not_run_unanswered(mut self) {
+        if let Some(keyed) = self.keyed.take() {
+            keyed.not_run().await;
+        }
+    }
+
+    /// Answer a call withdrawn from the workers, which never ran if
+    /// `withdrawn`, and may have otherwise.
+    async fn withdrawn(self, withdrawn: bool, answer: OrcherResult<Vec<u8>>) -> bool {
+        if withdrawn {
+            self.not_run(answer).await
+        } else {
+            self.unknown(answer).await
+        }
     }
 
     fn is_closed(&self) -> bool {
@@ -366,6 +392,7 @@ const STOPPING_ENGINE: &str = "stopping engine";
 /// Refuse a namespace, actor name, key or operation name longer than
 /// [`MAX_NAME_BYTES`]: each is kept in memory, and the key in a queue's map,
 /// for as long as the operation lives.
+/// One with a NUL character is refused too.
 pub fn check_names(
     namespace: &str,
     actor_name: &str,
@@ -383,6 +410,14 @@ pub fn check_names(
                 field: field.to_string(),
                 message: format!("is {} bytes; at most {MAX_NAME_BYTES}", value.len()),
                 rule: Some("max_length".to_string()),
+            });
+        }
+        // Kept in text columns, which hold no NUL.
+        if value.contains('\0') {
+            return Err(orcher_common::error::OrcherError::Validation {
+                field: field.to_string(),
+                message: "may not contain a NUL character".to_string(),
+                rule: Some("no_nul".to_string()),
             });
         }
     }
@@ -1491,6 +1526,9 @@ impl ActorRouter {
             self.by_execution
                 .insert(execution_id.clone(), operation_id.clone());
         }
+        // From here the call may run: dropped unanswered, it may have.
+        let mut response_tx = response_tx;
+        response_tx.offered();
         self.pending_results.insert(
             operation_id.clone(),
             PendingEntry {
@@ -1526,9 +1564,12 @@ impl ActorRouter {
                 "Failed to offer operation to workers: operation_id={}, actor_key={}, error={}",
                 operation_id, actor_key, e
             );
+            // It may have been stored all the same: it never runs only if
+            // it can be withdrawn.
+            let withdrawn = self.ready.withdraw(&operation_id).await;
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 entry.gate.end().await;
-                let _ = entry.response_tx.not_run(Err(e)).await;
+                let _ = entry.response_tx.withdrawn(withdrawn, Err(e)).await;
             }
         }
 
@@ -1559,7 +1600,7 @@ impl ActorRouter {
                 // The worker never completed the operation (e.g. it died
                 // after polling). Fail the client and unblock the key.
                 // A worker may not have taken it at all; none is to now.
-                ready.withdraw(&operation_id).await;
+                let withdrawn = ready.withdraw(&operation_id).await;
                 let gate = pending_results
                     .get(&operation_id)
                     .map(|entry| entry.gate.clone());
@@ -1573,10 +1614,13 @@ impl ActorRouter {
                     );
                     let _ = entry
                         .response_tx
-                        .unknown(Err(orcher_common::error::OrcherError::timeout(
-                            format!("actor operation {}", operation_id),
-                            completion_timeout,
-                        )))
+                        .withdrawn(
+                            withdrawn,
+                            Err(orcher_common::error::OrcherError::timeout(
+                                format!("actor operation {}", operation_id),
+                                completion_timeout,
+                            )),
+                        )
                         .await;
                 }
             }
@@ -1615,9 +1659,10 @@ impl ActorRouter {
         if let Some(gate) = gate {
             gate.end().await;
         }
-        if self.pending_results.remove(operation_id).is_none() {
+        let Some((_, entry)) = self.pending_results.remove(operation_id) else {
             return GivenUp::Ended;
-        }
+        };
+        entry.response_tx.not_run_unanswered().await;
         debug!(
             operation_id,
             "Actor operation withdrawn before a worker took it: its caller no longer waits"
@@ -1714,7 +1759,7 @@ impl ActorRouter {
             .collect();
         let mut failed = 0;
         for operation_id in left {
-            self.ready.withdraw(&operation_id).await;
+            let withdrawn = self.ready.withdraw(&operation_id).await;
             let gate = self
                 .pending_results
                 .get(&operation_id)
@@ -1724,10 +1769,11 @@ impl ActorRouter {
             }
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 failed += 1;
-                // Taken by a worker, or about to be: it may have run.
+                // Taken by a worker, or about to be, unless it could be
+                // withdrawn: then it never ran.
                 let _ = entry
                     .response_tx
-                    .unknown(Err(engine_stopped(&operation_id)))
+                    .withdrawn(withdrawn, Err(engine_stopped(&operation_id)))
                     .await;
             }
         }

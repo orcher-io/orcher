@@ -55,6 +55,7 @@ fn nobody_else() -> LiveNodes {
 /// One engine, with a worker registered for the test's own actor.
 struct Engine {
     pool: PgPool,
+    keys: Arc<CallKeys>,
     service: Arc<ActorServiceImpl>,
     actor: String,
     organization: Uuid,
@@ -67,18 +68,23 @@ impl Engine {
     }
 
     async fn with_window(window: Duration) -> Self {
+        Self::build(window, ActorRouter::new()).await
+    }
+
+    async fn build(window: Duration, router: ActorRouter) -> Self {
         let pool = pool().await;
         let registry = Arc::new(ServiceRegistry::new());
         let keys =
             Arc::new(CallKeys::new(pool.clone(), "engine-a", nobody_else()).with_window(window));
         let service = ActorServiceImpl::new(
-            Arc::new(ActorRouter::new()),
+            Arc::new(router),
             Arc::new(ActorStateStorage::new(pool.clone())),
             registry,
         )
-        .with_call_keys(keys);
+        .with_call_keys(keys.clone());
         let mut engine = Self {
             pool,
+            keys,
             service: Arc::new(service),
             actor: format!("Account{}", Uuid::new_v4().simple()),
             organization: Uuid::new_v4(),
@@ -126,11 +132,23 @@ impl Engine {
         payload: &[u8],
         timeout_ms: u64,
     ) -> tokio::task::JoinHandle<Result<InvokeOperationResponse, Status>> {
+        self.invoke_on(INSTANCE, organization, key, payload, timeout_ms)
+    }
+
+    /// As [`Engine::invoke`], on the instance `instance`.
+    fn invoke_on(
+        &self,
+        instance: &str,
+        organization: Uuid,
+        key: &str,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> tokio::task::JoinHandle<Result<InvokeOperationResponse, Status>> {
         let service = self.service.clone();
         let request = self.request(
             InvokeOperationRequest {
                 actor_name: self.actor.clone(),
-                key: INSTANCE.to_string(),
+                key: instance.to_string(),
                 operation: OPERATION.to_string(),
                 payload: payload.to_vec(),
                 idempotency_key: key.to_string(),
@@ -396,9 +414,9 @@ async fn a_repeat_of_a_call_whose_engine_is_gone_is_refused_as_unknown() {
     let hash = orcher_core::actor::call_keys::request_hash(OPERATION, b"100");
     sqlx::query(
         "INSERT INTO actor_call_keys (organization_id, namespace, actor_name, instance_key, \
-         idempotency_key, request_hash, operation_id, execution_id, admitted_by, expires_at) \
-         VALUES ($1, 'default', $2, $3, 'deposit-5', $4, 'gone.1', 'e1', 'engine-gone', \
-                 NOW() + INTERVAL '1 hour')",
+         idempotency_key, request_hash, operation_id, execution_id, admitted_by, \
+         admitted_start) \
+         VALUES ($1, 'default', $2, $3, 'deposit-5', $4, 'gone.1', 'e1', 'engine-gone', 's1')",
     )
     .bind(org)
     .bind(&engine.actor)
@@ -509,8 +527,7 @@ async fn an_answer_past_the_window_is_swept_and_the_key_runs_again() {
     first.await.unwrap().expect("first");
     tokio::time::sleep(Duration::from_millis(1_200)).await;
 
-    let keys = CallKeys::new(engine.pool.clone(), "engine-a", nobody_else());
-    assert!(keys.sweep(1).await.expect("sweep") >= 1);
+    assert!(engine.keys.sweep().await.expect("sweep") >= 1);
     assert_eq!(engine.rows().await, 0);
     let again = engine.invoke(org, "deposit-6", b"100", 0);
     let taken = engine.poll(org, Duration::from_secs(5)).await;
@@ -520,4 +537,293 @@ async fn an_answer_past_the_window_is_swept_and_the_key_runs_again() {
         .await;
     assert_eq!(again.await.unwrap().expect("again").result, b"twice");
     engine.clean().await;
+}
+
+/// A call that runs past the window is still the key's: its record expires
+/// only once it has ended, so a repeat made then joins it.
+#[tokio::test]
+#[ignore]
+async fn a_call_running_past_the_window_keeps_its_key() {
+    let engine = Engine::with_window(Duration::from_secs(1)).await;
+    let org = engine.organization;
+    let first = engine.invoke(org, "deposit-7", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    assert_eq!(taken.len(), 1);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    engine.keys.sweep().await.expect("sweep");
+    let repeat = engine.invoke(org, "deposit-7", b"100", 0);
+    assert!(
+        engine
+            .poll(org, Duration::from_millis(500))
+            .await
+            .is_empty(),
+        "the repeat was handed out while the first ran"
+    );
+    engine
+        .complete(org, &taken[0].operation_id, Ok(b"once"))
+        .await;
+    assert_eq!(first.await.unwrap().expect("first").result, b"once");
+    assert_eq!(repeat.await.unwrap().expect("repeat").result, b"once");
+    engine.clean().await;
+}
+
+/// An engine restarted under the same node id ends the calls its earlier
+/// start left running as unknown, so a repeat is refused at once rather
+/// than waiting for an answer that cannot come.
+#[tokio::test]
+#[ignore]
+async fn a_restart_under_the_same_node_id_ends_what_the_earlier_start_left() {
+    let engine = Engine::new().await;
+    let org = engine.organization;
+    let hash = orcher_core::actor::call_keys::request_hash(OPERATION, b"100");
+    sqlx::query(
+        "INSERT INTO actor_call_keys (organization_id, namespace, actor_name, instance_key, \
+         idempotency_key, request_hash, operation_id, execution_id, admitted_by, \
+         admitted_start) \
+         VALUES ($1, 'default', $2, $3, 'deposit-8', $4, 'old.1', 'e1', 'engine-a', 'before')",
+    )
+    .bind(org)
+    .bind(&engine.actor)
+    .bind(INSTANCE)
+    .bind(&hash)
+    .execute(&engine.pool)
+    .await
+    .expect("a call an earlier start of engine-a admitted");
+
+    // A repeat served by this start, before it settled, is refused at once.
+    let started = std::time::Instant::now();
+    let refused = engine
+        .invoke(org, "deposit-8", b"100", 0)
+        .await
+        .unwrap()
+        .expect_err("a repeat of a call of an earlier start");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(marker(&refused).as_deref(), Some(OUTCOME_UNKNOWN));
+
+    // Settling ends such calls too, whoever waits.
+    sqlx::query(
+        "UPDATE actor_call_keys SET state = 'running', ended_at = NULL, expires_at = NULL \
+         WHERE actor_name = $1",
+    )
+    .bind(&engine.actor)
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    assert!(engine.keys.settle().await.expect("settle") >= 1);
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM actor_call_keys WHERE actor_name = $1")
+            .bind(&engine.actor)
+            .fetch_one(&engine.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "unknown");
+    engine.clean().await;
+}
+
+/// A running call of this start whose record it no longer holds, as when
+/// its end could not be written, is ended as unknown by the settle; one it
+/// holds is left alone.
+#[tokio::test]
+#[ignore]
+async fn a_call_whose_end_was_not_written_is_settled_as_unknown() {
+    let engine = Engine::new().await;
+    let org = engine.organization;
+    let running = engine.invoke(org, "deposit-9", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    assert_eq!(taken.len(), 1);
+    // Held and running, though admitted long ago: left alone.
+    sqlx::query(
+        "UPDATE actor_call_keys SET created_at = NOW() - INTERVAL '1 minute' \
+         WHERE actor_name = $1",
+    )
+    .bind(&engine.actor)
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    assert_eq!(engine.keys.settle().await.expect("settle"), 0);
+    engine
+        .complete(org, &taken[0].operation_id, Ok(b"once"))
+        .await;
+    running.await.unwrap().expect("first");
+
+    // A record of this start that it does not hold.
+    let hash = orcher_core::actor::call_keys::request_hash(OPERATION, b"100");
+    let start: String =
+        sqlx::query_scalar("SELECT admitted_start FROM actor_call_keys WHERE actor_name = $1")
+            .bind(&engine.actor)
+            .fetch_one(&engine.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO actor_call_keys (organization_id, namespace, actor_name, instance_key, \
+         idempotency_key, request_hash, operation_id, execution_id, admitted_by, \
+         admitted_start, created_at) \
+         VALUES ($1, 'default', $2, $3, 'deposit-10', $4, 'unheld.1', 'e1', 'engine-a', $5, \
+                 NOW() - INTERVAL '1 minute')",
+    )
+    .bind(org)
+    .bind(&engine.actor)
+    .bind(INSTANCE)
+    .bind(&hash)
+    .bind(&start)
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    assert_eq!(engine.keys.settle().await.expect("settle"), 1);
+    let refused = engine
+        .invoke(org, "deposit-10", b"100", 0)
+        .await
+        .unwrap()
+        .expect_err("a repeat of a call whose end was lost");
+    assert_eq!(marker(&refused).as_deref(), Some(OUTCOME_UNKNOWN));
+    engine.clean().await;
+}
+
+/// A call another engine took for lost while it ran still gets its answer
+/// kept when it ends: repeats get what happened.
+#[tokio::test]
+#[ignore]
+async fn the_answer_of_a_call_taken_for_lost_is_kept() {
+    let engine = Engine::new().await;
+    let org = engine.organization;
+    let first = engine.invoke(org, "deposit-11", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    assert_eq!(taken.len(), 1);
+    sqlx::query("UPDATE actor_call_keys SET state = 'unknown' WHERE actor_name = $1")
+        .bind(&engine.actor)
+        .execute(&engine.pool)
+        .await
+        .unwrap();
+    engine
+        .complete(org, &taken[0].operation_id, Ok(b"once"))
+        .await;
+    assert_eq!(first.await.unwrap().expect("first").result, b"once");
+    let repeat = engine
+        .invoke(org, "deposit-11", b"100", 0)
+        .await
+        .unwrap()
+        .expect("the kept answer");
+    assert_eq!(repeat.result, b"once");
+    engine.clean().await;
+}
+
+/// Repeats waiting for a call each hold a place in the organization's
+/// allowance: past it they are refused, as calls would be.
+#[tokio::test]
+#[ignore]
+async fn waiting_repeats_count_toward_the_organizations_limit() {
+    let engine = Engine::build(
+        orcher_core::actor::call_keys::DEFAULT_WINDOW,
+        ActorRouter::new().with_operation_limits(5, 1 << 20),
+    )
+    .await;
+    let org = engine.organization;
+    let first = engine.invoke(org, "deposit-12", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    assert_eq!(taken.len(), 1);
+    let waiting: Vec<_> = (0..4)
+        .map(|_| engine.invoke(org, "deposit-12", b"100", 0))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = engine
+        .invoke(org, "deposit-12", b"100", 0)
+        .await
+        .unwrap()
+        .expect_err("a repeat past the limit");
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    engine
+        .complete(org, &taken[0].operation_id, Ok(b"once"))
+        .await;
+    first.await.unwrap().expect("first");
+    for repeat in waiting {
+        assert_eq!(repeat.await.unwrap().expect("repeat").result, b"once");
+    }
+    engine.clean().await;
+}
+
+/// A handler's error with a NUL character is kept, as text Postgres can
+/// keep, and a NUL in the instance key is refused before anything is
+/// recorded.
+#[tokio::test]
+#[ignore]
+async fn nul_characters_in_an_error_or_an_instance_key() {
+    let engine = Engine::new().await;
+    let org = engine.organization;
+    let first = engine.invoke(org, "deposit-13", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    engine
+        .complete(org, &taken[0].operation_id, Err("no\0funds"))
+        .await;
+    first.await.unwrap().expect("first");
+    let repeat = engine
+        .invoke(org, "deposit-13", b"100", 0)
+        .await
+        .unwrap()
+        .expect("the kept error");
+    assert_eq!(repeat.status, ExecutionStatus::Error as i32);
+    assert!(
+        repeat.error_message.contains("no\u{FFFD}funds"),
+        "{}",
+        repeat.error_message
+    );
+
+    let refused = engine
+        .invoke_on("account\0x", org, "deposit-14", b"100", 0)
+        .await
+        .unwrap()
+        .expect_err("a NUL in the instance key");
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    engine.clean().await;
+}
+
+/// A call no worker took by the completion timeout is withdrawn, never ran,
+/// and lets its key go; one a worker took and never answered is unknown.
+#[tokio::test]
+#[ignore]
+async fn at_the_completion_timeout_a_withdrawn_call_lets_its_key_go() {
+    let engine = Engine::build(
+        orcher_core::actor::call_keys::DEFAULT_WINDOW,
+        ActorRouter::new().with_completion_timeout(Duration::from_millis(500)),
+    )
+    .await;
+    let org = engine.organization;
+    let untaken = engine.invoke(org, "deposit-15", b"100", 0);
+    let _ = untaken.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.rows().await, 0, "a call that never ran kept its key");
+
+    let taken_call = engine.invoke(org, "deposit-16", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    assert_eq!(taken.len(), 1);
+    let _ = taken_call.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refused = engine
+        .invoke(org, "deposit-16", b"100", 0)
+        .await
+        .unwrap()
+        .expect_err("a repeat of a call taken and never answered");
+    assert_eq!(marker(&refused).as_deref(), Some(OUTCOME_UNKNOWN));
+    engine.clean().await;
+}
+
+/// A sweep deletes every expired record, not only a batch.
+#[tokio::test]
+#[ignore]
+async fn a_sweep_deletes_every_expired_record() {
+    let engine = Engine::new().await;
+    sqlx::query(
+        "INSERT INTO actor_call_keys (organization_id, namespace, actor_name, instance_key, \
+         idempotency_key, request_hash, operation_id, execution_id, admitted_by, \
+         admitted_start, state, ended_at, expires_at) \
+         SELECT $1, 'default', $2, 'i', 'k' || n, '\\x00', 'o' || n, 'e', 'x', 's', \
+                'answered', NOW(), NOW() - INTERVAL '1 second' \
+         FROM generate_series(1, 2500) AS n",
+    )
+    .bind(engine.organization)
+    .bind(&engine.actor)
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    assert!(engine.keys.sweep().await.expect("sweep") >= 2500);
+    assert_eq!(engine.rows().await, 0);
 }

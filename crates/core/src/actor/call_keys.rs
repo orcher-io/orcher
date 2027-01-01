@@ -8,8 +8,15 @@
 //! engine or the worker running it was lost, is refused when repeated,
 //! since it may have run in part. A call that never reached a worker
 //! leaves no record, so a repeat runs it.
+//!
+//! A running record never expires. It is ended when its call ends, or, if
+//! that cannot be written, by the engine that admitted it, which ends as
+//! unknown each of its running records it no longer holds: at start, those
+//! of its earlier starts, and then once a minute. A repeat waiting on a
+//! call whose engine has left the cluster ends it as unknown itself.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use orcher_common::OrcherResult;
@@ -19,6 +26,7 @@ use orcher_storage::repositories::domains::actor::{
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tracing::warn;
+use uuid::Uuid;
 
 /// How long an ended keyed call's answer is kept for repeats, by default.
 pub const DEFAULT_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -26,7 +34,7 @@ pub const DEFAULT_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest idempotency key accepted, in bytes.
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 
-/// How many expired records one sweep deletes at most.
+/// How many expired records one statement of a sweep deletes at most.
 const SWEEP_BATCH: i64 = 1_000;
 
 /// How often a repeat looks again at a call that is still running, at
@@ -65,7 +73,11 @@ pub struct CallKeys {
     repository: ActorCallKeyRepository,
     window: Duration,
     node: String,
+    /// This start of the engine, told apart from others under its node id.
+    start: String,
     live: LiveNodes,
+    /// The operations of the running keyed calls this start holds.
+    held: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for CallKeys {
@@ -73,6 +85,7 @@ impl std::fmt::Debug for CallKeys {
         f.debug_struct("CallKeys")
             .field("window", &self.window)
             .field("node", &self.node)
+            .field("start", &self.start)
             .finish()
     }
 }
@@ -110,7 +123,9 @@ impl CallKeys {
             repository: ActorCallKeyRepository::new(pool),
             window: DEFAULT_WINDOW,
             node: node.into(),
+            start: Uuid::new_v4().to_string(),
             live,
+            held: Mutex::new(HashSet::new()),
         }
     }
 
@@ -133,6 +148,9 @@ impl CallKeys {
         operation_id: &str,
         execution_id: &str,
     ) -> OrcherResult<Claim> {
+        // Held before it is recorded, so that it is never taken for one
+        // whose end could not be written.
+        self.hold(operation_id);
         let claimed = self
             .repository
             .claim(
@@ -141,19 +159,45 @@ impl CallKeys {
                 operation_id,
                 execution_id,
                 &self.node,
-                self.window_secs(),
+                &self.start,
             )
-            .await?;
-        Ok(match claimed {
-            Claimed::New => Claim::New(KeyedCall {
-                keys: self.clone(),
-                key,
-                operation_id: operation_id.to_string(),
-                ended: false,
-            }),
-            Claimed::Existing(row) if row.request_hash == request_hash => Claim::Same(row),
-            Claimed::Existing(_) => Claim::Different,
+            .await;
+        let claimed = match claimed {
+            Ok(Claimed::New) => {
+                return Ok(Claim::New(KeyedCall {
+                    keys: self.clone(),
+                    key,
+                    operation_id: operation_id.to_string(),
+                    offered: false,
+                    ended: false,
+                }))
+            }
+            Ok(Claimed::Existing(row)) => *row,
+            Err(e) => {
+                self.let_go(operation_id);
+                return Err(e);
+            }
+        };
+        self.let_go(operation_id);
+        Ok(if claimed.request_hash == request_hash {
+            Claim::Same(claimed)
+        } else {
+            Claim::Different
         })
+    }
+
+    fn hold(&self, operation_id: &str) {
+        self.held
+            .lock()
+            .expect("held keyed calls")
+            .insert(operation_id.to_string());
+    }
+
+    fn let_go(&self, operation_id: &str) {
+        self.held
+            .lock()
+            .expect("held keyed calls")
+            .remove(operation_id);
     }
 
     /// Wait, for at most `wait`, for the call `row` describes, which has
@@ -173,7 +217,7 @@ impl CallKeys {
                 CallKeyState::Unknown => return Waited::Unknown,
                 CallKeyState::Running => {}
             }
-            if !self.is_alive(&row.admitted_by) {
+            if !self.is_alive(&row) {
                 // Nothing will answer it: the engine waiting for its answer
                 // is gone, and so is what it knew.
                 match self
@@ -204,32 +248,56 @@ impl CallKeys {
         }
     }
 
-    fn is_alive(&self, node: &str) -> bool {
-        node == self.node || (self.live)().iter().any(|live| live == node)
+    /// Whether the engine that admitted the call `row` describes still
+    /// holds it, as far as this one can tell. One admitted by an earlier
+    /// start of this engine is not; one admitted by another engine is, as
+    /// long as that engine is a live member: it ends those of its earlier
+    /// starts when it starts.
+    fn is_alive(&self, row: &CallKeyRow) -> bool {
+        if row.admitted_by == self.node {
+            return row.admitted_start == self.start;
+        }
+        (self.live)().contains(&row.admitted_by)
     }
 
-    /// Delete expired records, a batch at a time, up to `batches`. Returns
-    /// how many.
-    pub async fn sweep(&self, batches: usize) -> OrcherResult<u64> {
+    /// End as unknown each running call this engine admitted and no longer
+    /// holds: those of its earlier starts, and those whose end could not be
+    /// written. Called at start, before calls are served, and then often.
+    /// Returns how many.
+    pub async fn settle(&self) -> OrcherResult<u64> {
+        let held: Vec<String> = self
+            .held
+            .lock()
+            .expect("held keyed calls")
+            .iter()
+            .cloned()
+            .collect();
+        self.repository
+            .settle(&self.node, &self.start, &held, self.window_secs())
+            .await
+    }
+
+    /// Delete every expired record, a batch at a time. Returns how many.
+    pub async fn sweep(&self) -> OrcherResult<u64> {
         let mut deleted = 0;
-        for _ in 0..batches {
+        loop {
             let batch = self.repository.sweep(SWEEP_BATCH).await?;
             deleted += batch;
             if batch < SWEEP_BATCH as u64 {
-                break;
+                return Ok(deleted);
             }
         }
-        Ok(deleted)
     }
 }
 
 /// A keyed call admitted here, whose record is to be ended with its
-/// outcome. Dropped with none, as when the call never reached a worker, it
-/// lets the key go.
+/// outcome. Dropped with none, it lets the key go if the call was never
+/// offered to a worker, and is ended as unknown if it was.
 pub struct KeyedCall {
     keys: Arc<CallKeys>,
     key: CallKey,
     operation_id: String,
+    offered: bool,
     ended: bool,
 }
 
@@ -245,6 +313,11 @@ impl KeyedCall {
     /// The operation the call is admitted as.
     pub fn operation_id(&self) -> &str {
         &self.operation_id
+    }
+
+    /// The call is about to be offered to workers: from now on it may run.
+    pub fn offered(&mut self) {
+        self.offered = true;
     }
 
     /// The call ended with `answer`: keep it for repeats.
@@ -263,12 +336,14 @@ impl KeyedCall {
             );
             self.record_unknown().await;
         }
+        keys.let_go(&self.operation_id);
     }
 
     /// The call may have run, in part or whole, and its answer is lost.
     pub async fn unknown(mut self) {
         self.ended = true;
         self.record_unknown().await;
+        self.keys.let_go(&self.operation_id);
     }
 
     /// The call never reached a worker: let the key go now, so that a
@@ -276,6 +351,7 @@ impl KeyedCall {
     pub async fn not_run(mut self) {
         self.ended = true;
         release(&self.keys, &self.key, &self.operation_id).await;
+        self.keys.let_go(&self.operation_id);
     }
 
     async fn record_unknown(&self) {
@@ -299,13 +375,33 @@ impl Drop for KeyedCall {
         if self.ended {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let keys = self.keys.clone();
         let key = self.key.clone();
         let operation_id = std::mem::take(&mut self.operation_id);
-        runtime.spawn(async move { release(&keys, &key, &operation_id).await });
+        let offered = self.offered;
+        // With no runtime left, the engine is stopping: its next start ends
+        // the record as unknown.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            if offered {
+                if let Err(e) = keys
+                    .repository
+                    .mark_unknown(&key, &operation_id, keys.window_secs())
+                    .await
+                {
+                    warn!(
+                        operation_id,
+                        error = %e,
+                        "Could not record a keyed actor call as unknown"
+                    );
+                }
+            } else {
+                release(&keys, &key, &operation_id).await;
+            }
+            keys.let_go(&operation_id);
+        });
     }
 }
 
