@@ -1255,6 +1255,9 @@ impl ActorService for ActorServiceImpl {
             last_heartbeat: Timestamptz::now(),
             metadata: req.metadata,
             metrics: None,
+            heartbeat_interval: crate::actor::service_registry::heartbeat_interval(
+                req.heartbeat_interval.as_ref(),
+            ),
         };
 
         match self.registry.register(service_info).await {

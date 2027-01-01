@@ -733,6 +733,8 @@ impl Delivery for Engine {
                 handlers: hello.actor_handlers.clone(),
                 metadata: hello.metadata.clone(),
                 namespace: hello.namespace.clone(),
+                // A session's hello names none: the engine's own waits.
+                heartbeat_interval: None,
             }))
             .await?
             .into_inner();

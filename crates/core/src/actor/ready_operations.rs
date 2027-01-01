@@ -392,11 +392,12 @@ impl ReadyOperations for InMemoryReadyOperations {
         let organization_id = organization_of(taker);
         // Heard from since, or stopping gracefully and finishing what it
         // holds: its heartbeats, in lost(), say when it went.
-        if registry.heard_from(
+        if registry.heard_from_since_closed(
             organization_id,
             &taker.service_id,
             Some(&taker.registration_id),
-            signed(disconnected.max(quiet)),
+            disconnected,
+            quiet,
         ) || registry.draining_heard_from(
             organization_id,
             &taker.service_id,
@@ -863,6 +864,13 @@ mod tests {
     async fn one_operation_taken(
         worker: &str,
     ) -> (InMemoryReadyOperations, Arc<ServiceRegistry>, ActorTaker) {
+        one_operation_taken_by(worker, None).await
+    }
+
+    async fn one_operation_taken_by(
+        worker: &str,
+        interval: Option<Duration>,
+    ) -> (InMemoryReadyOperations, Arc<ServiceRegistry>, ActorTaker) {
         use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
         use orcher_common::types::time::Timestamptz;
         use orcher_proto::orcher::v1::{OperationMode, WorkerStatus};
@@ -884,6 +892,7 @@ mod tests {
                 last_heartbeat: Timestamptz::now(),
                 metadata: Default::default(),
                 metrics: None,
+                heartbeat_interval: interval,
             })
             .await
             .unwrap();
@@ -1075,5 +1084,51 @@ mod tests {
         assert_eq!(taken[0], "high-0", "not the highest, oldest first");
         assert_eq!(taken[1], "high-1");
         assert_eq!(taken[OLDEST_FIRST_EVERY as usize - 1], "low");
+    }
+
+    /// A worker whose connections closed stays listed until the quiet time
+    /// of the slowest interval a worker may name has passed, since one with
+    /// a long interval is asked about for that long; a quick one is marked
+    /// gone once its own, shorter, quiet time has passed.
+    #[tokio::test]
+    async fn a_disconnected_worker_is_asked_about_for_its_own_quiet_time() {
+        let (ready, _registry, taker) =
+            one_operation_taken_by("w", Some(Duration::from_secs(60))).await;
+        let router = crate::actor::ActorRouter::new().with_ready_operations(Arc::new(ready));
+        let polls = router.poll_connections();
+        polls.enable();
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 4000));
+        polls.seen(peer, &taker);
+        polls.connection_closed(peer);
+        tokio::time::sleep(4 * QUIET).await;
+        assert_eq!(
+            router
+                .mark_gone_workers(Duration::from_millis(4), QUIET)
+                .await,
+            0,
+            "heard from within its own quiet time"
+        );
+        assert!(
+            polls
+                .gone(Duration::ZERO, Duration::MAX)
+                .iter()
+                .any(|(listed, _)| listed == &taker),
+            "still listed, to be asked about again"
+        );
+    }
+
+    /// A live worker heartbeating every second, whose connection closed and
+    /// whose next heartbeats need 3 s to get through elsewhere (real times).
+    #[tokio::test]
+    async fn a_quick_worker_reconnecting_within_seconds_is_not_marked_gone() {
+        for secs in [None, Some(1)] {
+            let (ready, _registry, taker) =
+                one_operation_taken_by("w", secs.map(Duration::from_secs)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let marked = ready
+                .mark_gone(&taker, Duration::from_secs(2), Duration::from_secs(25))
+                .await;
+            assert_eq!(marked, 0, "interval {secs:?}");
+        }
     }
 }

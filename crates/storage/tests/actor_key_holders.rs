@@ -412,7 +412,7 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     let nil = Uuid::nil();
     for service in [&stopping, &ended] {
         handlers
-            .register(nil, NAMESPACE, service, "r", 1, &[])
+            .register(nil, NAMESPACE, service, "r", 1, &[], None)
             .await
             .expect("register");
     }
@@ -490,6 +490,170 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
         .await
         .expect("lost");
     assert_eq!(lost, vec![of_stopping]);
+}
+
+/// A worker that named a longer heartbeat interval is taken for gone after
+/// the waits scaled by it; one that named a shorter one or none, after the
+/// waits as they were.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_is_lost_after_waits_scaled_by_its_heartbeat_interval() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("interval-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    // (interval named, seconds since its last heartbeat, lost at 60 s)
+    let workers = [
+        (None, 40.0, false),
+        (None, 70.0, true),
+        (Some(2.0), 40.0, false),
+        (Some(2.0), 70.0, true),
+        (Some(60.0), 300.0, false),
+        (Some(60.0), 400.0, true),
+    ];
+    let mut expected = Vec::new();
+    let mut waiting = Vec::new();
+    for (n, (interval, ago, gone)) in workers.into_iter().enumerate() {
+        let service = format!("w{n}-{}", Uuid::new_v4().simple());
+        handlers
+            .register(nil, NAMESPACE, &service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(ago)
+        .execute(&pool)
+        .await
+        .expect("age");
+        let taken = take_for(&repo, &actor, &owner, &service, "node-a").await;
+        if gone {
+            expected.push(taken.clone());
+        }
+        waiting.push(taken);
+    }
+    let live = vec![owner.clone(), "node-a".to_string()];
+    let mut lost = repo
+        .lost(&owner, &waiting, &live, 60.0)
+        .await
+        .expect("lost");
+    lost.sort();
+    expected.sort();
+    assert_eq!(lost, expected);
+}
+
+/// The interval goes with a registration ended for a worker finishing what
+/// it holds, and its forgetting is scaled too.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_stopping_worker_keeps_its_heartbeat_interval() {
+    let pool = pool().await;
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let nil = Uuid::nil();
+    let slow = format!("slow-{}", Uuid::new_v4().simple());
+    let quick = format!("quick-{}", Uuid::new_v4().simple());
+    for (service, interval) in [(&slow, Some(60.0)), (&quick, Some(1.0))] {
+        handlers
+            .register(nil, NAMESPACE, service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        assert!(handlers
+            .deregister(nil, NAMESPACE, service, "r", true)
+            .await
+            .expect("deregister"));
+    }
+    let kept: Vec<(String, Option<f64>)> = sqlx::query_as(
+        "SELECT service_id, heartbeat_interval_secs FROM actor_draining_registrations \
+         WHERE service_id = ANY($1) ORDER BY service_id",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(
+        kept,
+        vec![(quick.clone(), Some(1.0)), (slow.clone(), Some(60.0))]
+    );
+    sqlx::query(
+        "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '150 seconds' \
+         WHERE service_id = ANY($1)",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .execute(&pool)
+    .await
+    .expect("age");
+    handlers.forget_older_than(120.0).await.expect("forget");
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT service_id FROM actor_draining_registrations WHERE service_id = ANY($1)",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(
+        left,
+        vec![slow],
+        "the quick one gets 120 s, as one naming none; the slow one 720 s"
+    );
+}
+
+/// A worker whose connections closed is marked gone after the quiet time
+/// moved by two of its own intervals, as the engine counts it in memory.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_disconnected_worker_is_marked_gone_after_its_own_quiet_time() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("quiet-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    // (interval named, seconds silent, marked): quiet 25 s is 7 s at 1 s,
+    // 25 s with none, 125 s at 60 s.
+    for (interval, silent, marked) in [
+        (Some(1.0), 10.0, 1),
+        (Some(1.0), 5.0, 0),
+        (None, 10.0, 0),
+        (None, 30.0, 1),
+        (Some(60.0), 100.0, 0),
+        (Some(60.0), 130.0, 1),
+    ] {
+        let service = format!("w-{}", Uuid::new_v4().simple());
+        handlers
+            .register(nil, NAMESPACE, &service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        take_for(&repo, &actor, &owner, &service, "node-a").await;
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent)
+        .execute(&pool)
+        .await
+        .expect("age");
+        sqlx::query(
+            "UPDATE actor_operation_takers SET taken_at = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent + 1.0)
+        .execute(&pool)
+        .await
+        .expect("age the take");
+        assert_eq!(
+            repo.mark_gone("node-a", nil, &service, "r", 2.0, 25.0)
+                .await
+                .expect("mark"),
+            marked,
+            "interval {interval:?}, silent {silent} s"
+        );
+    }
 }
 
 /// Whether the instance record naming `operation_id` as its holder is
