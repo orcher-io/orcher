@@ -7,7 +7,8 @@ use orcher_storage::repositories::domains::workflow_execution::logs::{
     WorkflowExecutionLog, WorkflowExecutionLogsRepository,
 };
 use orcher_storage::repositories::domains::workflow_execution::{
-    is_start_request_held, is_workflow_id_held, start_dispatch_payload, WorkflowExecutionRepository,
+    is_start_request_held, is_workflow_id_held, start_dispatch_payload, EarlierRuns,
+    WorkflowExecutionRepository,
 };
 use orcher_storage::schema::types::execution::WorkflowExecution;
 use serde_json::Value;
@@ -40,6 +41,18 @@ pub enum WorkflowIdReusePolicy {
 }
 
 impl WorkflowIdReusePolicy {
+    /// Which closed runs of the id refuse a start under this policy, as the
+    /// run is written: the same judgement as [`allows_reuse_after`](Self::allows_reuse_after),
+    /// made again under a lock on the id, so two starts at once can't both
+    /// find it free.
+    pub fn earlier_runs(self) -> EarlierRuns {
+        match self {
+            Self::AllowDuplicate | Self::TerminateIfRunning => EarlierRuns::Allowed,
+            Self::RejectDuplicate => EarlierRuns::Refused,
+            Self::AllowDuplicateFailedOnly => EarlierRuns::RefusedUnlessLatestFailed,
+        }
+    }
+
     /// Whether a new run may start after `previous`, the latest run of the id,
     /// which is closed.
     ///
@@ -498,6 +511,24 @@ impl WorkflowExecutionService {
         parent_execution_id: Option<String>,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<WorkflowExecution> {
+        self.start_workflow_unless(
+            start,
+            parent_execution_id,
+            organization_id,
+            EarlierRuns::Allowed,
+        )
+        .await
+    }
+
+    /// [`start_workflow`](Self::start_workflow), refused as the run is
+    /// written when `earlier` says an earlier run of its id is in the way.
+    async fn start_workflow_unless(
+        &self,
+        start: RunStart,
+        parent_execution_id: Option<String>,
+        organization_id: Option<Uuid>,
+        earlier: EarlierRuns,
+    ) -> OrcherResult<WorkflowExecution> {
         let execution_id = self
             .execution_repository
             .new_run_id(
@@ -506,8 +537,14 @@ impl WorkflowExecutionService {
                 start.workflow_id.as_deref(),
             )
             .to_string();
-        self.start_workflow_with_id(execution_id, start, parent_execution_id, organization_id)
-            .await
+        self.start_workflow_with_id_unless(
+            execution_id,
+            start,
+            parent_execution_id,
+            organization_id,
+            earlier,
+        )
+        .await
     }
 
     /// The row of a new run of `start`, not yet written: the one place a run
@@ -687,6 +724,24 @@ impl WorkflowExecutionService {
         parent_execution_id: Option<String>,
         organization_id: Option<Uuid>,
     ) -> OrcherResult<WorkflowExecution> {
+        self.start_workflow_with_id_unless(
+            execution_id,
+            start,
+            parent_execution_id,
+            organization_id,
+            EarlierRuns::Allowed,
+        )
+        .await
+    }
+
+    async fn start_workflow_with_id_unless(
+        &self,
+        execution_id: String,
+        start: RunStart,
+        parent_execution_id: Option<String>,
+        organization_id: Option<Uuid>,
+        earlier: EarlierRuns,
+    ) -> OrcherResult<WorkflowExecution> {
         info!(
             workflow_name = %start.workflow_name,
             execution_id = %execution_id,
@@ -724,9 +779,18 @@ impl WorkflowExecutionService {
         // transaction.
         let (created, task_id) = self
             .execution_repository
-            .create_with_outbox_task(&execution, outbox_payload, idempotency_key, task_queue)
+            .create_with_outbox_task_unless(
+                &execution,
+                outbox_payload,
+                idempotency_key,
+                task_queue,
+                earlier,
+            )
             .await
             .map_err(|e| {
+                if is_workflow_id_held(&e) {
+                    return e;
+                }
                 // Counted where the call that asked for it fails.
                 if orcher_storage::sharding::database_health::failed_because_down(&e.to_string()) {
                     return e;
@@ -1057,7 +1121,12 @@ impl WorkflowExecutionService {
             }
 
             match self
-                .start_workflow(run.clone(), None, organization_id)
+                .start_workflow_unless(
+                    run.clone(),
+                    None,
+                    organization_id,
+                    reuse_policy.earlier_runs(),
+                )
                 .await
             {
                 Ok(execution) => return Ok(StartOutcome::Started(execution)),
@@ -1135,11 +1204,15 @@ impl WorkflowExecutionService {
         }
 
         const PASSES: usize = 5;
-        // Under the default policy an open run is refused by the unique index
-        // whatever is checked here, and a closed run is always reusable, so a
-        // default-policy start is looked at only once the index has refused
-        // the batch — to name the run in its way.
-        let mut check_every_id = false;
+        // An open run is refused by the unique index whatever is checked
+        // here, and a closed one by the check made as the runs are written
+        // ([`WorkflowIdReusePolicy::earlier_runs`]), so the ids are looked at
+        // first only when a start may terminate a run, as a refused batch
+        // terminates nothing; otherwise once the batch has been refused, to
+        // name the run in the way.
+        let mut check_every_id = starts
+            .iter()
+            .any(|start| start.reuse_policy == WorkflowIdReusePolicy::TerminateIfRunning);
         for pass in 0..PASSES {
             // The starts that repeat earlier ones, answered with the runs
             // those made; looked at again each pass, as a racing repeat may
@@ -1166,7 +1239,7 @@ impl WorkflowExecutionService {
                 let Some(ref wf_id) = start.run.workflow_id else {
                     continue;
                 };
-                if start.reuse_policy == WorkflowIdReusePolicy::AllowDuplicate && !check_every_id {
+                if !check_every_id {
                     continue;
                 }
                 match self
@@ -1226,7 +1299,15 @@ impl WorkflowExecutionService {
 
             match self
                 .execution_repository
-                .batch_create_with_outbox(&executions)
+                .batch_create_with_outbox_unless(
+                    &executions,
+                    &starts
+                        .iter()
+                        .zip(&repeated)
+                        .filter(|(_, repeat)| repeat.is_none())
+                        .map(|(start, _)| start.reuse_policy.earlier_runs())
+                        .collect::<Vec<_>>(),
+                )
                 .await
             {
                 Ok(results) => {

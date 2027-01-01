@@ -1311,6 +1311,10 @@ fn starvation_tier(oldest_tier_only: bool) -> String {
 /// [`WorkflowExecutionRepository::hold_across_databases`].
 struct WorkflowIdHold {
     tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    /// For each run, by execution id, whose [`EarlierRuns`] asks for it: the
+    /// latest earlier run of its id on the id's other databases, as
+    /// `(submitted_at in microseconds, status)`, read under the hold.
+    elsewhere: std::collections::HashMap<String, (i64, String)>,
     /// One of the holds allowed at once ([`workflow_id_holds_for`]), given
     /// back with the connection.
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -2432,6 +2436,111 @@ pub fn start_dispatch_payload(
     })
 }
 
+/// Which earlier runs of a new run's workflow id refuse it, decided as the
+/// run is written, under a lock on the id: two starts at once can't both find
+/// the id free. The unique index refuses a run while another holding the id
+/// is open ([`WORKFLOW_ID_HOLD_INDEX`]), whatever this says; this is about
+/// closed ones. A refusal is an error [`is_workflow_id_held`] recognises, so
+/// the start looks at the id again and names the run in its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EarlierRuns {
+    /// No closed run refuses it. The id is locked all the same, so such a
+    /// run is not written between a refusing start's read and its write.
+    #[default]
+    Allowed,
+    /// Any earlier run refuses it.
+    Refused,
+    /// The latest earlier run refuses it, unless that run failed, was
+    /// cancelled, terminated or timed out.
+    RefusedUnlessLatestFailed,
+}
+
+/// The statuses a latest run may have that [`EarlierRuns::RefusedUnlessLatestFailed`]
+/// starts again after.
+const FAILED_STATUSES: [&str; 4] = ["failed", "cancelled", "terminated", "timed_out"];
+
+/// The earlier runs of a workflow id that count, as [`WorkflowExecutionRepository::latest_run_named`]
+/// reads them: `$1`..`$3` as in [`HOLD_SCOPE`].
+fn latest_earlier_run_sql() -> String {
+    format!(
+        "SELECT (extract(epoch FROM submitted_at) * 1000000)::int8, status \
+         FROM workflow_executions WHERE {HOLD_SCOPE} \
+           AND (holds_workflow_id OR parent_execution_id IS NULL) \
+         ORDER BY submitted_at DESC LIMIT 1"
+    )
+}
+
+/// Refuse `execution` in `tx`, on its own database, when `earlier` says an
+/// earlier run of its workflow id is in its way. Locks the id in `tx` first,
+/// whatever `earlier` says, for every run that holds its id,
+/// so a start at the same moment waits for this one to commit and then sees
+/// its run. `elsewhere` is the latest earlier run on the id's other
+/// databases, read under [`WorkflowIdHold`], if any.
+async fn refuse_if_earlier_runs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    execution: &WorkflowExecution,
+    earlier: EarlierRuns,
+    elsewhere: Option<&(i64, String)>,
+) -> OrcherResult<()> {
+    if !execution.holds_workflow_id {
+        return Ok(());
+    }
+    let Some(workflow_id) = execution.workflow_id.as_deref() else {
+        return Ok(());
+    };
+    let failed = |e: sqlx::Error| {
+        OrcherError::internal(format!(
+            "Failed to check the earlier runs of workflow id {workflow_id}: {e}"
+        ))
+    };
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('orcher.workflow-id:' || \
+         COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)::text || ':' || \
+         $2 || ':' || $3, 0))",
+    )
+    .bind(execution.organization_id)
+    .bind(&execution.namespace)
+    .bind(workflow_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(failed)?;
+    if earlier == EarlierRuns::Allowed {
+        // Locked all the same, so a run that allows reuse is not written
+        // between a refusing start's read and its write.
+        return Ok(());
+    }
+    let here: Option<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(latest_earlier_run_sql()))
+        .bind(execution.organization_id)
+        .bind(&execution.namespace)
+        .bind(workflow_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(failed)?;
+    let latest = match (here, elsewhere) {
+        (Some(here), Some(there)) => Some(if there.0 > here.0 {
+            there.clone()
+        } else {
+            here
+        }),
+        (here, there) => here.or_else(|| there.cloned()),
+    };
+    let Some((_, status)) = latest else {
+        return Ok(());
+    };
+    let refused = match earlier {
+        EarlierRuns::Allowed => false,
+        EarlierRuns::Refused => true,
+        EarlierRuns::RefusedUnlessLatestFailed => !FAILED_STATUSES.contains(&status.as_str()),
+    };
+    if refused {
+        return Err(OrcherError::internal(format!(
+            "workflow id {workflow_id} was taken by an earlier run its reuse policy refuses \
+             ({WORKFLOW_ID_HOLD_INDEX})"
+        )));
+    }
+    Ok(())
+}
+
 /// A new run's `dispatch_step` payload: the caller's, with the run's
 /// organization (`null` for none), so that handling it says whose run is
 /// ready. A payload without the key, written before, leaves it unknown.
@@ -3002,6 +3111,7 @@ impl WorkflowExecutionRepository {
     async fn hold_across_databases(
         &self,
         runs: &[&WorkflowExecution],
+        earlier: &[EarlierRuns],
     ) -> OrcherResult<Option<WorkflowIdHold>> {
         use crate::sharding::database_layouts::workflow_id_anchor;
         let Some(resolver) = self.shard_resolver.get() else {
@@ -3013,8 +3123,9 @@ impl WorkflowExecutionRepository {
         if !layouts.switching() {
             return Ok(None);
         }
-        let mut held: Vec<(i64, &WorkflowExecution, Vec<&PgPool>)> = Vec::new();
-        for run in runs {
+        let mut held: Vec<(i64, &WorkflowExecution, EarlierRuns, Vec<&PgPool>)> = Vec::new();
+        for (index, run) in runs.iter().enumerate() {
+            let guard = earlier.get(index).copied().unwrap_or_default();
             let Some(workflow_id) = run.workflow_id.as_deref().filter(|_| run.holds_workflow_id)
             else {
                 continue;
@@ -3030,13 +3141,13 @@ impl WorkflowExecutionRepository {
                 .collect();
             let anchor = workflow_id_anchor(run.organization_id, &run.namespace, workflow_id);
             let key = i64::from_be_bytes(anchor.as_bytes()[..8].try_into().expect("8 bytes"));
-            held.push((key, run, others));
+            held.push((key, run, guard, others));
         }
         if held.is_empty() {
             return Ok(None);
         }
         // In one order, so two batches never wait on each other.
-        held.sort_by_key(|(key, _, _)| *key);
+        held.sort_by_key(|(key, _, _, _)| *key);
         let failed = |e: sqlx::Error| {
             OrcherError::internal(format!(
                 "Failed to hold a workflow id across databases: {e}"
@@ -3058,13 +3169,32 @@ impl WorkflowExecutionRepository {
         let read = format!(
             "SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE {HOLD_SCOPE} AND {HOLDS_OPEN})"
         );
-        for (key, run, others) in &held {
+        let mut elsewhere = std::collections::HashMap::new();
+        for (key, run, guard, others) in &held {
             sqlx::query("SELECT pg_advisory_xact_lock($1)")
                 .bind(key)
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
             for pool in others {
+                if *guard != EarlierRuns::Allowed {
+                    let latest: Option<(i64, String)> =
+                        sqlx::query_as(sqlx::AssertSqlSafe(latest_earlier_run_sql()))
+                            .bind(run.organization_id)
+                            .bind(&run.namespace)
+                            .bind(&run.workflow_id)
+                            .fetch_optional(*pool)
+                            .await
+                            .map_err(failed)?;
+                    if let Some(latest) = latest {
+                        let kept = elsewhere
+                            .entry(run.execution_id.clone())
+                            .or_insert_with(|| latest.clone());
+                        if latest.0 > kept.0 {
+                            *kept = latest;
+                        }
+                    }
+                }
                 let holds: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*read))
                     .bind(run.organization_id)
                     .bind(&run.namespace)
@@ -3083,6 +3213,7 @@ impl WorkflowExecutionRepository {
         }
         Ok(Some(WorkflowIdHold {
             tx,
+            elsewhere,
             _permit: permit,
         }))
     }
@@ -3236,6 +3367,27 @@ impl WorkflowExecutionRepository {
         idempotency_key: String,
         task_queue: &str,
     ) -> OrcherResult<(WorkflowExecution, Uuid)> {
+        self.create_with_outbox_task_unless(
+            execution,
+            outbox_task_payload,
+            idempotency_key,
+            task_queue,
+            EarlierRuns::Allowed,
+        )
+        .await
+    }
+
+    /// [`create_with_outbox_task`](Self::create_with_outbox_task), refused
+    /// when `earlier` says an earlier run of the workflow id is in the way,
+    /// as decided under a lock on the id ([`EarlierRuns`]).
+    pub async fn create_with_outbox_task_unless(
+        &self,
+        execution: &WorkflowExecution,
+        outbox_task_payload: serde_json::Value,
+        idempotency_key: String,
+        task_queue: &str,
+        earlier: EarlierRuns,
+    ) -> OrcherResult<(WorkflowExecution, Uuid)> {
         debug!(
             execution_id = %execution.execution_id,
             workflow_name = %execution.workflow_name,
@@ -3252,11 +3404,19 @@ impl WorkflowExecutionRepository {
         // not routed to. Left NULL when no resolver is injected (no ownership, so
         // nothing consumes it); the partial indexes on shard_id skip those rows.
         let shard_id: Option<i32> = self.shard_resolver.get().map(|r| r.shard_of(routed_id));
-        let hold = self.hold_across_databases(&[execution]).await?;
+        let hold = self.hold_across_databases(&[execution], &[earlier]).await?;
         let mut tx =
             self.pool_for(None, routed_id).begin().await.map_err(|e| {
                 OrcherError::internal(format!("Failed to begin transaction: {}", e))
             })?;
+        refuse_if_earlier_runs(
+            &mut tx,
+            execution,
+            earlier,
+            hold.as_ref()
+                .and_then(|h| h.elsewhere.get(&execution.execution_id)),
+        )
+        .await?;
 
         let (created_execution, task_id_result) = insert_new_run(
             &mut tx,
@@ -3481,6 +3641,18 @@ impl WorkflowExecutionRepository {
         &self,
         executions: &[WorkflowExecution],
     ) -> OrcherResult<Vec<(WorkflowExecution, Uuid)>> {
+        self.batch_create_with_outbox_unless(executions, &[]).await
+    }
+
+    /// [`batch_create_with_outbox`](Self::batch_create_with_outbox), each run
+    /// refused as [`create_with_outbox_task_unless`](Self::create_with_outbox_task_unless)
+    /// refuses it under its `earlier[i]` (none: [`EarlierRuns::Allowed`]).
+    /// One refusal refuses the batch.
+    pub async fn batch_create_with_outbox_unless(
+        &self,
+        executions: &[WorkflowExecution],
+        earlier: &[EarlierRuns],
+    ) -> OrcherResult<Vec<(WorkflowExecution, Uuid)>> {
         if executions.is_empty() {
             return Ok(vec![]);
         }
@@ -3516,15 +3688,53 @@ impl WorkflowExecutionRepository {
         let mut ordered: Vec<Option<(WorkflowExecution, Uuid)>> =
             (0..executions.len()).map(|_| None).collect();
         let hold = self
-            .hold_across_databases(&executions.iter().collect::<Vec<_>>())
+            .hold_across_databases(&executions.iter().collect::<Vec<_>>(), earlier)
             .await?;
 
+        // Every database's transaction is opened, checked and written before
+        // any commits, so a refusal on one leaves nothing on another; only a
+        // failed commit can, as above. In the order of the databases, not of
+        // the batch, so two batches never wait on each other.
+        let position = |i: usize| -> usize {
+            let pool = self.pool_for(None, executions[i].id.as_uuid());
+            self.shard_resolver
+                .get()
+                .and_then(|r| r.all_pools().iter().position(|p| std::ptr::eq(*p, pool)))
+                .unwrap_or(0)
+        };
+        let mut groups = groups;
+        groups.sort_by_key(|idxs| position(idxs[0]));
+        let mut written = Vec::with_capacity(groups.len());
         for idxs in &groups {
             // Re-resolve the pool from the first execution in this group.
             let pool = self.pool_for(None, executions[idxs[0]].id.as_uuid());
             let mut tx = pool.begin().await.map_err(|e| {
                 OrcherError::internal(format!("Failed to begin transaction: {}", e))
             })?;
+
+            // The ids locked in one order, so two batches never wait on each
+            // other.
+            let mut checked: Vec<usize> = idxs.clone();
+            checked.sort_by(|&a, &b| {
+                let key = |e: &WorkflowExecution| {
+                    (
+                        e.organization_id,
+                        e.namespace.clone(),
+                        e.workflow_id.clone(),
+                    )
+                };
+                key(&executions[a]).cmp(&key(&executions[b]))
+            });
+            for i in checked {
+                refuse_if_earlier_runs(
+                    &mut tx,
+                    &executions[i],
+                    earlier.get(i).copied().unwrap_or_default(),
+                    hold.as_ref()
+                        .and_then(|h| h.elsewhere.get(&executions[i].execution_id)),
+                )
+                .await?;
+            }
 
             for &i in idxs {
                 let execution = &executions[i];
@@ -3546,14 +3756,14 @@ impl WorkflowExecutionRepository {
 
                 ordered[i] = Some((created, task_id));
             }
-
+            written.push((tx, idxs[0]));
+        }
+        for (tx, first) in written {
             // One COMMIT per pool group.
             tx.commit().await.map_err(|e| {
                 OrcherError::internal(format!("Failed to commit batch transaction: {}", e))
             })?;
-            if let Some(&first) = idxs.first() {
-                self.outbox_written(executions[first].id.as_uuid());
-            }
+            self.outbox_written(executions[first].id.as_uuid());
         }
         if let Some(hold) = hold {
             // Only lets the ids go: the runs are written.

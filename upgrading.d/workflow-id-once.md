@@ -1,0 +1,6 @@
+- **A workflow start that names no id reuse policy now starts each workflow id only once.** An unset `workflow_id_reuse_policy` (`WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED`) now means `REJECT_DUPLICATE`; before, it meant `ALLOW_DUPLICATE`. Starting an id that an earlier run carried, however that run closed, is refused with `ALREADY_EXISTS`, and the answer names the earlier run in its `x-orcher-workflow-id` and `x-orcher-execution-id` metadata, so a caller can go on with it. To allow a rerun, set the policy: `ALLOW_DUPLICATE_FAILED_ONLY` starts again only after a run that did not complete, and `ALLOW_DUPLICATE` after any closed run. The REST start (`POST /api/v1/workflows/execute`) takes the same choice as `workflowIdReusePolicy`.
+  - Callers that start the same id again on purpose, for example a nightly job with a fixed id, must now set `ALLOW_DUPLICATE`.
+  - An event sent with a start still starts a new run when the id's last run has closed.
+  - Schedules, child workflows, retries, resets and fresh restarts are not affected.
+  - An id is remembered while its run is kept: once retention removes the run, the id can start again.
+  - Java SDK 0.2.0 and older send `ALLOW_DUPLICATE` themselves, so their starts still rerun a closed id unless the program sets another policy.
