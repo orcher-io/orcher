@@ -491,9 +491,10 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         kind: PollKind,
     ) -> Option<PollPresence>;
 
-    /// The session was ended because its credential no longer holds: count
-    /// the worker process as disconnected, so what it holds is released
-    /// after the disconnect grace rather than at its timeouts.
+    /// The session was ended because its credential no longer holds: its
+    /// connection counts as closed for the worker process, so, with nothing
+    /// else keeping it connected, what it holds is released after the
+    /// disconnect grace rather than at its timeouts.
     fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {}
 }
 
@@ -999,6 +1000,7 @@ impl Delivery for Engine {
             caller.organization_id(),
             &hello.namespace,
             &hello.worker_instance_id,
+            caller.request(()).remote_addr(),
         );
     }
 }
@@ -2512,13 +2514,24 @@ where
         if let Some(checking) = self.credential.as_mut().and_then(|c| c.checking.take()) {
             checking.abort();
         }
+        // Before the status, which waits for as long as the worker does not
+        // read: its polls here are over, whether or not it reads.
+        self.presences.clear();
+        // Nothing the process sends under that credential counts now, so what
+        // it holds need not wait out its timeouts: it is released as a
+        // disconnected process's is, unless it is back with a credential that
+        // holds within the grace.
+        if cut_off {
+            self.shared
+                .delivery
+                .cut_off(&self.shared.caller, &self.shared.hello);
+        }
         if let Some(status) = ended {
             tokio::select! {
                 _ = self.shared.out.send(Err(status)) => {}
                 () = engine_closed(&self.shared.settings.stop) => {}
             }
         }
-        self.presences.clear();
         self.shared
             .running_tasks
             .lock()
@@ -2535,15 +2548,6 @@ where
                 .delivery
                 .deregister(&self.shared.caller, &self.shared.hello, registration_id)
                 .await;
-        }
-        // Nothing the process sends under that credential counts now, so what
-        // it holds need not wait out its timeouts: it is released as a
-        // disconnected process's is, unless it is back with a credential that
-        // holds within the grace.
-        if cut_off {
-            self.shared
-                .delivery
-                .cut_off(&self.shared.caller, &self.shared.hello);
         }
         info!(
             identity = %self.shared.hello.identity,

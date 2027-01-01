@@ -1626,6 +1626,17 @@ async fn narrow_client(address: std::net::SocketAddr) -> tonic::transport::Chann
         .unwrap()
 }
 
+/// Queue `n` small tasks.
+fn add_tasks(fake: &Fake, n: usize) {
+    let mut queued = fake.tasks.lock().unwrap();
+    for i in 0..n {
+        queued.push_back(PollTaskExecutionResponse {
+            task_token: task_token(&format!("small-{i}")),
+            ..Default::default()
+        });
+    }
+}
+
 /// Queue `n` tasks of 64 KiB each.
 fn add_large_tasks(fake: &Fake, n: usize) {
     let mut queued = fake.tasks.lock().unwrap();
@@ -2392,6 +2403,18 @@ async fn serve_with_keys(
     stop: EngineStop,
     every: Duration,
 ) -> WorkerSessionClient<tonic::transport::Channel> {
+    serve_with_keys_to(fake, keys, stop, every, false).await
+}
+
+/// As [`serve_with_keys`], to a client with small flow-control windows when
+/// `narrow`, so a worker that stops reading soon holds up the engine's sends.
+async fn serve_with_keys_to(
+    fake: Arc<Fake>,
+    keys: Arc<Keys>,
+    stop: EngineStop,
+    every: Duration,
+    narrow: bool,
+) -> WorkerSessionClient<tonic::transport::Channel> {
     let settings = SessionSettings {
         poll_wait: Duration::from_millis(200),
         actor_heartbeat: Duration::from_millis(50),
@@ -2415,6 +2438,9 @@ async fn serve_with_keys(
             .add_service(WorkerSessionService::with_delivery(fake, settings).into_server())
             .serve_with_incoming(incoming),
     );
+    if narrow {
+        return WorkerSessionClient::new(narrow_client(address).await);
+    }
     WorkerSessionClient::connect(format!("http://{address}"))
         .await
         .expect("connect")
@@ -2486,6 +2512,38 @@ async fn a_revoked_credential_ends_its_session() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(*fake.cut_off.lock().unwrap(), 1);
+}
+
+/// A worker that stopped reading, its stream full, is cut off all the same
+/// once its key is revoked: the status it is not reading does not hold that
+/// up.
+#[tokio::test]
+async fn a_revoked_worker_that_stopped_reading_is_cut_off() {
+    let fake = Arc::new(Fake::default());
+    // Enough to fill the flow-control windows, then the stream's own buffer.
+    add_large_tasks(&fake, 20);
+    add_tasks(&fake, OUTBOUND_BUFFER + 50);
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys_to(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_millis(100),
+        true,
+    )
+    .await;
+    let worker = open_with_key(client).await;
+    // Credit for every task, none of which the worker reads.
+    let all = 20 + OUTBOUND_BUFFER as u32 + 50;
+    worker.grant(vec![tasks("q", all)]).await;
+    // Taken until the engine can push no more.
+    until("the stream fills", || fake.tasks.lock().unwrap().len() < 50).await;
+    *keys.state.lock().unwrap() = KeyState::Revoked;
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+    drop(worker);
 }
 
 /// A credential that expires while its session is open ends the session at
