@@ -1208,6 +1208,121 @@ async fn a_worker_still_connected_to_another_engine_keeps_its_activation() {
     }
 }
 
+/// The records of an engine that runs on are removed: by the first engine
+/// back after a database outage long enough to take it for stopped, or lost
+/// in a failover. It writes them again at its next refresh, so the live
+/// workers connected to it are not taken for gone elsewhere from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore] // Requires PostgreSQL
+async fn connections_removed_while_their_engine_runs_are_written_again() {
+    let pool = pool().await;
+    let slow = Duration::from_secs(5);
+    let a_node = format!("a-{}", Uuid::new_v4().simple());
+    let b_node = format!("b-{}", Uuid::new_v4().simple());
+    let a = engine_as(
+        &pool,
+        None,
+        None,
+        false,
+        Some(DISCONNECT_GRACE),
+        slow,
+        Some(&a_node),
+    )
+    .await;
+    let b = engine_as(
+        &pool,
+        None,
+        None,
+        false,
+        Some(DISCONNECT_GRACE),
+        slow,
+        Some(&b_node),
+    )
+    .await;
+    a.warmed_up().await;
+
+    let n = 10u32;
+    let mut held = Vec::new();
+    for _ in 0..n {
+        let task_queue = queue();
+        let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+        let mut on_a = process(None);
+        on_a.connection = connection();
+        let mut on_b = on_a.clone();
+        on_b.connection = connection();
+        let got = poll(&b.service, &task_queue, &on_b, 5).await;
+        assert_eq!(got.execution_id, execution_id);
+        let pollers = keep_polling(b.service.clone(), task_queue, on_b);
+        // Seen on the first engine too, as a claim renewal there would be.
+        a.service
+            .worker_liveness()
+            .sighted(None, NAMESPACE, &on_a.instance, "w", on_a.connection);
+        held.push((id, on_a, pollers, claim_of(&pool, id).await));
+    }
+
+    // A database outage of 10 minutes: no engine could write a heartbeat, and
+    // the first to run again removes every other engine's records.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE cluster_members SET heartbeat_at = now() - interval '11 minutes' WHERE node_id = $1")
+        .bind(&b_node).execute(&mut *tx).await.unwrap();
+    let removed = sqlx::query(
+        "DELETE FROM worker_connections p WHERE p.node_id = $1 AND NOT EXISTS (SELECT 1 FROM cluster_members m \
+         WHERE m.node_id = p.node_id AND m.heartbeat_at >= now() - interval '10 minutes')")
+        .bind(&b_node).execute(&mut *tx).await.unwrap().rows_affected();
+    tx.commit().await.unwrap();
+    // Longer than two refreshes, with heartbeats back.
+    tokio::time::sleep(slow * 2 + Duration::from_secs(1)).await;
+    let back: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM worker_connections WHERE node_id = $1")
+            .bind(&b_node)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(removed, u64::from(n));
+    assert_eq!(
+        back,
+        i64::from(n),
+        "the removed records were not written again"
+    );
+
+    for (_, on_a, _, _) in &held {
+        tokio::time::sleep(slow / n).await;
+        a.service
+            .worker_liveness()
+            .connection_closed(on_a.connection.unwrap());
+    }
+    tokio::time::sleep(DISCONNECT_GRACE * 3).await;
+
+    let mut lost = 0;
+    for (id, _, _, before) in &held {
+        if claim_of(&pool, *id).await != *before {
+            lost += 1;
+        }
+    }
+    assert_eq!(
+        lost, 0,
+        "{lost} of {n} live workers had their activation released"
+    );
+
+    let ids: Vec<Uuid> = held.iter().map(|h| h.0).collect();
+    let processes: Vec<&Process> = held.iter().map(|h| &h.1).collect();
+    for (_, _, pollers, _) in &held {
+        pollers.abort();
+    }
+    cleanup(&pool, &ids, &processes).await;
+    for node in [&a_node, &b_node] {
+        let _ = sqlx::query("DELETE FROM worker_connections WHERE node_id = $1")
+            .bind(node)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM cluster_members WHERE node_id = $1")
+            .bind(node)
+            .execute(&pool)
+            .await;
+    }
+}
+
 /// An engine that stops without removing the connections it recorded holds
 /// no process up: once its heartbeat is stale, a worker killed while it was
 /// connected to it is released as if it never had been.

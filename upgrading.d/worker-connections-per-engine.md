@@ -1,6 +1,6 @@
 - Each engine now records which worker processes have a connection open to
   it (migration V140, table `worker_connections`), and removes the record
-  when the last one closes. When a worker's connections to one engine close,
+  when the last one closes. It writes them all again on every refresh. When a worker's connections to one engine close,
   that engine releases what the worker held only if no other running engine
   records a connection from it. Before, it went by when other engines had
   last written that they saw the worker, which they do only every refresh,

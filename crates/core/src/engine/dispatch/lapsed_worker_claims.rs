@@ -382,6 +382,7 @@ impl LapsedWorkerClaims {
     /// Without it, a process is judged by sightings alone, which another
     /// engine writes only every refresh.
     pub fn with_engine(mut self, node_id: impl Into<String>, live_within: Duration) -> Self {
+        self.liveness.tell_connections();
         self.engine = Some(AskingEngine {
             node_id: node_id.into(),
             live_within_secs: live_within.as_secs_f64(),
@@ -391,8 +392,11 @@ impl LapsedWorkerClaims {
 
     /// Write which processes' first connection to this engine opened, and
     /// whose last closed, since the last write. The first write removes what
-    /// was recorded for this engine before it started.
-    pub async fn record_connections(&self) -> OrcherResult<()> {
+    /// was recorded for this engine before it started. With `all`, also
+    /// every process connected here now, so that what was removed since
+    /// (by an engine that took this one for stopped, after an outage, or
+    /// lost in a failover) is written again.
+    pub async fn record_connections(&self, all: bool) -> OrcherResult<()> {
         let Some(engine) = &self.engine else {
             return Ok(());
         };
@@ -402,12 +406,22 @@ impl LapsedWorkerClaims {
             self.lock().connections_cleared = true;
         }
         let (opened, closed) = self.liveness.take_connection_changes();
-        if opened.is_empty() && closed.is_empty() {
+        // Read after the changes are taken: a connection that closes after
+        // this is a change for the next write, which comes after this one,
+        // so an older list never puts back a process that has gone.
+        let written = if all {
+            let mut connected = self.liveness.connected();
+            connected.extend(opened.iter().cloned());
+            connected
+        } else {
+            opened.clone()
+        };
+        if written.is_empty() && closed.is_empty() {
             return Ok(());
         }
         if let Err(e) = self
             .instances
-            .record_connections(&engine.node_id, &opened, &closed)
+            .record_connections(&engine.node_id, &written, &closed)
             .await
         {
             self.liveness.restore_connection_changes(opened, closed);
@@ -452,12 +466,14 @@ impl LapsedWorkerClaims {
         self.settings
     }
 
-    /// Write the processes seen polling this engine since the last record.
-    /// Returns how many.
-    pub async fn record(&self) -> OrcherResult<usize> {
+    /// Write the processes seen polling this engine since the last record,
+    /// and which are connected to it: every one of them, on a refresh
+    /// (`refresh`), or those whose connections changed since. Returns how
+    /// many were seen.
+    pub async fn record(&self, refresh: bool) -> OrcherResult<usize> {
         // Kept apart from the sightings: a failed write of these is tried
         // again on the next record, and holds nothing back.
-        if let Err(e) = self.record_connections().await {
+        if let Err(e) = self.record_connections(refresh).await {
             warn!(error = %e, "Could not record which worker processes are connected here");
         }
         let began = Instant::now();
@@ -666,7 +682,7 @@ impl LapsedWorkerClaims {
     /// Record, then sweep: one tick of [`run`](Self::run).
     pub async fn tick(&self) -> LapsedSwept {
         self.clear_connections_of_stopped_engines().await;
-        if let Err(e) = self.record().await {
+        if let Err(e) = self.record(true).await {
             warn!(error = %e, "Could not record the worker processes seen polling");
             return LapsedSwept::default();
         }
@@ -715,12 +731,12 @@ impl LapsedWorkerClaims {
                     check_at = Some(check_at.map_or(at, |c| c.min(at)));
                     // Told at once, so that another engine whose connection
                     // from the process closed too finds none left here.
-                    if let Err(e) = self.record_connections().await {
+                    if let Err(e) = self.record_connections(false).await {
                         debug!(error = %e, "Could not record a worker process disconnected here");
                     }
                 }
                 _ = self.liveness.reconnected(), if watching => {
-                    if let Err(e) = self.record().await {
+                    if let Err(e) = self.record(false).await {
                         debug!(error = %e, "Could not record a reconnected worker process");
                     }
                 }

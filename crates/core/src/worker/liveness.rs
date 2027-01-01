@@ -154,8 +154,10 @@ pub struct WorkerLiveness {
     also_closed: CloseListeners,
     /// The processes whose first connection here opened (true) or whose last
     /// closed (false) since other engines were last told, when connections
-    /// are watched: the latest of each.
+    /// are watched and [`tell_connections`](Self::tell_connections) is on:
+    /// the latest of each.
     connection_changes: std::sync::Mutex<HashMap<Key, bool>>,
+    telling_connections: AtomicBool,
 }
 
 /// Told of each connection that closes.
@@ -461,10 +463,34 @@ impl WorkerLiveness {
     /// Note that `key`'s first connection here opened (`open`) or its last
     /// closed, for the next [`take_connection_changes`](Self::take_connection_changes).
     fn connection_changed(&self, key: &Key, open: bool) {
+        if !self.telling_connections.load(Ordering::Relaxed) {
+            return;
+        }
         self.connection_changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key.clone(), open);
+    }
+
+    /// Note which processes' first connection here opens and whose last
+    /// closes, for [`take_connection_changes`](Self::take_connection_changes).
+    /// Off unless turned on: only an engine that writes them, and so takes
+    /// them, may turn it on.
+    pub fn tell_connections(&self) {
+        self.telling_connections.store(true, Ordering::Relaxed);
+    }
+
+    /// The processes with a connection open here now.
+    pub fn connected(&self) -> Vec<ConnectedInstance> {
+        self.seen
+            .iter()
+            .filter(|entry| !entry.value().connections.is_empty())
+            .map(|entry| ConnectedInstance {
+                organization_id: entry.key().organization_id,
+                namespace: entry.key().namespace.clone(),
+                worker_instance_id: entry.key().instance.clone(),
+            })
+            .collect()
     }
 
     /// The processes whose first connection here opened, and those whose
@@ -835,13 +861,20 @@ mod tests {
         liveness.sighted(None, "default", "process-a", "worker-a", peer(1));
         assert_eq!(liveness.take_connection_changes(), (vec![], vec![]));
 
+        // Watched, but nobody takes them: nothing is kept.
         liveness.watch_connections();
+        liveness.sighted(None, "default", "process-z", "worker-z", peer(9));
+        liveness.connection_closed(peer(9).unwrap());
+        assert_eq!(liveness.take_connection_changes(), (vec![], vec![]));
+
+        liveness.tell_connections();
         liveness.sighted(None, "default", "process-a", "worker-a", peer(1));
         liveness.sighted(None, "default", "process-a", "worker-a", peer(2));
         let (opened, closed) = liveness.take_connection_changes();
         assert_eq!(names(&opened), vec!["process-a"]);
         assert!(closed.is_empty());
         assert_eq!(liveness.take_connection_changes(), (vec![], vec![]));
+        assert_eq!(names(&liveness.connected()), vec!["process-a"]);
 
         // One of two closing changes nothing; the last one does.
         liveness.connection_closed(peer(1).unwrap());
