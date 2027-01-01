@@ -211,11 +211,19 @@ async fn a_running_workflow_id_is_not_started_twice() {
     );
     assert_eq!(executions_of(&pool, organization, &workflow_id).await, 1);
 
-    // Once it has closed, the id may be started again.
+    // Once it has closed, the id may be started again by a start that
+    // allows it.
     set_status(&pool, &first.execution_id, "completed").await;
-    let again = start(&service, start_as(organization, &workflow_id))
-        .await
-        .expect("a start after the previous run completed");
+    let again = start(
+        &service,
+        start_under(
+            organization,
+            &workflow_id,
+            WorkflowIdReusePolicy::AllowDuplicate,
+        ),
+    )
+    .await
+    .expect("a start after the previous run completed");
     assert_ne!(again.execution_id, first.execution_id);
 
     forget(&pool, &workflow_id).await;
@@ -300,9 +308,14 @@ async fn the_reuse_policy_decides_what_a_closed_run_allows() {
         .expect("the first start");
     set_status(&pool, &first.execution_id, "completed").await;
 
-    // A completed run refuses both a start that never reuses an id and one
-    // that reuses it only after a failure, and names the run it judged by.
-    for policy in [Policy::RejectDuplicate, Policy::AllowDuplicateFailedOnly] {
+    // A completed run refuses a start that names no policy, one that never
+    // reuses an id and one that reuses it only after a failure, and names the
+    // run it judged by.
+    for policy in [
+        Policy::Unspecified,
+        Policy::RejectDuplicate,
+        Policy::AllowDuplicateFailedOnly,
+    ] {
         let refused = start(&service, start_under(organization, &workflow_id, policy))
             .await
             .expect_err("a start the policy forbids after a completed run");
@@ -326,12 +339,11 @@ async fn the_reuse_policy_decides_what_a_closed_run_allows() {
     .await
     .expect("a duplicate after a completed run, allowed");
     set_status(&pool, &second.execution_id, "cancelled").await;
-    start(
-        &service,
-        start_under(organization, &workflow_id, Policy::RejectDuplicate),
-    )
-    .await
-    .expect_err("never reusing, even after a failure");
+    for policy in [Policy::Unspecified, Policy::RejectDuplicate] {
+        start(&service, start_under(organization, &workflow_id, policy))
+            .await
+            .expect_err("never reusing, even after a failure, unless the start says so");
+    }
     let third = start(
         &service,
         start_under(organization, &workflow_id, Policy::AllowDuplicateFailedOnly),
@@ -418,7 +430,8 @@ async fn a_failure_waiting_for_its_retry_still_holds_the_id() {
         Some(first.execution_id.as_str())
     );
 
-    // Settled, the failure is final and the id is free.
+    // Settled, the failure is final and the id is free to a start that
+    // allows a rerun after a failure.
     sqlx::query(
         "UPDATE workflow_executions SET retries_settled_at = NOW() WHERE execution_id = $1",
     )
@@ -426,9 +439,16 @@ async fn a_failure_waiting_for_its_retry_still_holds_the_id() {
     .execute(&pool)
     .await
     .expect("settle the failure");
-    start(&service, start_as(organization, &workflow_id))
-        .await
-        .expect("a start once the failure is final");
+    start(
+        &service,
+        start_under(
+            organization,
+            &workflow_id,
+            WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
+        ),
+    )
+    .await
+    .expect("a start once the failure is final");
 
     forget(&pool, &workflow_id).await;
 }
@@ -731,6 +751,60 @@ async fn racing_event_with_starts_share_one_run() {
     );
     assert_eq!(runs.len(), 1, "the events went to different runs: {runs:?}");
     assert_eq!(executions_of(&pool, organization, &workflow_id).await, 1);
+
+    forget(&pool, &workflow_id).await;
+}
+
+/// An event-with-start reuses a closed id, as it always has: it starts a new
+/// run of it rather than be refused, though a plain start that names no
+/// policy is.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_event_with_start_reuses_a_closed_id() {
+    let pool = pool().await;
+    let (_, executions) = services(&pool);
+    let journal_repo = Arc::new(JournalRepository::new(pool.clone()));
+    let exec_repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
+    let polling_manager = Arc::new(PollingManager::new(
+        exec_repo.clone(),
+        journal_repo.clone(),
+        300,
+    ));
+    let service = WorkflowService::new(executions, exec_repo)
+        .with_event_support(journal_repo, polling_manager);
+    let organization = organization(&pool).await;
+    let workflow_id = format!("order-{}", Uuid::new_v4());
+
+    let first = start(&service, start_as(organization, &workflow_id))
+        .await
+        .expect("the first start");
+    set_status(&pool, &first.execution_id, "completed").await;
+    start(&service, start_as(organization, &workflow_id))
+        .await
+        .expect_err("a start that names no policy starts an id once");
+
+    let mut request = Request::new(SendEventWithStartWorkflowRequest {
+        workflow_id: workflow_id.clone(),
+        namespace: NAMESPACE.to_string(),
+        event_name: "approve".to_string(),
+        event_payload: br#"{"approved":true}"#.to_vec(),
+        workflow_type: "orders".to_string(),
+        task_queue: "q".to_string(),
+        request_id: "send-after-close".to_string(),
+        ..Default::default()
+    });
+    request.metadata_mut().insert(
+        ORGANIZATION_METADATA_KEY,
+        organization.to_string().parse().unwrap(),
+    );
+    let sent = service
+        .send_event_with_start_workflow(request)
+        .await
+        .expect("an event-with-start of a closed id")
+        .into_inner();
+    assert!(sent.workflow_started, "a new run was started");
+    assert_ne!(sent.execution_id, first.execution_id);
+    assert_eq!(executions_of(&pool, organization, &workflow_id).await, 2);
 
     forget(&pool, &workflow_id).await;
 }

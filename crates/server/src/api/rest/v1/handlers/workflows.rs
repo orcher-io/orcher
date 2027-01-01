@@ -127,6 +127,7 @@ pub struct LogStreamQuery {
 ///   "timeoutSecs": 300,
 ///   "priority": 10,
 ///   "idempotencyKey": "unique-key-123",
+///   "workflowIdReusePolicy": "ALLOW_DUPLICATE_FAILED_ONLY",
 ///   "tags": {
 ///     "environment": "prod"
 ///   }
