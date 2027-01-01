@@ -27,6 +27,10 @@ pub struct SeenInstance {
     pub worker_instance_id: String,
     /// The identity it last polled under, for the record only.
     pub identity: String,
+    /// How long before the record it was seen, in milliseconds: 0 for a
+    /// process with a poll open. Its `last_seen` is that time, never later,
+    /// so that a record taken after it went does not count as a sighting.
+    pub seen_ago_ms: i64,
 }
 
 /// What a poll asks a task queue for.
@@ -125,14 +129,17 @@ impl WorkerInstanceRepository {
                 .map(|s| s.worker_instance_id.as_str())
                 .collect();
             let identities: Vec<&str> = chunk.iter().map(|s| s.identity.as_str()).collect();
+            let ago: Vec<i64> = chunk.iter().map(|s| s.seen_ago_ms.max(0)).collect();
+            // Never moved back: another engine may have seen it later.
             sqlx::query(
                 r#"
                 INSERT INTO worker_instances
                     (organization_id, namespace, worker_instance_id, identity, last_seen)
-                SELECT o, n, i, id, NOW()
-                FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) AS s(o, n, i, id)
+                SELECT o, n, i, id, NOW() - make_interval(secs => ago / 1000.0)
+                FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[])
+                     AS s(o, n, i, id, ago)
                 ON CONFLICT (organization_id, namespace, worker_instance_id) DO UPDATE
-                SET last_seen = NOW(),
+                SET last_seen = GREATEST(worker_instances.last_seen, EXCLUDED.last_seen),
                     identity = EXCLUDED.identity
                 "#,
             )
@@ -140,6 +147,7 @@ impl WorkerInstanceRepository {
             .bind(&namespaces)
             .bind(&instances)
             .bind(&identities)
+            .bind(&ago)
             .execute(&self.pool)
             .await
             .map_err(|e| {
