@@ -1936,7 +1936,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             orcher_storage::repositories::domains::schedule::ScheduleRepository::new(pool.clone()),
         ),
     )))
-    .with_payload_limits(config.limits.payload_limits());
+    .with_payload_limits(config.limits.payload_limits())
+    // Who polls a queue, for clients that warn when nothing does. Pollers
+    // are recorded on the primary database.
+    .with_task_queue_directory(orcher_core::grpc::services::workflow::TaskQueueDirectory {
+        pollers: orcher_storage::repositories::domains::worker::WorkerInstanceRepository::new(
+            pool.clone(),
+        ),
+    });
     // Each organization may have at most this many queries and updates
     // waiting on this engine at once.
     let workflow_service = workflow_service.with_waiting_question_limit(

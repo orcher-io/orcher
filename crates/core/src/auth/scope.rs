@@ -153,7 +153,8 @@ pub fn for_grpc_method(path: &str) -> Option<Scope> {
         ) => WorkflowsWrite,
         (
             "WorkflowService",
-            "QueryWorkflow" | "GetWorkflowStatus" | "GetWorkflowResult" | "ReadRunStream",
+            "QueryWorkflow" | "GetWorkflowStatus" | "GetWorkflowResult" | "ReadRunStream"
+            | "DescribeTaskQueue",
         ) => WorkflowsRead,
         ("ExecutionService", _) if EXECUTION_METHODS.contains(&method) => WorkersRun,
         ("QueryService", _) if QUERY_METHODS.contains(&method) => WorkflowsRead,
