@@ -44,11 +44,20 @@ pub fn completed_payload(ur: &UpdateResult, update_type: &str) -> serde_json::Va
             })
         }
         Some(orcher_proto::orcher::v1::update_result::Result::ErrorMessage(msg)) => {
-            serde_json::json!({
+            let mut failure = serde_json::json!({ "message": msg });
+            if !ur.error_type.is_empty() {
+                failure["failure_type"] = ur.error_type.clone().into();
+            }
+            let mut payload = serde_json::json!({
                 "update_id": ur.update_id,
                 "update_type": update_type,
-                "failure": { "message": msg },
-            })
+                "failure": failure,
+            });
+            // Refused before changing anything, rather than failed applying.
+            if ur.result_type == orcher_proto::orcher::v1::UpdateResultType::Rejected as i32 {
+                payload["rejected"] = true.into();
+            }
+            payload
         }
         None => serde_json::json!({
             "update_id": ur.update_id,
@@ -227,17 +236,30 @@ pub fn result_from_journal(update_id: &str, payload: &serde_json::Value) -> Upda
         .and_then(|encoded| {
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()
         });
-    let failure = payload
-        .get("failure")
+    let failure = payload.get("failure");
+    let message = failure
         .and_then(|failure| failure.get("message"))
         .and_then(serde_json::Value::as_str);
-    let (result_type, result) = match (answer, failure) {
+    let error_type = failure
+        .and_then(|failure| failure.get("failure_type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let rejected = payload
+        .get("rejected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let (result_type, result) = match (answer, message) {
         (Some(answer), _) => (
             UpdateResultType::Completed,
             Some(update_result::Result::Answer(answer)),
         ),
         (None, Some(message)) => (
-            UpdateResultType::Failed,
+            if rejected {
+                UpdateResultType::Rejected
+            } else {
+                UpdateResultType::Failed
+            },
             Some(update_result::Result::ErrorMessage(message.to_string())),
         ),
         (None, None) => (UpdateResultType::Completed, None),
@@ -246,6 +268,7 @@ pub fn result_from_journal(update_id: &str, payload: &serde_json::Value) -> Upda
         update_id: update_id.to_string(),
         result_type: result_type as i32,
         result,
+        error_type,
     }
 }
 
@@ -374,6 +397,8 @@ fn ran_unanswered(update_id: &str) -> UpdateResult {
                     .to_string(),
             ),
         ),
+        // Not the handler's failure: it has no type.
+        error_type: String::new(),
     }
 }
 
@@ -515,5 +540,52 @@ pub async fn settle_update_carried(
             warn!(update_id = %update_id, error = %e, "Could not tell what became of an update sent out");
             Settle::Waiting
         }
+    }
+}
+
+#[cfg(test)]
+mod answers {
+    use super::*;
+    use orcher_proto::orcher::v1::{update_result, UpdateResultType};
+
+    fn failed(result_type: UpdateResultType, error_type: &str) -> UpdateResult {
+        UpdateResult {
+            update_id: "u-1".to_string(),
+            result_type: result_type as i32,
+            result: Some(update_result::Result::ErrorMessage(
+                "amount must be positive".to_string(),
+            )),
+            error_type: error_type.to_string(),
+        }
+    }
+
+    /// A refused update is still refused, with its error type, once read
+    /// back from the journal; a failed one is still failed.
+    #[test]
+    fn a_journaled_answer_keeps_whether_it_was_refused_and_its_type() {
+        for (kind, error_type) in [
+            (UpdateResultType::Rejected, "ValidationError"),
+            (UpdateResultType::Failed, "KeyError"),
+            (UpdateResultType::Failed, ""),
+        ] {
+            let answer = failed(kind, error_type);
+            let kept = result_from_journal("u-1", &completed_payload(&answer, "deposit"));
+            assert_eq!(kept, answer);
+        }
+    }
+
+    /// An answer journaled before the journal said either reads as failed,
+    /// with no type.
+    #[test]
+    fn an_older_journaled_failure_reads_as_failed() {
+        let kept = result_from_journal(
+            "u-1",
+            &serde_json::json!({
+                "update_id": "u-1",
+                "update_type": "deposit",
+                "failure": { "message": "amount must be positive" },
+            }),
+        );
+        assert_eq!(kept, failed(UpdateResultType::Failed, ""));
     }
 }

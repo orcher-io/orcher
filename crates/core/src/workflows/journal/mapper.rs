@@ -694,6 +694,7 @@ impl JournalMapper {
         let failure = attrs.get("failure").and_then(|f| {
             Some(Failure {
                 message: f["message"].as_str()?.to_string(),
+                failure_type: f["failure_type"].as_str().unwrap_or_default().to_string(),
                 ..Default::default()
             })
         });

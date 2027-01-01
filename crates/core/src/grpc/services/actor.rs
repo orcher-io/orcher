@@ -1,5 +1,6 @@
 //! Actor operations gRPC service.
 
+use crate::actor::router::OperationFailure;
 use async_trait::async_trait;
 use orcher_proto::orcher::v1::{
     actor_service_server::ActorService, CompleteActorOperationRequest,
@@ -520,6 +521,7 @@ impl ActorService for ActorServiceImpl {
             status: ExecutionStatus::try_from(req.status).unwrap_or(ExecutionStatus::Error),
             error_message: req.error_message,
             error_code: req.error_code,
+            error_type: req.error_type,
             duration_ms: req.duration_ms,
         };
 
@@ -1024,6 +1026,7 @@ impl ActorService for ActorServiceImpl {
                     req.actor_name, req.operation, namespace
                 ),
                 error_code: "NO_HANDLER".to_string(),
+                error_type: String::new(),
                 execution_id,
                 duration_ms,
             }));
@@ -1108,6 +1111,7 @@ impl ActorService for ActorServiceImpl {
                             )
                                     },
                                     error_code: "TIMEOUT".to_string(),
+                                    error_type: String::new(),
                                     execution_id,
                                     duration_ms,
                                 }));
@@ -1129,20 +1133,45 @@ impl ActorService for ActorServiceImpl {
                             status: ExecutionStatus::Success as i32,
                             error_message: String::new(),
                             error_code: String::new(),
+                            error_type: String::new(),
                             execution_id,
                             duration_ms,
                         }))
                     }
                     // Not run, or not waited for, as this engine stopped:
                     // the caller may call again on another.
-                    Ok(Err(e)) if crate::actor::router::is_engine_stopping(&e) => {
+                    Ok(Err(OperationFailure::Engine(e)))
+                        if crate::actor::router::is_engine_stopping(&e) =>
+                    {
                         warn!(
                             "Operation not waited for, the engine is stopping: actor={}, key={}, operation={}, execution_id={}",
                             req.actor_name, req.key, req.operation, execution_id
                         );
                         Err(Status::unavailable(ENGINE_STOPPING))
                     }
-                    Ok(Err(e)) => {
+                    // The worker's failure, as the worker gave it.
+                    Ok(Err(OperationFailure::Worker {
+                        message,
+                        code,
+                        error_type,
+                    })) => {
+                        let duration_ms = start_time.elapsed().as_millis() as u64;
+                        info!(
+                            "Operation failed in its worker: actor={}, key={}, operation={}, execution_id={}, code={}, type={}",
+                            req.actor_name, req.key, req.operation, execution_id, code, error_type
+                        );
+
+                        Ok(Response::new(InvokeOperationResponse {
+                            result: Vec::new(),
+                            status: ExecutionStatus::Error as i32,
+                            error_message: message,
+                            error_code: code,
+                            error_type,
+                            execution_id,
+                            duration_ms,
+                        }))
+                    }
+                    Ok(Err(OperationFailure::Engine(e))) => {
                         let duration_ms = start_time.elapsed().as_millis() as u64;
                         error!(
                             "Operation failed: actor={}, key={}, operation={}, execution_id={}, error={}",
@@ -1154,6 +1183,7 @@ impl ActorService for ActorServiceImpl {
                             status: ExecutionStatus::Error as i32,
                             error_message: e.to_string(),
                             error_code: "EXECUTION_ERROR".to_string(),
+                            error_type: String::new(),
                             execution_id,
                             duration_ms,
                         }))
@@ -1170,6 +1200,7 @@ impl ActorService for ActorServiceImpl {
                             status: ExecutionStatus::Error as i32,
                             error_message: "Operation result channel closed".to_string(),
                             error_code: "CHANNEL_CLOSED".to_string(),
+                            error_type: String::new(),
                             execution_id,
                             duration_ms,
                         }))
@@ -1199,6 +1230,7 @@ impl ActorService for ActorServiceImpl {
                     status: ExecutionStatus::Error as i32,
                     error_message: e.to_string(),
                     error_code: "QUEUE_ERROR".to_string(),
+                    error_type: String::new(),
                     execution_id,
                     duration_ms,
                 }))
@@ -1926,5 +1958,59 @@ mod tenancy {
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
         assert_eq!(service.router.allowance().used(Some(org)), (0, 0));
         assert_eq!(service.router.open_queues(), 0);
+    }
+
+    /// A worker's failure reaches the caller as the worker gave it: its
+    /// message, code and error type, with nothing added.
+    #[tokio::test]
+    async fn a_worker_failure_reaches_the_caller_unchanged() {
+        let service = service();
+        let org = Uuid::new_v4();
+        register(&service, "worker", org).await;
+
+        let invoker = service.clone();
+        let invocation = tokio::spawn(async move {
+            invoker
+                .invoke_operation(from(
+                    InvokeOperationRequest {
+                        actor_name: ACTOR.to_string(),
+                        key: "account-1".to_string(),
+                        operation: OPERATION.to_string(),
+                        payload: b"debit 500".to_vec(),
+                        ..Default::default()
+                    },
+                    org,
+                ))
+                .await
+                .expect("invoke")
+                .into_inner()
+        });
+        let taken = poll(&service, "worker", org, 5_000).await;
+        assert_eq!(taken.len(), 1);
+
+        let completed = service
+            .complete_actor_operation(from(
+                CompleteActorOperationRequest {
+                    service_id: "worker".to_string(),
+                    operation_id: taken[0].operation_id.clone(),
+                    status: ExecutionStatus::Error as i32,
+                    error_message: "balance 20 is below 500".to_string(),
+                    error_code: "INSUFFICIENT_FUNDS".to_string(),
+                    error_type: "InsufficientFunds".to_string(),
+                    ..Default::default()
+                },
+                org,
+            ))
+            .await
+            .expect("complete")
+            .into_inner();
+        assert!(completed.success, "{}", completed.error_message);
+
+        let answer = invocation.await.expect("answered");
+        assert_eq!(answer.status, ExecutionStatus::Error as i32);
+        assert_eq!(answer.error_message, "balance 20 is below 500");
+        assert_eq!(answer.error_code, "INSUFFICIENT_FUNDS");
+        assert_eq!(answer.error_type, "InsufficientFunds");
+        assert!(answer.result.is_empty());
     }
 }

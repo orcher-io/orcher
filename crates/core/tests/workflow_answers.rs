@@ -314,6 +314,7 @@ fn answer(update_id: &str, answer: &str) -> UpdateResult {
         update_id: update_id.to_string(),
         result_type: 1,
         result: Some(update_result::Result::Answer(answer.as_bytes().to_vec())),
+        ..Default::default()
     }
 }
 

@@ -109,12 +109,59 @@ struct PendingOperation {
 /// which is when the answer is sent or nobody can send it any more.
 #[derive(Debug)]
 struct Responder {
-    tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
+    tx: oneshot::Sender<OperationAnswer>,
     _place: Place,
 }
 
+/// What a caller of an operation is answered: its result, or why it has none.
+pub type OperationAnswer = Result<Vec<u8>, OperationFailure>;
+
+/// Why an operation has no result.
+#[derive(Debug)]
+pub enum OperationFailure {
+    /// The worker ran it and reported it failed: its message, code and error
+    /// type, passed to the caller as the worker gave them.
+    Worker {
+        /// The worker's message.
+        message: String,
+        /// The worker's error code.
+        code: String,
+        /// The application's type of the error; empty for none.
+        error_type: String,
+    },
+    /// The engine could not have it run, or stopped waiting for it.
+    Engine(orcher_common::error::OrcherError),
+}
+
+impl From<orcher_common::error::OrcherError> for OperationFailure {
+    fn from(error: orcher_common::error::OrcherError) -> Self {
+        OperationFailure::Engine(error)
+    }
+}
+
+impl std::fmt::Display for OperationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OperationFailure::Worker {
+                message,
+                code,
+                error_type,
+            } => write!(f, "{message} (code {code:?}, type {error_type:?})"),
+            OperationFailure::Engine(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl OperationFailure {
+    /// Whether the operation was not run, or not waited for, as this engine
+    /// stopped.
+    pub fn is_engine_stopping(&self) -> bool {
+        matches!(self, OperationFailure::Engine(e) if is_engine_stopping(e))
+    }
+}
+
 impl Responder {
-    fn send(self, answer: OrcherResult<Vec<u8>>) -> Result<(), OrcherResult<Vec<u8>>> {
+    fn send(self, answer: OperationAnswer) -> Result<(), OperationAnswer> {
         self.tx.send(answer)
     }
 
@@ -136,6 +183,10 @@ pub struct OperationResult {
 
     /// Error code (if failed)
     pub error_code: String,
+
+    /// The application's type of the error (if failed), as the worker named
+    /// it; empty for none.
+    pub error_type: String,
 
     /// Execution duration
     pub duration_ms: u64,
@@ -557,7 +608,7 @@ impl ActorRouter {
         mode: OperationMode,
         execution_id: String,
         metadata: HashMap<String, String>,
-    ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
+    ) -> OrcherResult<(String, oneshot::Receiver<OperationAnswer>)> {
         self.invoke_operation_for(
             None,
             DEFAULT_NAMESPACE,
@@ -590,7 +641,7 @@ impl ActorRouter {
         execution_id: String,
         metadata: HashMap<String, String>,
         priority: u32,
-    ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
+    ) -> OrcherResult<(String, oneshot::Receiver<OperationAnswer>)> {
         debug!(
             "Invoking operation: actor={}, key={}, operation={}, mode={:?}, execution_id={}",
             actor_name, key, operation, mode, execution_id
@@ -879,13 +930,15 @@ impl ActorRouter {
             }
         };
 
+        // The worker's own words reach the caller as it gave them.
         let send_result = if result.status == ExecutionStatus::Success {
             Ok(result.result)
         } else {
-            Err(orcher_common::error::OrcherError::internal(format!(
-                "Operation failed: {} ({})",
-                result.error_message, result.error_code
-            )))
+            Err(OperationFailure::Worker {
+                message: result.error_message,
+                code: result.error_code,
+                error_type: result.error_type,
+            })
         };
 
         if entry.response_tx.send(send_result).is_err() {
@@ -1359,7 +1412,7 @@ impl ActorRouter {
         // began to stop: it never ran, and its caller may call again.
         if self.is_stopping() {
             undispatched.remove();
-            let _ = response_tx.send(Err(engine_stopped(&operation_id)));
+            let _ = response_tx.send(Err(engine_stopped(&operation_id).into()));
             return futures::future::Either::Left(std::future::ready(()));
         }
 
@@ -1419,7 +1472,7 @@ impl ActorRouter {
             );
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 entry.gate.end().await;
-                let _ = entry.response_tx.send(Err(e));
+                let _ = entry.response_tx.send(Err(e.into()));
             }
         }
 
@@ -1468,7 +1521,8 @@ impl ActorRouter {
                             .send(Err(orcher_common::error::OrcherError::timeout(
                                 format!("actor operation {}", operation_id),
                                 completion_timeout,
-                            )));
+                            )
+                            .into()));
                 }
             }
 
@@ -1551,7 +1605,8 @@ impl ActorRouter {
                     .send(Err(orcher_common::error::OrcherError::internal(format!(
                         "actor operation {operation_id} was lost: the engine or worker it was \
                          handed to is gone; call again"
-                    ))));
+                    ))
+                    .into()));
             }
         }
         failed
@@ -1614,7 +1669,9 @@ impl ActorRouter {
             }
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 failed += 1;
-                let _ = entry.response_tx.send(Err(engine_stopped(&operation_id)));
+                let _ = entry
+                    .response_tx
+                    .send(Err(engine_stopped(&operation_id).into()));
             }
         }
         failed
@@ -1655,6 +1712,7 @@ impl OperationResult {
             status: ExecutionStatus::Success,
             error_message: String::new(),
             error_code: String::new(),
+            error_type: String::new(),
             duration_ms,
         }
     }
@@ -1666,6 +1724,7 @@ impl OperationResult {
             status: ExecutionStatus::Error,
             error_message,
             error_code,
+            error_type: String::new(),
             duration_ms,
         }
     }
@@ -1992,7 +2051,7 @@ mod tests {
         router: &ActorRouter,
         operation: &str,
         mode: OperationMode,
-    ) -> (String, oneshot::Receiver<OrcherResult<Vec<u8>>>) {
+    ) -> (String, oneshot::Receiver<OperationAnswer>) {
         router
             .invoke_operation(
                 ACTOR.to_string(),
@@ -2264,7 +2323,7 @@ mod tests {
         }
         assert_eq!(router.drain(Duration::from_millis(50)).await, 1);
         let error = waiting.await.expect("answered").expect_err("failed");
-        assert!(is_engine_stopping(&error), "{error}");
+        assert!(error.is_engine_stopping(), "{error}");
         assert_eq!(router.pending_results_count(), 0);
     }
 
@@ -2283,7 +2342,7 @@ mod tests {
         assert_eq!(draining.await.expect("drain"), 0);
         assert!(first.await.expect("answered").is_ok());
         let error = second.await.expect("answered").expect_err("not run");
-        assert!(is_engine_stopping(&error), "{error}");
+        assert!(error.is_engine_stopping(), "{error}");
     }
 
     #[tokio::test]
@@ -2577,7 +2636,7 @@ mod tests {
         router: &ActorRouter,
         organization_id: Option<Uuid>,
         key: &str,
-    ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
+    ) -> OrcherResult<(String, oneshot::Receiver<OperationAnswer>)> {
         router
             .invoke_operation_for(
                 organization_id,
@@ -2690,9 +2749,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         router.drain(Duration::from_millis(50)).await;
-        assert!(is_engine_stopping(
-            &rx.await.expect("answered").expect_err("failed")
-        ));
+        assert!(rx
+            .await
+            .expect("answered")
+            .expect_err("failed")
+            .is_engine_stopping());
         counted(&router, org, 0).await;
     }
 

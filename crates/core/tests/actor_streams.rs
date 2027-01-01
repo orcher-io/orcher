@@ -87,7 +87,7 @@ async fn run_operation(
     mode: OperationMode,
 ) -> (
     String,
-    tokio::sync::oneshot::Receiver<orcher_common::OrcherResult<Vec<u8>>>,
+    tokio::sync::oneshot::Receiver<orcher_core::actor::router::OperationAnswer>,
 ) {
     let (id, answer) = engine
         .router

@@ -191,13 +191,18 @@ fn update_response(
                 outcome: Some(
                     orcher_proto::orcher::v1::update_workflow_response::Outcome::Result(answer),
                 ),
+                rejected: false,
             }))
         }
         Some(orcher_proto::orcher::v1::update_result::Result::ErrorMessage(msg)) => {
+            let rejected =
+                result.result_type == orcher_proto::orcher::v1::UpdateResultType::Rejected as i32;
             warn!(
                 update_id = %update_id,
                 update_type = %update_type,
                 error = %msg,
+                error_type = %result.error_type,
+                rejected,
                 "Update handler returned error"
             );
             Ok(Response::new(UpdateWorkflowResponse {
@@ -206,10 +211,12 @@ fn update_response(
                     orcher_proto::orcher::v1::update_workflow_response::Outcome::Failure(
                         orcher_proto::orcher::v1::Failure {
                             message: msg,
+                            failure_type: result.error_type,
                             ..Default::default()
                         },
                     ),
                 ),
+                rejected,
             }))
         }
         None => Err(Status::internal("Update result was empty")),
@@ -4160,6 +4167,38 @@ fn over_quota(e: &orcher_common::error::OrcherError) -> Option<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A caller is told whether its update was refused or failed, with the
+    /// error's type, as the worker gave them.
+    #[test]
+    fn an_update_answer_says_whether_it_was_refused_and_its_type() {
+        use orcher_proto::orcher::v1::{update_result, update_workflow_response, UpdateResultType};
+        for (kind, refused) in [
+            (UpdateResultType::Rejected, true),
+            (UpdateResultType::Failed, false),
+        ] {
+            let response = update_response(
+                "u-1".to_string(),
+                "deposit",
+                orcher_proto::orcher::v1::UpdateResult {
+                    update_id: "u-1".to_string(),
+                    result_type: kind as i32,
+                    result: Some(update_result::Result::ErrorMessage(
+                        "amount must be positive".to_string(),
+                    )),
+                    error_type: "ValidationError".to_string(),
+                },
+            )
+            .expect("answered")
+            .into_inner();
+            assert_eq!(response.rejected, refused);
+            let Some(update_workflow_response::Outcome::Failure(failure)) = response.outcome else {
+                panic!("a failure");
+            };
+            assert_eq!(failure.message, "amount must be positive");
+            assert_eq!(failure.failure_type, "ValidationError");
+        }
+    }
 
     /// A start's priority is the run's, up to the highest a run may have; one
     /// past it is refused rather than cut down, and an event-with-start
