@@ -55,6 +55,9 @@ fn nobody_else() -> LiveNodes {
 /// One engine, with a worker registered for the test's own actor.
 struct Engine {
     pool: PgPool,
+    /// Its own node id, so that what one test leaves running is not
+    /// another's to settle.
+    node: String,
     keys: Arc<CallKeys>,
     service: Arc<ActorServiceImpl>,
     actor: String,
@@ -74,8 +77,9 @@ impl Engine {
     async fn build(window: Duration, router: ActorRouter) -> Self {
         let pool = pool().await;
         let registry = Arc::new(ServiceRegistry::new());
+        let node = format!("engine-{}", Uuid::new_v4().simple());
         let keys =
-            Arc::new(CallKeys::new(pool.clone(), "engine-a", nobody_else()).with_window(window));
+            Arc::new(CallKeys::new(pool.clone(), node.clone(), nobody_else()).with_window(window));
         let service = ActorServiceImpl::new(
             Arc::new(router),
             Arc::new(ActorStateStorage::new(pool.clone())),
@@ -84,6 +88,7 @@ impl Engine {
         .with_call_keys(keys.clone());
         let mut engine = Self {
             pool,
+            node,
             keys,
             service: Arc::new(service),
             actor: format!("Account{}", Uuid::new_v4().simple()),
@@ -580,15 +585,16 @@ async fn a_restart_under_the_same_node_id_ends_what_the_earlier_start_left() {
         "INSERT INTO actor_call_keys (organization_id, namespace, actor_name, instance_key, \
          idempotency_key, request_hash, operation_id, execution_id, admitted_by, \
          admitted_start) \
-         VALUES ($1, 'default', $2, $3, 'deposit-8', $4, 'old.1', 'e1', 'engine-a', 'before')",
+         VALUES ($1, 'default', $2, $3, 'deposit-8', $4, 'old.1', 'e1', $5, 'before')",
     )
     .bind(org)
     .bind(&engine.actor)
     .bind(INSTANCE)
     .bind(&hash)
+    .bind(&engine.node)
     .execute(&engine.pool)
     .await
-    .expect("a call an earlier start of engine-a admitted");
+    .expect("a call an earlier start of this engine admitted");
 
     // A repeat served by this start, before it settled, is refused at once.
     let started = std::time::Instant::now();
@@ -658,7 +664,7 @@ async fn a_call_whose_end_was_not_written_is_settled_as_unknown() {
         "INSERT INTO actor_call_keys (organization_id, namespace, actor_name, instance_key, \
          idempotency_key, request_hash, operation_id, execution_id, admitted_by, \
          admitted_start, created_at) \
-         VALUES ($1, 'default', $2, $3, 'deposit-10', $4, 'unheld.1', 'e1', 'engine-a', $5, \
+         VALUES ($1, 'default', $2, $3, 'deposit-10', $4, 'unheld.1', 'e1', $6, $5, \
                  NOW() - INTERVAL '1 minute')",
     )
     .bind(org)
@@ -666,6 +672,7 @@ async fn a_call_whose_end_was_not_written_is_settled_as_unknown() {
     .bind(INSTANCE)
     .bind(&hash)
     .bind(&start)
+    .bind(&engine.node)
     .execute(&engine.pool)
     .await
     .unwrap();
@@ -826,4 +833,90 @@ async fn a_sweep_deletes_every_expired_record() {
     .unwrap();
     assert!(engine.keys.sweep().await.expect("sweep") >= 2500);
     assert_eq!(engine.rows().await, 0);
+}
+
+/// A worker's completion cut off while the answer is being written: the
+/// answer is still kept and the first caller still gets it.
+#[tokio::test]
+#[ignore]
+async fn a_completion_cut_off_while_the_answer_is_written_still_answers() {
+    let engine = Engine::new().await;
+    let org = engine.organization;
+    let first = engine.invoke(org, "deposit-17", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    assert_eq!(taken.len(), 1);
+
+    // The table is locked, so the answer waits on the database.
+    let mut lock = engine.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE actor_call_keys IN EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let completing = {
+        let service = engine.service.clone();
+        let request = engine.request(
+            CompleteActorOperationRequest {
+                operation_id: taken[0].operation_id.clone(),
+                status: ExecutionStatus::Success as i32,
+                result: b"once".to_vec(),
+                ..Default::default()
+            },
+            org,
+        );
+        tokio::spawn(async move { service.complete_actor_operation(request).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    completing.abort();
+    let _ = completing.await;
+    lock.commit().await.unwrap();
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the first caller got no answer")
+        .unwrap()
+        .expect("first");
+    assert_eq!(answer.result, b"once");
+    let repeat = engine
+        .invoke(org, "deposit-17", b"100", 2_000)
+        .await
+        .unwrap()
+        .expect("the kept answer");
+    assert_eq!(repeat.result, b"once");
+    engine.clean().await;
+}
+
+/// A caller that hangs up while its key is being recorded leaves the key
+/// free: a repeat runs.
+#[tokio::test]
+#[ignore]
+async fn a_caller_hanging_up_while_its_key_is_recorded_leaves_it_free() {
+    let engine = Engine::new().await;
+    let org = engine.organization;
+    let mut lock = engine.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE actor_call_keys IN EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let hung_up = engine.invoke(org, "deposit-18", b"100", 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hung_up.abort();
+    let _ = hung_up.await;
+    lock.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        engine.rows().await,
+        0,
+        "the key of a call that never ran stayed"
+    );
+
+    let again = engine.invoke(org, "deposit-18", b"100", 0);
+    let taken = engine.poll(org, Duration::from_secs(5)).await;
+    assert_eq!(taken.len(), 1, "the repeat did not run");
+    engine
+        .complete(org, &taken[0].operation_id, Ok(b"once"))
+        .await;
+    assert_eq!(again.await.unwrap().expect("again").result, b"once");
+    // Nothing of the hung-up call is left held: settling ends nothing.
+    assert_eq!(engine.keys.settle().await.expect("settle"), 0);
+    engine.clean().await;
 }

@@ -141,7 +141,36 @@ impl CallKeys {
 
     /// Claim `key` for the call `operation_id`, which asks for
     /// `request_hash`, before it is queued.
+    ///
+    /// Claimed on a task of its own, which only is waited for here: a
+    /// caller that hangs up meanwhile leaves a claim nobody receives, which
+    /// lets the key go as it is dropped.
     pub async fn claim(
+        self: &Arc<Self>,
+        key: CallKey,
+        request_hash: &[u8],
+        operation_id: &str,
+        execution_id: &str,
+    ) -> OrcherResult<Claim> {
+        let keys = self.clone();
+        let (hash, operation_id, execution_id) = (
+            request_hash.to_vec(),
+            operation_id.to_string(),
+            execution_id.to_string(),
+        );
+        tokio::spawn(async move {
+            keys.claim_here(key, &hash, &operation_id, &execution_id)
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(orcher_common::error::OrcherError::internal(format!(
+                "the claim of an actor call's idempotency key ended early: {e}"
+            )))
+        })
+    }
+
+    async fn claim_here(
         self: &Arc<Self>,
         key: CallKey,
         request_hash: &[u8],
@@ -174,6 +203,8 @@ impl CallKeys {
             }
             Ok(Claimed::Existing(row)) => *row,
             Err(e) => {
+                // It may have been recorded all the same.
+                release(self, &key, operation_id).await;
                 self.let_go(operation_id);
                 return Err(e);
             }

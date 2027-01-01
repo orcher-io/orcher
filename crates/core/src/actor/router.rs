@@ -126,28 +126,46 @@ impl Responder {
     /// Answer with the operation's own outcome, a worker's result or its
     /// handler's error, which a repeat of a keyed call gets too. Whether
     /// the caller still waited.
-    async fn answer(mut self, answer: OrcherResult<Vec<u8>>) -> bool {
-        if let Some(keyed) = self.keyed.take() {
-            keyed.answered(stored_answer(&answer)).await;
-        }
-        self.tx.send(answer).is_ok()
+    async fn answer(self, answer: OrcherResult<Vec<u8>>) -> bool {
+        self.end(Ending::Answered, Some(answer)).await
     }
 
     /// Answer a call that never reached a worker: a repeat runs it.
-    async fn not_run(mut self, answer: OrcherResult<Vec<u8>>) -> bool {
-        if let Some(keyed) = self.keyed.take() {
-            keyed.not_run().await;
-        }
-        self.tx.send(answer).is_ok()
+    async fn not_run(self, answer: OrcherResult<Vec<u8>>) -> bool {
+        self.end(Ending::NotRun, Some(answer)).await
     }
 
     /// Answer a call that may have run, in part or whole, and whose answer
     /// is lost: a repeat of a keyed call is refused.
-    async fn unknown(mut self, answer: OrcherResult<Vec<u8>>) -> bool {
-        if let Some(keyed) = self.keyed.take() {
-            keyed.unknown().await;
-        }
-        self.tx.send(answer).is_ok()
+    async fn unknown(self, answer: OrcherResult<Vec<u8>>) -> bool {
+        self.end(Ending::Unknown, Some(answer)).await
+    }
+
+    /// End the call as `ending`, its record first, then answering its
+    /// caller with `answer`, if any. Done on a task of its own, which only
+    /// is waited for here: whoever waits for this (a worker's completion, a
+    /// caller giving up) may stop waiting at any moment, and the record
+    /// and the answer must not be lost with it. Whether the caller still
+    /// waited.
+    async fn end(mut self, ending: Ending, answer: Option<OrcherResult<Vec<u8>>>) -> bool {
+        let Some(keyed) = self.keyed.take() else {
+            return match answer {
+                Some(answer) => self.tx.send(answer).is_ok(),
+                None => false,
+            };
+        };
+        let ended = tokio::spawn(async move {
+            match (ending, &answer) {
+                (Ending::Answered, Some(outcome)) => keyed.answered(stored_answer(outcome)).await,
+                (Ending::NotRun, _) => keyed.not_run().await,
+                _ => keyed.unknown().await,
+            }
+            match answer {
+                Some(answer) => self.tx.send(answer).is_ok(),
+                None => false,
+            }
+        });
+        ended.await.unwrap_or(false)
     }
 
     /// The call is about to be offered to workers: from now on it may run.
@@ -159,10 +177,8 @@ impl Responder {
 
     /// The call never ran, and its caller no longer waits: a repeat runs
     /// it.
-    async fn not_run_unanswered(mut self) {
-        if let Some(keyed) = self.keyed.take() {
-            keyed.not_run().await;
-        }
+    async fn not_run_unanswered(self) {
+        self.end(Ending::NotRun, None).await;
     }
 
     /// Answer a call withdrawn from the workers, which never ran if
@@ -178,6 +194,17 @@ impl Responder {
     fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
+}
+
+/// How a call whose [`Responder`] answers it ended.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    /// With its own outcome.
+    Answered,
+    /// Without running.
+    NotRun,
+    /// Perhaps having run, with its answer lost.
+    Unknown,
 }
 
 /// `answer` as the response a caller gets for it, and a repeat of a keyed
