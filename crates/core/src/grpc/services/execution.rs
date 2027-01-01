@@ -5538,7 +5538,7 @@ impl ExecutionServiceTrait for ExecutionService {
         }
         // Data is never changed to fit: a result `jsonb` would refuse fails
         // the task, for good, as the same code would return it again.
-        if orcher_common::storable::json_holds_nul(&request.get_ref().result) {
+        if crate::grpc::keepable::value_has_nul(&request.get_ref().result) {
             let reason = format!("{what} holds a NUL character (\\u0000), which cannot be stored");
             return self
                 .refuse_task_result(

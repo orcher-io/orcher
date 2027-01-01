@@ -371,8 +371,13 @@ pub fn unstorable(completion: &CompleteWorkflowExecutionRequest) -> Option<Strin
         .iter()
         .find_map(unstorable_in)
         .map(|what| {
+            let holds = if what.ends_with("headers") {
+                "hold"
+            } else {
+                "holds"
+            };
             format!(
-                "the workflow's {what} holds a NUL character (\\u0000), which cannot be stored; \
+                "the workflow's {what} {holds} a NUL character (\\u0000), which cannot be stored; \
                  the run is failed rather than retried, as the same code would send it again"
             )
         })
@@ -382,14 +387,30 @@ fn has_nul(s: &str) -> bool {
     s.contains('\0')
 }
 
+/// Whether a payload the engine keeps only if it is JSON (kept as bytes
+/// otherwise) holds a NUL as JSON.
 fn payload_has_nul(payload: &[u8]) -> bool {
     storable::json_holds_nul(payload)
 }
 
-fn headers_have_nul(headers: &HashMap<String, Vec<u8>>) -> bool {
-    headers
-        .iter()
-        .any(|(key, value)| has_nul(key) || payload_has_nul(value))
+/// Whether a payload the engine keeps as a value, JSON or else its text
+/// ([`result_value`](crate::workflows::journal::result_value)), holds a NUL
+/// there: as JSON, or as a raw NUL byte in bytes that are not JSON.
+pub fn value_has_nul(payload: &[u8]) -> bool {
+    storable::holds_nul(&crate::workflows::journal::result_value(payload))
+}
+
+/// Whether a header name holds a NUL. Header values are kept as bytes.
+fn header_names_have_nul(headers: &HashMap<String, Vec<u8>>) -> bool {
+    headers.keys().any(|key| has_nul(key))
+}
+
+/// Whether a task's headers hold a NUL where they are read: in a name, or in
+/// the LLM call it reports, which its step shows.
+fn task_headers_have_nul(headers: &HashMap<String, Vec<u8>>) -> bool {
+    header_names_have_nul(headers)
+        || crate::workflows::journal::agent_view::llm_from_headers(headers)
+            .is_some_and(|llm| storable::holds_nul(&llm))
 }
 
 /// What in `command` cannot be kept as it is, if anything.
@@ -419,8 +440,8 @@ fn unstorable_in(command: &Command) -> Option<&'static str> {
             (has_nul(task_id), "task id"),
             (has_nul(task_type), "task type"),
             (has_nul(task_queue), "task queue"),
-            (payload_has_nul(input), "task input"),
-            (headers_have_nul(headers), "task headers"),
+            (value_has_nul(input), "task input"),
+            (task_headers_have_nul(headers), "task headers"),
             (
                 rate_limit.as_ref().is_some_and(|r| has_nul(&r.key)),
                 "rate limit key",
@@ -491,15 +512,15 @@ fn unstorable_in(command: &Command) -> Option<&'static str> {
             workflow_id,
             run_id,
             event_name,
-            payload,
+            // Kept as bytes, as are header values.
+            payload: _,
             headers,
             step_id,
         }) => first(&[
             (has_nul(workflow_id), "event's workflow id"),
             (has_nul(run_id), "event's run id"),
             (has_nul(event_name), "event name"),
-            (payload_has_nul(payload), "event payload"),
-            (headers_have_nul(headers), "event headers"),
+            (header_names_have_nul(headers), "event headers"),
             (has_nul(step_id), "step id"),
         ]),
         A::RequestCancellation(_) => None,
@@ -507,12 +528,12 @@ fn unstorable_in(command: &Command) -> Option<&'static str> {
             workflow_id,
             run_id,
             query_type,
-            query_args,
+            // Kept as bytes.
+            query_args: _,
         }) => first(&[
             (has_nul(workflow_id), "child workflow id"),
             (has_nul(run_id), "child run id"),
             (has_nul(query_type), "query type"),
-            (payload_has_nul(query_args), "query arguments"),
         ]),
         A::RecordStepResult(RecordStepResultCommandAttributes {
             step_name,
