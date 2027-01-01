@@ -25,7 +25,7 @@
 //! database.
 
 use dashmap::DashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -60,6 +60,15 @@ pub struct ActorPollConnections {
     disconnects: Notify,
     /// Off until [`enable`](Self::enable)d: polls are noted only then.
     enabled: AtomicBool,
+    /// The workers whose first connection here opened (true) or whose last
+    /// closed (false) since the last
+    /// [`take_connection_changes`](Self::take_connection_changes), once
+    /// [`tell_connections`](Self::tell_connections) is on: the latest of
+    /// each.
+    changes: std::sync::Mutex<HashMap<ActorTaker, bool>>,
+    telling: AtomicBool,
+    /// Woken when a change is noted.
+    changed: Notify,
 }
 
 impl ActorPollConnections {
@@ -82,7 +91,11 @@ impl ActorPollConnections {
                     disconnected_at: None,
                 });
             sighting.disconnected_at = None;
-            sighting.connections.insert(peer)
+            let new = sighting.connections.insert(peer);
+            if new && sighting.connections.len() == 1 {
+                self.note_change(taker, true);
+            }
+            new
         };
         if new_connection {
             self.connections
@@ -105,6 +118,7 @@ impl ActorPollConnections {
                 sighting.connections.remove(&peer);
                 if sighting.connections.is_empty() {
                     sighting.disconnected_at = Some(now);
+                    self.note_change(&taker, false);
                     any = true;
                 }
             }
@@ -151,6 +165,71 @@ impl ActorPollConnections {
     pub fn enable(&self) {
         self.enabled.store(true, Ordering::Release);
     }
+
+    /// Also note which workers' first connection here opens and whose last
+    /// closes: only where something takes them
+    /// ([`take_connection_changes`](Self::take_connection_changes)).
+    pub fn tell_connections(&self) {
+        self.telling.store(true, Ordering::Release);
+    }
+
+    fn note_change(&self, taker: &ActorTaker, open: bool) {
+        if !self.telling.load(Ordering::Acquire) {
+            return;
+        }
+        self.changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(taker.clone(), open);
+        self.changed.notify_one();
+    }
+
+    /// Resolves once a worker's first connection here has opened or its
+    /// last has closed since the last call (or one does now).
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    /// The workers whose first connection here opened, and those whose last
+    /// closed, since the last call. Each is in one list, by its latest
+    /// change.
+    pub fn take_connection_changes(&self) -> (Vec<ActorTaker>, Vec<ActorTaker>) {
+        let changes = std::mem::take(
+            &mut *self
+                .changes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let (opened, closed): (Vec<_>, Vec<_>) = changes.into_iter().partition(|(_, open)| *open);
+        (
+            opened.into_iter().map(|(t, _)| t).collect(),
+            closed.into_iter().map(|(t, _)| t).collect(),
+        )
+    }
+
+    /// Put back what [`take_connection_changes`](Self::take_connection_changes)
+    /// returned and could not be written, unless the worker changed again
+    /// since.
+    pub fn restore_connection_changes(&self, opened: Vec<ActorTaker>, closed: Vec<ActorTaker>) {
+        let mut changes = self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (list, open) in [(opened, true), (closed, false)] {
+            for taker in list {
+                changes.entry(taker).or_insert(open);
+            }
+        }
+    }
+
+    /// The workers with a connection open here now.
+    pub fn connected(&self) -> Vec<ActorTaker> {
+        self.takers
+            .iter()
+            .filter(|entry| !entry.value().connections.is_empty())
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +252,34 @@ mod tests {
         let polls = ActorPollConnections::new();
         polls.enable();
         polls
+    }
+
+    #[test]
+    fn a_worker_is_told_connected_at_its_first_connection_and_not_at_its_last() {
+        let polls = tracker();
+        let a = taker("a");
+        // Nobody takes them: nothing is kept.
+        polls.seen(peer(9), &taker("z"));
+        polls.connection_closed(peer(9));
+        assert_eq!(polls.take_connection_changes(), (vec![], vec![]));
+
+        polls.tell_connections();
+        polls.seen(peer(1), &a);
+        polls.seen(peer(2), &a);
+        assert_eq!(polls.take_connection_changes(), (vec![a.clone()], vec![]));
+        assert_eq!(polls.connected(), vec![a.clone()]);
+        polls.connection_closed(peer(1));
+        assert_eq!(polls.take_connection_changes(), (vec![], vec![]));
+        polls.connection_closed(peer(2));
+        let (opened, closed) = polls.take_connection_changes();
+        assert!(opened.is_empty());
+        assert_eq!(closed, vec![a.clone()]);
+        assert!(polls.connected().is_empty());
+
+        // Put back after a failed write, unless it changed again since.
+        polls.seen(peer(3), &a);
+        polls.restore_connection_changes(vec![], closed);
+        assert_eq!(polls.take_connection_changes(), (vec![a], vec![]));
     }
 
     #[test]
