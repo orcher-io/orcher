@@ -117,6 +117,58 @@ async fn the_last_answered_update_of_a_long_journal_reads_no_entry() {
     );
 }
 
+/// A run that has answered many updates: an update asked again under its id
+/// finds that id's UpdateCompleted entry, or that it has none, without
+/// reading the run's other answered updates (V135).
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_update_found_by_its_id_reads_one_entry_of_many_answered() {
+    let pool = pool().await;
+    let mut tx = many_runs_and_a_long_one(&pool).await;
+    for statement in [
+        format!(
+            "INSERT INTO workflow_execution_journal \
+                 (workflow_id, execution_id, event_id, event_type, payload) \
+             SELECT 'wf-long', 'ex-long', {TASKS} + n, 'UpdateCompleted', \
+                    jsonb_build_object('update_id', 'u-' || n) \
+             FROM generate_series(1, {TASKS}) AS n"
+        ),
+        "ANALYZE workflow_execution_journal".to_string(),
+        // As JournalRepository::update_completed asks it.
+        "PREPARE by_id(varchar, varchar, text) AS \
+         SELECT event_id, payload FROM workflow_execution_journal \
+         WHERE workflow_id = $1 AND execution_id = $2 \
+           AND event_type = 'UpdateCompleted' AND payload->>'update_id' = $3 \
+           AND octet_length(payload->>'update_id') <= 1024 \
+         ORDER BY event_id DESC LIMIT 1"
+            .to_string(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(&*statement))
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    let mut read = Vec::new();
+    // The first answered, which a walk back from the last reaches last, and
+    // one never asked.
+    for id in ["u-1", "u-unknown"] {
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE by_id('wf-long', 'ex-long', '{id}')"
+        )))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("explain");
+        read.push((id, journal_rows_read(&plan[0]["Plan"]), plan));
+    }
+    tx.rollback().await.expect("roll back");
+    for (id, rows_read, plan) in read {
+        assert!(
+            rows_read <= 1.0,
+            "finding update {id} read {rows_read} of {TASKS} answered:\n{plan:#}"
+        );
+    }
+}
+
 /// Entries of a long run: as many as a long workflow's tasks.
 const TASKS: i64 = 5_000;
 

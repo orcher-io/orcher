@@ -154,6 +154,7 @@ GUARDS=(
   "Payloads — the gRPC server takes messages over 4 MiB and refuses a payload over the limit by name|--bin orchestrator the_grpc_server_takes_large_messages -- --test-threads=1"
   "Outages — while the database does not answer, calls are answered UNAVAILABLE at once; a database that refuses a new connection still answers|--bin orchestrator database_down -- --include-ignored --test-threads=1"
   "Tasks — a first attempt is handed out as attempt 1 and its first retry as 2, eagerly, from the outbox, a session's queue or a matching partition; maximum_attempts counts the first attempt and 0 is unlimited|--test task_attempt_numbering -- --include-ignored --test-threads=1"
+  "Retries — a due retry is read from its own workflow's database, while another database is down too|--test retry_due -- --include-ignored --test-threads=1"
   "Runs — a first run's activations are attempt 1, replayed or not, and its workflow-level retry's are attempt 2|--test workflow_attempt_numbering -- --include-ignored --test-threads=1"
   "Polls — a workflow or task poll names its run by the id it was started with, or by its execution id when it had none; workflow_id stays the engine's own|--test poll_client_workflow_id -- --include-ignored --test-threads=1"
   "Retries — maximum_attempts counts the first run (0 unlimited), a result waiter gets the final outcome not a failure about to be retried, a short backoff retries promptly|--test workflow_retry_semantics -- --include-ignored --test-threads=1"
