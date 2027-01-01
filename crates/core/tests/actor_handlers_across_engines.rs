@@ -438,6 +438,14 @@ async fn a_conflict_behind_many_agreeing_operations_is_refused() {
         "{}",
         refused.message()
     );
+    assert_eq!(
+        refused
+            .metadata()
+            .get("x-orcher-refused")
+            .and_then(|v| v.to_str().ok()),
+        Some("actor-handlers"),
+        "a worker is told not to retry"
+    );
     tenant.cleanup().await;
 }
 

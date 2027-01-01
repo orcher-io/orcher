@@ -58,6 +58,8 @@ struct Fake {
     actor_registration: Mutex<String>,
     /// What each actor registration is accepted with.
     actor_warnings: Mutex<Vec<orcher_proto::orcher::v1::RegistrationWarning>>,
+    /// Whether actor registrations are refused, as for a mode conflict.
+    refuse_actors: std::sync::atomic::AtomicBool,
     /// How many actor registrations were made.
     actor_registrations: std::sync::atomic::AtomicUsize,
     /// The registration id of every actor heartbeat.
@@ -117,6 +119,7 @@ impl Default for Fake {
             actor_registration: Default::default(),
             actor_registrations: Default::default(),
             actor_warnings: Default::default(),
+            refuse_actors: Default::default(),
             actor_heartbeats: Default::default(),
             cancels: cancels::CancelWatch::with(stopped.clone(), Duration::from_millis(10)),
             stopped,
@@ -291,6 +294,17 @@ impl Delivery for Fake {
     ) -> Result<Option<ActorRegistration>, Status> {
         if hello.actor_handlers.is_empty() {
             return Ok(None);
+        }
+        if self.refuse_actors.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::actor::name_checks::refusal(
+                &crate::actor::name_checks::ModeConflict {
+                    actor_name: "Cart".into(),
+                    operation: "add".into(),
+                    mode: orcher_proto::orcher::v1::OperationMode::Shared,
+                    other_service_id: Some("java".into()),
+                    other_mode: orcher_proto::orcher::v1::OperationMode::Exclusive,
+                },
+            ));
         }
         let n = self
             .actor_registrations
@@ -1302,6 +1316,53 @@ async fn the_session_answer_carries_its_actor_warnings() {
     assert_eq!(accepted.actor_warnings, vec![warning]);
     let (_plain, accepted) = open_on(client, hello()).await;
     assert!(accepted.actor_warnings.is_empty());
+}
+
+/// A hello whose actor handlers are refused is refused whole, marked so the
+/// worker does not retry it; a session version the engine doesn't speak is
+/// refused unmarked.
+#[tokio::test]
+async fn a_hello_with_refused_actor_handlers_is_refused_marked() {
+    let fake = Arc::new(Fake::default());
+    fake.refuse_actors
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let marker = |status: &tonic::Status| {
+        status
+            .metadata()
+            .get(crate::actor::name_checks::REFUSED_MARKER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    for (first, marked) in [
+        (with_actors(), true),
+        (
+            SessionHello {
+                session_version: 99,
+                ..with_actors()
+            },
+            false,
+        ),
+    ] {
+        let mut client = serve(Arc::clone(&fake)).await;
+        let (send, rx) = mpsc::channel(4);
+        send.send(WorkerMessage {
+            request_id: 0,
+            message: Some(worker_message::Message::Hello(first)),
+        })
+        .await
+        .unwrap();
+        let refused = client.open(receiver_stream(rx)).await.expect_err("refused");
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert_eq!(
+            marker(&refused).as_deref(),
+            marked.then_some(crate::actor::name_checks::ACTOR_HANDLERS_REFUSED),
+            "{refused:?}"
+        );
+    }
 }
 
 fn with_actors() -> SessionHello {

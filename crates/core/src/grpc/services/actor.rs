@@ -1312,7 +1312,7 @@ impl ActorService for ActorServiceImpl {
                 &namespace,
                 crate::actor::name_checks::MODE_CONFLICT,
             );
-            return Err(Status::failed_precondition(conflict.to_string()));
+            return Err(crate::actor::name_checks::refusal(&conflict));
         }
         let warnings = crate::actor::name_checks::shared_names(&handlers, &others, caller);
         for w in &warnings {

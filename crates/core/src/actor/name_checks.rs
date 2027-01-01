@@ -33,6 +33,26 @@ pub const ACTOR_NAME_SHARED: &str = "ACTOR_NAME_SHARED";
 /// What a refusal for a [`ModeConflict`] is counted under.
 pub const MODE_CONFLICT: &str = "MODE_CONFLICT";
 
+/// The metadata on a registration refused for a [`ModeConflict`], on
+/// RegisterHandlers and a worker session's hello alike, with
+/// [`ACTOR_HANDLERS_REFUSED`] as its value: the same handlers are refused
+/// again, so a worker ends its start rather than retry. Other
+/// FAILED_PRECONDITION answers carry none.
+pub const REFUSED_MARKER: &str = "x-orcher-refused";
+
+/// [`REFUSED_MARKER`]'s value.
+pub const ACTOR_HANDLERS_REFUSED: &str = "actor-handlers";
+
+/// The refusal of a registration for `conflict`, marked.
+pub fn refusal(conflict: &ModeConflict) -> tonic::Status {
+    let mut status = tonic::Status::failed_precondition(conflict.to_string());
+    status.metadata_mut().insert(
+        REFUSED_MARKER,
+        tonic::metadata::MetadataValue::from_static(ACTOR_HANDLERS_REFUSED),
+    );
+    status
+}
+
 /// The most warnings one registration is answered with: one per actor name.
 pub const MAX_WARNINGS: usize = 20;
 
