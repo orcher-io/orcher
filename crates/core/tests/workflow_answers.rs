@@ -317,6 +317,14 @@ fn answer(update_id: &str, answer: &str) -> UpdateResult {
     }
 }
 
+fn failed(update_id: &str, message: &str) -> UpdateResult {
+    UpdateResult {
+        update_id: update_id.to_string(),
+        result_type: orcher_proto::orcher::v1::UpdateResultType::Failed as i32,
+        result: Some(update_result::Result::ErrorMessage(message.to_string())),
+    }
+}
+
 fn respond(run_token: &[u8], results: Vec<UpdateResult>) -> RespondUpdateTaskRequest {
     RespondUpdateTaskRequest {
         task_token: run_token.to_vec(),
@@ -1349,6 +1357,50 @@ async fn journaled_with_caller(how: &str) {
         "caller {how}"
     );
     assert_eq!(journaled_accepted(&pool, &ours).await, 1, "caller {how}");
+}
+
+/// Whatever characters a handler's failure holds, the completion that
+/// carries it is applied and journals it, and its caller is answered: text
+/// Postgres cannot keep is kept with a replacement character instead.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PostgreSQL"]
+async fn any_text_in_an_update_failure_is_journaled_and_answered() {
+    let pool = pool().await;
+    let (executions, workflows, _) = engine(&pool).await;
+    let ours = run(&pool, organization(&pool).await).await;
+    let asked = ask(&workflows, &ours, "u1");
+    updates_waiting(&workflows, &ours, 1).await;
+    let first = poll(&executions, &ours).await;
+    complete_answering(
+        &executions,
+        &ours,
+        &first,
+        vec![failed("u1", "bad input: a\0b")],
+    )
+    .await;
+    let answered = tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("the update is answered")
+        .expect("update task")
+        .expect("update answered")
+        .into_inner();
+    let Some(update_workflow_response::Outcome::Failure(failure)) = answered.outcome else {
+        panic!("not a failure: {answered:?}");
+    };
+    assert!(
+        failure.message.starts_with("bad input: a"),
+        "{}",
+        failure.message
+    );
+    let journaled: String = sqlx::query_scalar(
+        "SELECT payload->'failure'->>'message' FROM workflow_execution_journal \
+         WHERE execution_id = $1 AND event_type = 'UpdateCompleted'",
+    )
+    .bind(&ours.execution_id)
+    .fetch_one(&pool)
+    .await
+    .expect("journaled");
+    assert_eq!(journaled, "bad input: a\u{FFFD}b");
 }
 
 #[tokio::test(flavor = "multi_thread")]

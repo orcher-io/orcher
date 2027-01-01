@@ -817,3 +817,102 @@ async fn many_starts_at_once_while_a_database_is_added() {
         );
     }
 }
+
+/// Starts through the gRPC service, on the engine's databases.
+mod batches {
+    use super::*;
+    use orcher_core::engine::queues::outbox::OutboxQueue;
+    use orcher_core::events::EventBus;
+    use orcher_core::grpc::services::WorkflowService;
+    use orcher_core::workflows::{JournalService, WorkflowExecutionService};
+    use orcher_events::bus::EventBusConfig;
+    use orcher_proto::orcher::v1::workflow_service_server::WorkflowService as _;
+    use orcher_proto::orcher::v1::{BatchStartWorkflowRequest, StartWorkflowRequest};
+    use orcher_storage::repositories::domains::{
+        coordination::OutboxRepository, journal::JournalRepository,
+    };
+    use tonic::Request;
+
+    fn service(engine: &Engine, pool: &PgPool) -> WorkflowService {
+        let repo = Arc::new(WorkflowExecutionRepository::new(pool.clone()));
+        repo.set_shard_resolver(engine.placement.clone());
+        let outbox = Arc::new(OutboxQueue::new(Arc::new(OutboxRepository::new(Arc::new(
+            pool.clone(),
+        )))));
+        let runs = Arc::new(WorkflowExecutionService::new(
+            repo.clone(),
+            Arc::new(JournalService::new(Arc::new(JournalRepository::new(
+                pool.clone(),
+            )))),
+            outbox,
+            EventBus::new(EventBusConfig::default()),
+            pool.clone(),
+        ));
+        WorkflowService::new(runs, repo)
+    }
+
+    fn start(workflow_id: &str) -> StartWorkflowRequest {
+        StartWorkflowRequest {
+            workflow_id: workflow_id.to_string(),
+            workflow_type: NAME.into(),
+            task_queue: NAME.into(),
+            namespace: NAMESPACE.into(),
+            ..Default::default()
+        }
+    }
+
+    async fn runs_of(pools: &[PgPool], workflow_id: &str) -> i64 {
+        let mut runs = 0;
+        for pool in pools {
+            runs += sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM workflow_executions WHERE workflow_id = $1",
+            )
+            .bind(workflow_id)
+            .fetch_one(pool)
+            .await
+            .expect("count runs");
+        }
+        runs
+    }
+
+    /// A batch whose ids are on two databases, one of them refused: the
+    /// refusal names that id, and no run of the batch is left on the other
+    /// database, which would otherwise have committed first.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_batch_refused_on_one_database_starts_nothing_on_another() {
+        let pools = prepare("batch-refused", 2).await;
+        let (engine, _, _) = Engine::recording(pools.clone()).await;
+        let service = service(&engine, &pools[0]);
+        for _ in 0..5 {
+            let done = id_routed(&engine, 1, 1);
+            service
+                .start_workflow(Request::new(start(&done)))
+                .await
+                .expect("the first start");
+            for pool in &pools {
+                sqlx::query(
+                    "UPDATE workflow_executions SET status = 'completed', completed_at = NOW() \
+                     WHERE workflow_id = $1",
+                )
+                .bind(&done)
+                .execute(pool)
+                .await
+                .expect("complete it");
+            }
+            let fresh: Vec<String> = (0..4).map(|_| id_routed(&engine, 0, 0)).collect();
+            let mut workflows: Vec<_> = fresh.iter().map(|id| start(id)).collect();
+            workflows.push(start(&done));
+            let refused = service
+                .batch_start_workflow(Request::new(BatchStartWorkflowRequest { workflows }))
+                .await
+                .expect_err("the completed id is refused");
+            assert_eq!(refused.code(), tonic::Code::AlreadyExists, "{refused:?}");
+            assert!(refused.message().starts_with("workflow[4]"), "{refused:?}");
+            for id in &fresh {
+                assert_eq!(runs_of(&pools, id).await, 0, "a run of {id} was left");
+            }
+            assert_eq!(runs_of(&pools, &done).await, 1);
+        }
+    }
+}
