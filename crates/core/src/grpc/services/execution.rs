@@ -3471,7 +3471,16 @@ impl ExecutionService {
             )
             .for_instance(&req.worker_instance_id);
             match admitted.as_ref() {
-                Some(run) => eager.on_run_queue(run.task_queue.clone(), run.namespace.clone()),
+                // The claim this completion was admitted against, if its
+                // sender holds it: a worker naming no process gets its tasks
+                // recorded against the process that claim is for.
+                Some(run) => eager
+                    .held_by(
+                        run.claimed_by
+                            .as_deref()
+                            .filter(|holder| claim_belongs_to(holder, &req.identity)),
+                    )
+                    .on_run_queue(run.task_queue.clone(), run.namespace.clone()),
                 None => eager,
             }
         });

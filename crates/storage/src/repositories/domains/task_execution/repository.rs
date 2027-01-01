@@ -987,6 +987,7 @@ impl TaskExecutionRepository {
                 .bind(auto_heartbeat_timeout_secs)
                 // The process is named only by the completion's own path.
                 .bind(None::<&str>)
+                .bind(None::<&str>)
                 .fetch_optional(pool)
                 .await
             {
@@ -1020,6 +1021,11 @@ impl TaskExecutionRepository {
     /// transaction that writes it and its dispatch, so no poll ever sees the
     /// dispatch (orcher-io/orcher#214). `None` when the task is not
     /// `scheduled`, or its workflow's cancellation stops it.
+    ///
+    /// The task is recorded as handed to `worker_instance_id`. With none,
+    /// `claim_holder` is who held the run's claim when the completion was
+    /// admitted: the task goes to the process that claim records, if the run
+    /// is still claimed by that holder, and to no process otherwise.
     #[allow(clippy::too_many_arguments)]
     pub async fn mark_started_eager_on(
         conn: &mut sqlx::PgConnection,
@@ -1030,6 +1036,7 @@ impl TaskExecutionRepository {
         eager_claim_expires_at: Timestamptz,
         auto_heartbeat_timeout_secs: Option<i32>,
         worker_instance_id: Option<&str>,
+        claim_holder: Option<&str>,
     ) -> OrcherResult<Option<TaskExecution>> {
         let row = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(
             &*Self::mark_started_eager_sql(),
@@ -1041,6 +1048,7 @@ impl TaskExecutionRepository {
         .bind(eager_claim_expires_at)
         .bind(auto_heartbeat_timeout_secs)
         .bind(worker_instance_id)
+        .bind(claim_holder)
         .fetch_optional(conn)
         .await
         .map_err(|e| {
@@ -1072,7 +1080,16 @@ impl TaskExecutionRepository {
                 auto_heartbeat_timeout_secs = CASE
                     WHEN heartbeat_timeout_secs IS NULL THEN $6::INTEGER
                 END,
-                worker_instance_id = $7,
+                -- A completion that names no process (an SDK on sdk-core
+                -- before 0.29) gives the claim holder it was admitted
+                -- against ($8): its tasks go to the process recorded on that
+                -- claim, read in the completion's own transaction. A claim
+                -- that has moved on since names another holder, and the
+                -- tasks go to no process, as before.
+                worker_instance_id = COALESCE($7, (
+                    SELECT w.claimed_by_instance FROM workflow_executions w
+                    WHERE $8::TEXT IS NOT NULL AND w.id = t.workflow_id AND w.claimed_by = $8
+                )),
                 updated_at = $4
             WHERE t.id = $1 AND (t.status = 'scheduled') IS TRUE
               AND NOT {STOPPED_BY_CANCELLATION}

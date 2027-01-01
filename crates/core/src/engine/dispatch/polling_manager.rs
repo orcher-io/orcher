@@ -1490,14 +1490,57 @@ impl PollingManager {
         namespace: &str,
         execution_id: &str,
     ) {
+        let polled_here = self
+            .handoffs
+            .has_waiting(organization_id, task_queue, namespace);
+        self.mark_run_ready(
+            Some(organization_id),
+            task_queue,
+            namespace,
+            execution_id,
+            polled_here,
+        )
+        .await;
+    }
+
+    /// Tell this engine's polls that the new run `execution_id` is ready,
+    /// for its `dispatch_step`; its organization may not be known (`None`),
+    /// for a dispatch written before it was recorded with it.
+    ///
+    /// The run's database is marked, so of the polls that wake only the
+    /// first of each kind reads it. A wake that does not say where the work
+    /// is ([`Self::notify_work_available`]) has every poll woken read every
+    /// database, and with many polls waiting that is many reads for one run.
+    /// It is announced to the other engines only when its database is not
+    /// claimed from here: the run's start told them already.
+    pub async fn notify_dispatched_run(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+    ) {
+        self.mark_run_ready(organization, task_queue, namespace, execution_id, true)
+            .await;
+    }
+
+    /// Mark the run's database for its queue's polls, and announce it
+    /// unless this engine claims from it, owns its shard and `polled_here`.
+    async fn mark_run_ready(
+        &self,
+        organization: Option<Option<uuid::Uuid>>,
+        task_queue: &str,
+        namespace: &str,
+        execution_id: &str,
+        polled_here: bool,
+    ) {
         let signals = self.execution_repo.work_signals();
         match (signals, uuid::Uuid::parse_str(execution_id)) {
-            (Some(signals), Ok(routing_id)) => signals.run_ready(
+            (Some(signals), Ok(routing_id)) => signals.run_ready_of(
                 routing_id,
                 WorkKey::runs(namespace, task_queue),
-                organization_id,
-                self.handoffs
-                    .has_waiting(organization_id, task_queue, namespace),
+                organization,
+                polled_here,
             ),
             _ => self.notify_work_available(task_queue, namespace).await,
         }
