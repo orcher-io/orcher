@@ -112,6 +112,17 @@ dependency is licensed only under terms outside the allow-list in
 [`about.toml`](about.toml) (permissive licenses, plus MPL-2.0), so a GPL,
 AGPL or unlicensed crate cannot reach a published image unnoticed.
 
+## Check where it was built
+
+Each image published after 0.9.0 carries a signed statement of the workflow and
+commit that built it. With the [GitHub CLI](https://cli.github.com), signed in:
+
+```bash
+gh attestation verify oci://ghcr.io/orcher-io/orcher:latest --repo orcher-io/orcher
+```
+
+It fails for an image that this repository's workflow didn't build.
+
 ## How it is built
 
 [`build-binaries.sh`](build-binaries.sh) compiles both architectures on the

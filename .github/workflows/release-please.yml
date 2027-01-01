@@ -116,13 +116,14 @@ jobs:
   engine-image:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true' && vars.PUBLISH_ENGINE_IMAGE == 'true'
-    # Everything engine-image.yml's job asks for: a called workflow gets no
+    # Everything engine-image.yml's jobs ask for: a called workflow gets no
     # permission its caller does not grant, and asking for one fails the
     # whole run before it starts.
     permissions:
       contents: read
       packages: write
-      attestations: read
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/engine-image.yml
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
