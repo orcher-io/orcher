@@ -45,7 +45,10 @@ async fn a_session_resumes_until_its_process_is_released() {
     );
 
     let gone = instances
-        .not_seen_since(&[(organization, "default".to_string(), instance.clone(), 0.0)])
+        .not_seen_since(
+            &[(organization, "default".to_string(), instance.clone(), 0.0)],
+            None,
+        )
         .await
         .expect("judge the process gone");
     assert_eq!(gone.len(), 1);

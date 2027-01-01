@@ -2275,6 +2275,14 @@ async fn run_service(config: config::OrchestratorConfig) -> Result<()> {
             settings,
         )
         .releasing(config.worker_liveness.enabled);
+        // Which processes are connected to this engine, recorded for the
+        // others, under the id its heartbeat is recorded with.
+        if let Some((node_id, stale_after_secs, _)) = cluster_node.as_ref().or(solo_node.as_ref()) {
+            release = release.with_engine(
+                node_id.clone(),
+                Duration::from_secs((*stale_after_secs).max(1) as u64),
+            );
+        }
         if config.worker_liveness.enabled && config.worker_liveness.disconnect_grace_ms > 0 {
             release = release.release_on_disconnect(Duration::from_millis(
                 config.worker_liveness.disconnect_grace_ms,
