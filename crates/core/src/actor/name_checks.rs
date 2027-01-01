@@ -96,6 +96,11 @@ fn named(service_id: &str, operator: bool, organization_id: Option<Uuid>) -> Opt
     (!operator || organization_id.is_none()).then(|| service_id.to_string())
 }
 
+/// Whether `mode` runs as shared: anything else, unset too, runs exclusive.
+fn shared(mode: OperationMode) -> bool {
+    mode == OperationMode::Shared
+}
+
 fn mode_of(value: i32) -> OperationMode {
     OperationMode::try_from(value).unwrap_or(OperationMode::Exclusive)
 }
@@ -114,7 +119,7 @@ pub fn mode_conflict(
             .find(|other| {
                 other.actor_name == mine.actor_name
                     && other.operation == mine.operation
-                    && mode_of(other.mode) != mine.mode
+                    && shared(mode_of(other.mode)) != shared(mine.mode)
             })
             .map(|other| ModeConflict {
                 actor_name: mine.actor_name.clone(),
@@ -269,6 +274,24 @@ mod tests {
         };
         assert!(mode_conflict(&mine, &others, ORGANIZATION).is_none());
         assert!(shared_names(&mine, &others, ORGANIZATION).is_empty());
+    }
+
+    /// An operation sent with no mode runs exclusive, so it agrees with one
+    /// registered exclusive.
+    #[test]
+    fn an_unset_mode_agrees_with_exclusive() {
+        let mine = [handler("account", "deposit", OperationMode::Unspecified)];
+        let others = ServedByOthers {
+            modes: vec![mode("v1", "account", "deposit", OperationMode::Exclusive)],
+            groups: vec![group("v1", "account", &["deposit"], 1)],
+        };
+        assert!(mode_conflict(&mine, &others, ORGANIZATION).is_none());
+        let theirs = ServedByOthers {
+            modes: vec![mode("v1", "account", "deposit", OperationMode::Unspecified)],
+            groups: Vec::new(),
+        };
+        let mine = [handler("account", "deposit", OperationMode::Exclusive)];
+        assert!(mode_conflict(&mine, &theirs, ORGANIZATION).is_none());
     }
 
     /// A rolling deploy that adds an operation shares the others.

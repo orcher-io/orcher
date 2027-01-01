@@ -363,7 +363,8 @@ impl ActorHandlerRepository {
             JOIN actor_service_handlers h
               ON h.actor_name = mine.actor_name
              AND h.operation = mine.operation
-             AND h.mode <> mine.mode
+             -- Anything but shared (2) runs as exclusive, unset (0) too.
+             AND (h.mode = 2) <> (mine.mode = 2)
             JOIN actor_services s USING (organization_id, namespace, service_id)
             WHERE h.organization_id = ANY($1)
               AND h.namespace = $2

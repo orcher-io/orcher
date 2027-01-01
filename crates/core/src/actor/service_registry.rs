@@ -714,7 +714,7 @@ impl ServiceRegistry {
                 let conflicts = handlers.iter().any(|mine| {
                     mine.actor_name == h.actor_name
                         && mine.operation == h.operation
-                        && mine.mode != h.mode
+                        && (mine.mode == OperationMode::Shared) != (h.mode == OperationMode::Shared)
                 });
                 if !conflicts {
                     continue;
