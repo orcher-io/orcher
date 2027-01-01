@@ -891,3 +891,45 @@ async fn an_outcome_committed_after_the_sweep_read_past_it_is_found_later() {
 
     cleanup(&pool, &[id]).await;
 }
+
+/// Every engine sweeps every database for eager claims past their TTL. A
+/// sweep skips a task another statement holds rather than waiting on it, so
+/// two sweeps never wait on each other's rows; the next sweep resets it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn an_eager_task_another_statement_holds_is_left_to_the_next_sweep() {
+    let pool = pool().await;
+    let task_queue = queue();
+    let (id, execution_id) = parked_workflow(&pool, &task_queue, 0).await;
+    let held = scheduled_task(&pool, id, &execution_id, &task_queue, "held_0", None).await;
+    let free = scheduled_task(&pool, id, &execution_id, &task_queue, "free_0", None).await;
+    eagerly_started(&pool, &held).await;
+    eagerly_started(&pool, &free).await;
+
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM task_executions WHERE id = $1 FOR UPDATE")
+        .bind(held.id.as_uuid())
+        .execute(&mut *holder)
+        .await
+        .expect("hold the task");
+
+    let repository = TaskExecutionRepository::new(pool.clone());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        repository.reclaim_expired_eager_tasks(),
+    )
+    .await
+    .expect("the sweep waited for the held task")
+    .expect("run the eager reclaimer");
+    assert_eq!(task_state(&pool, free.id.as_uuid()).await.0, "scheduled");
+    assert_eq!(task_state(&pool, held.id.as_uuid()).await.0, "started");
+
+    holder.rollback().await.expect("release the task");
+    repository
+        .reclaim_expired_eager_tasks()
+        .await
+        .expect("run the eager reclaimer again");
+    assert_eq!(task_state(&pool, held.id.as_uuid()).await.0, "scheduled");
+
+    cleanup(&pool, &[id]).await;
+}

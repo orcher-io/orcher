@@ -1118,14 +1118,27 @@ impl TaskExecutionRepository {
     pub async fn reclaim_expired_eager_tasks(&self) -> OrcherResult<Vec<ReclaimedEagerTask>> {
         // Every pool: an eager claim expires wherever its task lives. One that
         // does not answer waits for the next pass, rather than holding up the
-        // others' until its connections time out.
+        // others' until its connections time out. Every engine sweeps every
+        // pool, so the rows are locked as they are read, and a row another
+        // statement holds is skipped and left to the next pass: no two
+        // statements wait on each other's rows.
         let mut reclaimed: Vec<ReclaimedEagerTask> = Vec::new();
         for pool in crate::sharding::database_health::answering(self.scan_pools()) {
             sqlx::query(
                 r#"
             UPDATE task_executions
             SET eager_claim_expires_at = NULL
-            WHERE status = 'started'
+            WHERE ctid = ANY(ARRAY(
+                SELECT ctid FROM task_executions
+                WHERE status = 'started'
+              AND eager_claim_expires_at IS NOT NULL
+              AND eager_claim_expires_at < NOW()
+              AND (last_heartbeat_at IS NOT NULL
+                   OR start_to_close_timeout_secs IS NOT NULL
+                   OR heartbeat_timeout_secs IS NOT NULL
+                   OR auto_heartbeat_timeout_secs IS NOT NULL)
+                FOR UPDATE SKIP LOCKED))
+              AND status = 'started'
               AND eager_claim_expires_at IS NOT NULL
               AND eager_claim_expires_at < NOW()
               AND (last_heartbeat_at IS NOT NULL
@@ -1156,7 +1169,17 @@ impl TaskExecutionRepository {
                 started_at = NULL,
                 eager_claim_expires_at = NULL,
                 updated_at = NOW()
-            WHERE status = 'started'
+            WHERE ctid = ANY(ARRAY(
+                SELECT ctid FROM task_executions
+                WHERE status = 'started'
+              AND eager_claim_expires_at IS NOT NULL
+              AND eager_claim_expires_at < NOW()
+              AND last_heartbeat_at IS NULL
+              AND start_to_close_timeout_secs IS NULL
+              AND heartbeat_timeout_secs IS NULL
+              AND auto_heartbeat_timeout_secs IS NULL
+                FOR UPDATE SKIP LOCKED))
+              AND status = 'started'
               AND eager_claim_expires_at IS NOT NULL
               AND eager_claim_expires_at < NOW()
               AND last_heartbeat_at IS NULL

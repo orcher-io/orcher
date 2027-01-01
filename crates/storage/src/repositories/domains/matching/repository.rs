@@ -1171,7 +1171,11 @@ impl MatchingStore for PgMatchingStore {
         // Up to `limit` on each of this engine's databases, of the tasks of
         // runs on its shards: every engine sweeps its own, so between them
         // they sweep every one, once. Every task in every database without a
-        // scope or while ownership is unknown.
+        // scope or while ownership is unknown, so two engines may sweep the
+        // same rows at once, as claims take them: the rows are locked as
+        // they are read, and a row another statement holds is skipped and
+        // left to the next sweep, so that no two statements wait on each
+        // other's rows.
         let swept = scoped_pools::for_owned(
             self.shard_resolver.get().map(|r| r.as_ref()),
             &self.pool,
@@ -1181,13 +1185,15 @@ impl MatchingStore for PgMatchingStore {
             r#"
             UPDATE matching_partitions
             SET status = 'ready', lease_owner = NULL, lease_expires_at = NULL
-            WHERE task_id IN (
-                SELECT task_id FROM matching_partitions
+            WHERE ctid = ANY(ARRAY(
+                SELECT ctid FROM matching_partitions
                 WHERE status = 'claimed' AND lease_expires_at < NOW()
                   AND {shard}
                 ORDER BY lease_expires_at
                 LIMIT $1
-            )
+                FOR UPDATE SKIP LOCKED
+            ))
+              AND status = 'claimed' AND lease_expires_at < NOW()
             "#,
             shard = crate::sharding::workflow_shard_predicate("matching_partitions.workflow_id", 2),
         );
