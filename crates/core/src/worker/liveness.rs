@@ -178,7 +178,8 @@ impl std::fmt::Debug for CloseListeners {
 pub struct PollPresence {
     liveness: Arc<WorkerLiveness>,
     key: Key,
-    queue: QueueKey,
+    /// The queue polled; none for a presence that polls no queue.
+    queue: Option<QueueKey>,
 }
 
 impl PollPresence {
@@ -196,9 +197,11 @@ impl Drop for PollPresence {
         if let Some(mut sighting) = self.liveness.seen.get_mut(&self.key) {
             sighting.open = sighting.open.saturating_sub(1);
         }
-        if let Some(mut sighting) = self.liveness.queues.get_mut(&self.queue) {
-            sighting.open = sighting.open.saturating_sub(1);
-            sighting.last = Instant::now();
+        if let Some(queue) = &self.queue {
+            if let Some(mut sighting) = self.liveness.queues.get_mut(queue) {
+                sighting.open = sighting.open.saturating_sub(1);
+                sighting.last = Instant::now();
+            }
         }
     }
 }
@@ -256,7 +259,36 @@ impl WorkerLiveness {
         Some(PollPresence {
             liveness: Arc::clone(self),
             key,
-            queue,
+            queue: Some(queue),
+        })
+    }
+
+    /// Count `worker_instance_id` as polling, as [`polling`](Self::polling)
+    /// does, but of no task queue, until the returned presence is dropped: a
+    /// worker session that serves actor operations, which it is handed over
+    /// its stream without polling a queue. Without this, a process serving
+    /// only actors is never seen, and is taken for gone a lapse after it
+    /// connects, however alive it is. `None` for a process this engine does
+    /// not track.
+    pub fn present(
+        self: &Arc<Self>,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+        identity: &str,
+        connection: Option<SocketAddr>,
+    ) -> Option<PollPresence> {
+        let instance = tracked_instance(worker_instance_id)?;
+        let key = Key {
+            organization_id: organization_id.unwrap_or_else(Uuid::nil),
+            namespace: namespace.to_string(),
+            instance: instance.to_string(),
+        };
+        self.see(&key, identity, connection, true);
+        Some(PollPresence {
+            liveness: Arc::clone(self),
+            key,
+            queue: None,
         })
     }
 
@@ -907,6 +939,31 @@ mod tests {
         let (opened, closed) = liveness.take_connection_changes();
         assert!(opened.is_empty());
         assert_eq!(names(&closed), vec!["process-b"]);
+    }
+
+    #[test]
+    fn a_presence_of_no_queue_counts_while_it_lives_and_lists_no_queue() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        let before = Instant::now();
+        let presence = liveness
+            .present(None, "default", "process-a", "worker-a", None)
+            .expect("tracked");
+        std::thread::sleep(Duration::from_millis(5));
+        let seen = liveness.take_seen(before);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].worker_instance_id, "process-a");
+        assert_eq!(seen[0].seen_ago_ms, 0, "seen now while it lives");
+        assert!(
+            liveness.take_pollers(before).is_empty(),
+            "no queue is polled"
+        );
+        drop(presence);
+        let after = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(liveness.take_seen(after).is_empty());
+        assert!(liveness
+            .present(None, "default", "", "worker-a", None)
+            .is_none());
     }
 
     #[test]

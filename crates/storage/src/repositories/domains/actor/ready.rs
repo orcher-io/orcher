@@ -798,15 +798,162 @@ impl ActorReadyOperationRepository {
         Ok(lost)
     }
 
+    /// Record, for the engine `node_id`, that the actor workers `written`
+    /// (organization, service id, registration) poll over a connection open
+    /// to it, and that `closed` have none left (V142); and that it keeps
+    /// these records, as of now. With `clear`, first remove every record it
+    /// kept before: it has just started. A worker in both lists is taken as
+    /// closed. Written in key order, in one transaction.
+    pub async fn record_taker_connections(
+        &self,
+        node_id: &str,
+        written: &[(Uuid, String, String)],
+        closed: &[(Uuid, String, String)],
+        clear: bool,
+    ) -> OrcherResult<()> {
+        let mut closed = closed.to_vec();
+        closed.sort();
+        closed.dedup();
+        let mut written: Vec<(Uuid, String, String)> = written
+            .iter()
+            .filter(|w| closed.binary_search(w).is_err())
+            .cloned()
+            .collect();
+        written.sort();
+        written.dedup();
+        let failed = |e: sqlx::Error| {
+            OrcherError::internal(format!(
+                "Failed to record which actor workers are connected here: {e}"
+            ))
+        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        if clear {
+            sqlx::query("DELETE FROM actor_taker_connections WHERE node_id = $1")
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+        }
+        for (chunk, insert) in closed
+            .chunks(1000)
+            .map(|c| (c, false))
+            .chain(written.chunks(1000).map(|c| (c, true)))
+        {
+            let organizations: Vec<Uuid> = chunk.iter().map(|c| c.0).collect();
+            let services: Vec<&str> = chunk.iter().map(|c| c.1.as_str()).collect();
+            let registrations: Vec<&str> = chunk.iter().map(|c| c.2.as_str()).collect();
+            let sql = if insert {
+                r#"
+                INSERT INTO actor_taker_connections
+                    (organization_id, service_id, registration_id, node_id)
+                SELECT o, s, r, $4
+                FROM unnest($1::uuid[], $2::text[], $3::text[]) AS c(o, s, r)
+                ON CONFLICT (organization_id, service_id, registration_id, node_id)
+                DO NOTHING
+                "#
+            } else {
+                r#"
+                DELETE FROM actor_taker_connections p
+                USING unnest($1::uuid[], $2::text[], $3::text[]) AS c(o, s, r)
+                WHERE p.organization_id = c.o
+                  AND p.service_id = c.s
+                  AND p.registration_id = c.r
+                  AND p.node_id = $4
+                "#
+            };
+            sqlx::query(sql)
+                .bind(&organizations)
+                .bind(&services)
+                .bind(&registrations)
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO actor_connection_recorders (node_id, recorded_at)
+            VALUES ($1, NOW())
+            ON CONFLICT (node_id) DO UPDATE SET recorded_at = NOW()
+            "#,
+        )
+        .bind(node_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)
+    }
+
+    /// Remove at most a batch of the actor worker connections, and the
+    /// recorder rows, of engines with no heartbeat in `cluster_members` for
+    /// `stopped_for_secs`: they stopped without removing them. Returns how
+    /// many connections.
+    pub async fn clear_taker_connections_of_stopped_engines(
+        &self,
+        stopped_for_secs: f64,
+    ) -> OrcherResult<u64> {
+        let failed = |e: sqlx::Error| {
+            OrcherError::internal(format!(
+                "Failed to clear the actor worker connections of stopped engines: {e}"
+            ))
+        };
+        let removed = sqlx::query(
+            r#"
+            DELETE FROM actor_taker_connections
+            WHERE ctid = ANY(ARRAY(
+                SELECT p.ctid FROM actor_taker_connections p
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM cluster_members m
+                    WHERE m.node_id = p.node_id
+                      AND m.heartbeat_at >= NOW() - make_interval(secs => $1)
+                )
+                LIMIT 1000
+            ))
+            "#,
+        )
+        .bind(stopped_for_secs)
+        .execute(&self.pool)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+        sqlx::query(
+            r#"
+            DELETE FROM actor_connection_recorders r
+            WHERE NOT EXISTS (
+                SELECT 1 FROM cluster_members m
+                WHERE m.node_id = r.node_id
+                  AND m.heartbeat_at >= NOW() - make_interval(secs => $1)
+            )
+            "#,
+        )
+        .bind(stopped_for_secs)
+        .execute(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(removed)
+    }
+
     /// Record as gone the worker of `organization_id` registered as
     /// `service_id` under `registration_id`, whose every connection to
     /// `taker_node` closed `disconnected_secs` ago: the operations that
-    /// engine's polls took for it will get no answer. Left alone if the
-    /// worker heartbeated since, or within the last `quiet_secs`, under the
-    /// same registration: a live worker whose connection here closed (a
-    /// load balancer recycling it) and that went on through another engine
-    /// heartbeats there within its heartbeat interval, which `quiet_secs`
-    /// covers. Returns how many operations were marked.
+    /// engine's polls took for it before then will get no answer. Left alone
+    /// if the worker heartbeated since, or if another of `live_nodes`
+    /// records a connection from it under any registration (V142): it went
+    /// on through that engine.
+    ///
+    /// Once every one of `live_nodes` has recorded its connections within
+    /// `recorded_within_secs`, the worker is gone once it has been
+    /// disconnected for its heartbeat interval and 3 seconds more (13 for
+    /// the default 10) with no heartbeat since: a live worker with every
+    /// slot busy has no poll open, and after its connection is recycled
+    /// sends nothing until its next heartbeat. Until then, as while
+    /// engines from before V142 run, the worker is also left alone if it
+    /// heartbeated within the last `quiet_secs`: a live worker whose
+    /// connection here closed (a load balancer recycling it) and that went
+    /// on through an engine that records nothing heartbeats there within
+    /// its heartbeat interval, which `quiet_secs` covers. Returns how many
+    /// operations were marked.
+    #[allow(clippy::too_many_arguments)]
     pub async fn mark_gone(
         &self,
         taker_node: &str,
@@ -815,14 +962,28 @@ impl ActorReadyOperationRepository {
         registration_id: &str,
         disconnected_secs: f64,
         quiet_secs: f64,
+        live_nodes: &[String],
+        recorded_within_secs: f64,
     ) -> OrcherResult<u64> {
         if registration_id.is_empty() {
             return Ok(0);
         }
         let marked = sqlx::query(
             r#"
+            WITH every_engine_records AS (
+                SELECT NOT EXISTS (
+                    SELECT 1 FROM unnest($7::text[]) AS n(node)
+                    WHERE n.node <> $1
+                      AND NOT EXISTS (
+                          SELECT 1 FROM actor_connection_recorders r
+                          WHERE r.node_id = n.node
+                            AND r.recorded_at >= NOW() - make_interval(secs => $8)
+                      )
+                ) AS yes
+            )
             UPDATE actor_operation_takers t
             SET gone_at = NOW()
+            FROM every_engine_records e
             WHERE t.taker_node = $1
               AND t.organization_id = $2
               AND t.service_id = $3
@@ -830,13 +991,29 @@ impl ActorReadyOperationRepository {
               AND t.gone_at IS NULL
               AND t.taken_at < NOW() - make_interval(secs => $5)
               AND NOT EXISTS (
+                  SELECT 1 FROM actor_taker_connections c
+                  WHERE c.organization_id = t.organization_id
+                    AND c.service_id = t.service_id
+                    AND c.node_id <> $1
+                    AND c.node_id = ANY($7::text[])
+              )
+              AND NOT EXISTS (
                   SELECT 1 FROM actor_services s
                   WHERE s.organization_id = t.organization_id
                     AND s.service_id = t.service_id
                     AND s.registration_id = t.registration_id
-                    AND s.last_heartbeat
-                        > NOW() - make_interval(secs => GREATEST(
-                            $5, $6 + 2 * (COALESCE(s.heartbeat_interval_secs, 10.0) - 10.0)))
+                    AND (
+                        -- Heard from since its connections here closed.
+                        s.last_heartbeat > NOW() - make_interval(secs => $5)
+                        -- Every engine records: a live worker with no poll
+                        -- open (every slot busy) or between polls sends
+                        -- nothing for up to its heartbeat interval, and
+                        -- retries a lost heartbeat a second later.
+                        OR (e.yes AND $5 < COALESCE(s.heartbeat_interval_secs, 10.0) + 3.0)
+                        OR (NOT e.yes AND s.last_heartbeat > NOW() - make_interval(secs =>
+                            GREATEST(
+                                $5, $6 + 2 * (COALESCE(s.heartbeat_interval_secs, 10.0) - 10.0))))
+                    )
               )
               -- A worker stopping gracefully closes its polls and finishes
               -- what it holds: its heartbeats, in lost(), say when it went.
@@ -854,6 +1031,8 @@ impl ActorReadyOperationRepository {
         .bind(registration_id)
         .bind(disconnected_secs)
         .bind(quiet_secs)
+        .bind(live_nodes)
+        .bind(recorded_within_secs)
         .execute(&self.pool)
         .await
         .map_err(|e| {

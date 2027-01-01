@@ -414,6 +414,9 @@ pub struct ActorRouter {
     /// The connections workers' polls come over, to tell when a worker that
     /// took operations here has gone.
     poll_connections: Arc<ActorPollConnections>,
+    /// Held while which workers are connected here is written, so that two
+    /// writes of one worker's changes never land out of order.
+    connection_writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Takes an operation back out of `undispatched` unless it reached its key's
@@ -448,6 +451,7 @@ impl ActorRouter {
             stopping: Arc::new(AtomicBool::new(false)),
             allowance: Arc::new(OperationAllowance::default()),
             poll_connections: Arc::new(ActorPollConnections::new()),
+            connection_writes: Arc::default(),
         }
     }
 
@@ -468,6 +472,32 @@ impl ActorRouter {
     /// each connection closing to it; a poll notes its connection there.
     pub fn poll_connections(&self) -> Arc<ActorPollConnections> {
         self.poll_connections.clone()
+    }
+
+    /// Write, for the other engines, which workers' first connection here
+    /// opened and whose last closed since the last write; with `all`, also
+    /// every worker connected here now, so that a record removed since is
+    /// written again. The list is read after the changes are taken: a
+    /// connection that closes after this is a change for the next write.
+    pub async fn record_poll_connections(&self, all: bool) -> OrcherResult<()> {
+        let _writing = self.connection_writes.lock().await;
+        let (opened, closed) = self.poll_connections.take_connection_changes();
+        let written = if all {
+            let mut connected = self.poll_connections.connected();
+            connected.extend(opened.iter().cloned());
+            connected
+        } else {
+            opened.clone()
+        };
+        if !all && written.is_empty() && closed.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.ready.record_connections(&written, &closed).await {
+            self.poll_connections
+                .restore_connection_changes(opened, closed);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Record as gone each worker whose every connection here closed at

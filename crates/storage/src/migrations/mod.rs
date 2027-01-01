@@ -647,6 +647,10 @@ pub mod sql {
         /// V140 — which engine each worker process has a connection open to.
         pub const V140_WORKER_CONNECTIONS_PER_ENGINE: &str =
             include_str!("sql/postgres/V140__worker_connections_per_engine.sql");
+
+        /// V142 — which engine each polling actor worker is connected to.
+        pub const V142_ACTOR_TAKER_CONNECTIONS: &str =
+            include_str!("sql/postgres/V142__actor_taker_connections.sql");
     }
 }
 
