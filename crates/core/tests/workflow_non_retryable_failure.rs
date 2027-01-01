@@ -229,8 +229,26 @@ impl Engine {
         non_retryable: bool,
         protocol_version: u32,
     ) {
+        self.fail_saying(
+            activation,
+            by,
+            non_retryable,
+            protocol_version,
+            "out of stock",
+        )
+        .await;
+    }
+
+    async fn fail_saying(
+        &self,
+        activation: &PollWorkflowExecutionResponse,
+        by: Report,
+        non_retryable: bool,
+        protocol_version: u32,
+        message: &str,
+    ) {
         let failure = Failure {
-            message: "out of stock".to_string(),
+            message: message.to_string(),
             failure_type: "OutOfStock".to_string(),
             non_retryable,
             ..Default::default()
@@ -371,6 +389,31 @@ async fn a_failure_raised_as_non_retryable_is_not_retried() {
     }
     assert_eq!(engine.run_count().await, 2, "one run each, never retried");
 
+    engine.cleanup().await;
+}
+
+/// Whatever characters a workflow's failure holds, reported either way, the
+/// run fails with it: text Postgres cannot keep is kept with a replacement
+/// character instead.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn any_text_in_a_workflow_failure_is_recorded() {
+    let engine = Engine::new().await;
+    for by in [Report::Command, Report::Call] {
+        let run = engine.start(1).await;
+        let activation = engine.activation().await;
+        assert_eq!(activation.execution_id, run.execution_id);
+        engine
+            .fail_saying(&activation, by, true, MEANT, "bad input: a\0b")
+            .await;
+        let failed = engine.run(&run.execution_id).await;
+        assert_eq!(failed.status, "failed", "{by:?}");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("bad input: a\u{FFFD}b"),
+            "{by:?}"
+        );
+    }
     engine.cleanup().await;
 }
 

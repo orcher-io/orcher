@@ -11,6 +11,8 @@ pub mod auth_layer;
 /// gRPC service implementations (servers)
 pub mod services;
 
+pub mod keepable;
+
 /// The engine's gRPC connections and the calls on each, so one left holding
 /// only calls given up on can be closed.
 pub mod connections;

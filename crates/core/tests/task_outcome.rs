@@ -317,6 +317,42 @@ async fn a_task_failure_is_recorded_whole_and_once() {
     engine.cleanup(&[id]).await;
 }
 
+/// Whatever characters a task's failure holds, it is recorded: text
+/// Postgres cannot keep is kept with a replacement character instead.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn any_text_in_a_task_failure_is_recorded() {
+    let engine = Engine::new().await;
+    let (id, execution_id) = engine.claimed_workflow("task-failure-text").await;
+    let task_id = "flaky_0";
+    let token = started_task(&engine, id, &execution_id, task_id).await;
+    let mut report = fail_request(&token);
+    let failure = report.get_mut().failure.as_mut().unwrap();
+    failure.message = "bad input: a\0b".to_string();
+    failure.stack_trace = "at \0".to_string();
+    failure.failure_type = "Bad\0".to_string();
+
+    engine
+        .service
+        .fail_task_execution(report)
+        .await
+        .expect("report the failure");
+    assert_eq!(count(&engine.pool, FAILED, id, task_id).await, 1);
+    assert_eq!(count(&engine.pool, TASK_FAILED, id, task_id).await, 1);
+    let recorded: String = sqlx::query_scalar(
+        "SELECT error_message FROM task_executions \
+         WHERE workflow_id = $1 AND task_id = $2 AND status = 'failed'",
+    )
+    .bind(id)
+    .bind(task_id)
+    .fetch_one(&engine.pool)
+    .await
+    .expect("the failed attempt");
+    assert_eq!(recorded, "bad input: a\u{FFFD}b");
+
+    engine.cleanup(&[id]).await;
+}
+
 #[tokio::test]
 #[ignore] // Requires PostgreSQL
 async fn a_task_cancellation_is_recorded() {

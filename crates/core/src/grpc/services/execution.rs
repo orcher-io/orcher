@@ -4714,6 +4714,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CompleteWorkflowExecutionRequest>,
     ) -> Result<Response<CompleteWorkflowExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::workflow_completion(request.get_mut());
         authorize_op(
             &request,
             ServiceOperation::CompleteWorkflowStep,
@@ -4801,6 +4804,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<FailWorkflowExecutionRequest>,
     ) -> Result<Response<FailWorkflowExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::workflow_failure(request.get_mut());
         authorize_op(
             &request,
             ServiceOperation::FailWorkflowStep,
@@ -5459,6 +5465,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CompleteTaskExecutionRequest>,
     ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::task_completion(request.get_mut());
         // Applied on a task of its own: see `AppliedApart`.
         if request.extensions().get::<AppliedApart>().is_none() {
             if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
@@ -5870,6 +5879,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<FailTaskExecutionRequest>,
     ) -> Result<Response<FailTaskExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::task_failure(request.get_mut());
         // Applied on a task of its own: see `AppliedApart`.
         if request.extensions().get::<AppliedApart>().is_none() {
             if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
@@ -6291,6 +6303,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CancelTaskExecutionRequest>,
     ) -> Result<Response<CancelTaskExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::task_cancellation(request.get_mut());
         // Applied on a task of its own: see `AppliedApart`.
         if request.extensions().get::<AppliedApart>().is_none() {
             if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
@@ -6594,6 +6609,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<AppendRunStreamRequest>,
     ) -> Result<Response<AppendRunStreamResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::stream_appends(request.get_mut());
         use orcher_storage::repositories::domains::workflow_execution::{
             AppendOutcome, StreamAppend, StreamWriter,
         };
@@ -6936,6 +6954,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<RespondUpdateTaskRequest>,
     ) -> Result<Response<RespondUpdateTaskResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::update_answers(request.get_mut());
         authorize_op(
             &request,
             ServiceOperation::UpdateWorkflow,

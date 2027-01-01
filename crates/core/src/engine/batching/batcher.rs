@@ -386,7 +386,9 @@ impl WriteBatcher {
                     op.execution_id.clone(),
                     op.event_id,
                     op.event_type.clone(),
-                    op.payload.clone(),
+                    // As Postgres can keep it: a NUL in the worker's text would
+                    // have the whole batch refused.
+                    orcher_common::storable::json(&op.payload).into_owned(),
                     op.timestamp,
                 ));
             }

@@ -2589,7 +2589,7 @@ async fn insert_new_run(
     )
     .bind(created.id.as_uuid().to_string())
     .bind(&created.execution_id)
-    .bind(&execution.parameters)
+    .bind(orcher_common::storable::json(&execution.parameters).as_ref())
     .execute(&mut **tx)
     .await
     .map_err(|e| {
