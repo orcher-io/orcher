@@ -648,6 +648,10 @@ pub mod sql {
         /// time, for the turns the retry sweep takes between organizations.
         pub const V139_RETRY_SWEEP_BY_ORGANIZATION: &str =
             include_str!("sql/postgres/V139__retry_sweep_by_organization.sql");
+
+        /// V140 — which engine each worker process has a connection open to.
+        pub const V140_WORKER_CONNECTIONS_PER_ENGINE: &str =
+            include_str!("sql/postgres/V140__worker_connections_per_engine.sql");
     }
 }
 
