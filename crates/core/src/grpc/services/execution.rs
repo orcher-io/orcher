@@ -4314,7 +4314,8 @@ impl ExecutionServiceTrait for ExecutionService {
                 // may not, such as a poll relayed here already, ends with no
                 // work, and the worker polls again through its balancer rather
                 // than wait here for runs this engine cannot claim.
-                tokio::spawn(async move {
+                let transport = orcher_monitoring::metrics::polling::Transport::current();
+                tokio::spawn(orcher_monitoring::metrics::polling::over(transport, async move {
                     let result = polling_manager
                         .poll_execution_or_relay(poll_request, polled_tx.closed())
                         .await;
@@ -4327,7 +4328,7 @@ impl ExecutionServiceTrait for ExecutionService {
                             )
                             .await;
                     }
-                });
+                }));
             }
             let poll_response = polled
                 .await
@@ -4848,10 +4849,19 @@ impl ExecutionServiceTrait for ExecutionService {
         // released whether or not anyone still waits for the answer; a worker
         // that sends it again is told it was applied.
         match self.this.get().and_then(std::sync::Weak::upgrade) {
-            Some(this) => tokio::spawn(async move {
-                this.apply_workflow_completion(req, metadata, caller, receive_limit, received_at)
+            Some(this) => tokio::spawn(orcher_monitoring::metrics::polling::over(
+                orcher_monitoring::metrics::polling::Transport::current(),
+                async move {
+                    this.apply_workflow_completion(
+                        req,
+                        metadata,
+                        caller,
+                        receive_limit,
+                        received_at,
+                    )
                     .await
-            })
+                },
+            ))
             .await
             .map_err(|e| Status::internal(format!("The completion could not be applied: {e}")))?,
             None => {
