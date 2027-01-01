@@ -637,6 +637,11 @@ pub mod sql {
         /// them.
         pub const V137_ACTOR_OPERATIONS_BY_ORGANIZATION: &str =
             include_str!("sql/postgres/V137__actor_operations_by_organization.sql");
+
+        /// V139 — scheduled task retries indexed by organization, then due
+        /// time, for the turns the retry sweep takes between organizations.
+        pub const V139_RETRY_SWEEP_BY_ORGANIZATION: &str =
+            include_str!("sql/postgres/V139__retry_sweep_by_organization.sql");
     }
 }
 

@@ -32,6 +32,75 @@ const FINISHED_WORKFLOW_STATUSES: &[&str] = &[
 /// lock, just a way of not re-reading the same head of the queue every tick
 /// while the rest of the backlog goes unseen.
 const RETRY_DISPATCH_LEASE_SECS: i64 = 30;
+
+/// At most how many ready retries one sweep hands out.
+pub const SWEEP_BUDGET: usize = 100;
+
+/// At most how many organizations one sweep lists on each database. With
+/// more, the next sweep lists the ones after.
+pub const SWEEP_ORGANIZATIONS: usize = 100;
+
+/// The budget shared out between `listed`, each an organization with its
+/// ready retries on a database: one retry each in turn, until the budget or
+/// the retries run out. An organization's shares on several databases count
+/// together, so it gets no more turns for spreading over more of them.
+fn shares_in_turns(listed: &[(usize, String, usize)]) -> Vec<usize> {
+    let mut shares = vec![0usize; listed.len()];
+    let mut left = SWEEP_BUDGET;
+    // Each organization's entries, in the order they were listed.
+    let mut organizations: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (i, (_, organization, _)) in listed.iter().enumerate() {
+        match organizations.iter_mut().find(|(o, _)| *o == organization) {
+            Some((_, entries)) => entries.push(i),
+            None => organizations.push((organization, vec![i])),
+        }
+    }
+    while left > 0 {
+        let mut any = false;
+        for (_, entries) in &organizations {
+            if left == 0 {
+                break;
+            }
+            // This organization's first database with retries not yet shared.
+            if let Some(&i) = entries.iter().find(|&&i| shares[i] < listed[i].2) {
+                shares[i] += 1;
+                left -= 1;
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    shares
+}
+
+/// A transaction on `pool` whose reads of one organization's retries walk
+/// the sweep index in due order and stop at their limit. A bitmap scan would
+/// read every one of the organization's index entries first, and the
+/// planner picks one when it takes the table for small, as a plan made on
+/// an empty table does: one organization's backlog would then be read whole
+/// on every sweep.
+async fn read_in_index_order(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL enable_bitmapscan = off")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// A database's place, to keep where the sweep's list goes on there.
+fn pool_place(pool: &PgPool) -> String {
+    let options = pool.connect_options();
+    format!(
+        "{}:{}/{}",
+        options.get_host(),
+        options.get_port(),
+        options.get_database().unwrap_or_default()
+    )
+}
 /// Service for scheduling task retries and managing retry lifecycle
 #[derive(Debug, Clone)]
 pub struct TaskRetryScheduler {
@@ -44,6 +113,8 @@ pub struct TaskRetryScheduler {
     /// The shards this engine owns: its periodic sweeps read only their
     /// databases. Unset ⇒ every database.
     claim_scope: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn ClaimScope>>>,
+    /// Where the retry sweep's list of organizations goes on, by database.
+    sweep_after: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl TaskRetryScheduler {
@@ -54,6 +125,7 @@ impl TaskRetryScheduler {
             evaluator: RetryPolicyEvaluator::new(),
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
+            sweep_after: Default::default(),
         }
     }
 
@@ -64,6 +136,7 @@ impl TaskRetryScheduler {
             evaluator,
             shard_resolver: std::sync::Arc::new(std::sync::OnceLock::new()),
             claim_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
+            sweep_after: Default::default(),
         }
     }
 
@@ -528,32 +601,24 @@ impl TaskRetryScheduler {
         Ok(())
     }
 
-    /// Find all tasks ready for retry (scheduled time has passed).
+    /// Find tasks ready for retry (scheduled time has passed), at most
+    /// [`SWEEP_BUDGET`] of them, in turns by organization.
     ///
-    /// Keyed by status/time, not the routing id, so it scans every shard pool and
-    /// merges — a retry row lives on its workflow's shard. With no resolver this is a
-    /// single pool, identical to before.
+    /// Keyed by status/time, not the routing id, so it reads every shard pool
+    /// this engine owns — a retry row lives on its workflow's shard. On each,
+    /// it lists up to [`SWEEP_ORGANIZATIONS`] organizations with scheduled
+    /// retries, one index probe each, starting after the last one the sweep
+    /// before listed, and counts each one's ready retries up to the budget.
+    /// The budget is then shared out between them, one retry each in turn,
+    /// and each organization's share is read, its earliest first. So one
+    /// organization's backlog delays only its own retries, and no sweep reads
+    /// more than the budget of one organization's rows.
     pub async fn find_ready_retries(&self) -> OrcherResult<Vec<TaskExecution>> {
-        let sql = format!(
-            r#"
-            -- The organization is the workflow's, as for a claim: the dispatch
-            -- made from this row is stamped with it, and a row from before
-            -- tasks were stamped carries none of its own.
-            SELECT id,
-                   COALESCE(
-                       (SELECT w.organization_id FROM workflow_executions w
-                        WHERE w.id = t.workflow_id),
-                       t.organization_id
-                   ) AS organization_id,
-                   task_id, task_type, workflow_id, execution_id,
-                   task_queue, namespace, service_identity, attempt_number, status,
-                   scheduled_at, started_at, completed_at, task_token,
-                   schedule_to_start_timeout_secs, start_to_close_timeout_secs,
-                   heartbeat_timeout_secs, input, result, error_message, error_type,
-                   error_details, retry_policy, headers, metadata,
-                   last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
-            FROM task_executions t
-            WHERE t.status = 'scheduled'
+        // A retry row's organization, as the sweep index has it: rows from
+        // before tasks were stamped with one share the empty one.
+        const KEY: &str = "COALESCE(t.organization_id::text, '')";
+        let ready = format!(
+            r#"t.status = 'scheduled'
               AND t.attempt_number > 1
               AND t.scheduled_at <= $1
               -- Skip what this sweep handed over recently.
@@ -572,11 +637,70 @@ impl TaskRetryScheduler {
                   WHERE w.id = t.workflow_id
                     AND w.status = ANY($3)
               )
-              AND {shard}
-            ORDER BY t.scheduled_at ASC
-            LIMIT 100
-            "#,
+              AND {shard}"#,
             shard = workflow_shard_predicate("t.workflow_id", 4),
+        );
+        let list = |after: bool| {
+            format!(
+                r#"
+            -- The organizations with scheduled retries, in the order of the
+            -- sweep index, one probe each whatever their backlogs; then each
+            -- one's ready retries, counted up to the budget.
+            WITH RECURSIVE organizations(organization, n) AS (
+                (SELECT {KEY}, 1 FROM task_executions t
+                 WHERE t.status = 'scheduled' AND t.attempt_number > 1 {after}
+                 ORDER BY {KEY} LIMIT 1)
+              UNION ALL
+                SELECT (SELECT {KEY} FROM task_executions t
+                        WHERE t.status = 'scheduled' AND t.attempt_number > 1
+                          AND {KEY} > o.organization
+                        ORDER BY {KEY} LIMIT 1),
+                       o.n + 1
+                FROM organizations o
+                WHERE o.organization IS NOT NULL AND o.n < $8
+            )
+            SELECT o.organization,
+                   (SELECT count(*) FROM (
+                        SELECT 1 FROM task_executions t
+                        WHERE {KEY} = o.organization AND {ready}
+                        ORDER BY t.scheduled_at
+                        LIMIT {SWEEP_BUDGET}) r)::int4
+            FROM organizations o
+            WHERE o.organization IS NOT NULL
+            "#,
+                after = if after {
+                    format!("AND {KEY} > $9")
+                } else {
+                    String::new()
+                },
+            )
+        };
+        let read = format!(
+            r#"
+            SELECT r.* FROM UNNEST($8::text[], $9::int4[]) AS o(organization, share)
+            CROSS JOIN LATERAL (
+                -- The organization is the workflow's, as for a claim: the
+                -- dispatch made from this row is stamped with it, and a row
+                -- from before tasks were stamped carries none of its own.
+                SELECT id,
+                       COALESCE(
+                           (SELECT w.organization_id FROM workflow_executions w
+                            WHERE w.id = t.workflow_id),
+                           t.organization_id
+                       ) AS organization_id,
+                       task_id, task_type, workflow_id, execution_id,
+                       task_queue, namespace, service_identity, attempt_number, status,
+                       scheduled_at, started_at, completed_at, task_token,
+                       schedule_to_start_timeout_secs, start_to_close_timeout_secs,
+                       heartbeat_timeout_secs, input, result, error_message, error_type,
+                       error_details, retry_policy, headers, metadata,
+                       last_heartbeat_at, heartbeat_details, created_at, updated_at, priority
+                FROM task_executions t
+                WHERE {KEY} = o.organization AND {ready}
+                ORDER BY t.scheduled_at
+                LIMIT o.share
+            ) r
+            "#
         );
         let now = Timestamptz::now();
         // How long a row waits before this sweep looks at it again. Long enough
@@ -585,13 +709,22 @@ impl TaskRetryScheduler {
         let lease_cutoff = now
             .checked_sub(jiff::SignedDuration::from_secs(RETRY_DISPATCH_LEASE_SECS))
             .unwrap_or(now);
-        let mut rows: Vec<TaskExecutionRow> = Vec::new();
         let ScopedPools {
             params: (los, his, min, max),
             pools,
         } = self.owned_scope();
-        for &pool in &pools {
-            let batch = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*sql))
+        let fail = |e: sqlx::Error| {
+            if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
+                error!("Failed to fetch ready retries: {}", e);
+            }
+            OrcherError::internal(format!("Failed to find ready retries: {}", e))
+        };
+        // Each database's organizations with ready retries, and how many.
+        let mut listed: Vec<(usize, String, usize)> = Vec::new();
+        for (p, &pool) in pools.iter().enumerate() {
+            let after = self.sweep_after(pool);
+            let sql = list(after.is_some());
+            let mut query = sqlx::query_as::<_, (String, i32)>(sqlx::AssertSqlSafe(&*sql))
                 .bind(now)
                 .bind(lease_cutoff)
                 .bind(FINISHED_WORKFLOW_STATUSES)
@@ -599,21 +732,79 @@ impl TaskRetryScheduler {
                 .bind(his.clone())
                 .bind(min)
                 .bind(max)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| {
-                    if !orcher_storage::sharding::database_health::count_if_down(&e.to_string()) {
-                        error!("Failed to fetch ready retries: {}", e);
-                    }
-                    OrcherError::internal(format!("Failed to find ready retries: {}", e))
-                })?;
+                .bind(SWEEP_ORGANIZATIONS as i32);
+            if let Some(after) = after {
+                query = query.bind(after);
+            }
+            let mut tx = read_in_index_order(pool).await.map_err(fail)?;
+            let organizations = query.fetch_all(&mut *tx).await.map_err(fail)?;
+            tx.commit().await.map_err(fail)?;
+            // A full list goes on after its last next time; a shorter one
+            // reached the end, so the next starts from the beginning.
+            let next = (organizations.len() >= SWEEP_ORGANIZATIONS)
+                .then(|| organizations.last().map(|(o, _)| o.clone()))
+                .flatten();
+            self.set_sweep_after(pool, next);
+            listed.extend(
+                organizations
+                    .into_iter()
+                    .filter(|(_, ready)| *ready > 0)
+                    .map(|(o, ready)| (p, o, ready as usize)),
+            );
+        }
+        let shares = shares_in_turns(&listed);
+        let mut rows: Vec<TaskExecutionRow> = Vec::new();
+        for (p, &pool) in pools.iter().enumerate() {
+            let (organizations, share): (Vec<String>, Vec<i32>) = listed
+                .iter()
+                .zip(&shares)
+                .filter(|((q, _, _), share)| *q == p && **share > 0)
+                .map(|((_, o, _), share)| (o.clone(), *share as i32))
+                .unzip();
+            if organizations.is_empty() {
+                continue;
+            }
+            let batch = sqlx::query_as::<_, TaskExecutionRow>(sqlx::AssertSqlSafe(&*read))
+                .bind(now)
+                .bind(lease_cutoff)
+                .bind(FINISHED_WORKFLOW_STATUSES)
+                .bind(los.clone())
+                .bind(his.clone())
+                .bind(min)
+                .bind(max)
+                .bind(organizations)
+                .bind(share);
+            let mut tx = read_in_index_order(pool).await.map_err(fail)?;
+            let batch = batch.fetch_all(&mut *tx).await.map_err(fail)?;
+            tx.commit().await.map_err(fail)?;
             rows.extend(batch);
         }
-        // Merge across shards: earliest-scheduled first, capped at the per-cycle budget.
+        // Merge across shards: earliest-scheduled first.
         rows.sort_by_key(|a| a.scheduled_at);
-        rows.truncate(100);
+        rows.truncate(SWEEP_BUDGET);
 
         Ok(rows.into_iter().map(TaskExecution::from).collect())
+    }
+
+    /// Where the retry sweep's list of organizations goes on, on `pool`:
+    /// after the last one the sweep before listed, or from the beginning.
+    fn sweep_after(&self, pool: &PgPool) -> Option<String> {
+        self.sweep_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&pool_place(pool))
+            .cloned()
+    }
+
+    fn set_sweep_after(&self, pool: &PgPool, after: Option<String>) {
+        let mut places = self
+            .sweep_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match after {
+            Some(after) => places.insert(pool_place(pool), after),
+            None => places.remove(&pool_place(pool)),
+        };
     }
 
     /// The retries among `due`, each a retry's id and its workflow's, whose
@@ -958,6 +1149,27 @@ fn renumbered(decision: RetryDecision, task: &TaskExecution) -> RetryDecision {
 
 #[cfg(test)]
 mod tests {
+
+    /// The sweep's budget goes one retry each in turn: an organization with
+    /// a large backlog gets what the others leave, and one spread over two
+    /// databases gets no more turns than one on a single database.
+    #[test]
+    fn the_sweep_budget_goes_in_turns_by_organization() {
+        let listed = vec![
+            (0, "busy".to_string(), 100),
+            (0, "few".to_string(), 3),
+            (0, "spread".to_string(), 100),
+            (1, "spread".to_string(), 100),
+        ];
+        let shares = shares_in_turns(&listed);
+        assert_eq!(shares.iter().sum::<usize>(), SWEEP_BUDGET);
+        assert_eq!(shares[1], 3, "the few are all taken");
+        assert_eq!(shares[0], 49);
+        assert_eq!(shares[2] + shares[3], 48, "spread counts as one");
+        assert_eq!(shares_in_turns(&[(0, "one".to_string(), 7)]), vec![7]);
+        assert!(shares_in_turns(&[]).is_empty());
+    }
+
     use super::*;
 
     #[test]
