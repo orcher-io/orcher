@@ -22,6 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use orcher_common::error::OrcherResult;
 use orcher_storage::schema::types::coordination::OutboxTaskType;
 use tracing::{debug, error, info, warn};
@@ -57,24 +58,80 @@ const DUE_GAP: Duration = Duration::from_millis(50);
 /// interval late.
 const DUE_TIMES_KEPT: usize = 10_000;
 
-/// Each due time's retries, as a retry's id and its workflow's.
-type DueTimes = std::collections::BTreeMap<tokio::time::Instant, Vec<(uuid::Uuid, uuid::Uuid)>>;
+/// Who a due retry takes its turn as, when more retries are due than one
+/// hand-out takes: its organization, its queue (namespace and name) and its
+/// task, whose attempts follow one another. The queue and the task are kept
+/// as hashes, for this engine's memory only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryTurn {
+    organization: Option<uuid::Uuid>,
+    queue: u64,
+    task: u64,
+}
+
+impl RetryTurn {
+    /// The turn of an attempt of the task `task_id` of the run `workflow_id`,
+    /// on the queue `task_queue` of `namespace`, for `organization`.
+    pub fn of(
+        organization: Option<uuid::Uuid>,
+        namespace: &str,
+        task_queue: &str,
+        workflow_id: uuid::Uuid,
+        task_id: &str,
+    ) -> Self {
+        fn hash(value: impl std::hash::Hash) -> u64 {
+            use std::hash::Hasher;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+        Self {
+            organization,
+            queue: hash((organization, namespace, task_queue)),
+            task: hash((workflow_id, task_id)),
+        }
+    }
+}
+
+/// A retry scheduled here: its id, its workflow's, and its turn.
+#[derive(Clone, Copy, Debug)]
+struct DueRetry {
+    id: uuid::Uuid,
+    workflow_id: uuid::Uuid,
+    turn: RetryTurn,
+}
+
+/// Each due time's retries.
+type DueTimes = std::collections::BTreeMap<tokio::time::Instant, Vec<DueRetry>>;
+
+/// The retries kept by their due times, how many there are, and when each
+/// task last had an attempt handed out here, for as long as that counts as
+/// recent.
+struct Kept {
+    due: DueTimes,
+    count: usize,
+    handed: std::collections::BTreeMap<u64, tokio::time::Instant>,
+}
 
 /// The retries scheduled on this engine, by the time each is due, not yet
 /// handed out; and the wake for the dispatcher when one is scheduled. A
 /// retry this engine did not schedule is found by its shard owner's
 /// regular sweep, which is also the backstop for these.
 struct RetryDue {
-    times: std::sync::Mutex<(DueTimes, usize)>,
+    times: std::sync::Mutex<Kept>,
     wake: tokio::sync::Notify,
 }
 
 static RETRY_DUE: RetryDue = RetryDue {
-    times: std::sync::Mutex::new((std::collections::BTreeMap::new(), 0)),
+    times: std::sync::Mutex::new(Kept {
+        due: std::collections::BTreeMap::new(),
+        count: 0,
+        handed: std::collections::BTreeMap::new(),
+    }),
     wake: tokio::sync::Notify::const_new(),
 };
 
-fn due_times() -> std::sync::MutexGuard<'static, (DueTimes, usize)> {
+fn due_times() -> std::sync::MutexGuard<'static, Kept> {
     RETRY_DUE
         .times
         .lock()
@@ -83,11 +140,13 @@ fn due_times() -> std::sync::MutexGuard<'static, (DueTimes, usize)> {
 
 /// Tell the dispatcher that the retry `id`, of the workflow `workflow_id`,
 /// is due at `at`, so that it hands it out then rather than at its shard
-/// owner's next sweep, up to a sweep interval later.
+/// owner's next sweep, up to a sweep interval later. `turn` says whose turn
+/// it takes when more are due than one hand-out takes.
 pub fn retry_due_at(
     at: orcher_common::types::time::Timestamptz,
     id: uuid::Uuid,
     workflow_id: uuid::Uuid,
+    turn: RetryTurn,
 ) {
     let wait = at
         .signed_duration_since(orcher_common::types::time::Timestamptz::now())
@@ -95,10 +154,10 @@ pub fn retry_due_at(
         .unwrap_or(Duration::ZERO);
     let due = tokio::time::Instant::now() + wait + DUE_MARGIN;
     let mut times = due_times();
-    if times.1 >= DUE_TIMES_KEPT {
+    if times.count >= DUE_TIMES_KEPT {
         // Full: keep the nearer ones, so that far-off retries never keep
         // out one due soon. The one let go is found by its owner's sweep.
-        let Some(mut last) = times.0.last_entry() else {
+        let Some(mut last) = times.due.last_entry() else {
             return;
         };
         if due >= *last.key() {
@@ -108,14 +167,18 @@ pub fn retry_due_at(
         if last.get().is_empty() {
             last.remove();
         }
-        times.1 -= 1;
+        times.count -= 1;
     }
     let earliest = times
-        .0
+        .due
         .first_key_value()
         .is_none_or(|(known, _)| due < *known);
-    times.0.entry(due).or_default().push((id, workflow_id));
-    times.1 += 1;
+    times.due.entry(due).or_default().push(DueRetry {
+        id,
+        workflow_id,
+        turn,
+    });
+    times.count += 1;
     drop(times);
     if earliest {
         RETRY_DUE.wake.notify_one();
@@ -126,32 +189,129 @@ pub fn retry_due_at(
 /// wait for the next, after the gap, with the regular sweep between.
 const DUE_PER_HAND_OUT: usize = 100;
 
-/// Take the retries whose due time has come, the earliest first, at most
-/// [`DUE_PER_HAND_OUT`] of them.
+/// At most how many retries of one hand-out or sweep are written at once.
+const DISPATCHES_AT_ONCE: usize = 8;
+
+/// How long after one of its attempts was handed out a task's next attempt
+/// goes behind every other due retry of its queue. A task that fails at once
+/// and asks to retry at once so takes no turn from those that waited for
+/// their backoff. Past this, it is back in line by its due time, so it is
+/// never held back for longer.
+const HANDED_RECENTLY: Duration = Duration::from_secs(1);
+
+/// Take the retries whose due time has come, at most [`DUE_PER_HAND_OUT`]
+/// of them. When no more have come, all of them go. Otherwise they go in
+/// [turns](in_turns), and the rest wait for the next hand-out, keeping their
+/// places.
 fn take_due() -> Vec<(uuid::Uuid, uuid::Uuid)> {
     let now = tokio::time::Instant::now();
     let mut times = due_times();
+    let not_yet = times.due.split_off(&(now + Duration::from_nanos(1)));
+    let come = std::mem::replace(&mut times.due, not_yet);
+    let waiting: Vec<(tokio::time::Instant, DueRetry)> = come
+        .into_iter()
+        .flat_map(|(at, retries)| retries.into_iter().map(move |retry| (at, retry)))
+        .collect();
+    let taken = if waiting.len() <= DUE_PER_HAND_OUT {
+        vec![true; waiting.len()]
+    } else {
+        in_turns(&waiting, &times.handed, now)
+    };
     let mut due = Vec::new();
-    while due.len() < DUE_PER_HAND_OUT {
-        let Some(mut first) = times.0.first_entry() else {
-            break;
-        };
-        if *first.key() > now {
-            break;
-        }
-        let ids = first.get_mut();
-        let take = (DUE_PER_HAND_OUT - due.len()).min(ids.len());
-        due.extend(ids.drain(..take));
-        if ids.is_empty() {
-            first.remove();
+    for ((at, retry), taken) in waiting.into_iter().zip(taken) {
+        if taken {
+            due.push(retry);
+        } else {
+            times.due.entry(at).or_default().push(retry);
         }
     }
-    times.1 -= due.len();
-    due
+    times.count -= due.len();
+    if times.handed.len() >= DUE_TIMES_KEPT {
+        times
+            .handed
+            .retain(|_, at| now.duration_since(*at) < HANDED_RECENTLY);
+        if times.handed.len() >= DUE_TIMES_KEPT {
+            times.handed.clear();
+        }
+    }
+    for retry in &due {
+        times.handed.insert(retry.turn.task, now);
+    }
+    due.into_iter()
+        .map(|retry| (retry.id, retry.workflow_id))
+        .collect()
+}
+
+/// Which of the retries `waiting`, all come and in due order, one hand-out
+/// takes: organizations take turns, one retry each; each organization's
+/// queues take turns within its own; and in each queue, the retries of
+/// tasks that had no attempt handed out [recently](HANDED_RECENTLY) go
+/// first, the earliest first, then the others. So one organization, or one
+/// queue, or tasks retrying with no backoff, delay only their own retries.
+fn in_turns(
+    waiting: &[(tokio::time::Instant, DueRetry)],
+    handed: &std::collections::BTreeMap<u64, tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Vec<bool> {
+    use std::collections::{HashMap, VecDeque};
+    let recent = |retry: &DueRetry| {
+        handed
+            .get(&retry.turn.task)
+            .is_some_and(|at| now.duration_since(*at) < HANDED_RECENTLY)
+    };
+    // Organizations and their queues in the order their first retry is met,
+    // those not recently handed first.
+    let mut organizations: Vec<Vec<VecDeque<usize>>> = Vec::new();
+    let mut organization_at: HashMap<Option<uuid::Uuid>, usize> = HashMap::new();
+    let mut queue_at: HashMap<u64, (usize, usize)> = HashMap::new();
+    for recently in [false, true] {
+        for (i, (_, retry)) in waiting.iter().enumerate() {
+            if recent(retry) != recently {
+                continue;
+            }
+            let (o, q) = *queue_at.entry(retry.turn.queue).or_insert_with(|| {
+                let o = *organization_at
+                    .entry(retry.turn.organization)
+                    .or_insert_with(|| {
+                        organizations.push(Vec::new());
+                        organizations.len() - 1
+                    });
+                organizations[o].push(VecDeque::new());
+                (o, organizations[o].len() - 1)
+            });
+            organizations[o][q].push_back(i);
+        }
+    }
+    let mut taken = vec![false; waiting.len()];
+    let mut left = DUE_PER_HAND_OUT;
+    let mut next_queue = vec![0usize; organizations.len()];
+    while left > 0 {
+        let mut any = false;
+        for (o, queues) in organizations.iter_mut().enumerate() {
+            if left == 0 {
+                break;
+            }
+            let count = queues.len();
+            for step in 0..count {
+                let q = (next_queue[o] + step) % count;
+                if let Some(i) = queues[q].pop_front() {
+                    taken[i] = true;
+                    left -= 1;
+                    any = true;
+                    next_queue[o] = (q + 1) % count;
+                    break;
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    taken
 }
 
 fn earliest_due() -> Option<tokio::time::Instant> {
-    due_times().0.first_key_value().map(|(due, _)| *due)
+    due_times().due.first_key_value().map(|(due, _)| *due)
 }
 
 /// Polls for task retries whose backoff has elapsed and dispatches them to workers.
@@ -242,50 +402,57 @@ impl TaskRetryDispatcher {
         }
         debug!(count = ready.len(), "Dispatching ready task retries");
 
-        for t in ready {
-            // The same payload the initial attempt is dispatched with, so the task
-            // poller can both match (task_queue/namespace) and rebuild (task_type/input/
-            // timeouts/retry_policy) the task. `attempt_number` makes the outbox idempotency
-            // key distinct from the original dispatch and from other attempts.
-            let payload = WorkflowCoordinator::task_dispatch_payload(&t);
+        // Several at once, so that a hand-out takes about as long as its
+        // slowest few writes rather than all of them one after another:
+        // the retries behind it wait that much less.
+        futures::stream::iter(ready)
+            .for_each_concurrent(DISPATCHES_AT_ONCE, |t| self.dispatch_one(t))
+            .await;
+        Ok(())
+    }
 
-            match self
-                .coordinator
-                .dispatch_task(
-                    t.workflow_id.as_uuid(),
-                    OutboxTaskType::DispatchTask,
-                    payload,
-                )
-                .await
-            {
-                Ok(_) => {
-                    // Record the hand-over so the next sweep can move past this
-                    // row and see the rest of the backlog. Without it the same
-                    // hundred rows are re-read every tick and anything newer
-                    // never gets dispatched at all.
-                    if let Err(e) = self.scheduler.mark_dispatched(&t).await {
-                        warn!(
-                            task_id = %t.task_id,
-                            error = %e,
-                            "Dispatched the retry but could not record it; the next \
-                             sweep will consider this row again"
-                        );
-                    }
-                    info!(
+    async fn dispatch_one(&self, t: orcher_storage::schema::types::execution::TaskExecution) {
+        // The same payload the initial attempt is dispatched with, so the task
+        // poller can both match (task_queue/namespace) and rebuild (task_type/input/
+        // timeouts/retry_policy) the task. `attempt_number` makes the outbox idempotency
+        // key distinct from the original dispatch and from other attempts.
+        let payload = WorkflowCoordinator::task_dispatch_payload(&t);
+
+        match self
+            .coordinator
+            .dispatch_task(
+                t.workflow_id.as_uuid(),
+                OutboxTaskType::DispatchTask,
+                payload,
+            )
+            .await
+        {
+            Ok(_) => {
+                // Record the hand-over so the next sweep can move past this
+                // row and see the rest of the backlog. Without it the same
+                // hundred rows are re-read every tick and anything newer
+                // never gets dispatched at all.
+                if let Err(e) = self.scheduler.mark_dispatched(&t).await {
+                    warn!(
                         task_id = %t.task_id,
-                        attempt = t.attempt_number,
-                        "Dispatched task retry to worker"
-                    )
+                        error = %e,
+                        "Dispatched the retry but could not record it; the next \
+                         sweep will consider this row again"
+                    );
                 }
-                Err(e) => error!(
+                info!(
                     task_id = %t.task_id,
                     attempt = t.attempt_number,
-                    error = %e,
-                    "Failed to dispatch task retry"
-                ),
+                    "Dispatched task retry to worker"
+                )
             }
+            Err(e) => error!(
+                task_id = %t.task_id,
+                attempt = t.attempt_number,
+                error = %e,
+                "Failed to dispatch task retry"
+            ),
         }
-        Ok(())
     }
 
     /// Dispatch every first attempt that was scheduled and never dispatched.
@@ -334,6 +501,38 @@ mod tests {
     /// the whole process.
     static USES_THE_DUE_TIMES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// The turn of a task of its own, on one queue with no organization.
+    fn a_turn() -> RetryTurn {
+        on(None, "work", uuid::Uuid::new_v4())
+    }
+
+    /// The turn of the task of the run `workflow_id` on `queue` for
+    /// `organization`.
+    fn on(organization: Option<uuid::Uuid>, queue: &str, workflow_id: uuid::Uuid) -> RetryTurn {
+        RetryTurn::of(organization, "default", queue, workflow_id, "step-1")
+    }
+
+    /// Forget every kept retry and every hand-out.
+    fn clear() {
+        let mut times = due_times();
+        times.due.clear();
+        times.count = 0;
+        times.handed.clear();
+    }
+
+    /// Schedule `count` retries due now, each of the task `turn` gives, and
+    /// return their ids.
+    fn due_now(count: usize, turn: impl Fn(usize) -> RetryTurn) -> Vec<uuid::Uuid> {
+        let now = Timestamptz::now();
+        (0..count)
+            .map(|i| {
+                let id = uuid::Uuid::new_v4();
+                retry_due_at(now, id, id, turn(i));
+                id
+            })
+            .collect()
+    }
+
     /// A retry scheduled here is handed out when it comes due, not at the
     /// next regular sweep: each is kept by its due time until that has come,
     /// the earliest first, and an earlier one wakes the dispatcher.
@@ -347,11 +546,11 @@ mod tests {
         };
         let [a, b, c] = [(); 3].map(|_| (uuid::Uuid::new_v4(), uuid::Uuid::new_v4()));
         let started = tokio::time::Instant::now();
-        retry_due_at(in_ms(400), a.0, a.1);
+        retry_due_at(in_ms(400), a.0, a.1, a_turn());
         let woken = tokio::time::timeout(Duration::from_millis(50), RETRY_DUE.wake.notified());
-        retry_due_at(in_ms(150), b.0, b.1);
+        retry_due_at(in_ms(150), b.0, b.1, a_turn());
         assert!(woken.await.is_ok(), "an earlier retry wakes the dispatcher");
-        retry_due_at(in_ms(300), c.0, c.1);
+        retry_due_at(in_ms(300), c.0, c.1, a_turn());
 
         let first = earliest_due().expect("a due time");
         let after = first - started;
@@ -369,7 +568,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(take_due(), vec![c, a]);
         assert!(earliest_due().is_none(), "all have come");
-        assert_eq!(due_times().1, 0);
+        assert_eq!(due_times().count, 0);
     }
 
     /// With the set full of far-off retries, one due soon still takes a
@@ -383,31 +582,37 @@ mod tests {
                 .unwrap()
         };
         let _ = take_due();
-        due_times().0.clear();
-        due_times().1 = 0;
+        clear();
         for i in 0..DUE_TIMES_KEPT {
             retry_due_at(
                 at(3_600 + i as i64),
                 uuid::Uuid::new_v4(),
                 uuid::Uuid::new_v4(),
+                a_turn(),
             );
         }
-        let latest = *due_times().0.last_key_value().unwrap().0;
+        let latest = *due_times().due.last_key_value().unwrap().0;
         let later = uuid::Uuid::new_v4();
-        retry_due_at(at(90_000), later, later);
-        assert_eq!(due_times().1, DUE_TIMES_KEPT, "a later one is not kept");
+        retry_due_at(at(90_000), later, later, a_turn());
+        assert_eq!(due_times().count, DUE_TIMES_KEPT, "a later one is not kept");
 
         let near = uuid::Uuid::new_v4();
         let woken = tokio::time::timeout(Duration::from_millis(50), RETRY_DUE.wake.notified());
-        retry_due_at(at(1), near, near);
+        retry_due_at(at(1), near, near, a_turn());
         assert!(woken.await.is_ok(), "a near one wakes the dispatcher");
         let times = due_times();
-        assert_eq!(times.1, DUE_TIMES_KEPT);
-        assert_eq!(times.0.first_key_value().unwrap().1, &vec![(near, near)]);
-        assert!(!times.0.contains_key(&latest), "the latest is let go");
+        assert_eq!(times.count, DUE_TIMES_KEPT);
+        let first = times.due.first_key_value().unwrap().1;
+        assert_eq!(
+            first
+                .iter()
+                .map(|r| (r.id, r.workflow_id))
+                .collect::<Vec<_>>(),
+            vec![(near, near)]
+        );
+        assert!(!times.due.contains_key(&latest), "the latest is let go");
         drop(times);
-        due_times().0.clear();
-        due_times().1 = 0;
+        clear();
     }
 
     /// Many retries due at once are taken a hundred at a time, the earliest
@@ -419,11 +624,108 @@ mod tests {
         let now = Timestamptz::now();
         for _ in 0..250 {
             let id = uuid::Uuid::new_v4();
-            retry_due_at(now, id, id);
+            retry_due_at(now, id, id, a_turn());
         }
         tokio::time::sleep(DUE_MARGIN * 2).await;
         let sizes: Vec<usize> = (0..4).map(|_| take_due().len()).collect();
         assert_eq!(sizes, [100, 100, 50, 0]);
-        assert_eq!(due_times().1, 0);
+        assert_eq!(due_times().count, 0);
+    }
+
+    /// With more due than one hand-out takes, a retry of a task that just
+    /// had an attempt handed out goes behind the retries of its queue that
+    /// waited for their backoff: 200 tasks retrying with no backoff delay
+    /// only each other, by one hand-out at most.
+    #[tokio::test]
+    async fn tasks_retrying_at_once_go_behind_those_that_waited() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
+        clear();
+        let hot: Vec<uuid::Uuid> = (0..200).map(|_| uuid::Uuid::new_v4()).collect();
+        due_now(200, |i| on(None, "work", hot[i]));
+        tokio::time::sleep(DUE_MARGIN * 2).await;
+        assert_eq!(take_due().len(), 100);
+        assert_eq!(take_due().len(), 100);
+
+        // Each failed at once and is due again; then five that waited.
+        due_now(200, |i| on(None, "work", hot[i]));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let waited = due_now(5, |_| a_turn());
+        tokio::time::sleep(DUE_MARGIN * 2).await;
+        let first = take_due();
+        assert_eq!(first.len(), 100);
+        for id in &waited {
+            assert!(first.iter().any(|(taken, _)| taken == id), "{id} waits");
+        }
+        assert_eq!(take_due().len(), 100);
+        assert_eq!(take_due().len(), 5);
+        assert_eq!(due_times().count, 0);
+        clear();
+    }
+
+    /// A retry held back for a task's recent hand-out is back in line by
+    /// its due time once that hand-out is no longer recent, so a busy queue
+    /// holds it back no longer than that.
+    #[tokio::test]
+    async fn a_held_back_retry_is_back_in_line_after_a_while() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
+        clear();
+        let hot = uuid::Uuid::new_v4();
+        let held = due_now(1, |_| on(None, "work", hot))[0];
+        tokio::time::sleep(DUE_MARGIN * 2).await;
+        assert_eq!(take_due().len(), 1);
+        due_times().handed.insert(
+            on(None, "work", hot).task,
+            tokio::time::Instant::now() - HANDED_RECENTLY,
+        );
+        let again = due_now(1, |_| on(None, "work", hot))[0];
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        due_now(150, |_| a_turn());
+        tokio::time::sleep(DUE_MARGIN * 2).await;
+        let first = take_due();
+        assert_ne!(held, again);
+        assert!(first.iter().any(|(id, _)| *id == again), "by its due time");
+        clear();
+    }
+
+    /// Organizations take turns: 300 retries of one come due before ten
+    /// of another, and the ten go in the first hand-out all the same.
+    #[tokio::test]
+    async fn organizations_take_turns() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
+        clear();
+        let (busy, other) = (Some(uuid::Uuid::new_v4()), Some(uuid::Uuid::new_v4()));
+        // The busy one also spreads its retries over 300 queues: each
+        // organization still has one turn.
+        due_now(300, |i| on(busy, &format!("q{i}"), uuid::Uuid::new_v4()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let others = due_now(10, |_| on(other, "work", uuid::Uuid::new_v4()));
+        tokio::time::sleep(DUE_MARGIN * 2).await;
+        let first = take_due();
+        assert_eq!(first.len(), 100);
+        for id in &others {
+            assert!(first.iter().any(|(taken, _)| taken == id), "{id} waits");
+        }
+        assert_eq!(take_due().len(), 100);
+        assert_eq!(take_due().len(), 100);
+        assert_eq!(take_due().len(), 10);
+        clear();
+    }
+
+    /// An organization's queues take turns within its own: a queue of 300
+    /// retries due first does not keep another's five back.
+    #[tokio::test]
+    async fn queues_of_one_organization_take_turns() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
+        clear();
+        let organization = Some(uuid::Uuid::new_v4());
+        due_now(300, |_| on(organization, "busy", uuid::Uuid::new_v4()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let others = due_now(5, |_| on(organization, "quiet", uuid::Uuid::new_v4()));
+        tokio::time::sleep(DUE_MARGIN * 2).await;
+        let first = take_due();
+        for id in &others {
+            assert!(first.iter().any(|(taken, _)| taken == id), "{id} waits");
+        }
+        clear();
     }
 }

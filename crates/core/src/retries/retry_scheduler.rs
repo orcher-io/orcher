@@ -398,6 +398,13 @@ impl TaskRetryScheduler {
             scheduled_at,
             new_task.id.as_uuid(),
             new_task.workflow_id.as_uuid(),
+            super::retry_dispatcher::RetryTurn::of(
+                new_task.organization_id,
+                &new_task.namespace,
+                &new_task.task_queue,
+                new_task.workflow_id.as_uuid(),
+                &new_task.task_id,
+            ),
         );
 
         info!(
