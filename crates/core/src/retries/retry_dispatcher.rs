@@ -104,13 +104,89 @@ struct DueRetry {
 /// Each due time's retries.
 type DueTimes = std::collections::BTreeMap<tokio::time::Instant, Vec<DueRetry>>;
 
-/// The retries kept by their due times, how many there are, and when each
-/// task last had an attempt handed out here, for as long as that counts as
-/// recent.
+/// The retries kept by their due times, how many there are, how many each
+/// organization has at each due time, and when each task last had an
+/// attempt handed out here, for as long as that counts as recent.
 struct Kept {
     due: DueTimes,
     count: usize,
+    organizations: std::collections::BTreeMap<Option<uuid::Uuid>, OrganizationKept>,
     handed: std::collections::BTreeMap<u64, tokio::time::Instant>,
+}
+
+/// How many retries one organization has kept, in all and by due time.
+#[derive(Default)]
+struct OrganizationKept {
+    count: usize,
+    at: std::collections::BTreeMap<tokio::time::Instant, usize>,
+}
+
+impl Kept {
+    /// Keep `retry`, due at `at`.
+    fn push(&mut self, at: tokio::time::Instant, retry: DueRetry) {
+        let organization = self
+            .organizations
+            .entry(retry.turn.organization)
+            .or_default();
+        organization.count += 1;
+        *organization.at.entry(at).or_default() += 1;
+        self.due.entry(at).or_default().push(retry);
+        self.count += 1;
+    }
+
+    /// Count `retry`, due at `at`, no longer kept.
+    fn forget(&mut self, at: tokio::time::Instant, retry: &DueRetry) {
+        let organization = retry.turn.organization;
+        let Some(kept) = self.organizations.get_mut(&organization) else {
+            return;
+        };
+        kept.count -= 1;
+        if let Some(count) = kept.at.get_mut(&at) {
+            *count -= 1;
+            if *count == 0 {
+                kept.at.remove(&at);
+            }
+        }
+        if kept.count == 0 {
+            self.organizations.remove(&organization);
+        }
+        self.count -= 1;
+    }
+
+    /// With every place taken, make one for a retry of `organization` due
+    /// at `due`: let go of the latest retry of the organization that keeps
+    /// the most, unless that is the newcomer's own and it is due no earlier,
+    /// when the newcomer is the one let go (false). So one organization
+    /// cannot keep another's retries out. The one let go is found by its
+    /// shard owner's regular sweep.
+    fn make_room(&mut self, due: tokio::time::Instant, organization: Option<uuid::Uuid>) -> bool {
+        let Some((most, latest)) = self
+            .organizations
+            .iter()
+            .max_by_key(|(_, kept)| kept.count)
+            .and_then(|(most, kept)| Some((*most, *kept.at.last_key_value()?.0)))
+        else {
+            return false;
+        };
+        if most == organization && due >= latest {
+            return false;
+        }
+        let Some(retries) = self.due.get_mut(&latest) else {
+            return false;
+        };
+        let Some(i) = retries
+            .iter()
+            .rposition(|retry| retry.turn.organization == most)
+        else {
+            return false;
+        };
+        let retry = retries.remove(i);
+        if retries.is_empty() {
+            self.due.remove(&latest);
+        }
+        self.forget(latest, &retry);
+        true
+    }
 }
 
 /// The retries scheduled on this engine, by the time each is due, not yet
@@ -126,6 +202,7 @@ static RETRY_DUE: RetryDue = RetryDue {
     times: std::sync::Mutex::new(Kept {
         due: std::collections::BTreeMap::new(),
         count: 0,
+        organizations: std::collections::BTreeMap::new(),
         handed: std::collections::BTreeMap::new(),
     }),
     wake: tokio::sync::Notify::const_new(),
@@ -154,31 +231,21 @@ pub fn retry_due_at(
         .unwrap_or(Duration::ZERO);
     let due = tokio::time::Instant::now() + wait + DUE_MARGIN;
     let mut times = due_times();
-    if times.count >= DUE_TIMES_KEPT {
-        // Full: keep the nearer ones, so that far-off retries never keep
-        // out one due soon. The one let go is found by its owner's sweep.
-        let Some(mut last) = times.due.last_entry() else {
-            return;
-        };
-        if due >= *last.key() {
-            return;
-        }
-        last.get_mut().pop();
-        if last.get().is_empty() {
-            last.remove();
-        }
-        times.count -= 1;
+    if times.count >= DUE_TIMES_KEPT && !times.make_room(due, turn.organization) {
+        return;
     }
     let earliest = times
         .due
         .first_key_value()
         .is_none_or(|(known, _)| due < *known);
-    times.due.entry(due).or_default().push(DueRetry {
-        id,
-        workflow_id,
-        turn,
-    });
-    times.count += 1;
+    times.push(
+        due,
+        DueRetry {
+            id,
+            workflow_id,
+            turn,
+        },
+    );
     drop(times);
     if earliest {
         RETRY_DUE.wake.notify_one();
@@ -212,6 +279,9 @@ fn take_due() -> Vec<(uuid::Uuid, uuid::Uuid)> {
         .into_iter()
         .flat_map(|(at, retries)| retries.into_iter().map(move |retry| (at, retry)))
         .collect();
+    for (at, retry) in &waiting {
+        times.forget(*at, retry);
+    }
     let taken = if waiting.len() <= DUE_PER_HAND_OUT {
         vec![true; waiting.len()]
     } else {
@@ -222,10 +292,9 @@ fn take_due() -> Vec<(uuid::Uuid, uuid::Uuid)> {
         if taken {
             due.push(retry);
         } else {
-            times.due.entry(at).or_default().push(retry);
+            times.push(at, retry);
         }
     }
-    times.count -= due.len();
     if times.handed.len() >= DUE_TIMES_KEPT {
         times
             .handed
@@ -263,22 +332,26 @@ fn in_turns(
     // those not recently handed first.
     let mut organizations: Vec<Vec<VecDeque<usize>>> = Vec::new();
     let mut organization_at: HashMap<Option<uuid::Uuid>, usize> = HashMap::new();
-    let mut queue_at: HashMap<u64, (usize, usize)> = HashMap::new();
+    // By organization and queue: the queue's hash alone could match another
+    // organization's, whose names its callers choose.
+    let mut queue_at: HashMap<(Option<uuid::Uuid>, u64), (usize, usize)> = HashMap::new();
     for recently in [false, true] {
         for (i, (_, retry)) in waiting.iter().enumerate() {
             if recent(retry) != recently {
                 continue;
             }
-            let (o, q) = *queue_at.entry(retry.turn.queue).or_insert_with(|| {
-                let o = *organization_at
-                    .entry(retry.turn.organization)
-                    .or_insert_with(|| {
-                        organizations.push(Vec::new());
-                        organizations.len() - 1
-                    });
-                organizations[o].push(VecDeque::new());
-                (o, organizations[o].len() - 1)
-            });
+            let (o, q) = *queue_at
+                .entry((retry.turn.organization, retry.turn.queue))
+                .or_insert_with(|| {
+                    let o = *organization_at
+                        .entry(retry.turn.organization)
+                        .or_insert_with(|| {
+                            organizations.push(Vec::new());
+                            organizations.len() - 1
+                        });
+                    organizations[o].push(VecDeque::new());
+                    (o, organizations[o].len() - 1)
+                });
             organizations[o][q].push_back(i);
         }
     }
@@ -517,6 +590,7 @@ mod tests {
         let mut times = due_times();
         times.due.clear();
         times.count = 0;
+        times.organizations.clear();
         times.handed.clear();
     }
 
@@ -726,6 +800,44 @@ mod tests {
         for id in &others {
             assert!(first.iter().any(|(taken, _)| taken == id), "{id} waits");
         }
+        clear();
+    }
+    /// With the set full of one organization's retries, another's retry,
+    /// even one due later, takes a place in place of the first one's latest.
+    #[tokio::test]
+    async fn one_organization_does_not_keep_anothers_retries_out() {
+        let _turn = USES_THE_DUE_TIMES.lock().await;
+        clear();
+        let at = |secs: i64| {
+            Timestamptz::now()
+                .checked_add(jiff::SignedDuration::from_secs(secs))
+                .unwrap()
+        };
+        let (busy, other) = (Some(uuid::Uuid::new_v4()), Some(uuid::Uuid::new_v4()));
+        for i in 0..DUE_TIMES_KEPT {
+            let id = uuid::Uuid::new_v4();
+            retry_due_at(at(60 + i as i64), id, id, on(busy, "work", id));
+        }
+        let own_later = uuid::Uuid::new_v4();
+        retry_due_at(
+            at(90_000),
+            own_later,
+            own_later,
+            on(busy, "work", own_later),
+        );
+        let theirs = uuid::Uuid::new_v4();
+        retry_due_at(at(90_000), theirs, theirs, on(other, "work", theirs));
+        let times = due_times();
+        assert_eq!(times.count, DUE_TIMES_KEPT);
+        let kept: Vec<uuid::Uuid> = times.due.values().flatten().map(|r| r.id).collect();
+        assert!(kept.contains(&theirs), "the other's retry is kept");
+        assert!(
+            !kept.contains(&own_later),
+            "the busy one's later one is not"
+        );
+        assert_eq!(times.organizations[&busy].count, DUE_TIMES_KEPT - 1);
+        assert_eq!(times.organizations[&other].count, 1);
+        drop(times);
         clear();
     }
 }
