@@ -505,6 +505,11 @@ pub(crate) trait Delivery: Send + Sync + 'static {
     /// else keeping it connected, what it holds is released after the
     /// disconnect grace rather than at its timeouts.
     fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {}
+
+    /// Another engine claimed work for the session's worker process, which
+    /// is handed on to it now: the process is seen now. That engine does not
+    /// count what this one relays.
+    fn handed_work(&self, _caller: &Caller, _hello: &SessionHello) {}
 }
 
 /// The engine's services, as a session uses them.
@@ -1002,6 +1007,14 @@ impl Delivery for Engine {
             &hello.identity,
             connection,
         )
+    }
+
+    fn handed_work(&self, caller: &Caller, hello: &SessionHello) {
+        self.execution.worker_liveness().handed_work_to(
+            caller.organization_id(),
+            &hello.namespace,
+            &hello.worker_instance_id,
+        );
     }
 
     fn cut_off(&self, caller: &Caller, hello: &SessionHello) {
@@ -1860,6 +1873,7 @@ impl Shared {
             };
             let pushed = match answer {
                 Some(Ok(item)) if !item.execution_id.is_empty() => {
+                    self.delivery.handed_work(&self.caller, &self.hello);
                     busy.send_replace(true);
                     self.push_activations(&ledger, vec![item]).await
                 }

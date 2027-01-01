@@ -46,6 +46,8 @@ struct Fake {
     drained: Mutex<bool>,
     /// Sessions ended because their credential no longer held.
     cut_off: Mutex<usize>,
+    /// How many times work another engine claimed was handed on.
+    handed_from_elsewhere: std::sync::atomic::AtomicUsize,
     deregistered: Notify,
     deregistrations: Mutex<Vec<String>>,
     /// The queue of every registration.
@@ -110,6 +112,7 @@ impl Default for Fake {
             handled: Default::default(),
             drained: Default::default(),
             cut_off: Default::default(),
+            handed_from_elsewhere: Default::default(),
             deregistered: Default::default(),
             deregistrations: Default::default(),
             registered_queues: Default::default(),
@@ -391,6 +394,11 @@ impl Delivery for Fake {
 
     fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {
         *self.cut_off.lock().unwrap() += 1;
+    }
+
+    fn handed_work(&self, _caller: &Caller, _hello: &SessionHello) {
+        self.handed_from_elsewhere
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn tasks_started_before(
@@ -2056,6 +2064,52 @@ async fn a_session_asks_other_engines_for_a_bounded_number_of_queues() {
     assert_eq!(
         fake.queues_asked_elsewhere.lock().unwrap().len(),
         QUEUES_ASKED_ELSEWHERE
+    );
+}
+
+/// A run another engine claims for the session is a sighting of its worker
+/// process here, where the session is, as it is handed on: that engine does
+/// not count polls relayed to it. Its empty answers are not.
+#[tokio::test]
+async fn a_run_claimed_elsewhere_is_a_sighting_here() {
+    let fake = Arc::new(Fake::default());
+    fake.elsewhere.lock().unwrap().insert(
+        "node-b".to_string(),
+        VecDeque::from([PollWorkflowExecutionResponse {
+            execution_id: "there".into(),
+            task_queue: "orders".into(),
+            ..Default::default()
+        }]),
+    );
+    let client = serve(Arc::clone(&fake)).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 4,
+            ..Default::default()
+        }])
+        .await;
+    let pushed = tokio::time::timeout(Duration::from_secs(5), worker.receive.next())
+        .await
+        .expect("the run is pushed");
+    assert!(
+        matches!(
+            &pushed,
+            Some(Ok(EngineMessage {
+                message: Some(engine_message::Message::Activation(a)),
+                ..
+            })) if a.execution_id == "there"
+        ),
+        "{pushed:?}"
+    );
+    // Empty answers go on meanwhile, and are not counted.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fake.handed_from_elsewhere
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
     );
 }
 

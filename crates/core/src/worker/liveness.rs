@@ -351,6 +351,28 @@ impl WorkerLiveness {
         }
     }
 
+    /// As [`PollPresence::handed_work`], for work another engine claimed for
+    /// the process, as it is handed on here: what this engine relays is not
+    /// counted there, so what the process claims there is judged by this.
+    pub fn handed_work_to(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+    ) {
+        let Some(instance) = tracked_instance(worker_instance_id) else {
+            return;
+        };
+        let key = Key {
+            organization_id: organization_id.unwrap_or_else(Uuid::nil),
+            namespace: namespace.to_string(),
+            instance: instance.to_string(),
+        };
+        if let Some(mut sighting) = self.seen.get_mut(&key) {
+            sighting.last = Instant::now();
+        }
+    }
+
     /// `worker_instance_id`, polling for `organization_id` in `namespace`, was
     /// cut off over the connection from `peer`, which stays open: the
     /// credential it used there no longer holds, so nothing it sends there

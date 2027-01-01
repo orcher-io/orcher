@@ -283,6 +283,8 @@ struct Process {
     /// The peer address its polls come over, as the server reports a TCP
     /// connection's; none for polls over no connection the engine watches.
     connection: Option<std::net::SocketAddr>,
+    /// The engine that relayed its polls, for polls another engine relayed.
+    relayed_by: Option<&'static str>,
 }
 
 fn process(organization: Option<Uuid>) -> Process {
@@ -292,6 +294,7 @@ fn process(organization: Option<Uuid>) -> Process {
         instance: Uuid::new_v4().to_string(),
         organization,
         connection: None,
+        relayed_by: None,
     }
 }
 
@@ -325,6 +328,12 @@ async fn poll(
         worker_instance_id: process.instance.clone(),
         ..Default::default()
     });
+    if let Some(node) = process.relayed_by {
+        request.metadata_mut().insert(
+            orcher_core::grpc::forward::FORWARDED_BY_HEADER,
+            node.parse().unwrap(),
+        );
+    }
     if let Some(peer) = process.connection {
         request
             .extensions_mut()
@@ -1070,6 +1079,7 @@ async fn a_killed_worker_whose_relayed_polls_end_later_is_released_within_the_gr
     // connection, not its own.
     let mut relayed = a.clone();
     relayed.connection = None;
+    relayed.relayed_by = Some("node-a");
     let relays = keep_polling(second.service.clone(), task_queue.clone(), relayed);
     first.warmed_up().await;
     second.warmed_up().await;
@@ -1124,6 +1134,84 @@ async fn engine_finish(
         ))
         .await
         .expect("the second worker finishes the workflow");
+}
+
+/// A poll relayed to another engine for a worker that has just been killed
+/// can still be out there, and hand out work there after the worker went.
+/// That is not a sighting of the worker: the engine it was connected to sees
+/// it, not the one relays reach. What it held, and what the relayed poll
+/// claimed for it, is released within the grace, not a lapse later.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn work_a_relayed_poll_hands_out_after_the_worker_died_keeps_it_no_longer() {
+    let pool = pool().await;
+    let first = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let second = engine_with(&pool, None, None, false, Some(DISCONNECT_GRACE)).await;
+    let task_queue = queue();
+    let (id, execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut a = process(None);
+    a.connection = connection();
+
+    let held = poll(&first.service, &task_queue, &a, 5).await;
+    assert_eq!(held.execution_id, execution_id);
+    let pollers = keep_polling(first.service.clone(), task_queue.clone(), a.clone());
+    first.warmed_up().await;
+    second.warmed_up().await;
+    tokio::time::sleep(REFRESH * 2).await;
+
+    // Killed: its polls end and its connection closes.
+    pollers.abort();
+    let _ = pollers.await;
+    first
+        .service
+        .worker_liveness()
+        .connection_closed(a.connection.unwrap());
+    let killed = Instant::now();
+    // A poll the first engine had relayed for it is still out on the second,
+    // and is handed a run that became ready.
+    let (late, late_execution_id) = workflow(&pool, Uuid::new_v4(), &task_queue, None).await;
+    let mut relayed = a.clone();
+    relayed.connection = None;
+    relayed.relayed_by = Some("node-a");
+    let claimed = poll(&second.service, &task_queue, &relayed, 5).await;
+    assert_eq!(claimed.execution_id, late_execution_id);
+    assert!(
+        second.service.worker_liveness().is_empty(),
+        "a relayed poll counted its process as seen"
+    );
+
+    // Both runs reach another worker within the grace.
+    let b = process(None);
+    let mut handed = Vec::new();
+    while handed.len() < 2 {
+        let got = poll(&first.service, &task_queue, &b, 30).await;
+        assert!(!got.execution_id.is_empty(), "nothing was handed out");
+        handed.push(got);
+    }
+    let waited = killed.elapsed();
+    eprintln!("both runs reached another worker {waited:?} after the first died");
+    let bound = DISCONNECT_GRACE + REFRESH + Duration::from_secs(1);
+    assert!(
+        waited <= bound && waited < lapse(),
+        "the runs reached the second worker {waited:?} after the first died; expected \
+         within {bound:?}, well before the {:?} lapse",
+        lapse()
+    );
+    let mut ids: Vec<&str> = handed.iter().map(|h| h.execution_id.as_str()).collect();
+    ids.sort();
+    let mut expected = vec![execution_id.as_str(), late_execution_id.as_str()];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    for h in &handed {
+        let run = if h.execution_id == execution_id {
+            id
+        } else {
+            late
+        };
+        engine_finish(&first, &b, run, &h.execution_id, &h.stream_entry_id).await;
+    }
+    cleanup(&pool, &[id, late], &[&a, &b]).await;
 }
 
 /// A live worker whose connection breaks polls again over another one: it

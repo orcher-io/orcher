@@ -4062,14 +4062,13 @@ impl ExecutionServiceTrait for ExecutionService {
         // engine whose shards have ready runs this one cannot claim (#283),
         // with the caller's own credentials. One relayed here already is not
         // relayed again: told to go elsewhere, it ends with no work.
+        let relayed_here = request
+            .metadata()
+            .contains_key(crate::grpc::forward::FORWARDED_BY_HEADER);
         let relay = self
             .owner_forwarder
             .clone()
-            .filter(|_| {
-                !request
-                    .metadata()
-                    .contains_key(crate::grpc::forward::FORWARDED_BY_HEADER)
-            })
+            .filter(|_| !relayed_here)
             .map(|forwarder| (forwarder, request.metadata().clone()));
         let req = request.into_inner();
         let mut poll_guard = PollDurationGuard::new(&req.task_queue, &req.namespace);
@@ -4094,16 +4093,22 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // The process polling is alive for as long as this poll is open, and
         // until a little after: see `crate::worker::liveness`. Held to the end
-        // of the handler, however it ends.
-        let presence = self.worker_liveness.polling(
-            organization_id,
-            &req.namespace,
-            &req.task_queue,
-            PollKind::Workflow,
-            &req.worker_instance_id,
-            &req.identity,
-            connection,
-        );
+        // of the handler, however it ends. Not for a poll another engine
+        // relayed here: that engine sees the process, and a relayed poll may
+        // still be out there after the process has gone.
+        let presence = if relayed_here {
+            None
+        } else {
+            self.worker_liveness.polling(
+                organization_id,
+                &req.namespace,
+                &req.task_queue,
+                PollKind::Workflow,
+                &req.worker_instance_id,
+                &req.identity,
+                connection,
+            )
+        };
 
         // The rest, so that what it answers can be seen: a poll that hands
         // out work is a sighting of the process when it ends, not only when
