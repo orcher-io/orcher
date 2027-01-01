@@ -483,6 +483,7 @@ async fn a_completion_that_cannot_be_kept_fails_its_run_once() {
         ("json event payload", None),
         ("raw event payload", None),
         ("event header value", None),
+        ("event header name", None),
     ];
     let mut runs = 0;
     for (case, fails) in cases {
@@ -514,6 +515,11 @@ async fn a_completion_that_cannot_be_kept_fails_its_run_once() {
                     &activation.workflow_id,
                     b"1".to_vec(),
                     vec![("h", json.clone())],
+                ),
+                "event header name" => event(
+                    &activation.workflow_id,
+                    b"1".to_vec(),
+                    vec![("h\0", b"1".to_vec())],
                 ),
                 other => unreachable!("{other}"),
             };

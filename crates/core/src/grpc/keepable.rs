@@ -512,15 +512,14 @@ fn unstorable_in(command: &Command) -> Option<&'static str> {
             workflow_id,
             run_id,
             event_name,
-            // Kept as bytes, as are header values.
+            // Kept as bytes; its headers are not kept.
             payload: _,
-            headers,
+            headers: _,
             step_id,
         }) => first(&[
             (has_nul(workflow_id), "event's workflow id"),
             (has_nul(run_id), "event's run id"),
             (has_nul(event_name), "event name"),
-            (header_names_have_nul(headers), "event headers"),
             (has_nul(step_id), "step id"),
         ]),
         A::RequestCancellation(_) => None,
