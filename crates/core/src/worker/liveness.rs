@@ -338,6 +338,39 @@ impl WorkerLiveness {
         }
     }
 
+    /// `worker_instance_id`, polling for `organization_id` in `namespace`, was
+    /// cut off though its connections stay open: its credential no longer
+    /// holds, so nothing it sends counts any more. It is disconnected from now,
+    /// as if its last connection here had closed: what it held is released
+    /// once the grace is up, unless it polls again first, as a worker given a
+    /// new credential does. Ignored for a process not seen here.
+    pub fn cut_off(
+        &self,
+        organization_id: Option<Uuid>,
+        namespace: &str,
+        worker_instance_id: &str,
+    ) {
+        let Some(instance) = tracked_instance(worker_instance_id) else {
+            return;
+        };
+        let key = Key {
+            organization_id: organization_id.unwrap_or_else(Uuid::nil),
+            namespace: namespace.to_string(),
+            instance: instance.to_string(),
+        };
+        let Some(mut sighting) = self.seen.get_mut(&key) else {
+            return;
+        };
+        for peer in std::mem::take(&mut sighting.connections) {
+            if let Some(mut keys) = self.connections.get_mut(&peer) {
+                keys.remove(&key);
+            }
+        }
+        sighting.disconnected_at = Some(Instant::now());
+        drop(sighting);
+        self.disconnects.notify_one();
+    }
+
     /// Also tell `listener` of each connection that closes, whether or not
     /// connections are watched here: what else tracks connections (actor
     /// polls) hears of them through the server's one report.
@@ -649,6 +682,54 @@ mod tests {
         );
         assert!(liveness.disconnected(Duration::ZERO).is_empty());
         assert_eq!(liveness.take_seen(Instant::now()).len(), 1);
+    }
+
+    /// A process cut off over a connection that stays open is disconnected
+    /// all the same, and its connection closing later changes nothing; a
+    /// poll over that connection, as with a new credential, brings it back.
+    #[test]
+    fn a_process_cut_off_is_disconnected_until_it_polls_again() {
+        let liveness = Arc::new(WorkerLiveness::new());
+        liveness.watch_connections();
+        let org = Some(Uuid::new_v4());
+        drop(liveness.polling(
+            org,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        ));
+        // Another organization's process of the same id is not touched.
+        drop(liveness.polling(
+            None,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        ));
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
+
+        liveness.cut_off(org, "default", "process-a");
+        let gone = liveness.disconnected(Duration::ZERO);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(Some(gone[0].organization_id), org);
+        liveness.cut_off(org, "default", "not-seen");
+        assert_eq!(liveness.disconnected(Duration::ZERO).len(), 1);
+
+        let _poll = liveness.polling(
+            org,
+            "default",
+            "q",
+            PollKind::Workflow,
+            "process-a",
+            "worker-a",
+            peer(1),
+        );
+        assert!(liveness.disconnected(Duration::ZERO).is_empty());
     }
 
     #[test]

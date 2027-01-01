@@ -490,6 +490,11 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         task_queue: &str,
         kind: PollKind,
     ) -> Option<PollPresence>;
+
+    /// The session was ended because its credential no longer holds: count
+    /// the worker process as disconnected, so what it holds is released
+    /// after the disconnect grace rather than at its timeouts.
+    fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {}
 }
 
 /// The engine's services, as a session uses them.
@@ -987,6 +992,14 @@ impl Delivery for Engine {
             &hello.identity,
             connection,
         )
+    }
+
+    fn cut_off(&self, caller: &Caller, hello: &SessionHello) {
+        self.execution.worker_liveness().cut_off(
+            caller.organization_id(),
+            &hello.namespace,
+            &hello.worker_instance_id,
+        );
     }
 }
 
@@ -2393,6 +2406,8 @@ where
         if let Some(close_by) = stopping {
             self.engine_stopping(close_by).await;
         }
+        // Ended because the credential no longer holds.
+        let mut cut_off = false;
         let ended = loop {
             let close_by = self.close_by;
             tokio::select! {
@@ -2449,6 +2464,7 @@ where
                                 error = %status,
                                 "worker session: its credential no longer holds; ending it"
                             );
+                            cut_off = true;
                             break Some(status);
                         }
                     }
@@ -2519,6 +2535,15 @@ where
                 .delivery
                 .deregister(&self.shared.caller, &self.shared.hello, registration_id)
                 .await;
+        }
+        // Nothing the process sends under that credential counts now, so what
+        // it holds need not wait out its timeouts: it is released as a
+        // disconnected process's is, unless it is back with a credential that
+        // holds within the grace.
+        if cut_off {
+            self.shared
+                .delivery
+                .cut_off(&self.shared.caller, &self.shared.hello);
         }
         info!(
             identity = %self.shared.hello.identity,

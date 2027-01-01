@@ -44,6 +44,8 @@ struct Fake {
     held_polls: Mutex<Vec<HeldRuns>>,
     handled: Mutex<Vec<worker_message::Message>>,
     drained: Mutex<bool>,
+    /// Sessions ended because their credential no longer held.
+    cut_off: Mutex<usize>,
     deregistered: Notify,
     deregistrations: Mutex<Vec<String>>,
     /// The queue of every registration.
@@ -107,6 +109,7 @@ impl Default for Fake {
             held_polls: Default::default(),
             handled: Default::default(),
             drained: Default::default(),
+            cut_off: Default::default(),
             deregistered: Default::default(),
             deregistrations: Default::default(),
             registered_queues: Default::default(),
@@ -381,6 +384,10 @@ impl Delivery for Fake {
         _kind: PollKind,
     ) -> Option<PollPresence> {
         None
+    }
+
+    fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {
+        *self.cut_off.lock().unwrap() += 1;
     }
 
     async fn tasks_started_before(
@@ -2465,11 +2472,20 @@ async fn a_revoked_credential_ends_its_session() {
     .await;
     let mut worker = open_with_key(client).await;
     worker.grant(vec![tasks("orders", 2)]).await;
+    assert_eq!(*fake.cut_off.lock().unwrap(), 0);
     *keys.state.lock().unwrap() = KeyState::Revoked;
     assert_eq!(
         ended(&mut worker).await.code(),
         tonic::Code::Unauthenticated
     );
+    // Its worker process counts as disconnected, so what it holds is
+    // released after the grace rather than at its timeouts.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while *fake.cut_off.lock().unwrap() == 0 {
+        assert!(Instant::now() < deadline, "the process is never cut off");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*fake.cut_off.lock().unwrap(), 1);
 }
 
 /// A credential that expires while its session is open ends the session at
