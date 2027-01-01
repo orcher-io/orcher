@@ -1159,8 +1159,10 @@ fn start_request_of_event(req: &SendEventWithStartWorkflowRequest) -> StartWorkf
         start_delay: None,
         schedule_config: None,
         // An event-with-start starts the id only when no run of it is open,
-        // and a closed one is always reused.
-        workflow_id_reuse_policy: 0,
+        // and a closed one is always reused: said so, since a start that
+        // names no policy starts an id only once.
+        workflow_id_reuse_policy: orcher_proto::orcher::v1::WorkflowIdReusePolicy::AllowDuplicate
+            as i32,
         priority: *priority,
         fairness_key: fairness_key.clone(),
         fairness_weight: *fairness_weight,
@@ -1215,15 +1217,19 @@ pub const WORKFLOW_ID_METADATA_KEY: &str = "x-orcher-workflow-id";
 /// See [`WORKFLOW_ID_METADATA_KEY`].
 pub const EXECUTION_ID_METADATA_KEY: &str = "x-orcher-execution-id";
 
-/// The request's reuse policy. A value this server does not know is refused
-/// rather than read as the default: a client asking for a policy it will not
-/// get should hear so, not be started under another.
+/// The request's reuse policy. None named is REJECT_DUPLICATE: a workflow id
+/// starts once, and a start that means to run it again says so. A value this
+/// server does not know is refused rather than read as the default: a client
+/// asking for a policy it will not get should hear so, not be started under
+/// another.
 fn reuse_policy(value: i32) -> Result<WorkflowIdReusePolicy, Status> {
     use orcher_proto::orcher::v1::WorkflowIdReusePolicy as Proto;
     match Proto::try_from(value) {
-        Ok(Proto::Unspecified | Proto::AllowDuplicate) => Ok(WorkflowIdReusePolicy::AllowDuplicate),
+        Ok(Proto::Unspecified | Proto::RejectDuplicate) => {
+            Ok(WorkflowIdReusePolicy::RejectDuplicate)
+        }
+        Ok(Proto::AllowDuplicate) => Ok(WorkflowIdReusePolicy::AllowDuplicate),
         Ok(Proto::AllowDuplicateFailedOnly) => Ok(WorkflowIdReusePolicy::AllowDuplicateFailedOnly),
-        Ok(Proto::RejectDuplicate) => Ok(WorkflowIdReusePolicy::RejectDuplicate),
         Ok(Proto::TerminateIfRunning) => Ok(WorkflowIdReusePolicy::TerminateIfRunning),
         Err(_) => Err(Status::invalid_argument(format!(
             "unknown workflow_id_reuse_policy {value}"

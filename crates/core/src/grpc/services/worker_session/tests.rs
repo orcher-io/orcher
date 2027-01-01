@@ -44,6 +44,10 @@ struct Fake {
     held_polls: Mutex<Vec<HeldRuns>>,
     handled: Mutex<Vec<worker_message::Message>>,
     drained: Mutex<bool>,
+    /// Sessions ended because their credential no longer held.
+    cut_off: Mutex<usize>,
+    /// How many times work another engine claimed was handed on.
+    handed_from_elsewhere: std::sync::atomic::AtomicUsize,
     deregistered: Notify,
     deregistrations: Mutex<Vec<String>>,
     /// The queue of every registration.
@@ -90,6 +94,8 @@ struct Fake {
     elsewhere_most: std::sync::atomic::AtomicUsize,
     /// Requests made on other engines, in all.
     elsewhere_asked: std::sync::atomic::AtomicUsize,
+    /// Who the session's presences count as polling.
+    liveness: Arc<crate::worker::liveness::WorkerLiveness>,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -107,6 +113,8 @@ impl Default for Fake {
             held_polls: Default::default(),
             handled: Default::default(),
             drained: Default::default(),
+            cut_off: Default::default(),
+            handed_from_elsewhere: Default::default(),
             deregistered: Default::default(),
             deregistrations: Default::default(),
             registered_queues: Default::default(),
@@ -131,6 +139,7 @@ impl Default for Fake {
             elsewhere_now: Default::default(),
             elsewhere_most: Default::default(),
             elsewhere_asked: Default::default(),
+            liveness: Default::default(),
         }
     }
 }
@@ -230,6 +239,9 @@ impl Delivery for Fake {
             .push(orcher_monitoring::metrics::polling::Transport::current());
         if poll.task_queue == "forbidden" {
             return Err(Status::permission_denied("not your queue"));
+        }
+        if poll.task_queue == "revoked-elsewhere" {
+            return Err(Status::unauthenticated("revoked"));
         }
         Ok(self.take(&self.tasks, max).await)
     }
@@ -376,11 +388,36 @@ impl Delivery for Fake {
     fn presence(
         &self,
         _caller: &Caller,
-        _hello: &SessionHello,
-        _task_queue: &str,
-        _kind: PollKind,
+        hello: &SessionHello,
+        queue: Option<(&str, PollKind)>,
     ) -> Option<PollPresence> {
-        None
+        match queue {
+            Some((task_queue, kind)) => self.liveness.polling(
+                None,
+                &hello.namespace,
+                task_queue,
+                kind,
+                &hello.worker_instance_id,
+                &hello.identity,
+                None,
+            ),
+            None => self.liveness.present(
+                None,
+                &hello.namespace,
+                &hello.worker_instance_id,
+                &hello.identity,
+                None,
+            ),
+        }
+    }
+
+    fn cut_off(&self, _caller: &Caller, _hello: &SessionHello) {
+        *self.cut_off.lock().unwrap() += 1;
+    }
+
+    fn handed_work(&self, _caller: &Caller, _hello: &SessionHello) {
+        self.handed_from_elsewhere
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn tasks_started_before(
@@ -1279,6 +1316,32 @@ async fn actors_poll_under_the_sessions_registration() {
     );
 }
 
+/// A session whose stream is dropped keeps its actor registration for the
+/// disconnect grace, as what its process holds is kept: a live worker whose
+/// connection was cut has its handlers registered while it comes back.
+/// Then the registration ends.
+#[tokio::test]
+async fn a_dropped_sessions_actor_registration_ends_only_after_the_grace() {
+    let fake = Arc::new(Fake::default());
+    let (worker, _) = open(&fake, with_actors()).await;
+    let dropped = Instant::now();
+    drop(worker);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        fake.handlers_ended.lock().unwrap().is_empty(),
+        "ended within the grace"
+    );
+    until("the registration was not ended after the grace", || {
+        !fake.handlers_ended.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(dropped.elapsed() >= Duration::from_secs(2));
+    assert_eq!(
+        *fake.handlers_ended.lock().unwrap(),
+        vec!["actors-1".to_string()]
+    );
+}
+
 fn with_actors() -> SessionHello {
     SessionHello {
         actor_handlers: vec![orcher_proto::orcher::v1::ActorHandler {
@@ -1296,6 +1359,31 @@ async fn until(what: &str, done: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A session serving only actors polls no queue, yet its process counts as
+/// seen for as long as it is open, and not after: otherwise a live process
+/// serving only actors is taken for gone a lapse after it connects.
+#[tokio::test]
+async fn a_session_serving_only_actors_counts_as_seen_while_open() {
+    let fake = Arc::new(Fake::default());
+    let seen_now = |fake: &Fake| {
+        let since = Instant::now();
+        fake.liveness
+            .take_seen(since)
+            .iter()
+            .any(|s| s.worker_instance_id == "instance-1" && s.seen_ago_ms == 0)
+    };
+    let (worker, _) = open(&fake, with_actors()).await;
+    until("not seen while open", || seen_now(&fake)).await;
+    assert!(fake.liveness.take_pollers(Instant::now()).is_empty());
+    drop(worker);
+    until("still seen once closed", || !seen_now(&fake)).await;
+
+    // A session with no actors is not counted for them.
+    let (_worker, _) = open(&fake, hello()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!seen_now(&fake));
 }
 
 /// While the stream is open, the session keeps its actor registration
@@ -1617,6 +1705,17 @@ async fn narrow_client(address: std::net::SocketAddr) -> tonic::transport::Chann
         .connect()
         .await
         .unwrap()
+}
+
+/// Queue `n` small tasks.
+fn add_tasks(fake: &Fake, n: usize) {
+    let mut queued = fake.tasks.lock().unwrap();
+    for i in 0..n {
+        queued.push_back(PollTaskExecutionResponse {
+            task_token: task_token(&format!("small-{i}")),
+            ..Default::default()
+        });
+    }
 }
 
 /// Queue `n` tasks of 64 KiB each.
@@ -2038,6 +2137,52 @@ async fn a_session_asks_other_engines_for_a_bounded_number_of_queues() {
     );
 }
 
+/// A run another engine claims for the session is a sighting of its worker
+/// process here, where the session is, as it is handed on: that engine does
+/// not count polls relayed to it. Its empty answers are not.
+#[tokio::test]
+async fn a_run_claimed_elsewhere_is_a_sighting_here() {
+    let fake = Arc::new(Fake::default());
+    fake.elsewhere.lock().unwrap().insert(
+        "node-b".to_string(),
+        VecDeque::from([PollWorkflowExecutionResponse {
+            execution_id: "there".into(),
+            task_queue: "orders".into(),
+            ..Default::default()
+        }]),
+    );
+    let client = serve(Arc::clone(&fake)).await;
+    let (mut worker, _) = open_on(client, hello()).await;
+    worker
+        .grant(vec![Credit {
+            kind: WorkKind::WorkflowActivation.into(),
+            task_queue: "orders".into(),
+            grant: 4,
+            ..Default::default()
+        }])
+        .await;
+    let pushed = tokio::time::timeout(Duration::from_secs(5), worker.receive.next())
+        .await
+        .expect("the run is pushed");
+    assert!(
+        matches!(
+            &pushed,
+            Some(Ok(EngineMessage {
+                message: Some(engine_message::Message::Activation(a)),
+                ..
+            })) if a.execution_id == "there"
+        ),
+        "{pushed:?}"
+    );
+    // Empty answers go on meanwhile, and are not counted.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fake.handed_from_elsewhere
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
 /// However many sessions an engine serves for one queue, together they keep
 /// at most [`REQUESTS_PER_ENGINE_AND_QUEUE`] requests on another engine.
 #[tokio::test]
@@ -2338,6 +2483,19 @@ async fn a_session_that_ends_with_a_request_out_leaves_no_run_claimed() {
 struct Keys {
     state: Mutex<KeyState>,
     checks: std::sync::atomic::AtomicUsize,
+    /// Keys revoked one by one, whatever `state` says.
+    revoked: Mutex<HashSet<String>>,
+    /// Where sessions hear to check their key again now.
+    signals: Arc<crate::auth::signals::CredentialSignals>,
+}
+
+impl Keys {
+    /// Revoke `key`, and tell its sessions, as the engine does when it hears
+    /// of a revocation.
+    fn revoke(&self, key: &str) {
+        self.revoked.lock().unwrap().insert(key.to_string());
+        self.signals.revoked(&format!("key_{key}"));
+    }
 }
 
 #[derive(Default, Clone)]
@@ -2356,14 +2514,24 @@ enum KeyState {
 
 #[async_trait]
 impl crate::auth::Authenticator for Keys {
+    fn credential_signals(&self) -> Option<Arc<crate::auth::signals::CredentialSignals>> {
+        Some(self.signals.clone())
+    }
+
     async fn authenticate(
         &self,
-        _credential: crate::auth::Credential<'_>,
+        credential: crate::auth::Credential<'_>,
     ) -> Result<crate::auth::Principal, crate::auth::AuthError> {
         use crate::auth::AuthError;
         self.checks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut principal = crate::auth::Principal::anonymous();
+        if let crate::auth::Credential::Bearer(key) = credential {
+            if self.revoked.lock().unwrap().contains(key) {
+                return Err(AuthError::Unauthenticated("revoked".into()));
+            }
+            principal.subject = format!("key_{key}");
+        }
         let state = self.state.lock().unwrap().clone();
         match state {
             KeyState::Valid => {}
@@ -2384,6 +2552,18 @@ async fn serve_with_keys(
     keys: Arc<Keys>,
     stop: EngineStop,
     every: Duration,
+) -> WorkerSessionClient<tonic::transport::Channel> {
+    serve_with_keys_to(fake, keys, stop, every, false).await
+}
+
+/// As [`serve_with_keys`], to a client with small flow-control windows when
+/// `narrow`, so a worker that stops reading soon holds up the engine's sends.
+async fn serve_with_keys_to(
+    fake: Arc<Fake>,
+    keys: Arc<Keys>,
+    stop: EngineStop,
+    every: Duration,
+    narrow: bool,
 ) -> WorkerSessionClient<tonic::transport::Channel> {
     let settings = SessionSettings {
         poll_wait: Duration::from_millis(200),
@@ -2408,13 +2588,24 @@ async fn serve_with_keys(
             .add_service(WorkerSessionService::with_delivery(fake, settings).into_server())
             .serve_with_incoming(incoming),
     );
+    if narrow {
+        return WorkerSessionClient::new(narrow_client(address).await);
+    }
     WorkerSessionClient::connect(format!("http://{address}"))
         .await
         .expect("connect")
 }
 
 /// Open a session with a key, and read its acceptance.
-async fn open_with_key(mut client: WorkerSessionClient<tonic::transport::Channel>) -> Worker {
+async fn open_with_key(client: WorkerSessionClient<tonic::transport::Channel>) -> Worker {
+    open_with(client, "key").await
+}
+
+/// Open a session with `key`, and read its acceptance.
+async fn open_with(
+    mut client: WorkerSessionClient<tonic::transport::Channel>,
+    key: &str,
+) -> Worker {
     let (send, rx) = mpsc::channel(16);
     send.send(WorkerMessage {
         request_id: 0,
@@ -2425,7 +2616,7 @@ async fn open_with_key(mut client: WorkerSessionClient<tonic::transport::Channel
     let mut request = Request::new(receiver_stream(rx));
     request
         .metadata_mut()
-        .insert("authorization", "Bearer key".parse().unwrap());
+        .insert("authorization", format!("Bearer {key}").parse().unwrap());
     let receive = client.open(request).await.expect("open").into_inner();
     let mut worker = Worker { send, receive };
     assert!(matches!(
@@ -2465,11 +2656,218 @@ async fn a_revoked_credential_ends_its_session() {
     .await;
     let mut worker = open_with_key(client).await;
     worker.grant(vec![tasks("orders", 2)]).await;
+    assert_eq!(*fake.cut_off.lock().unwrap(), 0);
     *keys.state.lock().unwrap() = KeyState::Revoked;
     assert_eq!(
         ended(&mut worker).await.code(),
         tonic::Code::Unauthenticated
     );
+    // Its worker process counts as disconnected, so what it holds is
+    // released after the grace rather than at its timeouts.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while *fake.cut_off.lock().unwrap() == 0 {
+        assert!(Instant::now() < deadline, "the process is never cut off");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*fake.cut_off.lock().unwrap(), 1);
+}
+
+/// A worker that stopped reading, its stream full, is cut off all the same
+/// once its key is revoked: the status it is not reading does not hold that
+/// up.
+#[tokio::test]
+async fn a_revoked_worker_that_stopped_reading_is_cut_off() {
+    let fake = Arc::new(Fake::default());
+    // Enough to fill the flow-control windows, then the stream's own buffer.
+    add_large_tasks(&fake, 20);
+    add_tasks(&fake, OUTBOUND_BUFFER + 50);
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys_to(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_millis(100),
+        true,
+    )
+    .await;
+    let worker = open_with_key(client).await;
+    // Credit for every task, none of which the worker reads.
+    let all = 20 + OUTBOUND_BUFFER as u32 + 50;
+    worker.grant(vec![tasks("q", all)]).await;
+    // Taken until the engine can push no more.
+    until("the stream fills", || fake.tasks.lock().unwrap().len() < 50).await;
+    *keys.state.lock().unwrap() = KeyState::Revoked;
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+    drop(worker);
+}
+
+/// A revocation the engine hears of ends the key's sessions at once, well
+/// before their next check, and cuts their processes off; another key's
+/// session goes on.
+#[tokio::test]
+async fn a_revocation_heard_ends_that_keys_sessions_at_once() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut revoked = open_with(client.clone(), "a").await;
+    let mut other = open_with(client, "b").await;
+    let opened = Instant::now();
+    keys.revoke("a");
+    assert_eq!(
+        ended(&mut revoked).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(opened.elapsed() < Duration::from_secs(2));
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+
+    // The other key's session is still open and served.
+    fake.tasks
+        .lock()
+        .unwrap()
+        .push_back(PollTaskExecutionResponse {
+            task_token: task_token("after"),
+            ..Default::default()
+        });
+    other.grant(vec![tasks("orders", 1)]).await;
+    assert!(matches!(
+        other.next().await,
+        engine_message::Message::Task(_)
+    ));
+    assert_eq!(*fake.cut_off.lock().unwrap(), 1);
+}
+
+/// When revocations may have been missed, every session checks its key
+/// within a few seconds, rather than at its next check.
+#[tokio::test]
+async fn sessions_check_soon_when_revocations_may_have_been_missed() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    // Revoked, and the notice lost.
+    keys.revoked.lock().unwrap().insert("a".to_string());
+    let lost = Instant::now();
+    keys.signals.everyone();
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(
+        lost.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        lost.elapsed()
+    );
+}
+
+/// A request for work refused for its credential, as another engine that
+/// heard of the revocation first refuses it, ends the session once its own
+/// check agrees, with its process cut off.
+#[tokio::test]
+async fn a_refusal_for_a_revoked_key_is_checked_and_cuts_the_process_off() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    // Revoked where this engine has not heard of it: its check finds out.
+    keys.revoked.lock().unwrap().insert("a".to_string());
+    let refused = Instant::now();
+    worker.grant(vec![tasks("forbidden", 1)]).await;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(refused.elapsed() < Duration::from_secs(2));
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+}
+
+/// A refusal as revoked, from an engine that heard first, while this one
+/// still takes the key for valid: the key is asked once more a moment later,
+/// and the session ends cut off once this engine agrees. A check that cannot
+/// be made decides nothing.
+#[tokio::test]
+async fn a_refusal_as_revoked_is_checked_again_before_it_is_believed_valid() {
+    let fake = Arc::new(Fake::default());
+    fake.tasks.lock().unwrap().clear();
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    *keys.state.lock().unwrap() = KeyState::Down;
+    worker.grant(vec![tasks("revoked-elsewhere", 1)]).await;
+    // Unavailable checks do not end it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*fake.cut_off.lock().unwrap(), 0);
+    // Valid here at first, revoked here a moment later.
+    *keys.state.lock().unwrap() = KeyState::Valid;
+    let keys_later = Arc::clone(&keys);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        keys_later.revoked.lock().unwrap().insert("a".to_string());
+    });
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::Unauthenticated
+    );
+    until("the process is cut off", || {
+        *fake.cut_off.lock().unwrap() == 1
+    })
+    .await;
+}
+
+/// A queue the key may not poll ends the session with that refusal, as the
+/// poll would have answered, but the key still holds: its process is not
+/// cut off.
+#[tokio::test]
+async fn a_queue_refused_to_a_valid_key_does_not_cut_the_process_off() {
+    let fake = Arc::new(Fake::default());
+    let keys = Arc::new(Keys::default());
+    let client = serve_with_keys(
+        Arc::clone(&fake),
+        Arc::clone(&keys),
+        EngineStop::default(),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let mut worker = open_with(client, "a").await;
+    worker.grant(vec![tasks("forbidden", 1)]).await;
+    assert_eq!(
+        ended(&mut worker).await.code(),
+        tonic::Code::PermissionDenied
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*fake.cut_off.lock().unwrap(), 0);
 }
 
 /// A credential that expires while its session is open ends the session at

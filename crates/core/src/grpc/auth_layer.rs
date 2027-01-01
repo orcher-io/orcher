@@ -269,6 +269,14 @@ impl std::fmt::Debug for Recheck {
 }
 
 impl Recheck {
+    /// Where the session checking this credential hears to check it again
+    /// now: `subject`'s signals, if the authenticator sends any.
+    pub fn listen(&self, subject: &str) -> Option<crate::auth::signals::CredentialSignal> {
+        self.authenticator
+            .credential_signals()
+            .map(|signals| signals.listen(subject))
+    }
+
     /// Check the credential for the call: who it is, that it grants the
     /// scope the call needs, and the organisation the call acts for.
     /// UNAVAILABLE when the check could not be made.

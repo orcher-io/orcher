@@ -270,7 +270,10 @@ impl HandoutGate for FairnessGate {
         blocked
     }
 
-    fn blocked_anywhere(&self, organization_id: Option<Uuid>) -> Vec<(String, String)> {
+    fn blocked_anywhere(
+        &self,
+        organization_id: Option<Uuid>,
+    ) -> Vec<(Option<Uuid>, String, String)> {
         if !self.is_capping() {
             return Vec::new();
         }
@@ -286,7 +289,7 @@ impl HandoutGate for FairnessGate {
                 continue;
             };
             if !open(&mut entry, scope_caps, engines) {
-                blocked.push((namespace, key));
+                blocked.push((organization, namespace, key));
             }
         }
         blocked
@@ -465,8 +468,8 @@ mod tests {
         assert_eq!(
             blocked,
             vec![
-                ("a".to_string(), "k".to_string()),
-                ("b".to_string(), "j".to_string())
+                (Some(org), "a".to_string(), "k".to_string()),
+                (Some(org), "b".to_string(), "j".to_string())
             ]
         );
         assert!(gate.blocked_anywhere(Some(Uuid::new_v4())).is_empty());

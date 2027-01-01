@@ -34,9 +34,13 @@ async fn pool() -> PgPool {
     let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
         "postgresql://postgres:postgres@localhost:5432/orcher_test".to_string()
     });
-    PgPool::connect(&url)
+    let pool = PgPool::connect(&url)
         .await
-        .expect("connect to the test database")
+        .expect("connect to the test database");
+    orcher_storage::setup::run_migrations(&pool)
+        .await
+        .expect("apply migrations");
+    pool
 }
 
 fn bare_service(pool: &PgPool) -> WorkflowService {

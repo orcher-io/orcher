@@ -41,6 +41,9 @@ pub struct EagerReturn {
     /// The worker process the completion came from, if it named one: the
     /// tasks are recorded as handed to it, as a poll's are.
     worker_instance_id: Option<String>,
+    /// For a completion that names no process: who held the run's claim
+    /// when it was admitted. Its tasks go to the process that claim records.
+    claim_holder: Option<String>,
     ttl: Duration,
     auto_heartbeat_timeout_secs: Option<i32>,
     gate: Arc<FairnessGate>,
@@ -75,6 +78,7 @@ impl EagerReturn {
         Self {
             identity: identity.into(),
             worker_instance_id: None,
+            claim_holder: None,
             ttl,
             auto_heartbeat_timeout_secs,
             gate,
@@ -94,6 +98,16 @@ impl EagerReturn {
     pub fn for_instance(mut self, worker_instance_id: &str) -> Self {
         self.worker_instance_id =
             crate::worker::liveness::tracked_instance(worker_instance_id).map(str::to_string);
+        self
+    }
+
+    /// For a completion admitted against the claim `holder` holds, from a
+    /// worker that may name no process (an SDK on sdk-core before 0.29): the
+    /// tasks it is handed go to the process that claim records, read in the
+    /// completion's transaction, as long as the run is still claimed by
+    /// `holder`. Ignored when the completion names its process.
+    pub fn held_by(mut self, holder: Option<&str>) -> Self {
+        self.claim_holder = holder.map(str::to_string);
         self
     }
 
@@ -215,6 +229,10 @@ impl EagerReturn {
             now + self.ttl,
             self.auto_heartbeat_timeout_secs,
             self.worker_instance_id.as_deref(),
+            self.worker_instance_id
+                .is_none()
+                .then_some(self.claim_holder.as_deref())
+                .flatten(),
         )
         .await
         .inspect_err(|_| give_back(self))?;
@@ -229,6 +247,9 @@ impl EagerReturn {
             identity = %self.identity,
             "EAGER_DISPATCH: task started for the completing worker with its schedule"
         );
+        // Timed out at its deadline, not at the next sweep. Kept even if the
+        // transaction does not commit: read then, the attempt is not running.
+        crate::retries::task_deadlines::started(&started, self.auto_heartbeat_timeout_secs);
         self.lock().started.push(EagerStart {
             task: started,
             token,

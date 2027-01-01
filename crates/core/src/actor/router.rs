@@ -414,6 +414,9 @@ pub struct ActorRouter {
     /// The connections workers' polls come over, to tell when a worker that
     /// took operations here has gone.
     poll_connections: Arc<ActorPollConnections>,
+    /// Held while which workers are connected here is written, so that two
+    /// writes of one worker's changes never land out of order.
+    connection_writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Takes an operation back out of `undispatched` unless it reached its key's
@@ -448,6 +451,7 @@ impl ActorRouter {
             stopping: Arc::new(AtomicBool::new(false)),
             allowance: Arc::new(OperationAllowance::default()),
             poll_connections: Arc::new(ActorPollConnections::new()),
+            connection_writes: Arc::default(),
         }
     }
 
@@ -470,6 +474,32 @@ impl ActorRouter {
         self.poll_connections.clone()
     }
 
+    /// Write, for the other engines, which workers' first connection here
+    /// opened and whose last closed since the last write; with `all`, also
+    /// every worker connected here now, so that a record removed since is
+    /// written again. The list is read after the changes are taken: a
+    /// connection that closes after this is a change for the next write.
+    pub async fn record_poll_connections(&self, all: bool) -> OrcherResult<()> {
+        let _writing = self.connection_writes.lock().await;
+        let (opened, closed) = self.poll_connections.take_connection_changes();
+        let written = if all {
+            let mut connected = self.poll_connections.connected();
+            connected.extend(opened.iter().cloned());
+            connected
+        } else {
+            opened.clone()
+        };
+        if !all && written.is_empty() && closed.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.ready.record_connections(&written, &closed).await {
+            self.poll_connections
+                .restore_connection_changes(opened, closed);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Record as gone each worker whose every connection here closed at
     /// least `grace` ago and has not polled here since: the operations this
     /// engine's polls took for it will get no answer, and the engine waiting
@@ -478,11 +508,18 @@ impl ActorRouter {
     ///
     /// A worker heard from within `quiet` is not recorded: a live worker
     /// whose connection here closed and that went on through another engine
-    /// heartbeats there within that time. One is asked about again at every
-    /// call until it has been disconnected for `quiet`.
+    /// heartbeats there within that time, `quiet` being counted for the
+    /// default heartbeat interval and moved for its own
+    /// ([`quiet_wait`](crate::actor::service_registry::quiet_wait)). One is
+    /// asked about again at every call until it has been disconnected for
+    /// the longest such time.
     pub async fn mark_gone_workers(&self, grace: Duration, quiet: Duration) -> u64 {
         let mut marked = 0;
-        for (taker, since) in self.poll_connections.gone(grace, quiet + grace) {
+        let longest = crate::actor::service_registry::quiet_wait(
+            quiet,
+            Some(*crate::actor::service_registry::HEARTBEAT_INTERVALS.end()),
+        );
+        for (taker, since) in self.poll_connections.gone(grace, longest + grace) {
             marked += self.ready.mark_gone(&taker, since, quiet).await;
         }
         marked

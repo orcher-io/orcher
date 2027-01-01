@@ -335,7 +335,9 @@ pub async fn handle_cancel_workflow(
         .unwrap_or_default();
 
     let reason = match String::from_utf8(details.clone()) {
-        Ok(text) if !text.is_empty() => text,
+        // Text to read, so made storable; the details themselves are
+        // journaled as they are.
+        Ok(text) if !text.is_empty() => orcher_common::storable::text(&text).into_owned(),
         _ => "Workflow cancelled by SDK".to_string(),
     };
 

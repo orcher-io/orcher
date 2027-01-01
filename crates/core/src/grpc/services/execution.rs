@@ -1362,12 +1362,25 @@ impl ExecutionService {
         request: Request<CompleteTaskExecutionRequest>,
         reason: String,
     ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
+        self.refuse_task_result(request, reason, PAYLOAD_TOO_LARGE)
+            .await
+    }
+
+    /// Fail the task whose completion carries a result that cannot be kept,
+    /// as [`refuse_oversized_task_result`](Self::refuse_oversized_task_result)
+    /// does, under `failure_type`.
+    async fn refuse_task_result(
+        &self,
+        request: Request<CompleteTaskExecutionRequest>,
+        reason: String,
+        failure_type: &str,
+    ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
         let (metadata, extensions, req) = request.into_parts();
         warn!(
             namespace = %req.namespace,
             identity = %req.identity,
             reason = %reason,
-            "Task result over the payload limit; failing the task"
+            "Task result that cannot be kept; failing the task"
         );
         let failure = FailTaskExecutionRequest {
             // Failed by the engine, not refused by a provider; what the task
@@ -1381,7 +1394,7 @@ impl ExecutionService {
             failure: Some(orcher_proto::orcher::v1::Failure {
                 message: reason.clone(),
                 source: "engine".to_string(),
-                failure_type: PAYLOAD_TOO_LARGE.to_string(),
+                failure_type: failure_type.to_string(),
                 non_retryable: true,
                 ..Default::default()
             }),
@@ -2894,7 +2907,9 @@ impl ExecutionService {
             )
             .await
         {
-            Ok(_) => {
+            Ok(started) => {
+                // Timed out at its deadline, not at the next sweep.
+                crate::retries::task_deadlines::started(&started, auto_heartbeat_timeout_secs);
                 info!(
                     task_execution_id = %id,
                     service_identity = %identity,
@@ -3469,7 +3484,16 @@ impl ExecutionService {
             )
             .for_instance(&req.worker_instance_id);
             match admitted.as_ref() {
-                Some(run) => eager.on_run_queue(run.task_queue.clone(), run.namespace.clone()),
+                // The claim this completion was admitted against, if its
+                // sender holds it: a worker naming no process gets its tasks
+                // recorded against the process that claim is for.
+                Some(run) => eager
+                    .held_by(
+                        run.claimed_by
+                            .as_deref()
+                            .filter(|holder| claim_belongs_to(holder, &req.identity)),
+                    )
+                    .on_run_queue(run.task_queue.clone(), run.namespace.clone()),
                 None => eager,
             }
         });
@@ -4062,14 +4086,13 @@ impl ExecutionServiceTrait for ExecutionService {
         // engine whose shards have ready runs this one cannot claim (#283),
         // with the caller's own credentials. One relayed here already is not
         // relayed again: told to go elsewhere, it ends with no work.
+        let relayed_here = request
+            .metadata()
+            .contains_key(crate::grpc::forward::FORWARDED_BY_HEADER);
         let relay = self
             .owner_forwarder
             .clone()
-            .filter(|_| {
-                !request
-                    .metadata()
-                    .contains_key(crate::grpc::forward::FORWARDED_BY_HEADER)
-            })
+            .filter(|_| !relayed_here)
             .map(|forwarder| (forwarder, request.metadata().clone()));
         let req = request.into_inner();
         let mut poll_guard = PollDurationGuard::new(&req.task_queue, &req.namespace);
@@ -4094,598 +4117,617 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // The process polling is alive for as long as this poll is open, and
         // until a little after: see `crate::worker::liveness`. Held to the end
-        // of the handler, however it ends.
-        let _presence = self.worker_liveness.polling(
-            organization_id,
-            &req.namespace,
-            &req.task_queue,
-            PollKind::Workflow,
-            &req.worker_instance_id,
-            &req.identity,
-            connection,
-        );
-
-        // A worker that has said it is shutting down gets no more work. Asked
-        // here, in memory, before anything that costs a query, and again in
-        // the wait loop; a refused poll takes no permit. Not logged above
-        // debug: a stopping worker's pollers may ask many times a second.
-        let shutdown_poll = crate::worker::shutdowns::Poll {
-            organization_id,
-            namespace: &req.namespace,
-            identity: &req.identity,
-            worker_instance_id: &req.worker_instance_id,
-            task_queue: &req.task_queue,
-        };
-        if self.worker_shutdowns.is_shut_down(&shutdown_poll) {
-            debug!(
-                identity = %req.identity,
-                task_queue = %req.task_queue,
-                namespace = %req.namespace,
-                "Worker has said it is shutting down; answering its poll with no work"
-            );
-            poll_guard.timeout();
-            return Ok(Response::new(PollWorkflowExecutionResponse::default()));
-        }
-
-        // Validate namespace exists and is active
-        self.validate_namespace(&req.namespace, organization_id.as_ref())
-            .await?;
-
-        // A worker running a release under check is first offered the runs
-        // the check covers, one verify activation each. Nothing is claimed
-        // and no permit is taken: the worker only replays the history and
-        // answers with a verdict (RecordReplayVerdict).
-        if req.verify_activations && !req.version_id.is_empty() {
-            if let Some(activation) = self.next_verify_activation(&req, organization_id).await? {
-                poll_guard.success();
-                return Ok(Response::new(activation));
-            }
-        }
-
-        // Register worker in capacity registry and acquire permit
-        // This enables intelligent dispatch based on worker capacity
-        let worker_permits = self.capacity_registry.get_or_register(
-            organization_id,
-            &req.task_queue,
-            &req.namespace,
-            &req.identity,
-            self.default_worker_capacity,
-        );
-
-        // Record worker capacity metrics for monitoring
-        orcher_monitoring::metrics::polling::update_worker_capacity(
-            &req.task_queue,
-            &req.namespace,
-            &req.identity,
-            worker_permits.available(),
-            worker_permits.used(),
-            worker_permits.capacity(),
-        );
-
-        // Check if worker has available capacity before polling
-        // This prevents over-saturation of workers
-        // Poll timeout: how long to wait for work (long-polling)
-        let poll_timeout_secs = poll_wait_secs(req.poll_timeout.as_ref());
-
-        // A worker with every permit taken waits for one to come back, as a
-        // poll waits for work, and is answered empty only when its wait is
-        // up: answered at once, it asked again at once, millions of times
-        // while its activations waited on a database that was down.
-        // The wait ends too when the worker says it is shutting down or this
-        // engine stops, as the wait for work does.
-        let watch = self.worker_shutdowns.watch(shutdown_poll);
-        if worker_permits.is_saturated()
-            && !tokio::select! {
-                free = worker_permits
-                    .wait_for_free(std::time::Duration::from_secs(poll_timeout_secs)) => free,
-                () = watch.wait() => false,
-            }
-        {
-            debug!(
-                identity = %req.identity,
-                task_queue = %req.task_queue,
-                used = worker_permits.used(),
-                capacity = worker_permits.capacity(),
-                "Worker at capacity for the whole poll, returning empty response"
-            );
-            poll_guard.timeout();
-            return Ok(Response::new(PollWorkflowExecutionResponse::default()));
-        }
-
-        debug!(
-            task_queue = %req.task_queue,
-            namespace = %req.namespace,
-            poll_timeout_secs = poll_timeout_secs,
-            "Starting efficient long-poll using PollingManager"
-        );
-
-        // Create poll request for PollingManager
-        // Carry the worker's declared code release through to the claim, which
-        // binds it to the execution on first claim. Empty is normalised to None
-        // by `with_version_id`, so a worker that declares nothing is unchanged.
-        let poll_request = PollExecutionRequest::new(
-            req.task_queue.clone(),
-            req.namespace.clone(),
-            req.identity.clone(),
-            // What is left of the poll's wait, after any wait for a permit.
-            std::time::Duration::from_secs(poll_timeout_secs).saturating_sub(received_at.elapsed()),
-        )
-        .with_version_id(Some(req.version_id.clone()))
-        .with_organization_id(organization_id)
-        .with_worker_instance_id(Some(req.worker_instance_id.clone()))
-        .with_step_ids(&req.supported_step_ids)
-        .with_history_cached(req.history_cached)
-        // A worker that answers candidate activations may be handed runs
-        // bound to an older release, to move them to its own (V117).
-        .with_candidates(req.candidate_activations)
-        // A worker that renews its claims can be given a short term: what it
-        // never answers is handed out again within it.
-        .with_claim_term_secs(self.renewing_claim_term_secs.filter(|_| req.renews_claims))
-        // A worker with every live-run place taken asks only for the runs it
-        // holds; the rest wait for a worker with room (orcher-io/orcher#208).
-        .with_only_held_runs(req.only_held_runs.as_ref().map(|held| {
-            orcher_common::types::dispatch::polling::HeldRuns {
-                execution_ids: held.execution_ids.clone(),
-                or_journal_up_to: held.or_journal_up_to,
-            }
-        }));
-
-        // A worker of the queue's current release that answers candidate
-        // activations is polling: runs on older releases wait for it rather
-        // than go to their own (V117). Recorded at most every few seconds;
-        // a failure costs only that wait, so it is logged and the poll goes on.
-        if req.candidate_activations && !req.version_id.trim().is_empty() {
-            if let Err(e) = self
-                .workflow_execution_repository
-                .saw_candidates(
-                    &req.task_queue,
-                    &req.namespace,
-                    &req.version_id,
-                    organization_id,
-                )
-                .await
-            {
-                warn!(error = %e, task_queue = %req.task_queue, "Failed to record candidate pollers");
-            }
-        }
-
-        // Take a permit before polling, so work is only dispatched to a worker
-        // with capacity. The guard holds it across the wait below and gives it
-        // back if this request ends without dispatching anything — including
-        // the endings that run no code here at all, such as the worker hanging
-        // up mid-poll. Only a dispatch calls `keep`.
-        let Some(permit) = worker_permits.try_acquire_guard() else {
-            debug!(
-                identity = %req.identity,
-                task_queue = %req.task_queue,
-                "Failed to acquire permit, worker at capacity"
-            );
-            poll_guard.timeout();
-            return Ok(Response::new(PollWorkflowExecutionResponse::default()));
+        // of the handler, however it ends. Not for a poll another engine
+        // relayed here: that engine sees the process, and a relayed poll may
+        // still be out there after the process has gone.
+        let presence = if relayed_here {
+            None
+        } else {
+            self.worker_liveness.polling(
+                organization_id,
+                &req.namespace,
+                &req.task_queue,
+                PollKind::Workflow,
+                &req.worker_instance_id,
+                &req.identity,
+                connection,
+            )
         };
 
-        // The poll runs on its own task. A worker can end its poll at any
-        // moment, and a poll ended between claiming an activation and
-        // returning it left the activation claimed by a poll that no longer
-        // existed, its workflow standing still until the claim timed out.
-        // Run apart, the poll stops waiting once nobody waits for it, and an
-        // activation it claimed regardless is handed back at once.
-        let (polled_tx, polled) = tokio::sync::oneshot::channel();
-        {
-            let polling_manager = self.polling_manager.clone();
-            let identity = req.identity.clone();
-            let mut polled_tx = polled_tx;
-            // Any poll may be told that the runs are on another engine's
-            // shards (#283). One this engine may relay goes there; one it
-            // may not, such as a poll relayed here already, ends with no
-            // work, and the worker polls again through its balancer rather
-            // than wait here for runs this engine cannot claim.
-            tokio::spawn(async move {
-                let result = polling_manager
-                    .poll_execution_or_relay(poll_request, polled_tx.closed())
-                    .await;
-                if let Err(Ok(Polled::Activation(undelivered))) = polled_tx.send(result) {
-                    polling_manager
-                        .hand_back(
-                            &undelivered.execution_id,
-                            undelivered.activation_seq,
-                            &identity,
-                        )
-                        .await;
-                }
-            });
-        }
-        let poll_response = polled
-            .await
-            .map_err(|_| Status::internal("The poll ended without an answer"))?
-            // The permit goes back when `permit` drops on the way out.
-            .map_err(|e| poll_failure("Failed to poll for execution", e))?;
+        // The rest, so that what it answers can be seen: a poll that hands
+        // out work is a sighting of the process when it ends, not only when
+        // it begins.
+        let answer: Result<Response<PollWorkflowExecutionResponse>, Status> = async move {
 
-        let poll_response = match poll_response {
-            Polled::Activation(response) => Some(*response),
-            Polled::Nothing => None,
-            Polled::RelayTo(node) => {
-                // The permit taken here goes back as this request ends; the
-                // owner takes its own for any activation it hands out.
-                let wait = std::time::Duration::from_secs(poll_timeout_secs)
-                    .saturating_sub(received_at.elapsed());
-                if let Some(relayed) = self
-                    .relay_poll(relay, node, &req, organization_id, wait, received_at)
-                    .await
-                {
+            // A worker that has said it is shutting down gets no more work. Asked
+            // here, in memory, before anything that costs a query, and again in
+            // the wait loop; a refused poll takes no permit. Not logged above
+            // debug: a stopping worker's pollers may ask many times a second.
+            let shutdown_poll = crate::worker::shutdowns::Poll {
+                organization_id,
+                namespace: &req.namespace,
+                identity: &req.identity,
+                worker_instance_id: &req.worker_instance_id,
+                task_queue: &req.task_queue,
+            };
+            if self.worker_shutdowns.is_shut_down(&shutdown_poll) {
+                debug!(
+                    identity = %req.identity,
+                    task_queue = %req.task_queue,
+                    namespace = %req.namespace,
+                    "Worker has said it is shutting down; answering its poll with no work"
+                );
+                poll_guard.timeout();
+                return Ok(Response::new(PollWorkflowExecutionResponse::default()));
+            }
+
+            // Validate namespace exists and is active
+            self.validate_namespace(&req.namespace, organization_id.as_ref())
+                .await?;
+
+            // A worker running a release under check is first offered the runs
+            // the check covers, one verify activation each. Nothing is claimed
+            // and no permit is taken: the worker only replays the history and
+            // answers with a verdict (RecordReplayVerdict).
+            if req.verify_activations && !req.version_id.is_empty() {
+                if let Some(activation) = self.next_verify_activation(&req, organization_id).await? {
                     poll_guard.success();
-                    return relayed;
+                    return Ok(Response::new(activation));
                 }
-                None
             }
-        };
 
-        // No work: the permit goes back with the guard, and the worker is told
-        // to poll again.
-        let Some(poll_response) = poll_response else {
+            // Register worker in capacity registry and acquire permit
+            // This enables intelligent dispatch based on worker capacity
+            let worker_permits = self.capacity_registry.get_or_register(
+                organization_id,
+                &req.task_queue,
+                &req.namespace,
+                &req.identity,
+                self.default_worker_capacity,
+            );
+
+            // Record worker capacity metrics for monitoring
+            orcher_monitoring::metrics::polling::update_worker_capacity(
+                &req.task_queue,
+                &req.namespace,
+                &req.identity,
+                worker_permits.available(),
+                worker_permits.used(),
+                worker_permits.capacity(),
+            );
+
+            // Check if worker has available capacity before polling
+            // This prevents over-saturation of workers
+            // Poll timeout: how long to wait for work (long-polling)
+            let poll_timeout_secs = poll_wait_secs(req.poll_timeout.as_ref());
+
+            // A worker with every permit taken waits for one to come back, as a
+            // poll waits for work, and is answered empty only when its wait is
+            // up: answered at once, it asked again at once, millions of times
+            // while its activations waited on a database that was down.
+            // The wait ends too when the worker says it is shutting down or this
+            // engine stops, as the wait for work does.
+            let watch = self.worker_shutdowns.watch(shutdown_poll);
+            if worker_permits.is_saturated()
+                && !tokio::select! {
+                    free = worker_permits
+                        .wait_for_free(std::time::Duration::from_secs(poll_timeout_secs)) => free,
+                    () = watch.wait() => false,
+                }
+            {
+                debug!(
+                    identity = %req.identity,
+                    task_queue = %req.task_queue,
+                    used = worker_permits.used(),
+                    capacity = worker_permits.capacity(),
+                    "Worker at capacity for the whole poll, returning empty response"
+                );
+                poll_guard.timeout();
+                return Ok(Response::new(PollWorkflowExecutionResponse::default()));
+            }
+
             debug!(
                 task_queue = %req.task_queue,
                 namespace = %req.namespace,
                 poll_timeout_secs = poll_timeout_secs,
-                "Poll timeout reached, no work available"
+                "Starting efficient long-poll using PollingManager"
             );
 
-            poll_guard.timeout();
-            return Ok(Response::new(PollWorkflowExecutionResponse::default()));
-        };
+            // Create poll request for PollingManager
+            // Carry the worker's declared code release through to the claim, which
+            // binds it to the execution on first claim. Empty is normalised to None
+            // by `with_version_id`, so a worker that declares nothing is unchanged.
+            let poll_request = PollExecutionRequest::new(
+                req.task_queue.clone(),
+                req.namespace.clone(),
+                req.identity.clone(),
+                // What is left of the poll's wait, after any wait for a permit.
+                std::time::Duration::from_secs(poll_timeout_secs).saturating_sub(received_at.elapsed()),
+            )
+            .with_version_id(Some(req.version_id.clone()))
+            .with_organization_id(organization_id)
+            .with_worker_instance_id(Some(req.worker_instance_id.clone()))
+            .with_step_ids(&req.supported_step_ids)
+            .with_history_cached(req.history_cached)
+            // A worker that answers candidate activations may be handed runs
+            // bound to an older release, to move them to its own (V117).
+            .with_candidates(req.candidate_activations)
+            // A worker that renews its claims can be given a short term: what it
+            // never answers is handed out again within it.
+            .with_claim_term_secs(self.renewing_claim_term_secs.filter(|_| req.renews_claims))
+            // A worker with every live-run place taken asks only for the runs it
+            // holds; the rest wait for a worker with room (orcher-io/orcher#208).
+            .with_only_held_runs(req.only_held_runs.as_ref().map(|held| {
+                orcher_common::types::dispatch::polling::HeldRuns {
+                    execution_ids: held.execution_ids.clone(),
+                    or_journal_up_to: held.or_journal_up_to,
+                }
+            }));
 
-        // Until this activation is returned, ending here hands it back.
-        let mut undelivered = Undelivered {
-            polling_manager: self.polling_manager.clone(),
-            execution_id: poll_response.execution_id.clone(),
-            activation: poll_response.activation_seq,
-            identity: req.identity.clone(),
-            armed: true,
-        };
-
-        // The claim may have been running when the worker's shutdown was
-        // recorded. It is then answered as if the shutdown had come first: the
-        // activation is given straight back, and the permit with the guard.
-        let shutdown_poll = crate::worker::shutdowns::Poll {
-            organization_id,
-            namespace: &req.namespace,
-            identity: &req.identity,
-            worker_instance_id: &req.worker_instance_id,
-            task_queue: &req.task_queue,
-        };
-        if self.worker_shutdowns.is_shut_down(&shutdown_poll) {
-            info!(
-                identity = %req.identity,
-                execution_id = %poll_response.execution_id,
-                "Worker shut down while its poll was claiming; handing the activation back"
-            );
-            undelivered.armed = false;
-            let token = (poll_response.activation_seq > 0).then(|| {
-                Ok(crate::grpc::activation_token::ActivationToken {
-                    execution_id: poll_response.execution_id.clone(),
-                    activation_seq: poll_response.activation_seq,
-                })
-            });
-            if let Err(e) = self
-                .release_activation(
-                    &poll_response.workflow_id,
-                    &poll_response.execution_id,
-                    token,
-                    Completer {
-                        identity: &req.identity,
+            // A worker of the queue's current release that answers candidate
+            // activations is polling: runs on older releases wait for it rather
+            // than go to their own (V117). Recorded at most every few seconds;
+            // a failure costs only that wait, so it is logged and the poll goes on.
+            if req.candidate_activations && !req.version_id.trim().is_empty() {
+                if let Err(e) = self
+                    .workflow_execution_repository
+                    .saw_candidates(
+                        &req.task_queue,
+                        &req.namespace,
+                        &req.version_id,
                         organization_id,
-                        namespace: &req.namespace,
-                    },
-                    None,
-                )
-                .await
-            {
-                warn!(
-                    execution_id = %poll_response.execution_id,
-                    error = %e,
-                    "Could not hand back the activation; its claim times out instead"
-                );
+                    )
+                    .await
+                {
+                    warn!(error = %e, task_queue = %req.task_queue, "Failed to record candidate pollers");
+                }
             }
-            poll_guard.timeout();
-            return Ok(Response::new(PollWorkflowExecutionResponse::default()));
-        }
 
-        poll_guard.success();
-        info!(
-            workflow_id = %poll_response.workflow_id,
-            execution_id = %poll_response.execution_id,
-            workflow_type = %poll_response.workflow_type,
-            journal_entries = poll_response.journal.len(),
-            worker_permits_used = worker_permits.used(),
-            worker_permits_available = worker_permits.available(),
-            "Claimed work for service via PollingManager (permit acquired)"
-        );
-
-        // The run starts when it is first handed to a worker: its start is
-        // logged, and its started_at stamped, by that claim alone. Keyed on
-        // the activation the claim numbered, not on the run's retry count,
-        // which is 0 for every activation of a first run and wrote this line
-        // again at each one.
-        if is_first_activation(poll_response.activation_seq) {
-            let now = Timestamptz::now();
-
-            let start_log = WorkflowExecutionLog {
-                id: 0, // Will be set by database
-                execution_id: poll_response.execution_id.clone(),
-                timestamp: now,
-                level: "info".to_string(),
-                message: format!(
-                    "Workflow '{}' execution started",
-                    poll_response.workflow_type
-                ),
-                step: None,
-                task_id: None,
-                worker_id: Some(req.identity.clone()),
-                metadata: serde_json::json!({
-                    "workflow_type": poll_response.workflow_type,
-                    "namespace": req.namespace,
-                    "attempt": poll_response.attempt,
-                }),
-                source: Some("ExecutionService".to_string()),
-                created_at: now,
+            // Take a permit before polling, so work is only dispatched to a worker
+            // with capacity. The guard holds it across the wait below and gives it
+            // back if this request ends without dispatching anything — including
+            // the endings that run no code here at all, such as the worker hanging
+            // up mid-poll. Only a dispatch calls `keep`.
+            let Some(permit) = worker_permits.try_acquire_guard() else {
+                debug!(
+                    identity = %req.identity,
+                    task_queue = %req.task_queue,
+                    "Failed to acquire permit, worker at capacity"
+                );
+                poll_guard.timeout();
+                return Ok(Response::new(PollWorkflowExecutionResponse::default()));
             };
 
-            // Non-blocking: log insertion failure shouldn't fail the poll
-            if let Err(e) = self.logs_repository.add_log(&start_log).await {
-                warn!(
-                    workflow_id = %poll_response.workflow_id,
-                    execution_id = %poll_response.execution_id,
-                    error = %e,
-                    "Failed to add workflow start log entry (non-fatal)"
-                );
-            } else {
-                debug!(
-                    workflow_id = %poll_response.workflow_id,
-                    execution_id = %poll_response.execution_id,
-                    "Workflow start logged for real-time streaming"
-                );
+            // The poll runs on its own task. A worker can end its poll at any
+            // moment, and a poll ended between claiming an activation and
+            // returning it left the activation claimed by a poll that no longer
+            // existed, its workflow standing still until the claim timed out.
+            // Run apart, the poll stops waiting once nobody waits for it, and an
+            // activation it claimed regardless is handed back at once.
+            let (polled_tx, polled) = tokio::sync::oneshot::channel();
+            {
+                let polling_manager = self.polling_manager.clone();
+                let identity = req.identity.clone();
+                let mut polled_tx = polled_tx;
+                // Any poll may be told that the runs are on another engine's
+                // shards (#283). One this engine may relay goes there; one it
+                // may not, such as a poll relayed here already, ends with no
+                // work, and the worker polls again through its balancer rather
+                // than wait here for runs this engine cannot claim.
+                tokio::spawn(async move {
+                    let result = polling_manager
+                        .poll_execution_or_relay(poll_request, polled_tx.closed())
+                        .await;
+                    if let Err(Ok(Polled::Activation(undelivered))) = polled_tx.send(result) {
+                        polling_manager
+                            .hand_back(
+                                &undelivered.execution_id,
+                                undelivered.activation_seq,
+                                &identity,
+                            )
+                            .await;
+                    }
+                });
             }
-        }
+            let poll_response = polled
+                .await
+                .map_err(|_| Status::internal("The poll ended without an answer"))?
+                // The permit goes back when `permit` drops on the way out.
+                .map_err(|e| poll_failure("Failed to poll for execution", e))?;
 
-        // Convert journal entries to proto format using JournalMapper
-        let storage_journal: Vec<orcher_storage::schema::types::journal::JournalEntry> =
-            poll_response
+            let poll_response = match poll_response {
+                Polled::Activation(response) => Some(*response),
+                Polled::Nothing => None,
+                Polled::RelayTo(node) => {
+                    // The permit taken here goes back as this request ends; the
+                    // owner takes its own for any activation it hands out.
+                    let wait = std::time::Duration::from_secs(poll_timeout_secs)
+                        .saturating_sub(received_at.elapsed());
+                    if let Some(relayed) = self
+                        .relay_poll(relay, node, &req, organization_id, wait, received_at)
+                        .await
+                    {
+                        poll_guard.success();
+                        return relayed;
+                    }
+                    None
+                }
+            };
+
+            // No work: the permit goes back with the guard, and the worker is told
+            // to poll again.
+            let Some(poll_response) = poll_response else {
+                debug!(
+                    task_queue = %req.task_queue,
+                    namespace = %req.namespace,
+                    poll_timeout_secs = poll_timeout_secs,
+                    "Poll timeout reached, no work available"
+                );
+
+                poll_guard.timeout();
+                return Ok(Response::new(PollWorkflowExecutionResponse::default()));
+            };
+
+            // Until this activation is returned, ending here hands it back.
+            let mut undelivered = Undelivered {
+                polling_manager: self.polling_manager.clone(),
+                execution_id: poll_response.execution_id.clone(),
+                activation: poll_response.activation_seq,
+                identity: req.identity.clone(),
+                armed: true,
+            };
+
+            // The claim may have been running when the worker's shutdown was
+            // recorded. It is then answered as if the shutdown had come first: the
+            // activation is given straight back, and the permit with the guard.
+            let shutdown_poll = crate::worker::shutdowns::Poll {
+                organization_id,
+                namespace: &req.namespace,
+                identity: &req.identity,
+                worker_instance_id: &req.worker_instance_id,
+                task_queue: &req.task_queue,
+            };
+            if self.worker_shutdowns.is_shut_down(&shutdown_poll) {
+                info!(
+                    identity = %req.identity,
+                    execution_id = %poll_response.execution_id,
+                    "Worker shut down while its poll was claiming; handing the activation back"
+                );
+                undelivered.armed = false;
+                let token = (poll_response.activation_seq > 0).then(|| {
+                    Ok(crate::grpc::activation_token::ActivationToken {
+                        execution_id: poll_response.execution_id.clone(),
+                        activation_seq: poll_response.activation_seq,
+                    })
+                });
+                if let Err(e) = self
+                    .release_activation(
+                        &poll_response.workflow_id,
+                        &poll_response.execution_id,
+                        token,
+                        Completer {
+                            identity: &req.identity,
+                            organization_id,
+                            namespace: &req.namespace,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    warn!(
+                        execution_id = %poll_response.execution_id,
+                        error = %e,
+                        "Could not hand back the activation; its claim times out instead"
+                    );
+                }
+                poll_guard.timeout();
+                return Ok(Response::new(PollWorkflowExecutionResponse::default()));
+            }
+
+            poll_guard.success();
+            info!(
+                workflow_id = %poll_response.workflow_id,
+                execution_id = %poll_response.execution_id,
+                workflow_type = %poll_response.workflow_type,
+                journal_entries = poll_response.journal.len(),
+                worker_permits_used = worker_permits.used(),
+                worker_permits_available = worker_permits.available(),
+                "Claimed work for service via PollingManager (permit acquired)"
+            );
+
+            // The run starts when it is first handed to a worker: its start is
+            // logged, and its started_at stamped, by that claim alone. Keyed on
+            // the activation the claim numbered, not on the run's retry count,
+            // which is 0 for every activation of a first run and wrote this line
+            // again at each one.
+            if is_first_activation(poll_response.activation_seq) {
+                let now = Timestamptz::now();
+
+                let start_log = WorkflowExecutionLog {
+                    id: 0, // Will be set by database
+                    execution_id: poll_response.execution_id.clone(),
+                    timestamp: now,
+                    level: "info".to_string(),
+                    message: format!(
+                        "Workflow '{}' execution started",
+                        poll_response.workflow_type
+                    ),
+                    step: None,
+                    task_id: None,
+                    worker_id: Some(req.identity.clone()),
+                    metadata: serde_json::json!({
+                        "workflow_type": poll_response.workflow_type,
+                        "namespace": req.namespace,
+                        "attempt": poll_response.attempt,
+                    }),
+                    source: Some("ExecutionService".to_string()),
+                    created_at: now,
+                };
+
+                // Non-blocking: log insertion failure shouldn't fail the poll
+                if let Err(e) = self.logs_repository.add_log(&start_log).await {
+                    warn!(
+                        workflow_id = %poll_response.workflow_id,
+                        execution_id = %poll_response.execution_id,
+                        error = %e,
+                        "Failed to add workflow start log entry (non-fatal)"
+                    );
+                } else {
+                    debug!(
+                        workflow_id = %poll_response.workflow_id,
+                        execution_id = %poll_response.execution_id,
+                        "Workflow start logged for real-time streaming"
+                    );
+                }
+            }
+
+            // Convert journal entries to proto format using JournalMapper
+            let storage_journal: Vec<orcher_storage::schema::types::journal::JournalEntry> =
+                poll_response
+                    .journal
+                    .iter()
+                    .map(
+                        |entry| orcher_storage::schema::types::journal::JournalEntry {
+                            id: entry.event_id,
+                            organization_id: None, // Not available in poll response context
+                            workflow_id: poll_response.workflow_id.clone(),
+                            execution_id: poll_response.execution_id.clone(),
+                            event_id: entry.event_id,
+                            event_type: entry.entry_type.clone(),
+                            timestamp: entry.timestamp,
+                            payload: entry
+                                .payload
+                                .clone()
+                                .unwrap_or(serde_json::Value::Object(Default::default())),
+                            version: 1,
+                            task_id: 0,
+                            created_at: entry.timestamp,
+                            shard_id: None,
+                        },
+                    )
+                    .collect();
+
+            let proto_journal = self
+                .journal_mapper
+                .to_proto_vec(&storage_journal)
+                .map_err(|e| {
+                    error!(error = %e, "Failed to map journal entries to proto");
+                    Status::internal(format!("Failed to map journal entries: {}", e))
+                })?;
+
+            // Convert timestamps to proto format
+            let workflow_start_time = Some(orcher_proto::prost_types::Timestamp {
+                seconds: poll_response.started_at.timestamp(),
+                nanos: poll_response.started_at.timestamp_subsec_nanos() as i32,
+            });
+
+            let execution_start_time = Some(orcher_proto::prost_types::Timestamp {
+                seconds: poll_response.claimed_at.timestamp(),
+                nanos: poll_response.claimed_at.timestamp_subsec_nanos() as i32,
+            });
+
+            // Debug: Log input before serialization
+            debug!(
+                workflow_id = %poll_response.workflow_id,
+                execution_id = %poll_response.execution_id,
+                input = ?poll_response.input,
+                input_is_null = poll_response.input.is_null(),
+                "About to serialize workflow input"
+            );
+
+            // Build response
+            // The activation token rides in `stream_entry_id`, the one field every
+            // SDK hands back on completion exactly as it received it; see
+            // `activation_token`. The field keeps its old name on the wire. An
+            // activation numbered 0 did not come from a claim, and is
+            // sent no token rather than one no completion could ever match.
+            let activation_token = if poll_response.activation_seq > 0 {
+                crate::grpc::activation_token::encode(
+                    &poll_response.execution_id,
+                    poll_response.activation_seq,
+                )
+            } else {
+                String::new()
+            };
+
+            // The claim's term, which the worker renews within while the
+            // activation runs (CheckpointWorkflowExecution). Sent only with an
+            // activation token, which a renewal must carry.
+            let claim_term = claim_term(
+                poll_response.activation_seq,
+                poll_response.claimed_at,
+                poll_response.claim_timeout_at,
+            );
+
+            // How far into the run's journal this activation's history reaches:
+            // the entries it carries, or those the worker was sent before. A
+            // question asked after an update answered beyond that waits for the
+            // run's next activation, whose history has the update.
+            let history_reaches = poll_response
                 .journal
                 .iter()
-                .map(
-                    |entry| orcher_storage::schema::types::journal::JournalEntry {
-                        id: entry.event_id,
-                        organization_id: None, // Not available in poll response context
-                        workflow_id: poll_response.workflow_id.clone(),
-                        execution_id: poll_response.execution_id.clone(),
-                        event_id: entry.event_id,
-                        event_type: entry.entry_type.clone(),
-                        timestamp: entry.timestamp,
-                        payload: entry
-                            .payload
-                            .clone()
-                            .unwrap_or(serde_json::Value::Object(Default::default())),
-                        version: 1,
-                        task_id: 0,
-                        created_at: entry.timestamp,
-                        shard_id: None,
-                    },
-                )
-                .collect();
-
-        let proto_journal = self
-            .journal_mapper
-            .to_proto_vec(&storage_journal)
-            .map_err(|e| {
-                error!(error = %e, "Failed to map journal entries to proto");
-                Status::internal(format!("Failed to map journal entries: {}", e))
-            })?;
-
-        // Convert timestamps to proto format
-        let workflow_start_time = Some(orcher_proto::prost_types::Timestamp {
-            seconds: poll_response.started_at.timestamp(),
-            nanos: poll_response.started_at.timestamp_subsec_nanos() as i32,
-        });
-
-        let execution_start_time = Some(orcher_proto::prost_types::Timestamp {
-            seconds: poll_response.claimed_at.timestamp(),
-            nanos: poll_response.claimed_at.timestamp_subsec_nanos() as i32,
-        });
-
-        // Debug: Log input before serialization
-        debug!(
-            workflow_id = %poll_response.workflow_id,
-            execution_id = %poll_response.execution_id,
-            input = ?poll_response.input,
-            input_is_null = poll_response.input.is_null(),
-            "About to serialize workflow input"
-        );
-
-        // Build response
-        // The activation token rides in `stream_entry_id`, the one field every
-        // SDK hands back on completion exactly as it received it; see
-        // `activation_token`. The field keeps its old name on the wire. An
-        // activation numbered 0 did not come from a claim, and is
-        // sent no token rather than one no completion could ever match.
-        let activation_token = if poll_response.activation_seq > 0 {
-            crate::grpc::activation_token::encode(
+                .map(|entry| entry.event_id)
+                .max()
+                .unwrap_or(0)
+                .max(poll_response.history_after_entry_id);
+            let (queries, queries_held) = self.collect_pending_queries(
                 &poll_response.execution_id,
-                poll_response.activation_seq,
-            )
-        } else {
-            String::new()
-        };
-
-        // The claim's term, which the worker renews within while the
-        // activation runs (CheckpointWorkflowExecution). Sent only with an
-        // activation token, which a renewal must carry.
-        let claim_term = claim_term(
-            poll_response.activation_seq,
-            poll_response.claimed_at,
-            poll_response.claim_timeout_at,
-        );
-
-        // How far into the run's journal this activation's history reaches:
-        // the entries it carries, or those the worker was sent before. A
-        // question asked after an update answered beyond that waits for the
-        // run's next activation, whose history has the update.
-        let history_reaches = poll_response
-            .journal
-            .iter()
-            .map(|entry| entry.event_id)
-            .max()
-            .unwrap_or(0)
-            .max(poll_response.history_after_entry_id);
-        let (queries, queries_held) = self.collect_pending_queries(
-            &poll_response.execution_id,
-            history_reaches,
-            poll_response.activation_seq,
-        );
-        let not_again = self
-            .settle_updates_carried_before(
-                &poll_response.execution_id,
-                poll_response.activation_seq,
-            )
-            .await;
-        let (mut updates, updates_held) = self.collect_pending_updates(
-            &poll_response.execution_id,
-            history_reaches,
-            poll_response.activation_seq,
-            &not_again,
-        );
-        // Recorded with the run before they go out, so that whichever engine
-        // takes the worker's answer journals them. One not recorded waits for
-        // the run's next activation, which the completion of this one asks
-        // for: no worker has it.
-        if !updates.is_empty() {
-            self.record_carried_updates(
-                &poll_response.execution_id,
-                poll_response.activation_seq,
-                &mut updates,
-            )
-            .await;
-        }
-        if queries_held || updates_held {
-            // Asked after an update this history may not have: they go with
-            // the run's next activation, which this asks for once this one
-            // completes.
-            debug!(
-                execution_id = %poll_response.execution_id,
                 history_reaches,
-                "Questions asked after an answered update wait for the next activation"
+                poll_response.activation_seq,
             );
-            if let Err(e) = self
-                .workflow_execution_repository
-                .release_claim_to_resume(&poll_response.execution_id)
-                .await
-            {
-                warn!(
-                    error = %e,
+            let not_again = self
+                .settle_updates_carried_before(
+                    &poll_response.execution_id,
+                    poll_response.activation_seq,
+                )
+                .await;
+            let (mut updates, updates_held) = self.collect_pending_updates(
+                &poll_response.execution_id,
+                history_reaches,
+                poll_response.activation_seq,
+                &not_again,
+            );
+            // Recorded with the run before they go out, so that whichever engine
+            // takes the worker's answer journals them. One not recorded waits for
+            // the run's next activation, which the completion of this one asks
+            // for: no worker has it.
+            if !updates.is_empty() {
+                self.record_carried_updates(
+                    &poll_response.execution_id,
+                    poll_response.activation_seq,
+                    &mut updates,
+                )
+                .await;
+            }
+            if queries_held || updates_held {
+                // Asked after an update this history may not have: they go with
+                // the run's next activation, which this asks for once this one
+                // completes.
+                debug!(
                     execution_id = %poll_response.execution_id,
-                    "Failed to ask for the next activation of a run with questions waiting"
+                    history_reaches,
+                    "Questions asked after an answered update wait for the next activation"
+                );
+                if let Err(e) = self
+                    .workflow_execution_repository
+                    .release_claim_to_resume(&poll_response.execution_id)
+                    .await
+                {
+                    warn!(
+                        error = %e,
+                        execution_id = %poll_response.execution_id,
+                        "Failed to ask for the next activation of a run with questions waiting"
+                    );
+                }
+            }
+
+            let response = PollWorkflowExecutionResponse {
+                verify_token: String::new(),
+                candidate_from: poll_response.candidate_from.clone().unwrap_or_default(),
+                stream_entry_id: activation_token,
+                workflow_id: poll_response.workflow_id.clone(),
+                execution_id: poll_response.execution_id.clone(),
+                workflow_type: poll_response.workflow_type.clone(),
+                task_queue: poll_response.task_queue.clone(),
+                previous_execution_id: poll_response
+                    .parent_execution_id
+                    .clone()
+                    .unwrap_or_default(),
+                attempt: poll_response.attempt,
+                journal: proto_journal,
+                previous_started_event_id: poll_response.previous_started_event_id.unwrap_or(0),
+                started_event_id: poll_response.started_event_id,
+                queries,
+                updates,
+                workflow_start_time,
+                execution_start_time,
+                input: serde_json::to_vec(&poll_response.input).map_err(|e| {
+                    error!(
+                        error = %e,
+                        workflow_id = %poll_response.workflow_id,
+                        execution_id = %poll_response.execution_id,
+                        input = ?poll_response.input,
+                        "Failed to serialize workflow input to bytes"
+                    );
+                    Status::internal(format!("Failed to serialize workflow input: {}", e))
+                })?,
+                step_ids: poll_response.step_id_scheme.map_or(0, i32::from),
+                history_lineage: poll_response.history_lineage.clone(),
+                history_after_entry_id: poll_response.history_after_entry_id,
+                client_workflow_id: poll_response.client_workflow_id.clone(),
+                claim_term,
+                // Step results ride on a checkpoint, which only an activation with
+                // a token can send.
+                checkpoint_commands_accepted: poll_response.activation_seq > 0,
+                journal_end_entry_id: 0,
+            };
+
+            info!(
+                workflow_id = %response.workflow_id,
+                workflow_type = %response.workflow_type,
+                journal_entries = response.journal.len(),
+                input_bytes_len = response.input.len(),
+                "Returning work to service"
+            );
+
+            // A run created before step results were journal entries has them
+            // rebuilt from its execution log, as it always had.
+            let mut journal = response.journal.clone();
+            if !poll_response.step_results_journaled {
+                self.rebuild_step_results(&mut journal, &response.workflow_id)
+                    .await?;
+            }
+            strip_replayed_payloads(&mut journal);
+            let final_response = PollWorkflowExecutionResponse {
+                journal,
+                ..response
+            };
+
+            // The work is on its way to the worker, so the permit goes with it and
+            // the completion gives it back. Everything above this line can still
+            // end without dispatching, and there the guard returns it instead.
+            // Recorded with the activation's number when it has one, so its
+            // completion — and only its completion — returns this permit.
+            if poll_response.activation_seq > 0 {
+                permit.keep_activation(&final_response.execution_id, poll_response.activation_seq);
+            } else {
+                permit.keep(&final_response.execution_id);
+            }
+
+            // Settled through the completion path when it is too large for the
+            // worker, which returns the permit kept above.
+            let final_response = self
+                .deliverable_activation(
+                    final_response,
+                    &caller,
+                    poll_response.step_results_journaled,
+                )
+                .await;
+            undelivered.armed = false;
+            // How long the activation waited for a worker: from when the run
+            // became ready for it to now, whichever path claimed it.
+            if let Some(ready_since) = poll_response.ready_since {
+                orcher_monitoring::metrics::polling::record_schedule_to_start_latency(
+                    &poll_response.task_queue,
+                    &poll_response.namespace,
+                    // Zero for a run made ready by the database a moment ahead
+                    // of this engine's clock.
+                    std::time::Duration::try_from(
+                        orcher_common::types::time::Timestamptz::now()
+                            .signed_duration_since(ready_since),
+                    )
+                    .unwrap_or_default(),
                 );
             }
+            Ok(Response::new(final_response))
+            }
+        .await;
+        if let (Some(presence), Ok(answer)) = (&presence, &answer) {
+            if !answer.get_ref().execution_id.is_empty() {
+                presence.handed_work();
+            }
         }
-
-        let response = PollWorkflowExecutionResponse {
-            verify_token: String::new(),
-            candidate_from: poll_response.candidate_from.clone().unwrap_or_default(),
-            stream_entry_id: activation_token,
-            workflow_id: poll_response.workflow_id.clone(),
-            execution_id: poll_response.execution_id.clone(),
-            workflow_type: poll_response.workflow_type.clone(),
-            task_queue: poll_response.task_queue.clone(),
-            previous_execution_id: poll_response
-                .parent_execution_id
-                .clone()
-                .unwrap_or_default(),
-            attempt: poll_response.attempt,
-            journal: proto_journal,
-            previous_started_event_id: poll_response.previous_started_event_id.unwrap_or(0),
-            started_event_id: poll_response.started_event_id,
-            queries,
-            updates,
-            workflow_start_time,
-            execution_start_time,
-            input: serde_json::to_vec(&poll_response.input).map_err(|e| {
-                error!(
-                    error = %e,
-                    workflow_id = %poll_response.workflow_id,
-                    execution_id = %poll_response.execution_id,
-                    input = ?poll_response.input,
-                    "Failed to serialize workflow input to bytes"
-                );
-                Status::internal(format!("Failed to serialize workflow input: {}", e))
-            })?,
-            step_ids: poll_response.step_id_scheme.map_or(0, i32::from),
-            history_lineage: poll_response.history_lineage.clone(),
-            history_after_entry_id: poll_response.history_after_entry_id,
-            client_workflow_id: poll_response.client_workflow_id.clone(),
-            claim_term,
-            // Step results ride on a checkpoint, which only an activation with
-            // a token can send.
-            checkpoint_commands_accepted: poll_response.activation_seq > 0,
-            journal_end_entry_id: 0,
-        };
-
-        info!(
-            workflow_id = %response.workflow_id,
-            workflow_type = %response.workflow_type,
-            journal_entries = response.journal.len(),
-            input_bytes_len = response.input.len(),
-            "Returning work to service"
-        );
-
-        // A run created before step results were journal entries has them
-        // rebuilt from its execution log, as it always had.
-        let mut journal = response.journal.clone();
-        if !poll_response.step_results_journaled {
-            self.rebuild_step_results(&mut journal, &response.workflow_id)
-                .await?;
-        }
-        strip_replayed_payloads(&mut journal);
-        let final_response = PollWorkflowExecutionResponse {
-            journal,
-            ..response
-        };
-
-        // The work is on its way to the worker, so the permit goes with it and
-        // the completion gives it back. Everything above this line can still
-        // end without dispatching, and there the guard returns it instead.
-        // Recorded with the activation's number when it has one, so its
-        // completion — and only its completion — returns this permit.
-        if poll_response.activation_seq > 0 {
-            permit.keep_activation(&final_response.execution_id, poll_response.activation_seq);
-        } else {
-            permit.keep(&final_response.execution_id);
-        }
-
-        // Settled through the completion path when it is too large for the
-        // worker, which returns the permit kept above.
-        let final_response = self
-            .deliverable_activation(
-                final_response,
-                &caller,
-                poll_response.step_results_journaled,
-            )
-            .await;
-        undelivered.armed = false;
-        // How long the activation waited for a worker: from when the run
-        // became ready for it to now, whichever path claimed it.
-        if let Some(ready_since) = poll_response.ready_since {
-            orcher_monitoring::metrics::polling::record_schedule_to_start_latency(
-                &poll_response.task_queue,
-                &poll_response.namespace,
-                // Zero for a run made ready by the database a moment ahead
-                // of this engine's clock.
-                std::time::Duration::try_from(
-                    orcher_common::types::time::Timestamptz::now()
-                        .signed_duration_since(ready_since),
-                )
-                .unwrap_or_default(),
-            );
-        }
-        Ok(Response::new(final_response))
+        answer
     }
 
     /// Complete workflow execution step
@@ -4714,6 +4756,10 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CompleteWorkflowExecutionRequest>,
     ) -> Result<Response<CompleteWorkflowExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::workflow_completion(request.get_mut());
+        let unstorable = crate::grpc::keepable::unstorable(request.get_ref());
         authorize_op(
             &request,
             ServiceOperation::CompleteWorkflowStep,
@@ -4733,6 +4779,32 @@ impl ExecutionServiceTrait for ExecutionService {
         let receive_limit = self.payload_limits.receive_limit(request.metadata());
         let mut req = request.into_inner();
         ignore_unmeant_non_retryable_commands(req.protocol_version, &mut req.commands);
+        // After the worker's own marks are weighed: this one is the engine's.
+        if let Some(reason) = unstorable {
+            // Nothing the workflow asked is done: the run fails, for good,
+            // and says why. Answers to its updates and queries still go out.
+            warn!(
+                workflow_id = %req.workflow_id,
+                execution_id = %req.execution_id,
+                reason = %reason,
+                "Workflow completion that cannot be kept; failing the workflow"
+            );
+            req.commands = vec![orcher_proto::orcher::v1::Command {
+                command_type: CommandType::FailWorkflow as i32,
+                attributes: Some(orcher_proto::orcher::v1::command::Attributes::FailWorkflow(
+                    orcher_proto::orcher::v1::FailWorkflowCommandAttributes {
+                        failure: Some(orcher_proto::orcher::v1::Failure {
+                            message: reason,
+                            source: "engine".to_string(),
+                            failure_type: crate::grpc::payload_limits::PAYLOAD_NOT_STORABLE
+                                .to_string(),
+                            non_retryable: true,
+                            ..Default::default()
+                        }),
+                    },
+                )),
+            }];
+        }
 
         debug!(
             workflow_id = %req.workflow_id,
@@ -4801,6 +4873,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<FailWorkflowExecutionRequest>,
     ) -> Result<Response<FailWorkflowExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::workflow_failure(request.get_mut());
         authorize_op(
             &request,
             ServiceOperation::FailWorkflowStep,
@@ -5298,7 +5373,7 @@ impl ExecutionServiceTrait for ExecutionService {
         // As for a workflow poll: the process is alive while this is open.
         // Under the organization tasks are claimed for, so that a process is
         // known where its attempts are.
-        let _presence = self.worker_liveness.polling(
+        let presence = self.worker_liveness.polling(
             org_id,
             &req.namespace,
             &req.task_queue,
@@ -5308,144 +5383,156 @@ impl ExecutionServiceTrait for ExecutionService {
             connection,
         );
 
-        // A worker that has said it is shutting down gets no more tasks, on
-        // either path below. Asked in memory before anything that costs a
-        // query; the polling manager also watches for a shutdown that arrives
-        // while the poll waits.
-        let shutdown_poll = crate::worker::shutdowns::Poll {
-            organization_id,
-            namespace: &req.namespace,
-            identity: &req.identity,
-            worker_instance_id: &req.worker_instance_id,
-            task_queue: &req.task_queue,
-        };
-        if self.worker_shutdowns.is_shut_down(&shutdown_poll) {
-            debug!(
-                identity = %req.identity,
-                task_queue = %req.task_queue,
-                "Worker has said it is shutting down; answering its task poll with nothing"
-            );
-            poll_guard.timeout();
-            return Ok(Response::new(Self::empty_task_response(req)));
-        }
-
-        // Validate namespace exists and is active
-        self.validate_namespace(&req.namespace, organization_id.as_ref())
-            .await?;
-
-        let poll_timeout_secs = poll_wait_secs(req.poll_timeout.as_ref());
-
-        // Try TaskPollingManager first (efficient notification-based polling)
-        if let Some(ref task_manager) = self.task_polling_manager {
-            trace!(
-                task_queue = %req.task_queue,
-                namespace = %req.namespace,
-                poll_timeout_secs = poll_timeout_secs,
-                "Using TaskPollingManager for long-polling"
-            );
-
-            use crate::engine::dispatch::task_manager::PollTaskRequest;
-
-            let poll_req = PollTaskRequest::new(
-                req.task_queue.clone(),
-                req.namespace.clone(),
-                req.identity.clone(),
-                std::time::Duration::from_secs(poll_timeout_secs),
-            )
-            .with_organization_id(org_id)
-            .with_worker_instance_id(Some(req.worker_instance_id.clone()));
-
-            let task_opt = task_manager
-                .poll_task(poll_req)
-                .await
-                .map_err(|e| poll_failure("Failed to poll for a task", e))?;
-
-            return match task_opt {
-                Some(task) => {
-                    poll_guard.success();
-                    orcher_monitoring::metrics::record_poll_served(
-                        "claimed",
-                        &req.task_queue,
-                        &req.namespace,
-                    );
-                    let built = self.build_task_response(task, req, organization_id).await;
-                    self.deliverable_task(built, &caller).await
-                }
-                None => {
-                    debug!(
-                        task_queue = %req.task_queue,
-                        namespace = %req.namespace,
-                        poll_timeout_secs = poll_timeout_secs,
-                        "Poll timeout reached, no tasks available"
-                    );
-                    poll_guard.timeout();
-                    Ok(Response::new(Self::empty_task_response(req)))
-                }
+        // The rest, so that what it answers can be seen: a poll that hands
+        // out work is a sighting of the process when it ends, not only when
+        // it begins.
+        let answer: Result<Response<PollTaskExecutionResponse>, Status> = async move {
+            // A worker that has said it is shutting down gets no more tasks, on
+            // either path below. Asked in memory before anything that costs a
+            // query; the polling manager also watches for a shutdown that arrives
+            // while the poll waits.
+            let shutdown_poll = crate::worker::shutdowns::Poll {
+                organization_id,
+                namespace: &req.namespace,
+                identity: &req.identity,
+                worker_instance_id: &req.worker_instance_id,
+                task_queue: &req.task_queue,
             };
-        }
-
-        // Fallback: legacy coordinator polling (immediate return, no long-poll)
-        warn!(
-            task_queue = %req.task_queue,
-            namespace = %req.namespace,
-            "TaskPollingManager not configured, using legacy polling (CPU spinning!)"
-        );
-
-        let Some(ref coordinator) = self.workflow_coordinator else {
-            warn!(
-                task_queue = %req.task_queue,
-                namespace = %req.namespace,
-                "WorkflowCoordinator not available - cannot poll for tasks"
-            );
-
-            poll_guard.timeout();
-            return Ok(Response::new(Self::empty_task_response(req)));
-        };
-
-        // Claim only dispatch_task types from outbox queue (one task at a time),
-        // and only of the queue this poll serves: a task of another queue
-        // handed to this worker would run where nothing registered it.
-        let tasks = coordinator
-            .outbox()
-            .claim_dispatch_tasks(org_id, 1, &req.task_queue, &req.namespace)
-            .await
-            .map_err(|e| {
-                error!(
-                    error = %e,
+            if self.worker_shutdowns.is_shut_down(&shutdown_poll) {
+                debug!(
+                    identity = %req.identity,
                     task_queue = %req.task_queue,
-                    "Failed to claim tasks from outbox"
+                    "Worker has said it is shutting down; answering its task poll with nothing"
                 );
-                Status::internal(format!("Failed to claim tasks: {}", e))
-            })?;
-
-        // If no tasks available, return empty response immediately
-        if tasks.is_empty() {
-            debug!(
-                task_queue = %req.task_queue,
-                namespace = %req.namespace,
-                "No tasks available in outbox queue (legacy polling)"
-            );
-
-            poll_guard.timeout();
-            return Ok(Response::new(Self::empty_task_response(req)));
-        }
-
-        // Get the first task and process it
-        let task = match tasks.into_iter().next() {
-            Some(task) => task,
-            None => {
                 poll_guard.timeout();
                 return Ok(Response::new(Self::empty_task_response(req)));
             }
-        };
-        poll_guard.success();
-        orcher_monitoring::metrics::record_poll_served(
-            "legacy_claimed",
-            &req.task_queue,
-            &req.namespace,
-        );
-        let built = self.build_task_response(task, req, organization_id).await;
-        self.deliverable_task(built, &caller).await
+
+            // Validate namespace exists and is active
+            self.validate_namespace(&req.namespace, organization_id.as_ref())
+                .await?;
+
+            let poll_timeout_secs = poll_wait_secs(req.poll_timeout.as_ref());
+
+            // Try TaskPollingManager first (efficient notification-based polling)
+            if let Some(ref task_manager) = self.task_polling_manager {
+                trace!(
+                    task_queue = %req.task_queue,
+                    namespace = %req.namespace,
+                    poll_timeout_secs = poll_timeout_secs,
+                    "Using TaskPollingManager for long-polling"
+                );
+
+                use crate::engine::dispatch::task_manager::PollTaskRequest;
+
+                let poll_req = PollTaskRequest::new(
+                    req.task_queue.clone(),
+                    req.namespace.clone(),
+                    req.identity.clone(),
+                    std::time::Duration::from_secs(poll_timeout_secs),
+                )
+                .with_organization_id(org_id)
+                .with_worker_instance_id(Some(req.worker_instance_id.clone()));
+
+                let task_opt = task_manager
+                    .poll_task(poll_req)
+                    .await
+                    .map_err(|e| poll_failure("Failed to poll for a task", e))?;
+
+                return match task_opt {
+                    Some(task) => {
+                        poll_guard.success();
+                        orcher_monitoring::metrics::record_poll_served(
+                            "claimed",
+                            &req.task_queue,
+                            &req.namespace,
+                        );
+                        let built = self.build_task_response(task, req, organization_id).await;
+                        self.deliverable_task(built, &caller).await
+                    }
+                    None => {
+                        debug!(
+                            task_queue = %req.task_queue,
+                            namespace = %req.namespace,
+                            poll_timeout_secs = poll_timeout_secs,
+                            "Poll timeout reached, no tasks available"
+                        );
+                        poll_guard.timeout();
+                        Ok(Response::new(Self::empty_task_response(req)))
+                    }
+                };
+            }
+
+            // Fallback: legacy coordinator polling (immediate return, no long-poll)
+            warn!(
+                task_queue = %req.task_queue,
+                namespace = %req.namespace,
+                "TaskPollingManager not configured, using legacy polling (CPU spinning!)"
+            );
+
+            let Some(ref coordinator) = self.workflow_coordinator else {
+                warn!(
+                    task_queue = %req.task_queue,
+                    namespace = %req.namespace,
+                    "WorkflowCoordinator not available - cannot poll for tasks"
+                );
+
+                poll_guard.timeout();
+                return Ok(Response::new(Self::empty_task_response(req)));
+            };
+
+            // Claim only dispatch_task types from outbox queue (one task at a time),
+            // and only of the queue this poll serves: a task of another queue
+            // handed to this worker would run where nothing registered it.
+            let tasks = coordinator
+                .outbox()
+                .claim_dispatch_tasks(org_id, 1, &req.task_queue, &req.namespace)
+                .await
+                .map_err(|e| {
+                    error!(
+                        error = %e,
+                        task_queue = %req.task_queue,
+                        "Failed to claim tasks from outbox"
+                    );
+                    Status::internal(format!("Failed to claim tasks: {}", e))
+                })?;
+
+            // If no tasks available, return empty response immediately
+            if tasks.is_empty() {
+                debug!(
+                    task_queue = %req.task_queue,
+                    namespace = %req.namespace,
+                    "No tasks available in outbox queue (legacy polling)"
+                );
+
+                poll_guard.timeout();
+                return Ok(Response::new(Self::empty_task_response(req)));
+            }
+
+            // Get the first task and process it
+            let task = match tasks.into_iter().next() {
+                Some(task) => task,
+                None => {
+                    poll_guard.timeout();
+                    return Ok(Response::new(Self::empty_task_response(req)));
+                }
+            };
+            poll_guard.success();
+            orcher_monitoring::metrics::record_poll_served(
+                "legacy_claimed",
+                &req.task_queue,
+                &req.namespace,
+            );
+            let built = self.build_task_response(task, req, organization_id).await;
+            self.deliverable_task(built, &caller).await
+        }
+        .await;
+        if let (Some(presence), Ok(answer)) = (&presence, &answer) {
+            if !answer.get_ref().task_token.is_empty() {
+                presence.handed_work();
+            }
+        }
+        answer
     }
 
     /// Complete task execution
@@ -5459,6 +5546,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CompleteTaskExecutionRequest>,
     ) -> Result<Response<CompleteTaskExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::task_completion(request.get_mut());
         // Applied on a task of its own: see `AppliedApart`.
         if request.extensions().get::<AppliedApart>().is_none() {
             if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
@@ -5486,6 +5576,18 @@ impl ExecutionServiceTrait for ExecutionService {
             .check(&what, request.get_ref().result.len())
         {
             return self.refuse_oversized_task_result(request, reason).await;
+        }
+        // Data is never changed to fit: a result `jsonb` would refuse fails
+        // the task, for good, as the same code would return it again.
+        if crate::grpc::keepable::value_has_nul(&request.get_ref().result) {
+            let reason = format!("{what} holds a NUL character (\\u0000), which cannot be stored");
+            return self
+                .refuse_task_result(
+                    request,
+                    reason,
+                    crate::grpc::payload_limits::PAYLOAD_NOT_STORABLE,
+                )
+                .await;
         }
 
         // Before `into_inner()`, which drops the metadata the tenant lives in.
@@ -5870,6 +5972,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<FailTaskExecutionRequest>,
     ) -> Result<Response<FailTaskExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::task_failure(request.get_mut());
         // Applied on a task of its own: see `AppliedApart`.
         if request.extensions().get::<AppliedApart>().is_none() {
             if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
@@ -6291,6 +6396,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<CancelTaskExecutionRequest>,
     ) -> Result<Response<CancelTaskExecutionResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::task_cancellation(request.get_mut());
         // Applied on a task of its own: see `AppliedApart`.
         if request.extensions().get::<AppliedApart>().is_none() {
             if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
@@ -6594,6 +6702,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<AppendRunStreamRequest>,
     ) -> Result<Response<AppendRunStreamResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::stream_appends(request.get_mut());
         use orcher_storage::repositories::domains::workflow_execution::{
             AppendOutcome, StreamAppend, StreamWriter,
         };
@@ -6936,6 +7047,9 @@ impl ExecutionServiceTrait for ExecutionService {
         &self,
         request: Request<RespondUpdateTaskRequest>,
     ) -> Result<Response<RespondUpdateTaskResponse>, Status> {
+        // What Postgres could not keep, it never sees: see `keepable`.
+        let mut request = request;
+        crate::grpc::keepable::update_answers(request.get_mut());
         authorize_op(
             &request,
             ServiceOperation::UpdateWorkflow,

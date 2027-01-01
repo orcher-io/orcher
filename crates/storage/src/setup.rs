@@ -104,6 +104,9 @@ use crate::migrations::sql::postgres::{
     V127_DATABASE_LAYOUTS, V128_DATABASE_LIST_NUMBERS, V129_ACTOR_TAKERS_GONE,
     V130_JOURNAL_LAST_UPDATE_COMPLETED, V131_EVENT_SEND_ORDER, V132_UNFINISHED_COMPLETIONS,
     V133_QUESTION_ANSWERS, V134_HELD_RUNS_OUT_OF_CLAIMS, V135_JOURNAL_UPDATE_COMPLETED_BY_ID,
+    V136_ACTOR_HEARTBEAT_INTERVALS, V137_ACTOR_OPERATIONS_BY_ORGANIZATION,
+    V138_CLAIM_BY_ORGANIZATION_AND_KEY, V140_WORKER_CONNECTIONS_PER_ENGINE,
+    V142_ACTOR_TAKER_CONNECTIONS,
 };
 use crate::OrcherResult;
 use orcher_common::error::OrcherError;
@@ -1053,6 +1056,31 @@ fn get_migrations() -> Vec<MigrationDef> {
             version: 135,
             description: "journal_update_completed_by_id",
             sql: V135_JOURNAL_UPDATE_COMPLETED_BY_ID,
+        },
+        MigrationDef {
+            version: 136,
+            description: "actor_heartbeat_intervals",
+            sql: V136_ACTOR_HEARTBEAT_INTERVALS,
+        },
+        MigrationDef {
+            version: 137,
+            description: "actor_operations_by_organization",
+            sql: V137_ACTOR_OPERATIONS_BY_ORGANIZATION,
+        },
+        MigrationDef {
+            version: 138,
+            description: "claim_by_organization_and_key",
+            sql: V138_CLAIM_BY_ORGANIZATION_AND_KEY,
+        },
+        MigrationDef {
+            version: 140,
+            description: "worker_connections_per_engine",
+            sql: V140_WORKER_CONNECTIONS_PER_ENGINE,
+        },
+        MigrationDef {
+            version: 142,
+            description: "actor_taker_connections",
+            sql: V142_ACTOR_TAKER_CONNECTIONS,
         },
     ]
 }

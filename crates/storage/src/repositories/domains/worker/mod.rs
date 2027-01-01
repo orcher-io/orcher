@@ -27,8 +27,8 @@ pub mod instances;
 
 // Re-export main types for convenience
 pub use instances::{
-    LapsedInstance, PollKind, QueuePoller, SeenInstance, SeenPoller, WorkerInstanceRepository,
-    POLLERS_SEEN_WITHIN_SECS,
+    AskingEngine, ConnectedInstance, LapsedInstance, PollKind, QueuePoller, SeenInstance,
+    SeenPoller, WorkerInstanceRepository, POLLERS_SEEN_WITHIN_SECS,
 };
 pub use repository::WorkerRepository;
 pub use shutdowns::{

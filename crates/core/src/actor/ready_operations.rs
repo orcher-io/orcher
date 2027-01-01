@@ -79,6 +79,19 @@ pub trait ReadyOperations: Send + Sync {
     /// when a worker took it, or it is not known.
     async fn withdraw(&self, operation_id: &str) -> bool;
 
+    /// Record, for the other engines, that the workers `written` poll over a
+    /// connection open to this engine, and that `closed` have none left
+    /// here, for [`mark_gone`](Self::mark_gone) on those engines to tell a
+    /// worker that went on through this one from one that is gone. Nothing
+    /// to do where there are no other engines.
+    async fn record_connections(
+        &self,
+        _written: &[ActorTaker],
+        _closed: &[ActorTaker],
+    ) -> OrcherResult<()> {
+        Ok(())
+    }
+
     /// Record that `taker`, whose every connection to this engine closed
     /// `disconnected` ago, and that has not heartbeated for `quiet` either,
     /// has gone: the operations this engine's polls took for it will get no
@@ -392,11 +405,12 @@ impl ReadyOperations for InMemoryReadyOperations {
         let organization_id = organization_of(taker);
         // Heard from since, or stopping gracefully and finishing what it
         // holds: its heartbeats, in lost(), say when it went.
-        if registry.heard_from(
+        if registry.heard_from_since_closed(
             organization_id,
             &taker.service_id,
             Some(&taker.registration_id),
-            signed(disconnected.max(quiet)),
+            disconnected,
+            quiet,
         ) || registry.draining_heard_from(
             organization_id,
             &taker.service_id,
@@ -512,6 +526,16 @@ const HOLDER_WORKER_SILENT_FOR: Duration = Duration::from_secs(600);
 const HOLDER_BATCH: i64 = 1000;
 const HOLDER_BATCHES_PER_SWEEP: usize = 20;
 
+/// How recently an engine must have written which actor workers poll over
+/// its connections to count as keeping those records. Engines write them
+/// every two seconds.
+const CONNECTIONS_RECORDED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long an engine goes without a heartbeat before the actor worker
+/// connections it recorded are removed. They stop counting as soon as it
+/// leaves the live set; this only keeps the table from growing.
+const CLEAR_CONNECTIONS_OF_ENGINES_STOPPED_FOR: Duration = Duration::from_secs(600);
+
 /// Admitted operations kept in the database, where a poll on any engine
 /// claims them.
 pub struct DbReadyOperations {
@@ -519,6 +543,9 @@ pub struct DbReadyOperations {
     membership: Arc<dyn Membership>,
     /// Woken when any engine offers an operation.
     offered: Arc<Notify>,
+    /// Whether the connections recorded for this engine before it started
+    /// have been removed.
+    connections_cleared: std::sync::atomic::AtomicBool,
 }
 
 impl DbReadyOperations {
@@ -544,7 +571,18 @@ impl DbReadyOperations {
             repository,
             membership,
             offered,
+            connections_cleared: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Remove at most a batch of the actor worker connections recorded by
+    /// engines stopped a while. Returns how many.
+    pub async fn forget_connections_of_stopped_engines(&self) -> OrcherResult<u64> {
+        self.repository
+            .clear_taker_connections_of_stopped_engines(
+                CLEAR_CONNECTIONS_OF_ENGINES_STOPPED_FOR.as_secs_f64(),
+            )
+            .await
     }
 
     /// Delete the operations offered by nodes that have left the cluster.
@@ -731,6 +769,36 @@ impl ReadyOperations for DbReadyOperations {
         }
     }
 
+    async fn record_connections(
+        &self,
+        written: &[ActorTaker],
+        closed: &[ActorTaker],
+    ) -> OrcherResult<()> {
+        use std::sync::atomic::Ordering;
+        let key = |t: &ActorTaker| {
+            (
+                t.organization_id,
+                t.service_id.clone(),
+                t.registration_id.clone(),
+            )
+        };
+        let written: Vec<_> = written.iter().map(key).collect();
+        let closed: Vec<_> = closed.iter().map(key).collect();
+        let clear = !self.connections_cleared.load(Ordering::Acquire);
+        self.repository
+            .record_taker_connections(
+                self.membership.this_node().as_str(),
+                &written,
+                &closed,
+                clear,
+            )
+            .await?;
+        if clear {
+            self.connections_cleared.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     async fn mark_gone(&self, taker: &ActorTaker, disconnected: Duration, quiet: Duration) -> u64 {
         match self
             .repository
@@ -741,6 +809,8 @@ impl ReadyOperations for DbReadyOperations {
                 &taker.registration_id,
                 disconnected.as_secs_f64(),
                 quiet.as_secs_f64(),
+                &self.live_owners(),
+                CONNECTIONS_RECORDED_WITHIN.as_secs_f64(),
             )
             .await
         {
@@ -863,6 +933,13 @@ mod tests {
     async fn one_operation_taken(
         worker: &str,
     ) -> (InMemoryReadyOperations, Arc<ServiceRegistry>, ActorTaker) {
+        one_operation_taken_by(worker, None).await
+    }
+
+    async fn one_operation_taken_by(
+        worker: &str,
+        interval: Option<Duration>,
+    ) -> (InMemoryReadyOperations, Arc<ServiceRegistry>, ActorTaker) {
         use crate::actor::service_registry::{HandlerInfo, ServiceInfo};
         use orcher_common::types::time::Timestamptz;
         use orcher_proto::orcher::v1::{OperationMode, WorkerStatus};
@@ -884,6 +961,7 @@ mod tests {
                 last_heartbeat: Timestamptz::now(),
                 metadata: Default::default(),
                 metrics: None,
+                heartbeat_interval: interval,
             })
             .await
             .unwrap();
@@ -1075,5 +1153,51 @@ mod tests {
         assert_eq!(taken[0], "high-0", "not the highest, oldest first");
         assert_eq!(taken[1], "high-1");
         assert_eq!(taken[OLDEST_FIRST_EVERY as usize - 1], "low");
+    }
+
+    /// A worker whose connections closed stays listed until the quiet time
+    /// of the slowest interval a worker may name has passed, since one with
+    /// a long interval is asked about for that long; a quick one is marked
+    /// gone once its own, shorter, quiet time has passed.
+    #[tokio::test]
+    async fn a_disconnected_worker_is_asked_about_for_its_own_quiet_time() {
+        let (ready, _registry, taker) =
+            one_operation_taken_by("w", Some(Duration::from_secs(60))).await;
+        let router = crate::actor::ActorRouter::new().with_ready_operations(Arc::new(ready));
+        let polls = router.poll_connections();
+        polls.enable();
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 4000));
+        polls.seen(peer, &taker);
+        polls.connection_closed(peer);
+        tokio::time::sleep(4 * QUIET).await;
+        assert_eq!(
+            router
+                .mark_gone_workers(Duration::from_millis(4), QUIET)
+                .await,
+            0,
+            "heard from within its own quiet time"
+        );
+        assert!(
+            polls
+                .gone(Duration::ZERO, Duration::MAX)
+                .iter()
+                .any(|(listed, _)| listed == &taker),
+            "still listed, to be asked about again"
+        );
+    }
+
+    /// A live worker heartbeating every second, whose connection closed and
+    /// whose next heartbeats need 3 s to get through elsewhere (real times).
+    #[tokio::test]
+    async fn a_quick_worker_reconnecting_within_seconds_is_not_marked_gone() {
+        for secs in [None, Some(1)] {
+            let (ready, _registry, taker) =
+                one_operation_taken_by("w", secs.map(Duration::from_secs)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let marked = ready
+                .mark_gone(&taker, Duration::from_secs(2), Duration::from_secs(25))
+                .await;
+            assert_eq!(marked, 0, "interval {secs:?}");
+        }
     }
 }

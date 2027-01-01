@@ -628,6 +628,29 @@ pub mod sql {
         /// index.
         pub const V135_JOURNAL_UPDATE_COMPLETED_BY_ID: &str =
             include_str!("sql/postgres/V135__journal_update_completed_by_id.sql");
+        /// V136 — the heartbeat interval an actor worker named.
+        pub const V136_ACTOR_HEARTBEAT_INTERVALS: &str =
+            include_str!("sql/postgres/V136__actor_heartbeat_intervals.sql");
+
+        /// V137 — actor operations waiting for a worker, by organization,
+        /// for the turns a worker serving every organization takes between
+        /// them.
+        pub const V137_ACTOR_OPERATIONS_BY_ORGANIZATION: &str =
+            include_str!("sql/postgres/V137__actor_operations_by_organization.sql");
+
+        /// V138 — a queue's ready work indexed by organization, then
+        /// fairness key, for the turns a worker serving every organization
+        /// takes between organizations and their keys.
+        pub const V138_CLAIM_BY_ORGANIZATION_AND_KEY: &str =
+            include_str!("sql/postgres/V138__claim_by_organization_and_key.sql");
+
+        /// V140 — which engine each worker process has a connection open to.
+        pub const V140_WORKER_CONNECTIONS_PER_ENGINE: &str =
+            include_str!("sql/postgres/V140__worker_connections_per_engine.sql");
+
+        /// V142 — which engine each polling actor worker is connected to.
+        pub const V142_ACTOR_TAKER_CONNECTIONS: &str =
+            include_str!("sql/postgres/V142__actor_taker_connections.sql");
     }
 }
 

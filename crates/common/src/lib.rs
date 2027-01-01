@@ -15,6 +15,7 @@ pub mod events;
 pub mod payload;
 pub mod prelude;
 pub mod routing;
+pub mod storable;
 pub mod types;
 pub mod version;
 

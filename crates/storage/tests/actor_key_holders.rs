@@ -210,6 +210,15 @@ async fn take_for(
     operation_id
 }
 
+/// Live engines one of which records no actor worker connections, as one
+/// from before V142: workers are judged by their heartbeats too.
+fn before_v142() -> Vec<String> {
+    vec![
+        "node-a".to_string(),
+        "an-engine-from-before-v142".to_string(),
+    ]
+}
+
 async fn heartbeat(pool: &PgPool, service_id: &str, secs_ago: f64) {
     sqlx::query(
         "INSERT INTO actor_services (organization_id, service_id, registration_id, status, \
@@ -333,13 +342,13 @@ async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
 
     let nil = Uuid::nil();
     assert_eq!(
-        repo.mark_gone("node-a", nil, &gone, "r", 2.0, 25.0)
+        repo.mark_gone("node-a", nil, &gone, "r", 2.0, 25.0, &before_v142(), 10.0)
             .await
             .expect("mark"),
         2
     );
     assert_eq!(
-        repo.mark_gone("node-a", nil, &moved, "r", 2.0, 25.0)
+        repo.mark_gone("node-a", nil, &moved, "r", 2.0, 25.0, &before_v142(), 10.0)
             .await
             .expect("mark"),
         0,
@@ -357,28 +366,28 @@ async fn an_operation_whose_worker_was_seen_to_go_is_lost() {
     .await
     .expect("age the take");
     assert_eq!(
-        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 25.0)
+        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 25.0, &before_v142(), 10.0)
             .await
             .expect("mark"),
         0,
         "heard from within the quiet window: it may have moved to another engine"
     );
     assert_eq!(
-        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 4.0)
+        repo.mark_gone("node-a", nil, &recent, "r", 2.0, 4.0, &before_v142(), 10.0)
             .await
             .expect("mark"),
         1,
         "not heard from since the quiet window began"
     );
     assert_eq!(
-        repo.mark_gone("node-b", nil, &gone, "r", 2.0, 25.0)
+        repo.mark_gone("node-b", nil, &gone, "r", 2.0, 25.0, &before_v142(), 10.0)
             .await
             .expect("mark"),
         0,
         "only what this engine's polls took"
     );
     assert_eq!(
-        repo.mark_gone("node-a", nil, &gone, "r2", 2.0, 25.0)
+        repo.mark_gone("node-a", nil, &gone, "r2", 2.0, 25.0, &before_v142(), 10.0)
             .await
             .expect("mark"),
         0,
@@ -412,7 +421,7 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     let nil = Uuid::nil();
     for service in [&stopping, &ended] {
         handlers
-            .register(nil, NAMESPACE, service, "r", 1, &[])
+            .register(nil, NAMESPACE, service, "r", 1, &[], None)
             .await
             .expect("register");
     }
@@ -449,9 +458,18 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
     .await
     .expect("age the take");
     assert_eq!(
-        repo.mark_gone("node-a", nil, &stopping, "r", 2.0, 25.0)
-            .await
-            .expect("mark"),
+        repo.mark_gone(
+            "node-a",
+            nil,
+            &stopping,
+            "r",
+            2.0,
+            25.0,
+            &before_v142(),
+            10.0
+        )
+        .await
+        .expect("mark"),
         0
     );
 
@@ -490,6 +508,179 @@ async fn an_operation_of_a_worker_stopping_gracefully_is_not_lost() {
         .await
         .expect("lost");
     assert_eq!(lost, vec![of_stopping]);
+}
+
+/// A worker that named a longer heartbeat interval is taken for gone after
+/// the waits scaled by it; one that named a shorter one or none, after the
+/// waits as they were.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_is_lost_after_waits_scaled_by_its_heartbeat_interval() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("interval-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    // (interval named, seconds since its last heartbeat, lost at 60 s)
+    let workers = [
+        (None, 40.0, false),
+        (None, 70.0, true),
+        (Some(2.0), 40.0, false),
+        (Some(2.0), 70.0, true),
+        (Some(60.0), 300.0, false),
+        (Some(60.0), 400.0, true),
+    ];
+    let mut expected = Vec::new();
+    let mut waiting = Vec::new();
+    for (n, (interval, ago, gone)) in workers.into_iter().enumerate() {
+        let service = format!("w{n}-{}", Uuid::new_v4().simple());
+        handlers
+            .register(nil, NAMESPACE, &service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(ago)
+        .execute(&pool)
+        .await
+        .expect("age");
+        let taken = take_for(&repo, &actor, &owner, &service, "node-a").await;
+        if gone {
+            expected.push(taken.clone());
+        }
+        waiting.push(taken);
+    }
+    let live = vec![owner.clone(), "node-a".to_string()];
+    let mut lost = repo
+        .lost(&owner, &waiting, &live, 60.0)
+        .await
+        .expect("lost");
+    lost.sort();
+    expected.sort();
+    assert_eq!(lost, expected);
+}
+
+/// The interval goes with a registration ended for a worker finishing what
+/// it holds, and its forgetting is scaled too.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_stopping_worker_keeps_its_heartbeat_interval() {
+    let pool = pool().await;
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let nil = Uuid::nil();
+    let slow = format!("slow-{}", Uuid::new_v4().simple());
+    let quick = format!("quick-{}", Uuid::new_v4().simple());
+    for (service, interval) in [(&slow, Some(60.0)), (&quick, Some(1.0))] {
+        handlers
+            .register(nil, NAMESPACE, service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        assert!(handlers
+            .deregister(nil, NAMESPACE, service, "r", true)
+            .await
+            .expect("deregister"));
+    }
+    let kept: Vec<(String, Option<f64>)> = sqlx::query_as(
+        "SELECT service_id, heartbeat_interval_secs FROM actor_draining_registrations \
+         WHERE service_id = ANY($1) ORDER BY service_id",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(
+        kept,
+        vec![(quick.clone(), Some(1.0)), (slow.clone(), Some(60.0))]
+    );
+    sqlx::query(
+        "UPDATE actor_draining_registrations SET last_heartbeat = NOW() - interval '150 seconds' \
+         WHERE service_id = ANY($1)",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .execute(&pool)
+    .await
+    .expect("age");
+    handlers.forget_older_than(120.0).await.expect("forget");
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT service_id FROM actor_draining_registrations WHERE service_id = ANY($1)",
+    )
+    .bind(vec![quick.clone(), slow.clone()])
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(
+        left,
+        vec![slow],
+        "the quick one gets 120 s, as one naming none; the slow one 720 s"
+    );
+}
+
+/// A worker whose connections closed is marked gone after the quiet time
+/// moved by two of its own intervals, as the engine counts it in memory.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_disconnected_worker_is_marked_gone_after_its_own_quiet_time() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let handlers = ActorHandlerRepository::new(pool.clone());
+    let actor = format!("quiet-{}", Uuid::new_v4().simple());
+    let owner = format!("own-{}", Uuid::new_v4().simple());
+    let nil = Uuid::nil();
+    // (interval named, seconds silent, marked): quiet 25 s is 7 s at 1 s,
+    // 25 s with none, 125 s at 60 s.
+    for (interval, silent, marked) in [
+        (Some(1.0), 10.0, 1),
+        (Some(1.0), 5.0, 0),
+        (None, 10.0, 0),
+        (None, 30.0, 1),
+        (Some(60.0), 100.0, 0),
+        (Some(60.0), 130.0, 1),
+    ] {
+        let service = format!("w-{}", Uuid::new_v4().simple());
+        handlers
+            .register(nil, NAMESPACE, &service, "r", 1, &[], interval)
+            .await
+            .expect("register");
+        take_for(&repo, &actor, &owner, &service, "node-a").await;
+        sqlx::query(
+            "UPDATE actor_services SET last_heartbeat = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent)
+        .execute(&pool)
+        .await
+        .expect("age");
+        sqlx::query(
+            "UPDATE actor_operation_takers SET taken_at = NOW() - make_interval(secs => $2) \
+             WHERE service_id = $1",
+        )
+        .bind(&service)
+        .bind(silent + 1.0)
+        .execute(&pool)
+        .await
+        .expect("age the take");
+        assert_eq!(
+            repo.mark_gone(
+                "node-a",
+                nil,
+                &service,
+                "r",
+                2.0,
+                25.0,
+                &before_v142(),
+                10.0
+            )
+            .await
+            .expect("mark"),
+            marked,
+            "interval {interval:?}, silent {silent} s"
+        );
+    }
 }
 
 /// Whether the instance record naming `operation_id` as its holder is
@@ -665,4 +856,170 @@ async fn an_instance_swept_holds_its_next_operation() {
         )
         .await
         .expect("the holder writes");
+}
+
+/// Once every live engine records which actor workers poll over its
+/// connections, a worker whose connections to one engine closed is gone
+/// once it has been silent since for its heartbeat interval and 3 seconds,
+/// not the longer quiet window, unless another live engine records a
+/// connection from it. Only operations taken
+/// before the disconnect are marked.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_worker_no_live_engine_records_is_gone_after_its_heartbeat_interval() {
+    let pool = pool().await;
+    let repo = ActorReadyOperationRepository::new(pool.clone());
+    let actor = format!("taken-{}", Uuid::new_v4().simple());
+    let owner = format!("own_{}", Uuid::new_v4().simple());
+    let a = format!("a-{}", Uuid::new_v4().simple());
+    let b = format!("b-{}", Uuid::new_v4().simple());
+    let live = vec![a.clone(), b.clone()];
+    let nil = Uuid::nil();
+    let killed = format!("killed-{}", Uuid::new_v4().simple());
+    let elsewhere = format!("elsewhere-{}", Uuid::new_v4().simple());
+    for service in [&killed, &elsewhere] {
+        // Heartbeated 5 seconds ago, inside the quiet window.
+        heartbeat(&pool, service, 5.0).await;
+        take_for(&repo, &actor, &owner, service, &a).await;
+    }
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' \
+         WHERE service_id = ANY($1)",
+    )
+    .bind(vec![killed.clone(), elsewhere.clone()])
+    .execute(&pool)
+    .await
+    .expect("age the takes");
+    // Taken after the disconnect: not marked.
+    let late = take_for(&repo, &actor, &owner, &killed, &a).await;
+
+    // Engine b records a connection from `elsewhere`, under another
+    // registration; engine a has none left for either.
+    repo.record_taker_connections(&b, &[(nil, elsewhere.clone(), "r9".into())], &[], true)
+        .await
+        .expect("record b");
+    repo.record_taker_connections(&a, &[], &[], true)
+        .await
+        .expect("record a");
+
+    assert_eq!(
+        repo.mark_gone(&a, nil, &killed, "r", 2.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
+        0,
+        "disconnected 2 s: a live worker with every slot busy is silent as long"
+    );
+    assert_eq!(
+        repo.mark_gone(&a, nil, &killed, "r", 5.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
+        0,
+        "disconnected 5 s, silent since: still within its heartbeat interval"
+    );
+    assert_eq!(
+        repo.mark_gone(&a, nil, &killed, "r", 13.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
+        0,
+        "it heartbeated 5 s ago, after the close 13 s ago"
+    );
+    // Both silent since 14 s ago, their takes from before that.
+    sqlx::query(
+        "UPDATE actor_services SET last_heartbeat = NOW() - interval '14 seconds' \
+         WHERE service_id = ANY($1)",
+    )
+    .bind(vec![killed.clone(), elsewhere.clone()])
+    .execute(&pool)
+    .await
+    .expect("age the heartbeats");
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '20 seconds' \
+         WHERE service_id = ANY($1) AND operation_id <> $2",
+    )
+    .bind(vec![killed.clone(), elsewhere.clone()])
+    .bind(&late)
+    .execute(&pool)
+    .await
+    .expect("age the takes");
+    assert_eq!(
+        repo.mark_gone(&a, nil, &killed, "r", 13.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
+        1,
+        "every engine records: its interval and 3 s, not the 25 s window, \
+         and only what was taken before"
+    );
+    let late_gone: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT gone_at FROM actor_operation_takers WHERE operation_id = $1")
+            .bind(&late)
+            .fetch_one(&pool)
+            .await
+            .expect("late take");
+    assert!(
+        late_gone.is_none(),
+        "an operation taken after the disconnect was marked"
+    );
+    assert_eq!(
+        repo.mark_gone(&a, nil, &elsewhere, "r", 13.0, 25.0, &live, 10.0)
+            .await
+            .expect("mark"),
+        0,
+        "connected to another live engine"
+    );
+
+    // Engine b's record no longer counts once b is not live, and b keeping
+    // no records brings back the quiet window.
+    let other = format!("other-{}", Uuid::new_v4().simple());
+    heartbeat(&pool, &other, 5.0).await;
+    take_for(&repo, &actor, &owner, &other, &a).await;
+    sqlx::query(
+        "UPDATE actor_operation_takers SET taken_at = NOW() - interval '10 seconds' \
+         WHERE service_id = $1",
+    )
+    .bind(&other)
+    .execute(&pool)
+    .await
+    .expect("age the take");
+    let with_silent = vec![a.clone(), b.clone(), "c-records-nothing".to_string()];
+    assert_eq!(
+        repo.mark_gone(&a, nil, &other, "r", 2.0, 25.0, &with_silent, 10.0)
+            .await
+            .expect("mark"),
+        0,
+        "an engine records nothing: heard from within the quiet window"
+    );
+    assert_eq!(
+        repo.mark_gone(
+            &a,
+            nil,
+            &elsewhere,
+            "r",
+            13.0,
+            25.0,
+            std::slice::from_ref(&a),
+            10.0
+        )
+        .await
+        .expect("mark"),
+        1,
+        "the engine recording it is not live"
+    );
+
+    // Closing removes the record; the last write of each engine is kept.
+    repo.record_taker_connections(&b, &[], &[(nil, elsewhere.clone(), "r9".into())], false)
+        .await
+        .expect("close b");
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM actor_taker_connections WHERE node_id = $1")
+            .bind(&b)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(left, 0);
+    for node in [&a, &b] {
+        let _ = sqlx::query("DELETE FROM actor_connection_recorders WHERE node_id = $1")
+            .bind(node)
+            .execute(&pool)
+            .await;
+    }
 }

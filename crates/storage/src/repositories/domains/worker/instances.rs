@@ -33,6 +33,10 @@ pub struct SeenInstance {
     pub worker_instance_id: String,
     /// The identity it last polled under, for the record only.
     pub identity: String,
+    /// How long before the record it was seen, in milliseconds: 0 for a
+    /// process with a poll open. Its `last_seen` is that time, never later,
+    /// so that a record taken after it went does not count as a sighting.
+    pub seen_ago_ms: i64,
 }
 
 /// What a poll asks a task queue for.
@@ -98,6 +102,28 @@ pub struct LapsedInstance {
     pub last_seen: Timestamptz,
 }
 
+/// The engine asking, as [`WorkerInstanceRepository::not_seen_since`] needs
+/// it to read which other engines a process is connected to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskingEngine {
+    /// Its node id, as in `cluster_members`.
+    pub node_id: String,
+    /// How recent an engine's heartbeat must be for it to count as running.
+    pub live_within_secs: f64,
+}
+
+/// A worker process whose connections to one engine open or all close, as
+/// [`WorkerInstanceRepository::record_connections`] writes it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectedInstance {
+    /// The organization its polls were made for; the nil UUID for none.
+    pub organization_id: Uuid,
+    /// The namespace they polled.
+    pub namespace: String,
+    /// The process.
+    pub worker_instance_id: String,
+}
+
 /// Records and reads when worker processes were last seen.
 #[derive(Debug, Clone)]
 pub struct WorkerInstanceRepository {
@@ -131,14 +157,17 @@ impl WorkerInstanceRepository {
                 .map(|s| s.worker_instance_id.as_str())
                 .collect();
             let identities: Vec<&str> = chunk.iter().map(|s| s.identity.as_str()).collect();
+            let ago: Vec<i64> = chunk.iter().map(|s| s.seen_ago_ms.max(0)).collect();
+            // Never moved back: another engine may have seen it later.
             sqlx::query(
                 r#"
                 INSERT INTO worker_instances
                     (organization_id, namespace, worker_instance_id, identity, last_seen)
-                SELECT o, n, i, id, NOW()
-                FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) AS s(o, n, i, id)
+                SELECT o, n, i, id, NOW() - make_interval(secs => ago / 1000.0)
+                FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[])
+                     AS s(o, n, i, id, ago)
                 ON CONFLICT (organization_id, namespace, worker_instance_id) DO UPDATE
-                SET last_seen = NOW(),
+                SET last_seen = GREATEST(worker_instances.last_seen, EXCLUDED.last_seen),
                     identity = EXCLUDED.identity
                 "#,
             )
@@ -146,6 +175,7 @@ impl WorkerInstanceRepository {
             .bind(&namespaces)
             .bind(&instances)
             .bind(&identities)
+            .bind(&ago)
             .execute(&self.pool)
             .await
             .map_err(|e| {
@@ -153,6 +183,123 @@ impl WorkerInstanceRepository {
             })?;
         }
         Ok(())
+    }
+
+    /// Record, for the engine `node_id`, that `opened` now have a connection
+    /// open to it and `closed` have none left (V140). A process in both is
+    /// taken as closed. Written in key order, as [`Self::record_seen`].
+    pub async fn record_connections(
+        &self,
+        node_id: &str,
+        opened: &[ConnectedInstance],
+        closed: &[ConnectedInstance],
+    ) -> OrcherResult<()> {
+        let mut closed = closed.to_vec();
+        closed.sort();
+        closed.dedup();
+        let mut opened: Vec<ConnectedInstance> = opened
+            .iter()
+            .filter(|o| closed.binary_search(o).is_err())
+            .cloned()
+            .collect();
+        opened.sort();
+        opened.dedup();
+        for chunk in closed.chunks(BATCH) {
+            let (organizations, namespaces, instances) = columns(chunk);
+            sqlx::query(
+                r#"
+                DELETE FROM worker_connections p
+                USING unnest($1::uuid[], $2::text[], $3::text[]) AS c(o, n, i)
+                WHERE p.organization_id = c.o
+                  AND p.namespace = c.n
+                  AND p.worker_instance_id = c.i
+                  AND p.node_id = $4
+                "#,
+            )
+            .bind(&organizations)
+            .bind(&namespaces)
+            .bind(&instances)
+            .bind(node_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to record the worker processes no longer connected here: {e}"
+                ))
+            })?;
+        }
+        for chunk in opened.chunks(BATCH) {
+            let (organizations, namespaces, instances) = columns(chunk);
+            sqlx::query(
+                r#"
+                INSERT INTO worker_connections
+                    (organization_id, namespace, worker_instance_id, node_id)
+                SELECT o, n, i, $4
+                FROM unnest($1::uuid[], $2::text[], $3::text[]) AS c(o, n, i)
+                ON CONFLICT (organization_id, namespace, worker_instance_id, node_id)
+                DO NOTHING
+                "#,
+            )
+            .bind(&organizations)
+            .bind(&namespaces)
+            .bind(&instances)
+            .bind(node_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to record the worker processes connected here: {e}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Remove every connection recorded for the engine `node_id`: it is
+    /// starting, with none open yet. Returns how many.
+    pub async fn clear_connections_of(&self, node_id: &str) -> OrcherResult<u64> {
+        sqlx::query("DELETE FROM worker_connections WHERE node_id = $1")
+            .bind(node_id)
+            .execute(&self.pool)
+            .await
+            .map(|r| r.rows_affected())
+            .map_err(|e| {
+                OrcherError::internal(format!(
+                    "Failed to clear this engine's recorded worker connections: {e}"
+                ))
+            })
+    }
+
+    /// Remove at most a batch of the connections recorded for engines with
+    /// no heartbeat for `stopped_for_secs`: they stopped without removing
+    /// them. Returns how many.
+    pub async fn clear_connections_of_stopped_engines(
+        &self,
+        stopped_for_secs: f64,
+    ) -> OrcherResult<u64> {
+        sqlx::query(
+            r#"
+            DELETE FROM worker_connections
+            WHERE ctid = ANY(ARRAY(
+                SELECT p.ctid FROM worker_connections p
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM cluster_members m
+                    WHERE m.node_id = p.node_id
+                      AND m.heartbeat_at >= NOW() - make_interval(secs => $1)
+                )
+                LIMIT 1000
+            ))
+            "#,
+        )
+        .bind(stopped_for_secs)
+        .execute(&self.pool)
+        .await
+        .map(|r| r.rows_affected())
+        .map_err(|e| {
+            OrcherError::internal(format!(
+                "Failed to clear the worker connections of stopped engines: {e}"
+            ))
+        })
     }
 
     /// The processes last seen more than `lapse_secs` and at most
@@ -210,9 +357,14 @@ impl WorkerInstanceRepository {
     /// connection to the asking engine closed — the ones no engine has
     /// recorded since, each with the database's time now as its last
     /// sighting. A process another engine has seen since is alive there.
+    ///
+    /// With `asking`, a process that another running engine records a
+    /// connection open to (V140) is alive there too, however long ago that
+    /// engine last wrote its sightings.
     pub async fn not_seen_since(
         &self,
         candidates: &[(Uuid, String, String, f64)],
+        asking: Option<&AskingEngine>,
     ) -> OrcherResult<Vec<LapsedInstance>> {
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -229,6 +381,16 @@ impl WorkerInstanceRepository {
             WITH c AS (
                 SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::double precision[])
                      AS c(organization_id, namespace, instance, secs)
+                WHERE $5::text IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM worker_connections p
+                    JOIN cluster_members m ON m.node_id = p.node_id
+                    WHERE p.organization_id = c.organization_id
+                      AND p.namespace = c.namespace
+                      AND p.worker_instance_id = c.instance
+                      AND p.node_id <> $5
+                      AND m.status <> 'offline'
+                      AND m.heartbeat_at >= NOW() - make_interval(secs => $6)
+                )
             ),
             marked AS (
                 UPDATE worker_instances w
@@ -256,6 +418,8 @@ impl WorkerInstanceRepository {
         .bind(&namespaces)
         .bind(&instances)
         .bind(&secs)
+        .bind(asking.map(|a| a.node_id.as_str()))
+        .bind(asking.map_or(0.0, |a| a.live_within_secs))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
@@ -538,4 +702,16 @@ impl WorkerInstanceRepository {
         })?;
         Ok(forgotten.rows_affected())
     }
+}
+
+/// The key columns of `processes`, for an `unnest`.
+fn columns(processes: &[ConnectedInstance]) -> (Vec<Uuid>, Vec<&str>, Vec<&str>) {
+    (
+        processes.iter().map(|p| p.organization_id).collect(),
+        processes.iter().map(|p| p.namespace.as_str()).collect(),
+        processes
+            .iter()
+            .map(|p| p.worker_instance_id.as_str())
+            .collect(),
+    )
 }
