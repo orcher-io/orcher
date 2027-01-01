@@ -431,6 +431,18 @@ impl WorkSignals {
         organization_id: Option<Uuid>,
         polled_here: bool,
     ) {
+        self.run_ready_of(routing_id, key, Some(organization_id), polled_here);
+    }
+
+    /// As [`Self::run_ready`], for a run whose organization may not be known
+    /// (`None`): announced without one, as [`Self::signal`] announces.
+    pub fn run_ready_of(
+        &self,
+        routing_id: Uuid,
+        key: WorkKey,
+        organization: Option<Option<Uuid>>,
+        polled_here: bool,
+    ) {
         let database = self.database_of_run(routing_id);
         let shard = self.resolver.as_ref().map(|r| r.shard_of(routing_id));
         if let Some(waiting) = self.queues.get(&key) {
@@ -442,11 +454,11 @@ impl WorkSignals {
             return;
         }
         if let Some(outgoing) = self.outgoing.get(database) {
-            outgoing.keys.lock().expect("work signals lock").insert((
-                key,
-                shard,
-                Some(organization_id),
-            ));
+            outgoing
+                .keys
+                .lock()
+                .expect("work signals lock")
+                .insert((key, shard, organization));
             outgoing.ready.notify_one();
         }
     }
@@ -1045,6 +1057,34 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(announced, vec![(key(), Some(12), Some(None))]);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_organization_is_not_known_marks_its_database_alone() {
+        let (four, signals) = signals(NEVER);
+        // Shards 4-5 of database 1 are owned here, the rest elsewhere.
+        signals.set_claim_scope(Arc::new(Owns(vec![(4, 5)])));
+        read_empty(&four, &signals, class(1));
+        read_empty(&four, &signals, class(2));
+        let mut mine = run_on(1);
+        while four.shard_of(mine) != 4 {
+            mine = run_on(1);
+        }
+        signals.run_ready_of(mine, key(), None, false);
+        // Each kind of poll reads that database, and no other one it
+        // keeps marks for; a second poll of a kind finds nothing to read.
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 1, 2, 3]);
+        assert_eq!(read_empty(&four, &signals, class(1)), vec![0, 2, 3]);
+        assert_eq!(read_empty(&four, &signals, class(2)), vec![0, 1, 2, 3]);
+        // Announced as a wake whose organization is not known.
+        let announced: Vec<_> = signals.outgoing[1]
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(announced, vec![(key(), Some(4), None)]);
     }
 
     #[tokio::test]

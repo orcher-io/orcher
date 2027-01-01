@@ -13,6 +13,7 @@ use orcher_storage::repositories::domains::actor::DEFAULT_NAMESPACE;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -71,14 +72,79 @@ pub struct ServiceInfo {
 
     /// Latest service metrics
     pub metrics: Option<WorkerMetrics>,
+    /// How often the service said it heartbeats, within
+    /// [`HEARTBEAT_INTERVALS`]; `None` when it said nothing.
+    pub heartbeat_interval: Option<Duration>,
+}
+
+/// The heartbeat interval a worker is taken to keep when it names none, and
+/// the one the engine's waits are counted for: a worker naming another has
+/// each wait scaled by its own interval over this one.
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The heartbeat intervals a worker may name. One outside is taken as the
+/// nearest of these, so that no worker is taken for gone between two of its
+/// heartbeats, and none can name an interval so long it is never found gone.
+pub const HEARTBEAT_INTERVALS: std::ops::RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(60);
+
+/// The interval a registration names, within [`HEARTBEAT_INTERVALS`]; `None`
+/// for none, zero or less, which leaves the engine's own waits as they are.
+pub fn heartbeat_interval(named: Option<&prost_types::Duration>) -> Option<Duration> {
+    let named = named?;
+    if named.seconds < 0 || (named.seconds == 0 && named.nanos <= 0) {
+        return None;
+    }
+    let named = Duration::from_secs(named.seconds as u64)
+        .saturating_add(Duration::from_nanos(named.nanos.max(0) as u64));
+    Some(named.clamp(*HEARTBEAT_INTERVALS.start(), *HEARTBEAT_INTERVALS.end()))
+}
+
+/// `wait`, counted for [`DEFAULT_HEARTBEAT_INTERVAL`], for a worker that
+/// heartbeats every `interval`: longer for a longer interval, never shorter.
+/// A worker whose connections are open is not taken for gone sooner than
+/// one that names no interval, since a database failover or a stalled
+/// engine silences every worker alike.
+pub fn scaled_wait(wait: SignedDuration, interval: Option<Duration>) -> SignedDuration {
+    match interval {
+        Some(interval) if interval > DEFAULT_HEARTBEAT_INTERVAL => SignedDuration::from_secs_f64(
+            wait.as_secs_f64() * interval.as_secs_f64() / DEFAULT_HEARTBEAT_INTERVAL.as_secs_f64(),
+        ),
+        _ => wait,
+    }
+}
+
+/// How long a worker whose connections here closed must have been silent
+/// before it is taken for gone: `quiet`, counted for
+/// [`DEFAULT_HEARTBEAT_INTERVAL`], moved by two of the worker's own
+/// intervals against two default ones. 25 s for the default stays 25 s; a
+/// worker heartbeating every second gets 7 s, every minute 125 s.
+pub fn quiet_wait(quiet: Duration, interval: Option<Duration>) -> Duration {
+    match interval {
+        Some(interval) => (quiet + 2 * interval).saturating_sub(2 * DEFAULT_HEARTBEAT_INTERVAL),
+        None => quiet,
+    }
+}
+
+/// A registration ended for a worker that finishes what it holds.
+#[derive(Debug, Clone, Copy)]
+struct Draining {
+    last_heartbeat: Timestamptz,
+    heartbeat_interval: Option<Duration>,
 }
 
 impl ServiceInfo {
     /// Check if service is healthy (recent heartbeat)
+    /// within `timeout`, scaled by its own heartbeat interval
     pub fn is_healthy(&self, timeout: SignedDuration) -> bool {
         let now = Timestamptz::now();
         let elapsed = now - self.last_heartbeat;
-        elapsed < timeout && self.status == (WorkerStatus::Healthy as i32)
+        elapsed < self.wait(timeout) && self.status == (WorkerStatus::Healthy as i32)
+    }
+
+    /// `wait`, counted for [`DEFAULT_HEARTBEAT_INTERVAL`], for this service.
+    pub fn wait(&self, wait: SignedDuration) -> SignedDuration {
+        scaled_wait(wait, self.heartbeat_interval)
     }
 
     /// Check if service can handle a specific operation
@@ -152,7 +218,7 @@ pub struct ServiceRegistry {
     /// Registrations ended for a worker still finishing the operations it
     /// was handed, and when the worker was last heard from. Its heartbeats
     /// keep those operations from being taken for lost while it does.
-    draining: Arc<DashMap<DrainingKey, Timestamptz>>,
+    draining: Arc<DashMap<DrainingKey, Draining>>,
 
     /// Heartbeat timeout duration (default: 30 seconds)
     heartbeat_timeout: SignedDuration,
@@ -359,6 +425,10 @@ impl ServiceRegistry {
         if !current {
             return Ok(false);
         }
+        let heartbeat_interval = self
+            .services
+            .get(&key)
+            .and_then(|service| service.heartbeat_interval);
         let ended = self
             .unregister_for(organization_id, namespace, service_id)
             .await?;
@@ -370,15 +440,18 @@ impl ServiceRegistry {
                     service_id.to_string(),
                     registration_id.to_string(),
                 ),
-                Timestamptz::now(),
+                Draining {
+                    last_heartbeat: Timestamptz::now(),
+                    heartbeat_interval,
+                },
             );
         }
         Ok(ended)
     }
 
     /// Whether the service `service_id` of `organization_id` heartbeated
-    /// within `within` under a current registration: `registration_id`, or
-    /// any when `None`.
+    /// within `within`, scaled by its heartbeat interval, under a current
+    /// registration: `registration_id`, or any when `None`.
     pub fn heard_from(
         &self,
         organization_id: Option<Uuid>,
@@ -386,11 +459,42 @@ impl ServiceRegistry {
         registration_id: Option<&str>,
         within: SignedDuration,
     ) -> bool {
+        self.heard_within(organization_id, service_id, registration_id, |service| {
+            service.wait(within)
+        })
+    }
+
+    /// Whether the service, whose connections here closed `disconnected`
+    /// ago, heartbeated since or within its [`quiet_wait`] of `quiet`, under
+    /// a current registration: `registration_id`, or any when `None`.
+    pub fn heard_from_since_closed(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: Option<&str>,
+        disconnected: Duration,
+        quiet: Duration,
+    ) -> bool {
+        self.heard_within(organization_id, service_id, registration_id, |service| {
+            SignedDuration::try_from(
+                disconnected.max(quiet_wait(quiet, service.heartbeat_interval)),
+            )
+            .unwrap_or(SignedDuration::MAX)
+        })
+    }
+
+    fn heard_within(
+        &self,
+        organization_id: Option<Uuid>,
+        service_id: &str,
+        registration_id: Option<&str>,
+        wait: impl Fn(&ServiceInfo) -> SignedDuration,
+    ) -> bool {
         let now = Timestamptz::now();
         let recent = |key: &ServiceKey| {
             self.services
                 .get(key)
-                .is_some_and(|service| now - service.last_heartbeat < within)
+                .is_some_and(|service| now - service.last_heartbeat < wait(&service))
         };
         match registration_id {
             Some(registration_id) => self.registrations.get(registration_id).is_some_and(|key| {
@@ -399,14 +503,15 @@ impl ServiceRegistry {
             None => self.services.iter().any(|entry| {
                 entry.key().0 == organization_id
                     && entry.key().2 == service_id
-                    && now - entry.value().last_heartbeat < within
+                    && now - entry.value().last_heartbeat < wait(entry.value())
             }),
         }
     }
 
     /// Whether the service `service_id` of `organization_id` is finishing
     /// what it holds after ending a registration: `registration_id`, or any
-    /// when `None`; and, with `within`, heartbeated within it.
+    /// when `None`; and, with `within`, heartbeated within it, scaled by its
+    /// heartbeat interval.
     pub fn draining_heard_from(
         &self,
         organization_id: Option<Uuid>,
@@ -420,7 +525,10 @@ impl ServiceRegistry {
             *registered == organization_id
                 && id == service_id
                 && registration_id.is_none_or(|r| r == registration)
-                && within.is_none_or(|within| now - *entry.value() < within)
+                && within.is_none_or(|within| {
+                    let draining = entry.value();
+                    now - draining.last_heartbeat < scaled_wait(within, draining.heartbeat_interval)
+                })
         })
     }
 
@@ -566,7 +674,7 @@ impl ServiceRegistry {
                         && in_namespace == namespace
                         && id == service_id
                     {
-                        *entry.value_mut() = Timestamptz::now();
+                        entry.value_mut().last_heartbeat = Timestamptz::now();
                         draining = true;
                     }
                 }
@@ -627,15 +735,17 @@ impl ServiceRegistry {
     pub async fn cleanup_stale_services(&self) -> usize {
         let now = Timestamptz::now();
         let mut removed = 0;
-        self.draining
-            .retain(|_, last_heartbeat| now - *last_heartbeat <= self.heartbeat_timeout * 2);
+        self.draining.retain(|_, draining| {
+            now - draining.last_heartbeat
+                <= scaled_wait(self.heartbeat_timeout * 2, draining.heartbeat_interval)
+        });
 
         let stale_services: Vec<ServiceKey> = self
             .services
             .iter()
             .filter(|entry| {
                 let elapsed = now - entry.value().last_heartbeat;
-                elapsed > self.heartbeat_timeout * 2 // 2x timeout = stale
+                elapsed > entry.value().wait(self.heartbeat_timeout * 2) // 2x timeout = stale
             })
             .map(|entry| entry.key().clone())
             .collect();
@@ -772,6 +882,91 @@ impl Default for ServiceRegistry {
 mod tests {
     use super::*;
 
+    /// What a registration names is kept within the bounds, and nothing,
+    /// zero or less is nothing.
+    #[test]
+    fn a_named_heartbeat_interval_is_kept_within_bounds() {
+        let named = |seconds: i64, nanos: i32| {
+            heartbeat_interval(Some(&prost_types::Duration { seconds, nanos }))
+        };
+        assert_eq!(heartbeat_interval(None), None);
+        assert_eq!(named(0, 0), None);
+        assert_eq!(named(-5, 0), None);
+        assert_eq!(named(0, 1_000), Some(Duration::from_secs(1)));
+        assert_eq!(named(0, 500_000_000), Some(Duration::from_secs(1)));
+        assert_eq!(named(30, 0), Some(Duration::from_secs(30)));
+        assert_eq!(named(2, 500_000_000), Some(Duration::from_millis(2500)));
+        assert_eq!(named(3600, 0), Some(Duration::from_secs(60)));
+        assert_eq!(named(i64::MAX, 0), Some(Duration::from_secs(60)));
+        // Waits on open connections are never shorter than the default's;
+        // the quiet time after they close moves by two intervals.
+        let wait = SignedDuration::from_secs(60);
+        assert_eq!(scaled_wait(wait, Some(Duration::from_secs(1))), wait);
+        assert_eq!(scaled_wait(wait, None), wait);
+        assert_eq!(
+            scaled_wait(wait, Some(Duration::from_secs(60))),
+            SignedDuration::from_secs(360)
+        );
+        let quiet = Duration::from_secs(25);
+        assert_eq!(quiet_wait(quiet, None), quiet);
+        assert_eq!(quiet_wait(quiet, Some(Duration::from_secs(10))), quiet);
+        assert_eq!(
+            quiet_wait(quiet, Some(Duration::from_secs(1))),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            quiet_wait(quiet, Some(Duration::from_secs(60))),
+            Duration::from_secs(125)
+        );
+        // The database counts the same default (V136).
+        assert_eq!(DEFAULT_HEARTBEAT_INTERVAL, Duration::from_secs(10));
+    }
+
+    /// Each wait is scaled by the worker's interval over the default one.
+    #[tokio::test]
+    async fn a_workers_waits_follow_its_heartbeat_interval() {
+        let registry = ServiceRegistry::new();
+        let gone_after = registry.heartbeat_timeout() * 2;
+        let ago = |secs: i64| Timestamptz::now() - SignedDuration::from_secs(secs);
+        for (id, interval, secs_ago, heard, healthy) in [
+            ("unnamed", None, 40, true, false),
+            ("unnamed-old", None, 70, false, false),
+            ("quick", Some(Duration::from_secs(1)), 40, true, false),
+            ("quick-old", Some(Duration::from_secs(1)), 70, false, false),
+            ("slow", Some(Duration::from_secs(60)), 170, true, true),
+            ("slow-old", Some(Duration::from_secs(60)), 400, false, false),
+        ] {
+            let mut service = create_test_service(id);
+            service.heartbeat_interval = interval;
+            registry.register(service).await.unwrap();
+            registry
+                .services
+                .get_mut(&(None, DEFAULT_NAMESPACE.to_string(), id.to_string()))
+                .unwrap()
+                .last_heartbeat = ago(secs_ago);
+            assert_eq!(
+                registry.heard_from(None, id, None, gone_after),
+                heard,
+                "{id}"
+            );
+            let service = registry.get_service(id).await.unwrap();
+            assert_eq!(
+                service.is_healthy(registry.heartbeat_timeout()),
+                healthy,
+                "{id}"
+            );
+        }
+        registry.cleanup_stale_services().await;
+        let mut left: Vec<String> = registry
+            .list_services()
+            .await
+            .into_iter()
+            .map(|s| s.service_id)
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["quick", "slow", "unnamed"]);
+    }
+
     fn create_test_service(service_id: &str) -> ServiceInfo {
         ServiceInfo {
             service_id: service_id.to_string(),
@@ -789,6 +984,7 @@ mod tests {
             last_heartbeat: Timestamptz::now(),
             metadata: HashMap::new(),
             metrics: None,
+            heartbeat_interval: None,
         }
     }
 

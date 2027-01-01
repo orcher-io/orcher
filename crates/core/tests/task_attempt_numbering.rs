@@ -902,3 +902,42 @@ async fn a_provider_refusal_is_retried_without_counting_as_an_attempt() {
         .await;
     cleanup(&pool, &[id]).await;
 }
+
+/// A retry is handed out when its backoff ends, not at the next of the
+/// engine's once-a-second sweeps: with a backoff of 1 s, each retry comes
+/// about 1 s after its attempt failed, never about 2 s.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_retry_is_handed_out_when_its_backoff_ends() {
+    let pool = pool().await;
+    let (service, coordinator) = engine(&pool, None).await;
+    // The engine's own sweep interval.
+    let retries =
+        TaskRetryDispatcher::new(TaskRetryScheduler::new(pool.clone()), coordinator).start();
+
+    let session_queue = format!("{}__session__{WORKER}", queue("on-time"));
+    let (_, workflow) = scheduled(
+        &pool,
+        &service,
+        &queue("on-time"),
+        vec![schedule("on_time_0", &session_queue)],
+    )
+    .await;
+    let mut task = polled(&service, &session_queue).await;
+    let mut waits = Vec::new();
+    for _ in 0..2 {
+        let failed = std::time::Instant::now();
+        fail(&service, &task).await;
+        task = polled(&service, &session_queue).await;
+        waits.push(failed.elapsed());
+    }
+
+    retries.abort();
+    cleanup(&pool, &[workflow]).await;
+    for wait in &waits {
+        assert!(
+            *wait >= Duration::from_millis(950) && *wait < Duration::from_millis(1_400),
+            "retries came {waits:?} after their attempts failed, with a backoff of 1 s"
+        );
+    }
+}

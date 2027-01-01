@@ -1,0 +1,1 @@
+- A call that fails on its connection to a database is now answered UNAVAILABLE, which means the call may be tried again, also in the second before the engine's health check finds that database down. It used to be answered INTERNAL until then. Such a call may already have taken effect, so give a start its own workflow ID before retrying it.
