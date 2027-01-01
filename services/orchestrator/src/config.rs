@@ -879,13 +879,21 @@ pub struct WorkerLivenessConfig {
 /// Worker sessions: the stream transport (`WorkerSession.Open`), over which
 /// a worker holds one connection and the engine pushes work against the
 /// credits it grants. Polling is served either way and stays supported.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerSessionsConfig {
-    /// Serve `WorkerSession`. Off by default: `Open` is then answered
+    /// Serve `WorkerSession`. On by default. Off, `Open` is answered
     /// UNIMPLEMENTED, and a worker that asks for the stream polls instead.
     /// `ORCHER_WORKER_SESSIONS_ENABLED` sets it.
-    #[serde(default)]
+    #[serde(default = "default_enabled")]
     pub enabled: bool,
+}
+
+impl Default for WorkerSessionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled(),
+        }
+    }
 }
 
 fn default_worker_disconnect_grace_ms() -> u64 {
@@ -1338,6 +1346,17 @@ mod tests {
         assert_eq!(config.server.grpc_addr, "127.0.0.1:50051");
         assert_eq!(config.server.http_addr, "127.0.0.1:8080");
         assert!(config.retired_sections.is_empty());
+    }
+
+    /// The worker stream is served unless turned off, whether the config
+    /// says nothing, has a section without the setting, or turns it off.
+    #[test]
+    fn the_worker_stream_is_served_unless_turned_off() {
+        assert!(OrchestratorConfig::default().worker_sessions.enabled);
+        let read = |text: &str| -> WorkerSessionsConfig { toml::from_str(text).unwrap() };
+        assert!(read("").enabled);
+        assert!(read("enabled = true").enabled);
+        assert!(!read("enabled = false").enabled);
     }
 
     #[test]

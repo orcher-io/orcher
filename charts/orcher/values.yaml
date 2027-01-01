@@ -47,8 +47,10 @@ engine:
     level: info
     # compact, json, pretty or bunyan
     format: json
-  # The worker stream (a session per worker process). Polling stays on.
-  workerSessions: false
+  # The worker stream (a session per worker process). Polling stays on
+  # either way; false answers workers that ask for the stream with
+  # UNIMPLEMENTED, and they poll instead.
+  workerSessions: true
   # Extra environment variables for the engine container.
   extraEnv: []
   # More of the engine's config file (TOML), added after the sections the
