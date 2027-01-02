@@ -10,7 +10,11 @@
 //! and stores nothing.
 //!
 //! The count is by organization, not by key. Operations that name no
-//! organization share one allowance.
+//! organization share one allowance. The bytes of every organization
+//! together are bounded too, by [`default_total_bytes`], of which one
+//! organization holds at most half: an operation's call no longer holds
+//! room in the receive budget once it is counted here, so this is what
+//! bounds the memory operations waiting on an engine take.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,6 +28,13 @@ pub const DEFAULT_MAX_OPERATIONS: usize = 10_000;
 /// Bytes of operations one organization may have on an engine at once.
 pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// The bytes of operations every organization together may have on an
+/// engine at once, unless set: half the receive budget's memory figure
+/// ([`total_from_env`](crate::grpc::receive_budget::total_from_env)).
+pub fn default_total_bytes() -> usize {
+    (crate::grpc::receive_budget::total_from_env() / 2).max(1)
+}
+
 /// Seconds a refused caller is told to wait before it calls again.
 const RETRY_AFTER_SECS: u64 = 1;
 
@@ -32,6 +43,7 @@ const RETRY_AFTER_SECS: u64 = 1;
 pub struct OperationAllowance {
     max_operations: usize,
     max_bytes: usize,
+    max_total_bytes: usize,
     used: Mutex<HashMap<Option<Uuid>, Used>>,
 }
 
@@ -49,11 +61,20 @@ impl Default for OperationAllowance {
 
 impl OperationAllowance {
     /// An allowance of `max_operations` operations and `max_bytes` bytes for
-    /// each organization. Both are at least 1.
+    /// each organization, within [`default_total_bytes`] for all of them.
+    /// Each is at least 1.
     pub fn new(max_operations: usize, max_bytes: usize) -> Self {
+        Self::with_total(max_operations, max_bytes, default_total_bytes())
+    }
+
+    /// [`new`](Self::new), within `max_total_bytes` for every organization
+    /// together, of which one holds at most half.
+    pub fn with_total(max_operations: usize, max_bytes: usize, max_total_bytes: usize) -> Self {
+        let max_total_bytes = max_total_bytes.max(1);
         Self {
             max_operations: max_operations.max(1),
-            max_bytes: max_bytes.max(1),
+            max_bytes: max_bytes.max(1).min((max_total_bytes / 2).max(1)),
+            max_total_bytes,
             used: Mutex::new(HashMap::new()),
         }
     }
@@ -67,13 +88,15 @@ impl OperationAllowance {
         bytes: usize,
     ) -> Result<Place, OrcherError> {
         let mut used = self.used.lock().expect("allowance lock");
+        let total: usize = used.values().map(|u| u.bytes).sum();
         let now = used.entry(organization_id).or_default();
         let operations_left = now.operations < self.max_operations;
         // One operation larger than the whole allowance is still let in on
         // its own, so that no call is refused for ever; the message size
         // limit bounds it.
         let bytes_left = now.bytes == 0 || now.bytes.saturating_add(bytes) <= self.max_bytes;
-        if !operations_left || !bytes_left {
+        let total_left = total == 0 || total.saturating_add(bytes) <= self.max_total_bytes;
+        if !operations_left || !bytes_left || !total_left {
             return Err(OrcherError::RateLimit {
                 message: format!(
                     "too many actor operations waiting or running for this organization \
@@ -162,6 +185,23 @@ mod tests {
         let _other = allowance.take(b, 10).expect("another organization");
         drop(first);
         let _third = allowance.take(a, 10).expect("a place came back");
+    }
+
+    #[test]
+    fn every_organization_together_is_bounded_and_one_holds_at_most_half() {
+        let allowance = Arc::new(OperationAllowance::with_total(100, 1_000, 100));
+        let (a, b, c) = (
+            Some(Uuid::new_v4()),
+            Some(Uuid::new_v4()),
+            Some(Uuid::new_v4()),
+        );
+        let _a = allowance.take(a, 50).expect("half");
+        allowance
+            .take(a, 1)
+            .expect_err("one organization holds at most half");
+        let _b = allowance.take(b, 40).expect("fits");
+        allowance.take(c, 20).expect_err("over the total");
+        let _c = allowance.take(c, 10).expect("fits exactly");
     }
 
     #[test]

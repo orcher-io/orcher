@@ -4777,6 +4777,9 @@ impl ExecutionServiceTrait for ExecutionService {
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         // What the worker can receive, which bounds the tasks handed back.
         let receive_limit = self.payload_limits.receive_limit(request.metadata());
+        // The room the message holds in the receive budget, for as long as
+        // this handler keeps its bytes.
+        let _received = crate::grpc::receive_budget::take_received(request.extensions());
         let mut req = request.into_inner();
         ignore_unmeant_non_retryable_commands(req.protocol_version, &mut req.commands);
         // After the worker's own marks are weighed: this one is the engine's.
@@ -5592,6 +5595,9 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        // The room the result holds in the receive budget, kept until it
+        // is stored: this runs to its end even if the caller hangs up.
+        let _received = crate::grpc::receive_budget::take_received(request.extensions());
         let req = request.into_inner();
 
         info!(
@@ -5996,6 +6002,9 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        // The room the message holds in the receive budget, for as long as
+        // this handler keeps its bytes.
+        let _received = crate::grpc::receive_budget::take_received(request.extensions());
         let req = request.into_inner();
 
         error!(
@@ -6420,6 +6429,9 @@ impl ExecutionServiceTrait for ExecutionService {
 
         // Before `into_inner()`, which drops the metadata the tenant lives in.
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        // The room the message holds in the receive budget, for as long as
+        // this handler keeps its bytes.
+        let _received = crate::grpc::receive_budget::take_received(request.extensions());
         let req = request.into_inner();
 
         warn!(
@@ -7821,6 +7833,46 @@ pub(crate) enum CompletionOutcome {
 }
 
 impl ExecutionService {
+    /// Count the running tasks of `tokens` the caller may act on as heard
+    /// from now, as a heartbeat does, without touching their details: for a
+    /// worker session whose next message, and the heartbeats behind it,
+    /// waits for room in the receive budget. Best effort.
+    pub(crate) async fn keep_tasks_alive(&self, request: Request<Vec<Vec<u8>>>) {
+        let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
+        let decoded: Vec<_> = request
+            .get_ref()
+            .iter()
+            .filter_map(|token| crate::grpc::task_token::decode(token).ok())
+            .collect();
+        if decoded.is_empty() {
+            return;
+        }
+        let raw: Vec<(String, String)> = decoded
+            .iter()
+            .map(|token| (token.raw.clone(), token.workflow_id.clone()))
+            .collect();
+        let Ok(tasks) = self
+            .task_execution_repository
+            .find_by_task_tokens_of(&raw)
+            .await
+        else {
+            return;
+        };
+        let ids: Vec<_> = decoded
+            .iter()
+            .filter_map(|token| {
+                tasks.iter().find(|task| {
+                    task.task_token.as_deref() == Some(token.raw.as_str())
+                        && may_act_on_task(task, caller, token)
+                })
+            })
+            .map(|task| task.id)
+            .collect();
+        if let Err(e) = self.task_execution_repository.keep_alive(&ids).await {
+            warn!(error = %e, "Could not keep a waiting session's tasks alive");
+        }
+    }
+
     /// Stream a task's completion to the execution's live log. Best effort.
     #[allow(clippy::too_many_arguments)]
     async fn log_task_completed(

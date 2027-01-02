@@ -203,7 +203,23 @@ impl GrpcServerManager {
                 connections.clone(),
             ))
             .layer(database_down)
-            .layer(self.auth_layer);
+            .layer(self.auth_layer)
+            // Inside authentication: it counts by the organization found
+            // there. The in-process server the REST API calls has none, as
+            // the REST API counts its requests itself.
+            .layer(orcher_core::grpc::receive_budget::ReceiveBudgetLayer::new(
+                std::sync::Arc::clone(orcher_core::grpc::receive_budget::ReceiveBudget::shared()),
+            ));
+        {
+            let sizes = orcher_core::grpc::receive_budget::ReceiveBudget::shared().sizes();
+            info!(
+                total_bytes = sizes.total(),
+                general_bytes = sizes.general,
+                answers_bytes = sizes.answers,
+                relays_bytes = sizes.relays,
+                "Incoming messages are held to a memory budget"
+            );
+        }
 
         // Build routes dynamically via RoutesBuilder — avoids combinatorial
         // match explosion as more services are added.

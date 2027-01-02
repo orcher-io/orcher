@@ -96,6 +96,8 @@ struct Fake {
     elsewhere_asked: std::sync::atomic::AtomicUsize,
     /// Who the session's presences count as polling.
     liveness: Arc<crate::worker::liveness::WorkerLiveness>,
+    /// The tokens of every call counting running tasks as heard from.
+    kept_alive: Mutex<Vec<Vec<Vec<u8>>>>,
 }
 
 /// When the fake's sessions open, in microseconds since the epoch.
@@ -140,6 +142,7 @@ impl Default for Fake {
             elsewhere_most: Default::default(),
             elsewhere_asked: Default::default(),
             liveness: Default::default(),
+            kept_alive: Default::default(),
         }
     }
 }
@@ -257,6 +260,10 @@ impl Delivery for Fake {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         Ok(Vec::new())
+    }
+
+    async fn keep_tasks_alive(&self, _caller: &Caller, tokens: Vec<Vec<u8>>) {
+        self.kept_alive.lock().unwrap().push(tokens);
     }
 
     async fn handle(
@@ -3214,4 +3221,123 @@ async fn a_session_takes_the_longest_names_and_tokens_polling_takes() {
             break;
         }
     }
+}
+
+/// Serve sessions behind a receive budget of `budget`.
+async fn serve_gated(
+    fake: Arc<Fake>,
+    budget: Arc<crate::grpc::receive_budget::ReceiveBudget>,
+) -> WorkerSessionClient<tonic::transport::Channel> {
+    let settings = SessionSettings {
+        poll_wait: Duration::from_millis(200),
+        actor_heartbeat: Duration::from_millis(50),
+        retry_after: Duration::from_millis(10),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().unwrap();
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .layer(crate::grpc::receive_budget::ReceiveBudgetLayer::new(budget))
+            .add_service(WorkerSessionService::with_delivery(fake, settings).into_server())
+            .serve_with_incoming(incoming),
+    );
+    WorkerSessionClient::connect(format!("http://{address}"))
+        .await
+        .expect("connect")
+}
+
+/// While a session's next message waits for room in the receive budget,
+/// the tasks it runs are counted as heard from each second, as their own
+/// heartbeats, which wait behind it, would; once it is let in, or the
+/// stream ends, they no longer are.
+#[tokio::test]
+async fn the_tasks_of_a_session_whose_message_waits_for_room_are_kept_alive() {
+    use crate::grpc::receive_budget::{Part, ReceiveBudget, Sizes, Wait};
+    const MIB: usize = 1024 * 1024;
+    let budget = ReceiveBudget::new(Sizes {
+        general: MIB,
+        answers: 8 * MIB,
+        relays: MIB,
+    });
+    let fake = Arc::new(Fake::default());
+    add_tasks(&fake, 1);
+    let (mut worker, _) = open_on(
+        serve_gated(Arc::clone(&fake), Arc::clone(&budget)).await,
+        hello(),
+    )
+    .await;
+    worker.grant(vec![tasks("orders", 1)]).await;
+    let token = match worker.next().await {
+        engine_message::Message::Task(task) => task.task_token,
+        other => panic!("a task, not {other:?}"),
+    };
+    // The session's organization (none) holds its half of both parts it
+    // may use: its next large message waits.
+    let answers = budget
+        .reserve(Part::Answers, None, 4 * MIB, Wait::Stream)
+        .await
+        .unwrap();
+    let general = budget
+        .reserve(Part::General, None, MIB, Wait::Stream)
+        .await
+        .unwrap();
+    worker
+        .send(
+            7,
+            worker_message::Message::AppendStream(
+                orcher_proto::orcher::v1::AppendRunStreamRequest {
+                    task_token: vec![1u8; MIB],
+                    ..Default::default()
+                },
+            ),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+    let kept = fake.kept_alive.lock().unwrap().clone();
+    assert!(kept.len() >= 2, "kept alive {} times", kept.len());
+    assert!(kept.iter().all(|tokens| tokens == &vec![token.clone()]));
+    assert!(
+        !fake
+            .handled
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, worker_message::Message::AppendStream(_))),
+        "the message waits"
+    );
+
+    drop((answers, general));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !fake
+            .handled
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, worker_message::Message::AppendStream(_)))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("let in once there is room");
+    let after = fake.kept_alive.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        fake.kept_alive.lock().unwrap().len(),
+        after,
+        "no longer waiting"
+    );
+    // Its room is given back once it has been handled.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while budget.held(Part::Answers, None).0 > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("given back");
 }

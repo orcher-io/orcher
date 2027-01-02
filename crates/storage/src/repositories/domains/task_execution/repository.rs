@@ -2018,6 +2018,33 @@ impl TaskExecutionRepository {
         Ok(recorded)
     }
 
+    /// Count the running attempts `ids` as heard from now, as a heartbeat
+    /// does, leaving their details as they are: for tasks whose own
+    /// heartbeats wait behind a message that waits for room in the receive
+    /// budget. Answers how many it counted.
+    pub async fn keep_alive(&self, ids: &[TaskExecutionId]) -> OrcherResult<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<Uuid> = ids.iter().map(|id| id.as_uuid()).collect();
+        let now = Timestamptz::now();
+        let mut counted = 0;
+        for pool in self.scan_pools() {
+            counted += sqlx::query(
+                "UPDATE task_executions
+                 SET last_heartbeat_at = $2, updated_at = $2
+                 WHERE id = ANY($1) AND (status = 'started') IS TRUE",
+            )
+            .bind(&ids)
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(|e| OrcherError::internal(format!("Failed to keep tasks alive: {e}")))?
+            .rows_affected();
+        }
+        Ok(counted)
+    }
+
     // ========== QUERY OPERATIONS ==========
 
     /// Find task execution by ID

@@ -112,6 +112,8 @@ moka = { version = "0.12", features = ["future"] }
 [dev-dependencies]
 # Reads recorded metrics back in tests.
 orcher-monitoring = { path = "../monitoring", features = ["testing"] }
+# Paused time: the receive budget's waits and deadlines, without waiting.
+tokio = { version = "1.40", features = ["test-util"] }
 
 [lib]
 name = "orcher_core"

@@ -926,7 +926,12 @@ impl ActorService for ActorServiceImpl {
         let start_time = std::time::Instant::now();
         let caller = crate::grpc::tenant::organization_from_metadata(request.metadata());
         let namespace = namespace_of(&request, &request.get_ref().namespace)?;
-        let (metadata, _, mut req) = request.into_parts();
+        let (metadata, extensions, mut req) = request.into_parts();
+        // The room the call's bytes take in the receive budget: given back
+        // once the operation's own allowance counts them, which bounds what
+        // waiting operations hold from then on.
+        let mut received = Some(crate::grpc::receive_budget::take_received(&extensions));
+        drop(extensions);
         // Before anything is relayed or stored.
         crate::actor::router::check_names(&namespace, &req.actor_name, &req.key, &req.operation)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -960,6 +965,7 @@ impl ActorService for ActorServiceImpl {
                 .allowance()
                 .take(caller, invoke_bytes(&req, &namespace))
                 .map_err(|e| over_allowance(&e))?;
+            drop(received.take());
             let relayed = forwarder
                 .invoke_operation(&node, &address, &metadata, req, start_time, relay_timeout)
                 .await;
@@ -1047,6 +1053,7 @@ impl ActorService for ActorServiceImpl {
             .await
         {
             Ok((operation_id, mut result_rx)) => {
+                drop(received.take());
                 debug!(
                     "Operation queued: actor={}, key={}, operation={}, operation_id={}",
                     req.actor_name, req.key, req.operation, operation_id

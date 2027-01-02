@@ -35,6 +35,8 @@ pub mod forward;
 pub mod loopback;
 
 pub mod payload_limits;
+// How many bytes of incoming messages the engine holds at once.
+pub mod receive_budget;
 
 /// Run streams: append limits, and how a waiting read is woken.
 pub mod run_streams;
