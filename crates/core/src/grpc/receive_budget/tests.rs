@@ -833,6 +833,7 @@ async fn one_connections_waiting_calls_hold_back_no_more_than_its_window_allows(
         bytes: MIB,
         connection: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
         connection_limit: 2 * MIB,
+        window: MIB,
     };
     let wait = |sending: Sending| {
         let b = Arc::clone(&b);
@@ -859,4 +860,110 @@ async fn one_connections_waiting_calls_hold_back_no_more_than_its_window_allows(
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(b.held_back(Part::General, org(1)), 0);
+}
+
+#[tokio::test]
+async fn a_connection_carries_a_bounded_number_of_sessions_each_keeping_a_window() {
+    let b = budget(64 * MIB, MIB, MIB);
+    let here = std::net::SocketAddr::from(([127, 0, 0, 1], 7));
+    let places: Vec<_> = (0..MAX_SESSIONS_PER_CONNECTION)
+        .map(|_| b.open_session(here).expect("a place"))
+        .collect();
+    assert!(b.open_session(here).is_none(), "one more would be refused");
+    // Another connection still has its places.
+    let elsewhere = b
+        .open_session(std::net::SocketAddr::from(([127, 0, 0, 1], 8)))
+        .expect("a place elsewhere");
+    let _full = now(&b, Part::General, org(9), 64 * MIB)
+        .await
+        .expect("room");
+    let call = |sending: Sending| {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move {
+            b.reserve_holding_back(Part::General, org(1), 2 * MIB, Wait::Call, sending)
+                .await
+        })
+    };
+    let on_here = Sending {
+        bytes: MIB,
+        connection: Some(here),
+        connection_limit: MAX_SESSIONS_PER_CONNECTION * MIB,
+        window: MIB,
+    };
+    // Its sessions keep every window the connection has for waiting: a call
+    // that has to wait there is refused at once.
+    let refused = tokio::time::timeout(Duration::from_millis(200), call(on_here))
+        .await
+        .expect("at once")
+        .unwrap();
+    assert_eq!(refused.err(), Some(Refused::TooManyWaiting));
+    // Once one closes, its window is the calls' again, and the place too.
+    drop(places.into_iter().next());
+    let waits = call(on_here);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waits.is_finished(), "waits for room");
+    assert!(b.open_session(here).is_some());
+    waits.abort();
+    drop(elsewhere);
+}
+
+/// Sessions opened on one connection past its bound are refused at open,
+/// and each one's place is freed when its session ends.
+#[tokio::test]
+async fn sessions_past_a_connections_bound_are_refused_at_open() {
+    use tower::Service;
+    let b = budget(64 * MIB, MIB, MIB);
+    let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner = tower::service_fn({
+        let open = Arc::clone(&open);
+        move |request: http::Request<tonic::body::BoxBody>| {
+            let open = Arc::clone(&open);
+            async move {
+                let (parts, _) = request.into_parts();
+                let response = match session_refused(&parts.extensions) {
+                    Some(refused) => refused.into_http(),
+                    None => {
+                        // The session keeps its request's extensions while
+                        // it is open.
+                        open.lock().unwrap().push(parts.extensions);
+                        http::Response::new(tonic::body::empty_body())
+                    }
+                };
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        }
+    });
+    let mut service = ReceiveBudgetLayer::new(Arc::clone(&b), usize::MAX).layer(inner);
+    let mut on = |port: u16| {
+        let mut request = http::Request::builder()
+            .uri(SESSION_METHOD)
+            .body(Frames {
+                frames: Default::default(),
+                end: true,
+            })
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(std::net::SocketAddr::from(([10, 0, 0, 1], port))),
+            });
+        Service::<http::Request<Frames>>::call(&mut service, request)
+    };
+    let refused = |response: &http::Response<_>| {
+        tonic::Status::from_header_map(response.headers())
+            .is_some_and(|s| s.code() == tonic::Code::ResourceExhausted)
+    };
+    for _ in 0..MAX_SESSIONS_PER_CONNECTION {
+        assert!(!refused(&on(1).await.unwrap()));
+    }
+    assert!(refused(&on(1).await.unwrap()), "one more on the connection");
+    assert!(
+        !refused(&on(2).await.unwrap()),
+        "another connection's opens"
+    );
+    // A session on the first connection ends: another may open there.
+    drop(open.lock().unwrap().remove(0));
+    assert!(!refused(&on(1).await.unwrap()));
+    assert!(refused(&on(1).await.unwrap()));
 }

@@ -112,6 +112,13 @@ pub const STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
 /// engine buffer before its key is checked.
 pub const CONNECTION_WINDOWS: u32 = 8;
 
+/// The most worker sessions one connection carries at once. Each session's
+/// next message, waiting, holds back up to a stream window that cannot be
+/// refused, so each open session keeps a window of the connection's for
+/// itself, and two stay free for the messages let in. A worker whose session
+/// is refused polls for its work instead, and tries the stream again later.
+pub const MAX_SESSIONS_PER_CONNECTION: usize = CONNECTION_WINDOWS as usize - 2;
+
 /// What a waiting message's sender can send while it waits: see
 /// [`ReceiveBudget::reserve_holding_back`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -120,8 +127,11 @@ pub struct Sending {
     pub bytes: usize,
     /// The connection they come on, if known.
     pub connection: Option<std::net::SocketAddr>,
-    /// The most waiting calls on that connection may hold back.
+    /// The most waiting calls and the sessions open on that connection
+    /// may hold back.
     pub connection_limit: usize,
+    /// The stream window: what each session open on the connection keeps.
+    pub window: usize,
 }
 
 impl Sending {
@@ -374,6 +384,8 @@ struct State {
     backs: [usize; 3],
     backs_by_org: HashMap<(Part, Org), usize>,
     backs_by_connection: HashMap<std::net::SocketAddr, usize>,
+    /// The worker sessions open on each connection.
+    sessions_by_connection: HashMap<std::net::SocketAddr, usize>,
     /// The room of messages let in without asking, each organization's
     /// counted up to its half of the part: what the part's size is checked
     /// against, with `asked`, so that one organization's many small
@@ -437,6 +449,24 @@ impl ReceiveBudget {
                 .copied()
                 .unwrap_or(0),
         )
+    }
+
+    /// A place for a worker session on `connection`, held while it is open;
+    /// None if the connection carries [`MAX_SESSIONS_PER_CONNECTION`].
+    pub fn open_session(
+        self: &Arc<Self>,
+        connection: std::net::SocketAddr,
+    ) -> Option<SessionPlace> {
+        let mut state = self.lock();
+        let open = state.sessions_by_connection.entry(connection).or_default();
+        if *open >= MAX_SESSIONS_PER_CONNECTION {
+            return None;
+        }
+        *open += 1;
+        Some(SessionPlace {
+            budget: Arc::clone(self),
+            connection,
+        })
     }
 
     /// What waiting messages of `organization_id` hold back in `part`.
@@ -588,10 +618,18 @@ impl ReceiveBudget {
             .and_then(|c| state.backs_by_connection.get(&c).copied())
             .unwrap_or(0);
         // What else its connection holds back: past its limit, the
-        // connection's window would be full. One waiter always may.
+        // connection's window would be full. A call has what its sessions
+        // do not keep, each a window, for their next messages.
+        let sessions = sending
+            .connection
+            .and_then(|c| state.sessions_by_connection.get(&c).copied())
+            .unwrap_or(0);
+        let for_calls = sending
+            .connection_limit
+            .saturating_sub(sessions.saturating_mul(sending.window));
         if wait == Wait::Call
-            && on_connection > 0
-            && on_connection.saturating_add(buffered) > sending.connection_limit
+            && (sessions > 0 || on_connection > 0)
+            && on_connection.saturating_add(buffered) > for_calls
         {
             return Err(Refused::TooManyWaiting);
         }
@@ -918,6 +956,51 @@ impl ReceiveBudget {
     }
 }
 
+/// A worker session's place on its connection: see
+/// [`ReceiveBudget::open_session`].
+#[derive(Debug)]
+pub struct SessionPlace {
+    budget: Arc<ReceiveBudget>,
+    connection: std::net::SocketAddr,
+}
+
+impl Drop for SessionPlace {
+    fn drop(&mut self) {
+        let mut state = self.budget.lock();
+        if let Some(open) = state.sessions_by_connection.get_mut(&self.connection) {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                state.sessions_by_connection.remove(&self.connection);
+            }
+        }
+    }
+}
+
+/// In a worker session's request: whether it has a place on its
+/// connection. See [`session_refused`].
+#[derive(Debug, Clone)]
+pub enum SessionOnConnection {
+    /// It has, held as long as any copy of the request's extensions.
+    Placed(Arc<SessionPlace>),
+    /// The connection carries as many as it can.
+    Full,
+}
+
+/// The status a worker session is refused with at open when its connection
+/// carries [`MAX_SESSIONS_PER_CONNECTION`] already; None if it may open.
+pub fn session_refused(extensions: &tonic::Extensions) -> Option<tonic::Status> {
+    matches!(
+        extensions.get::<SessionOnConnection>(),
+        Some(SessionOnConnection::Full)
+    )
+    .then(|| {
+        tonic::Status::resource_exhausted(format!(
+            "this connection carries {MAX_SESSIONS_PER_CONNECTION} worker sessions, the most it \
+             can: open the session on a connection of its own, or poll for work"
+        ))
+    })
+}
+
 /// A waiter's place in its queue, taken out when dropped.
 struct Queued {
     budget: Arc<ReceiveBudget>,
@@ -1170,6 +1253,16 @@ where
         let received = ReceivedBytes::default();
         let (mut parts, body) = request.into_parts();
         parts.extensions.insert(received.clone());
+        if wait == Wait::Stream {
+            if let Some(connection) = connection {
+                parts
+                    .extensions
+                    .insert(match self.budget.open_session(connection) {
+                        Some(place) => SessionOnConnection::Placed(Arc::new(place)),
+                        None => SessionOnConnection::Full,
+                    });
+            }
+        }
         let body = GatedBody {
             body,
             budget: Arc::clone(&self.budget),
@@ -1323,10 +1416,16 @@ where
                                 .len()
                                 .saturating_add(this.stream_window)
                                 .min(length.saturating_add(PREFIX)),
-                            connection: this.connection,
+                            // A session's next message holds back in the
+                            // window its place on the connection keeps.
+                            connection: match this.wait {
+                                Wait::Call => this.connection,
+                                Wait::Stream => None,
+                            },
                             connection_limit: this
                                 .stream_window
                                 .saturating_mul((CONNECTION_WINDOWS as usize).saturating_sub(2)),
+                            window: this.stream_window,
                         };
                         this.phase = Phase::Reserving {
                             length,

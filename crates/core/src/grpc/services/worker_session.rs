@@ -1122,6 +1122,12 @@ impl WorkerSession for WorkerSessionService {
                 "this engine is shutting down: open the session through another",
             ));
         }
+        // A connection carries only so many sessions: past that, the
+        // worker polls for its work instead.
+        if let Some(refused) = crate::grpc::receive_budget::session_refused(request.extensions()) {
+            session_metrics::record_session_ended(SessionEnd::Refused);
+            return Err(refused);
+        }
         let (metadata, extensions, inbound) = request.into_parts();
         let caller = Caller {
             metadata,
