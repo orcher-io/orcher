@@ -210,3 +210,65 @@ async fn lapsed_leases_are_returned_by_their_owner() {
     );
     clean(&pool, &task_queue).await;
 }
+
+/// Two engines sweep the same rows while ownership is unknown, and claims
+/// take those rows meanwhile. A sweep skips a lapsed lease another statement
+/// holds rather than waiting on it, so no two statements wait on each
+/// other's rows; the next sweep returns it.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL
+async fn a_lapsed_lease_another_statement_holds_is_left_to_the_next_sweep() {
+    let pool = pool().await;
+    let task_queue = queue();
+    let store = PgMatchingStore::new(pool.clone());
+    for _ in 0..2 {
+        store
+            .enqueue(&MatchTask {
+                task_id: Uuid::new_v4(),
+                namespace: NAMESPACE.to_string(),
+                task_queue: task_queue.clone(),
+                workflow_id: Uuid::new_v4(),
+                payload: serde_json::json!({}),
+                organization_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        store
+            .claim(NAMESPACE, &task_queue, "w", Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("a task");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM matching_partitions WHERE task_id = \
+         (SELECT task_id FROM matching_partitions WHERE task_queue = $1 LIMIT 1) FOR UPDATE",
+    )
+    .bind(&task_queue)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(5), store.reclaim_expired(100_000))
+        .await
+        .expect("the sweep waited for the held row")
+        .unwrap();
+    holder.rollback().await.unwrap();
+    let second = store.reclaim_expired(100_000).await.unwrap();
+
+    let ready: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM matching_partitions WHERE task_queue = $1 AND status = 'ready'",
+    )
+    .bind(&task_queue)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ready, 2, "both leases are returned in the end");
+    assert!(first >= 1, "the free lease is returned by the first sweep");
+    assert!(second >= 1, "the held one by the next");
+    clean(&pool, &task_queue).await;
+}
