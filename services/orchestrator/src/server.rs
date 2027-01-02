@@ -5,12 +5,6 @@ use crate::health::HealthManager;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
-/// The flow-control window of each gRPC stream unless
-/// `ORCHER_GRPC_STREAM_WINDOW_BYTES` says otherwise: HTTP/2's own default.
-/// A larger one sends a large message faster over a long round trip, and
-/// lets each message held back for room buffer more.
-const STREAM_WINDOW_BYTES: u32 = 64 * 1024;
-
 use orcher_core::grpc::auth_layer::AuthLayer;
 use orcher_core::grpc::services::execution::ExecutionService;
 use orcher_core::grpc::services::namespace::NamespaceServiceImpl;
@@ -176,16 +170,24 @@ impl GrpcServerManager {
         // connection's window. With hyper's default, one connection window
         // the size of one stream's, a single message held back would stall
         // every other call on its connection, the ones let in included. So
-        // the connection's window has room for every stream's: what the
-        // streams held back can buffer is a stream window each, and at most
-        // MAX_WAITING calls of an organization wait in a part.
+        // the connection's window has room for everything the budget lets
+        // waiting messages hold back (a quarter of it, each held back up to
+        // a stream window, counted while it waits), and a little more, up to
+        // a window for every stream.
         let stream_window = crate::env_settings::number::<u32>("ORCHER_GRPC_STREAM_WINDOW_BYTES")
             .filter(|n| *n > 0)
-            .unwrap_or(STREAM_WINDOW_BYTES);
+            .unwrap_or(orcher_core::grpc::receive_budget::STREAM_WINDOW_BYTES);
+        let held_back = orcher_core::grpc::receive_budget::ReceiveBudget::shared()
+            .sizes()
+            .total()
+            / 4;
+        let every_stream = (stream_window as usize).saturating_mul(max_streams.max(1) as usize);
         // HTTP/2 allows a window of at most 2^31 - 1.
-        let connection_window = stream_window
-            .saturating_mul(max_streams.max(1))
-            .min((1 << 31) - 1);
+        let connection_window = held_back
+            .saturating_add(16 * (stream_window as usize))
+            .min(every_stream)
+            .max(stream_window as usize)
+            .min((1 << 31) - 1) as u32;
         let mut builder = Server::builder()
             .max_concurrent_streams(Some(max_streams))
             .initial_stream_window_size(Some(stream_window))
@@ -230,10 +232,15 @@ impl GrpcServerManager {
             // Inside authentication: it counts by the organization found
             // there. The in-process server the REST API calls has none, as
             // the REST API counts its requests itself.
-            .layer(orcher_core::grpc::receive_budget::ReceiveBudgetLayer::new(
-                std::sync::Arc::clone(orcher_core::grpc::receive_budget::ReceiveBudget::shared()),
-                self.max_message_bytes,
-            ));
+            .layer(
+                orcher_core::grpc::receive_budget::ReceiveBudgetLayer::new(
+                    std::sync::Arc::clone(
+                        orcher_core::grpc::receive_budget::ReceiveBudget::shared(),
+                    ),
+                    self.max_message_bytes,
+                )
+                .with_stream_window(stream_window),
+            );
         {
             let sizes = orcher_core::grpc::receive_budget::ReceiveBudget::shared().sizes();
             info!(

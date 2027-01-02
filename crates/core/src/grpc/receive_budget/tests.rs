@@ -330,6 +330,7 @@ fn gated_within(
         },
         budget: Arc::clone(b),
         max_message,
+        stream_window: STREAM_WINDOW_BYTES as usize,
         part: Part::General,
         org: org(1),
         wait: Wait::Call,
@@ -621,4 +622,126 @@ async fn a_caller_that_sets_the_relay_header_itself_gets_half_the_relay_part() {
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
     assert_eq!(b.held(Part::Relays, None).0, 0);
+}
+
+#[tokio::test]
+async fn what_waiting_messages_hold_back_is_counted_and_bounded() {
+    let b = budget(8 * MIB, MIB, MIB);
+    let full = now(&b, Part::General, org(9), 8 * MIB).await.expect("room");
+    let wait = |o: u128, buffered: usize, how: Wait| {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move {
+            b.reserve_holding_back(Part::General, org(o), 2 * MIB, how, buffered)
+                .await
+        })
+    };
+    // The first waiter of an organization holds back its window, counted.
+    let first = wait(1, 768 * 1024, Wait::Call);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.held(Part::General, org(1)).1, 768 * 1024);
+    // One more would take it past an eighth of the part: refused at once.
+    let second = wait(1, 768 * 1024, Wait::Call);
+    let refused = tokio::time::timeout(Duration::from_millis(200), second)
+        .await
+        .expect("at once")
+        .unwrap();
+    assert_eq!(refused.err(), Some(Refused::TooManyWaiting));
+    // A stream's next message always waits.
+    let stream = wait(1, 768 * 1024, Wait::Stream);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.held(Part::General, org(1)).1, 2 * 768 * 1024);
+    drop(full);
+    for task in [first, stream] {
+        let got = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("let in")
+            .unwrap()
+            .expect("not refused");
+        assert_eq!(got.bytes(), 2 * MIB);
+        drop(got);
+    }
+    // Once let in, what was held back is the message's own room.
+    assert_eq!(b.held(Part::General, None).0, 0);
+}
+
+async fn waiter(
+    b: &Arc<ReceiveBudget>,
+    part: Part,
+    o: u128,
+    bytes: usize,
+) -> tokio::task::JoinHandle<Result<Reservation, Refused>> {
+    let b = Arc::clone(b);
+    let task = tokio::spawn(async move { b.reserve(part, org(o), bytes, Wait::Stream).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    task
+}
+
+#[tokio::test]
+async fn answers_behind_one_held_up_by_their_part_may_still_use_the_general_part() {
+    let b = budget(100 * MIB, 10 * MIB, 10 * MIB);
+    let answers_full = now(&b, Part::Answers, org(9), 5 * MIB).await.expect("room");
+    let _other = now(&b, Part::Answers, org(8), 4 * MIB).await.expect("room");
+    // Organization 1's answer must go alone in the answers' part...
+    let _alone = waiter(&b, Part::Answers, 1, 8 * MIB).await;
+    // ...which does not keep another organization's answer out of the
+    // general part's free room.
+    let later = now(&b, Part::Answers, org(2), 10 * MIB).await;
+    assert_eq!(later.expect("let in").part(), Part::General);
+    drop(answers_full);
+}
+
+#[tokio::test]
+async fn the_waiter_protected_is_the_oldest_its_own_half_lets_in() {
+    let b = budget(8 * MIB, MIB, MIB);
+    // Organization 1 holds its half: its waiter is kept out by that alone.
+    let own = now(&b, Part::General, org(1), 4 * MIB).await.expect("room");
+    let _kept_by_half = waiter(&b, Part::General, 1, 2 * MIB).await;
+    let holder = now(&b, Part::General, org(3), 3 * MIB).await.expect("room");
+    // Organization 2's large message needs the part alone, behind it.
+    let large = waiter(&b, Part::General, 2, 6 * MIB).await;
+    // A later one that fits is not let past the large one.
+    assert!(now(&b, Part::General, org(4), MIB).await.is_none());
+    drop((own, holder));
+    let large = tokio::time::timeout(Duration::from_secs(1), large)
+        .await
+        .expect("the large one goes in")
+        .unwrap()
+        .unwrap();
+    assert_eq!(large.bytes(), 6 * MIB);
+}
+
+#[tokio::test]
+async fn small_messages_do_not_pass_a_waiter_held_up_by_its_part() {
+    let b = budget(8 * MIB, MIB, MIB);
+    let holder = now(&b, Part::General, org(3), 3 * MIB).await.expect("room");
+    let large = waiter(&b, Part::General, 2, 6 * MIB).await;
+    // A small one would take room the large one waits for.
+    let small = SMALL * MEMORY_PER_BYTE;
+    assert!(now(&b, Part::General, org(4), small).await.is_none());
+    // A tiny one still never waits.
+    assert!(now(&b, Part::General, org(4), TINY * MEMORY_PER_BYTE)
+        .await
+        .is_some());
+    drop(holder);
+    assert!(tokio::time::timeout(Duration::from_secs(1), large)
+        .await
+        .expect("let in")
+        .unwrap()
+        .is_ok());
+}
+
+#[tokio::test]
+async fn one_organizations_tiny_messages_fill_no_more_than_its_half_for_the_others() {
+    let b = budget(8 * MIB, MIB, MIB);
+    let tiny = TINY * MEMORY_PER_BYTE;
+    let mut open = Vec::new();
+    // Far more than the part, from one organization.
+    while b.held(Part::General, org(1)).1 < 12 * MIB {
+        open.push(now(&b, Part::General, org(1), tiny).await.expect("tiny"));
+    }
+    // The other half is still there for another organization.
+    let other = now(&b, Part::General, org(2), 3 * MIB).await;
+    assert!(other.is_some());
+    drop((open, other));
+    assert_eq!(b.held(Part::General, None).0, 0);
 }

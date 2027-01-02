@@ -89,6 +89,19 @@ pub const SMALL: usize = 64 * 1024;
 /// much, and none counts against a message that must go in alone.
 pub const TINY: usize = 4 * 1024;
 
+/// What the senders of waiting messages can send while they wait, unread
+/// until they are let in, may take at most this fraction of a part for one
+/// organization (1/8), and twice that for all: past it, a call is refused
+/// at once rather than wait. See [`ReceiveBudget::reserve_holding_back`].
+pub const HELD_BACK_SHARE: usize = 8;
+
+/// The flow-control window of each gRPC stream the engine serves unless
+/// configured: what a sender can send of a message before it is read, and
+/// so what a message waiting for room holds back. 1 MiB, hyper's default,
+/// keeps a large message fast over a long round trip: at 100 ms, 64 KiB
+/// would send 640 KB a second.
+pub const STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
+
 /// The longest a call waits for room before it is refused.
 pub const CALL_WAIT: Duration = Duration::from_secs(10);
 
@@ -126,8 +139,6 @@ pub enum Part {
 }
 
 impl Part {
-    const ALL: [Part; 3] = [Part::General, Part::Answers, Part::Relays];
-
     fn index(self) -> usize {
         match self {
             Part::General => 0,
@@ -316,6 +327,18 @@ struct State {
     /// alone.
     asked: [usize; 3],
     asked_by_org: HashMap<(Part, Org), usize>,
+    /// Of the others, the room counted for what waiting messages' senders
+    /// can send while they wait.
+    backs: [usize; 3],
+    backs_by_org: HashMap<(Part, Org), usize>,
+    /// The room of messages let in without asking, each organization's
+    /// counted up to its half of the part: what the part's size is checked
+    /// against, with `asked`, so that one organization's many small
+    /// messages never fill it for the others.
+    free_capped: [usize; 3],
+    /// The waiter of each part that only the part's size keeps out, as the
+    /// last round of grants found it: see `held_up_by_part`.
+    held_up: [Option<u64>; 3],
     queues: [Queue; 3],
     next_waiter: u64,
 }
@@ -396,6 +419,24 @@ impl ReceiveBudget {
         bytes: usize,
         wait: Wait,
     ) -> Result<Reservation, Refused> {
+        self.reserve_holding_back(part, organization_id, bytes, wait, 0)
+            .await
+    }
+
+    /// [`reserve`](Self::reserve) for a message whose sender can send
+    /// `buffered` bytes of it while it waits, which the connection holds
+    /// unread until it is let in: counted as held while it waits. A call is
+    /// refused at once rather than wait when what waiting messages hold back
+    /// would take its organization past [`HELD_BACK_SHARE`] of the part's
+    /// size, or the part past twice that.
+    pub async fn reserve_holding_back(
+        self: &Arc<Self>,
+        part: Part,
+        organization_id: Option<Uuid>,
+        bytes: usize,
+        wait: Wait,
+        buffered: usize,
+    ) -> Result<Reservation, Refused> {
         let org = organization_id;
         let mut granted = {
             let mut state = self.lock();
@@ -437,10 +478,19 @@ impl ReceiveBudget {
         };
         // Every message that asks goes through the queue, so none passes a
         // waiter that came before it: let in now if it is first and fits.
-        self.grant();
+        self.grant(part);
         if let Ok(reservation) = granted.rx.try_recv() {
             return Ok(reservation);
         }
+        // What the sender sends meanwhile, held as long as it waits.
+        let _held_back = match self.hold_back(part, org, buffered, wait) {
+            Ok(held_back) => held_back,
+            Err(refused) => {
+                metrics::counter!("orcher_inbound_refused_total", "part" => part.as_str())
+                    .increment(1);
+                return Err(refused);
+            }
+        };
         metrics::counter!("orcher_inbound_waits_total", "part" => part.as_str()).increment(1);
         let outcome = match wait {
             Wait::Stream => (&mut granted.rx).await.ok(),
@@ -464,13 +514,58 @@ impl ReceiveBudget {
         }
     }
 
+    /// Room for the `buffered` bytes a waiting message's sender can send
+    /// meanwhile: counted, never waited for. None for nothing.
+    fn hold_back(
+        self: &Arc<Self>,
+        part: Part,
+        org: Org,
+        buffered: usize,
+        wait: Wait,
+    ) -> Result<Option<Reservation>, Refused> {
+        if buffered == 0 {
+            return Ok(None);
+        }
+        let mut state = self.lock();
+        let share = self.sizes.of(part) / HELD_BACK_SHARE;
+        let i = part.index();
+        let of_org = state.backs_by_org.get(&(part, org)).copied().unwrap_or(0);
+        let over = of_org.saturating_add(buffered) > share
+            || state.backs[i].saturating_add(buffered) > share.saturating_mul(2);
+        // A stream holds back only its own next message.
+        if wait == Wait::Call && of_org > 0 && over {
+            return Err(Refused::TooManyWaiting);
+        }
+        let mut reservation = self.take(&mut state, part, org, buffered, false);
+        state.backs[i] = state.backs[i].saturating_add(buffered);
+        *state.backs_by_org.entry((part, org)).or_default() += buffered;
+        reservation.back = true;
+        Ok(Some(reservation))
+    }
+
     /// Whether `bytes` more keep `org` within its half of `part` and the
     /// part within its size, counting every message.
     fn within(&self, state: &State, part: Part, org: Org, bytes: usize) -> bool {
         let size = self.sizes.of(part);
         let of_org = state.by_org.get(&(part, org)).copied().unwrap_or(0);
-        of_org.saturating_add(bytes) <= size / 2
-            && state.held[part.index()].saturating_add(bytes) <= size
+        // Never past a waiter only the part's size keeps out.
+        state.held_up[part.index()].is_none()
+            && of_org.saturating_add(bytes) <= size / 2
+            && Self::counted(state, part).saturating_add(bytes) <= size
+    }
+
+    /// What `part`'s size is checked against: the room of messages that
+    /// asked for it, and of the others each organization's up to its half.
+    fn counted(state: &State, part: Part) -> usize {
+        let i = part.index();
+        state.asked[i].saturating_add(state.free_capped[i])
+    }
+
+    /// `org`'s room in `part` let in without asking, up to its half.
+    fn free_capped_of(&self, state: &State, part: Part, org: Org) -> usize {
+        let of_org = state.by_org.get(&(part, org)).copied().unwrap_or(0);
+        let asked = state.asked_by_org.get(&(part, org)).copied().unwrap_or(0);
+        of_org.saturating_sub(asked).min(self.sizes.of(part) / 2)
     }
 
     /// Whether `bytes` of `org` fit in `part`: (by the organization's half,
@@ -485,7 +580,8 @@ impl ReceiveBudget {
         let of_org = state.by_org.get(&(part, org)).copied().unwrap_or(0);
         let asked_of_org = state.asked_by_org.get(&(part, org)).copied().unwrap_or(0);
         let org_ok = of_org.saturating_add(bytes) <= size / 2 || (large && asked_of_org == 0);
-        let part_ok = state.held[i].saturating_add(bytes) <= size || (large && state.asked[i] == 0);
+        let part_ok = Self::counted(state, part).saturating_add(bytes) <= size
+            || (large && state.asked[i] == 0);
         (org_ok, part_ok)
     }
 
@@ -508,8 +604,9 @@ impl ReceiveBudget {
         }
     }
 
-    fn count(state: &mut State, part: Part, org: Org, bytes: usize, asked: bool) {
+    fn count(&self, state: &mut State, part: Part, org: Org, bytes: usize, asked: bool) {
         let i = part.index();
+        let before = self.free_capped_of(state, part, org);
         state.held[i] = state.held[i].saturating_add(bytes);
         let of_org = state.by_org.entry((part, org)).or_default();
         *of_org = of_org.saturating_add(bytes);
@@ -518,6 +615,8 @@ impl ReceiveBudget {
             let of_org = state.asked_by_org.entry((part, org)).or_default();
             *of_org = of_org.saturating_add(bytes);
         }
+        let after = self.free_capped_of(state, part, org);
+        state.free_capped[i] = (state.free_capped[i] + after).saturating_sub(before);
         metrics::gauge!("orcher_inbound_memory_bytes", "part" => part.as_str())
             .set(state.held[i] as f64);
     }
@@ -530,13 +629,14 @@ impl ReceiveBudget {
         bytes: usize,
         asked: bool,
     ) -> Reservation {
-        Self::count(state, part, org, bytes, asked);
+        self.count(state, part, org, bytes, asked);
         Reservation {
             budget: Some(Arc::clone(self)),
             part,
             org,
             bytes,
             asked,
+            back: false,
         }
     }
 
@@ -553,13 +653,14 @@ impl ReceiveBudget {
         }
         drop(state);
         // It may have been what kept those behind it waiting.
-        self.grant();
+        self.grant(part);
     }
 
-    fn give_back(self: &Arc<Self>, part: Part, org: Org, bytes: usize, asked: bool) {
+    fn give_back(self: &Arc<Self>, part: Part, org: Org, bytes: usize, asked: bool, back: bool) {
         {
             let mut state = self.lock();
             let i = part.index();
+            let before = self.free_capped_of(&state, part, org);
             state.held[i] = state.held[i].saturating_sub(bytes);
             let now = state.held[i];
             let less = |map: &mut HashMap<(Part, Org), usize>| {
@@ -575,14 +676,24 @@ impl ReceiveBudget {
                 state.asked[i] = state.asked[i].saturating_sub(bytes);
                 less(&mut state.asked_by_org);
             }
+            if back {
+                state.backs[i] = state.backs[i].saturating_sub(bytes);
+                less(&mut state.backs_by_org);
+            }
+            let after = self.free_capped_of(&state, part, org);
+            state.free_capped[i] = (state.free_capped[i] + after).saturating_sub(before);
             metrics::gauge!("orcher_inbound_memory_bytes", "part" => part.as_str()).set(now as f64);
         }
-        self.grant();
+        self.grant(part);
     }
 
     /// The oldest waiter of `part`, if the part's size is all that keeps it
     /// out: while it waits, no later one is let in there, or later ones
     /// could keep a message that must go in alone out for good.
+    ///
+    /// Of the organizations' first waiters, the oldest whose organization's
+    /// half has room for it: one kept out by its own organization's half
+    /// keeps out no one else.
     fn held_up_by_part(&self, state: &State, part: Part) -> Option<u64> {
         let queue = &state.queues[part.index()];
         let (org, waiter) = queue
@@ -590,24 +701,47 @@ impl ReceiveBudget {
             .iter()
             .filter_map(|(org, w)| w.front().map(|w| (*org, w)))
             .filter(|(_, w)| !w.granted.is_closed())
+            .filter(|(org, w)| self.fits(state, part, *org, w.bytes).0)
             .min_by_key(|(_, w)| w.id)?;
         if self.room(state, part, org, waiter.bytes).is_some() {
             return None;
         }
-        let (org_ok, _) = self.fits(state, part, org, waiter.bytes);
-        org_ok.then_some(waiter.id)
+        Some(waiter.id)
     }
 
-    /// Let in the waiters there is room for now: in each part, each
-    /// organization's first waiter in turn, until a whole round lets in none.
-    fn grant(self: &Arc<Self>) {
+    /// For an answer that may not use its own part now: the general part,
+    /// if it fits there.
+    fn borrowed_room(&self, state: &State, part: Part, org: Org, bytes: usize) -> Option<Part> {
+        let (org_ok, part_ok) = self.fits(state, Part::General, org, bytes);
+        (part == Part::Answers
+            && org_ok
+            && part_ok
+            && state.queues[Part::General.index()].turns.is_empty())
+        .then_some(Part::General)
+    }
+
+    /// Let in the waiters there is room for now, after `changed` did: in
+    /// each part whose room that changes, each organization's first waiter
+    /// in turn, until a whole round lets in none.
+    fn grant(self: &Arc<Self>, changed: Part) {
+        // Answers may use the general part's room.
+        let parts: &[Part] = match changed {
+            Part::General => &[Part::General, Part::Answers],
+            Part::Answers => &[Part::Answers],
+            Part::Relays => &[Part::Relays],
+        };
         let mut granted = Vec::new();
         {
             let mut state = self.lock();
-            for part in Part::ALL {
+            for &part in parts {
+                let i = part.index();
+                if state.queues[i].turns.is_empty() {
+                    state.held_up[i] = None;
+                    continue;
+                }
+                let mut held_up = self.held_up_by_part(&state, part);
                 let mut passed = 0;
                 while passed < state.queues[part.index()].turns.len() {
-                    let held_up = self.held_up_by_part(&state, part);
                     let Some(org) = state.queues[part.index()].turns.pop_front() else {
                         break;
                     };
@@ -621,8 +755,12 @@ impl ReceiveBudget {
                         queue.waiting.remove(&org);
                         continue;
                     };
+                    // Behind a waiter only the part's size keeps out, later
+                    // ones wait for that part, not for the general one.
                     let room = match held_up {
-                        Some(oldest) if oldest != id => None,
+                        Some(oldest) if oldest != id => {
+                            self.borrowed_room(&state, part, org, bytes)
+                        }
                         _ => self.room(&state, part, org, bytes),
                     };
                     match room {
@@ -638,9 +776,10 @@ impl ReceiveBudget {
                             } else {
                                 queue.waiting.remove(&org);
                             }
-                            Self::count(&mut state, into, org, bytes, true);
+                            self.count(&mut state, into, org, bytes, true);
                             granted.push((waiter, into, org));
                             passed = 0;
+                            held_up = self.held_up_by_part(&state, part);
                         }
                         None => {
                             state.queues[part.index()].turns.push_back(org);
@@ -648,6 +787,7 @@ impl ReceiveBudget {
                         }
                     }
                 }
+                state.held_up[i] = held_up;
             }
         }
         for (waiter, part, org) in granted {
@@ -659,6 +799,7 @@ impl ReceiveBudget {
                 org,
                 bytes: waiter.bytes,
                 asked: true,
+                back: false,
             });
         }
     }
@@ -691,6 +832,9 @@ pub struct Reservation {
     bytes: usize,
     /// Whether it had to ask for its room.
     asked: bool,
+    /// Whether it is the room of what a waiting message's sender sends
+    /// while it waits.
+    back: bool,
 }
 
 impl Reservation {
@@ -709,7 +853,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(budget) = self.budget.take() {
             if self.bytes > 0 {
-                budget.give_back(self.part, self.org, self.bytes, self.asked);
+                budget.give_back(self.part, self.org, self.bytes, self.asked, self.back);
             }
         }
     }
@@ -813,6 +957,7 @@ pub fn waiting(extensions: &tonic::Extensions) -> Option<watch::Receiver<bool>> 
 pub struct ReceiveBudgetLayer {
     budget: Arc<ReceiveBudget>,
     max_message: usize,
+    stream_window: usize,
 }
 
 impl ReceiveBudgetLayer {
@@ -824,7 +969,15 @@ impl ReceiveBudgetLayer {
         Self {
             budget,
             max_message: max_message_bytes,
+            stream_window: STREAM_WINDOW_BYTES as usize,
         }
+    }
+
+    /// For a server whose streams' flow-control window is `bytes`: what a
+    /// waiting message's sender can send is counted up to it.
+    pub fn with_stream_window(mut self, bytes: u32) -> Self {
+        self.stream_window = bytes as usize;
+        self
     }
 }
 
@@ -836,6 +989,7 @@ impl<S> Layer<S> for ReceiveBudgetLayer {
             inner,
             budget: Arc::clone(&self.budget),
             max_message: self.max_message,
+            stream_window: self.stream_window,
         }
     }
 }
@@ -846,6 +1000,7 @@ pub struct ReceiveBudgetService<S> {
     inner: S,
     budget: Arc<ReceiveBudget>,
     max_message: usize,
+    stream_window: usize,
 }
 
 impl<S, B, ResBody> Service<http::Request<B>> for ReceiveBudgetService<S>
@@ -886,6 +1041,7 @@ where
             body,
             budget: Arc::clone(&self.budget),
             max_message: self.max_message,
+            stream_window: self.stream_window,
             part,
             org,
             wait,
@@ -932,6 +1088,9 @@ pub struct GatedBody<B> {
     body: B,
     budget: Arc<ReceiveBudget>,
     max_message: usize,
+    /// The stream's flow-control window: the most of a message its sender
+    /// sends before it is read.
+    stream_window: usize,
     part: Part,
     org: Org,
     wait: Wait,
@@ -1020,10 +1179,19 @@ where
                             .saturating_mul(MEMORY_PER_BYTE);
                         let budget = Arc::clone(&this.budget);
                         let (part, org, wait) = (this.part, this.org, this.wait);
+                        // What is read already is passed on when it is let
+                        // in; the sender can send up to its window more.
+                        let buffered = this
+                            .pending
+                            .len()
+                            .saturating_add(this.stream_window)
+                            .min(length.saturating_add(PREFIX));
                         this.phase = Phase::Reserving {
                             length,
                             waiting: Box::pin(async move {
-                                budget.reserve(part, org, bytes, wait).await
+                                budget
+                                    .reserve_holding_back(part, org, bytes, wait, buffered)
+                                    .await
                             }),
                         };
                         continue;
