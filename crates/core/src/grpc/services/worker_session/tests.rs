@@ -3266,6 +3266,7 @@ async fn the_tasks_of_a_session_whose_message_waits_for_room_are_kept_alive() {
         general: MIB,
         answers: 8 * MIB,
         relays: MIB,
+        held_back: 2 * MIB,
     });
     let fake = Arc::new(Fake::default());
     add_tasks(&fake, 1);

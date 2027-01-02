@@ -170,24 +170,17 @@ impl GrpcServerManager {
         // connection's window. With hyper's default, one connection window
         // the size of one stream's, a single message held back would stall
         // every other call on its connection, the ones let in included. So
-        // the connection's window has room for everything the budget lets
-        // waiting messages hold back (a quarter of it, each held back up to
-        // a stream window, counted while it waits), and a little more, up to
-        // a window for every stream.
+        // the connection's window is several streams' (CONNECTION_WINDOWS),
+        // and the budget refuses at once a call that would hold back more
+        // of it than two windows below that: no larger, as a body can
+        // arrive before its key is checked.
         let stream_window = crate::env_settings::number::<u32>("ORCHER_GRPC_STREAM_WINDOW_BYTES")
             .filter(|n| *n > 0)
             .unwrap_or(orcher_core::grpc::receive_budget::STREAM_WINDOW_BYTES);
-        let held_back = orcher_core::grpc::receive_budget::ReceiveBudget::shared()
-            .sizes()
-            .total()
-            / 4;
-        let every_stream = (stream_window as usize).saturating_mul(max_streams.max(1) as usize);
         // HTTP/2 allows a window of at most 2^31 - 1.
-        let connection_window = held_back
-            .saturating_add(16 * (stream_window as usize))
-            .min(every_stream)
-            .max(stream_window as usize)
-            .min((1 << 31) - 1) as u32;
+        let connection_window = stream_window
+            .saturating_mul(orcher_core::grpc::receive_budget::CONNECTION_WINDOWS)
+            .min((1 << 31) - 1);
         let mut builder = Server::builder()
             .max_concurrent_streams(Some(max_streams))
             .initial_stream_window_size(Some(stream_window))
@@ -248,6 +241,7 @@ impl GrpcServerManager {
                 general_bytes = sizes.general,
                 answers_bytes = sizes.answers,
                 relays_bytes = sizes.relays,
+                held_back_bytes = sizes.held_back,
                 "Incoming messages are held to a memory budget"
             );
         }

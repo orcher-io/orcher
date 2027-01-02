@@ -89,10 +89,13 @@ pub const SMALL: usize = 64 * 1024;
 /// much, and none counts against a message that must go in alone.
 pub const TINY: usize = 4 * 1024;
 
-/// What the senders of waiting messages can send while they wait, unread
-/// until they are let in, may take at most this fraction of a part for one
-/// organization (1/8), and twice that for all: past it, a call is refused
-/// at once rather than wait. See [`ReceiveBudget::reserve_holding_back`].
+/// What the senders of waiting calls can send while they wait, unread until
+/// they are let in, is counted in [`Sizes::held_back`], apart from the
+/// parts, up to this fraction of a part for one organization (1/8), and
+/// twice that for all: past it, a call is refused at once rather than wait.
+/// A session's next message is never refused: it holds back at most one
+/// stream window, and is counted too. See
+/// [`ReceiveBudget::reserve_holding_back`].
 pub const HELD_BACK_SHARE: usize = 8;
 
 /// The flow-control window of each gRPC stream the engine serves unless
@@ -101,6 +104,35 @@ pub const HELD_BACK_SHARE: usize = 8;
 /// keeps a large message fast over a long round trip: at 100 ms, 64 KiB
 /// would send 640 KB a second.
 pub const STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
+
+/// Each gRPC connection's flow-control window, in stream windows. What
+/// waiting calls on one connection hold back is kept two windows below it,
+/// so a message held back never stalls another on its connection; and no
+/// larger, as a connection's window is also what a caller can make the
+/// engine buffer before its key is checked.
+pub const CONNECTION_WINDOWS: u32 = 8;
+
+/// What a waiting message's sender can send while it waits: see
+/// [`ReceiveBudget::reserve_holding_back`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sending {
+    /// The bytes.
+    pub bytes: usize,
+    /// The connection they come on, if known.
+    pub connection: Option<std::net::SocketAddr>,
+    /// The most waiting calls on that connection may hold back.
+    pub connection_limit: usize,
+}
+
+impl Sending {
+    /// `bytes`, on no connection known.
+    pub fn bytes(bytes: usize) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+}
 
 /// The longest a call waits for room before it is refused.
 pub const CALL_WAIT: Duration = Duration::from_secs(10);
@@ -207,17 +239,27 @@ pub struct Sizes {
     pub answers: usize,
     /// [`Part::Relays`]'s.
     pub relays: usize,
+    /// Room for what the senders of waiting messages can send while they
+    /// wait, apart from the parts: it never decides whether a message
+    /// fits. See [`ReceiveBudget::reserve_holding_back`].
+    pub held_back: usize,
 }
 
 impl Sizes {
-    /// `total` split 60% general, 25% answers and 15% relays.
+    /// `total` split: a fifth for what waiting messages hold back, and the
+    /// rest 60% general, 25% answers and 15% relays. Calls are refused
+    /// before what they hold back passes a quarter of their part, so the
+    /// fifth holds what the parts' calls can hold back.
     pub fn of_total(total: usize) -> Self {
-        let answers = total / 4;
-        let relays = total * 15 / 100;
+        let held_back = total / 5;
+        let rest = total - held_back;
+        let answers = rest / 4;
+        let relays = rest * 15 / 100;
         Self {
-            general: total.saturating_sub(answers + relays).max(1),
+            general: rest.saturating_sub(answers + relays).max(1),
             answers: answers.max(1),
             relays: relays.max(1),
+            held_back,
         }
     }
 
@@ -231,7 +273,7 @@ impl Sizes {
 
     /// The whole budget.
     pub fn total(&self) -> usize {
-        self.general + self.answers + self.relays
+        self.general + self.answers + self.relays + self.held_back
     }
 }
 
@@ -327,10 +369,11 @@ struct State {
     /// alone.
     asked: [usize; 3],
     asked_by_org: HashMap<(Part, Org), usize>,
-    /// Of the others, the room counted for what waiting messages' senders
-    /// can send while they wait.
+    /// Apart from all of those, in the held-back room: what waiting
+    /// messages' senders can send while they wait, by the part they wait in.
     backs: [usize; 3],
     backs_by_org: HashMap<(Part, Org), usize>,
+    backs_by_connection: HashMap<std::net::SocketAddr, usize>,
     /// The room of messages let in without asking, each organization's
     /// counted up to its half of the part: what the part's size is checked
     /// against, with `asked`, so that one organization's many small
@@ -396,6 +439,16 @@ impl ReceiveBudget {
         )
     }
 
+    /// What waiting messages of `organization_id` hold back in `part`.
+    pub fn held_back(&self, part: Part, organization_id: Option<Uuid>) -> usize {
+        let state = self.lock();
+        state
+            .backs_by_org
+            .get(&(part, organization_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The messages waiting for room in `part`.
     pub fn waiting(&self, part: Part) -> usize {
         let state = self.lock();
@@ -419,23 +472,25 @@ impl ReceiveBudget {
         bytes: usize,
         wait: Wait,
     ) -> Result<Reservation, Refused> {
-        self.reserve_holding_back(part, organization_id, bytes, wait, 0)
+        self.reserve_holding_back(part, organization_id, bytes, wait, Sending::default())
             .await
     }
 
     /// [`reserve`](Self::reserve) for a message whose sender can send
-    /// `buffered` bytes of it while it waits, which the connection holds
-    /// unread until it is let in: counted as held while it waits. A call is
-    /// refused at once rather than wait when what waiting messages hold back
-    /// would take its organization past [`HELD_BACK_SHARE`] of the part's
-    /// size, or the part past twice that.
+    /// `sending.bytes` of it while it waits, which its connection holds
+    /// unread until it is let in: counted in the held-back room while it
+    /// waits. A call is refused at once rather than wait when what waiting
+    /// messages hold back would take its organization past
+    /// [`HELD_BACK_SHARE`] of the part's size, the part past twice that, or
+    /// its connection past `sending.connection_limit`: past that, the
+    /// connection's window would be full, and every call on it would stall.
     pub async fn reserve_holding_back(
         self: &Arc<Self>,
         part: Part,
         organization_id: Option<Uuid>,
         bytes: usize,
         wait: Wait,
-        buffered: usize,
+        sending: Sending,
     ) -> Result<Reservation, Refused> {
         let org = organization_id;
         let mut granted = {
@@ -483,7 +538,7 @@ impl ReceiveBudget {
             return Ok(reservation);
         }
         // What the sender sends meanwhile, held as long as it waits.
-        let _held_back = match self.hold_back(part, org, buffered, wait) {
+        let _held_back = match self.hold_back(part, org, sending, wait) {
             Ok(held_back) => held_back,
             Err(refused) => {
                 metrics::counter!("orcher_inbound_refused_total", "part" => part.as_str())
@@ -520,13 +575,26 @@ impl ReceiveBudget {
         self: &Arc<Self>,
         part: Part,
         org: Org,
-        buffered: usize,
+        sending: Sending,
         wait: Wait,
     ) -> Result<Option<Reservation>, Refused> {
+        let buffered = sending.bytes;
         if buffered == 0 {
             return Ok(None);
         }
         let mut state = self.lock();
+        let on_connection = sending
+            .connection
+            .and_then(|c| state.backs_by_connection.get(&c).copied())
+            .unwrap_or(0);
+        // What else its connection holds back: past its limit, the
+        // connection's window would be full. One waiter always may.
+        if wait == Wait::Call
+            && on_connection > 0
+            && on_connection.saturating_add(buffered) > sending.connection_limit
+        {
+            return Err(Refused::TooManyWaiting);
+        }
         let share = self.sizes.of(part) / HELD_BACK_SHARE;
         let i = part.index();
         let of_org = state.backs_by_org.get(&(part, org)).copied().unwrap_or(0);
@@ -536,11 +604,26 @@ impl ReceiveBudget {
         if wait == Wait::Call && of_org > 0 && over {
             return Err(Refused::TooManyWaiting);
         }
-        let mut reservation = self.take(&mut state, part, org, buffered, false);
+        // Counted apart from the part: it never decides whether a waiter,
+        // its own or another, fits.
         state.backs[i] = state.backs[i].saturating_add(buffered);
-        *state.backs_by_org.entry((part, org)).or_default() += buffered;
-        reservation.back = true;
-        Ok(Some(reservation))
+        let of_org = state.backs_by_org.entry((part, org)).or_default();
+        *of_org = of_org.saturating_add(buffered);
+        if let Some(connection) = sending.connection {
+            let of_connection = state.backs_by_connection.entry(connection).or_default();
+            *of_connection = of_connection.saturating_add(buffered);
+        }
+        let all: usize = state.backs.iter().sum();
+        metrics::gauge!("orcher_inbound_memory_bytes", "part" => "held_back").set(all as f64);
+        Ok(Some(Reservation {
+            budget: Some(Arc::clone(self)),
+            part,
+            org,
+            bytes: buffered,
+            asked: false,
+            back: true,
+            connection: sending.connection,
+        }))
     }
 
     /// Whether `bytes` more keep `org` within its half of `part` and the
@@ -637,6 +720,7 @@ impl ReceiveBudget {
             bytes,
             asked,
             back: false,
+            connection: None,
         }
     }
 
@@ -656,7 +740,39 @@ impl ReceiveBudget {
         self.grant(part);
     }
 
-    fn give_back(self: &Arc<Self>, part: Part, org: Org, bytes: usize, asked: bool, back: bool) {
+    fn give_back(
+        self: &Arc<Self>,
+        part: Part,
+        org: Org,
+        bytes: usize,
+        asked: bool,
+        back: bool,
+        connection: Option<std::net::SocketAddr>,
+    ) {
+        debug_assert!(!(asked && back));
+        if back {
+            let mut state = self.lock();
+            let i = part.index();
+            state.backs[i] = state.backs[i].saturating_sub(bytes);
+            if let Some(of_org) = state.backs_by_org.get_mut(&(part, org)) {
+                *of_org = of_org.saturating_sub(bytes);
+                if *of_org == 0 {
+                    state.backs_by_org.remove(&(part, org));
+                }
+            }
+            if let Some(c) = connection {
+                if let Some(of_connection) = state.backs_by_connection.get_mut(&c) {
+                    *of_connection = of_connection.saturating_sub(bytes);
+                    if *of_connection == 0 {
+                        state.backs_by_connection.remove(&c);
+                    }
+                }
+            }
+            let all: usize = state.backs.iter().sum();
+            metrics::gauge!("orcher_inbound_memory_bytes", "part" => "held_back").set(all as f64);
+            // Nothing waits for this room.
+            return;
+        }
         {
             let mut state = self.lock();
             let i = part.index();
@@ -675,10 +791,6 @@ impl ReceiveBudget {
             if asked {
                 state.asked[i] = state.asked[i].saturating_sub(bytes);
                 less(&mut state.asked_by_org);
-            }
-            if back {
-                state.backs[i] = state.backs[i].saturating_sub(bytes);
-                less(&mut state.backs_by_org);
             }
             let after = self.free_capped_of(&state, part, org);
             state.free_capped[i] = (state.free_capped[i] + after).saturating_sub(before);
@@ -800,6 +912,7 @@ impl ReceiveBudget {
                 bytes: waiter.bytes,
                 asked: true,
                 back: false,
+                connection: None,
             });
         }
     }
@@ -833,8 +946,9 @@ pub struct Reservation {
     /// Whether it had to ask for its room.
     asked: bool,
     /// Whether it is the room of what a waiting message's sender sends
-    /// while it waits.
+    /// while it waits, and then the connection it comes on.
     back: bool,
+    connection: Option<std::net::SocketAddr>,
 }
 
 impl Reservation {
@@ -853,7 +967,14 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(budget) = self.budget.take() {
             if self.bytes > 0 {
-                budget.give_back(self.part, self.org, self.bytes, self.asked, self.back);
+                budget.give_back(
+                    self.part,
+                    self.org,
+                    self.bytes,
+                    self.asked,
+                    self.back,
+                    self.connection,
+                );
             }
         }
     }
@@ -1034,6 +1155,18 @@ where
             .extensions()
             .get::<crate::grpc::auth_layer::TenantContext>()
             .and_then(|t| t.organization_id);
+        let connection = request
+            .extensions()
+            .get::<tonic::transport::server::TcpConnectInfo>()
+            .or_else(|| {
+                request
+                    .extensions()
+                    .get::<tonic::transport::server::TlsConnectInfo<
+                        tonic::transport::server::TcpConnectInfo,
+                    >>()
+                    .map(|tls| tls.get_ref())
+            })
+            .and_then(|info| info.remote_addr());
         let received = ReceivedBytes::default();
         let (mut parts, body) = request.into_parts();
         parts.extensions.insert(received.clone());
@@ -1042,6 +1175,7 @@ where
             budget: Arc::clone(&self.budget),
             max_message: self.max_message,
             stream_window: self.stream_window,
+            connection,
             part,
             org,
             wait,
@@ -1091,6 +1225,8 @@ pub struct GatedBody<B> {
     /// The stream's flow-control window: the most of a message its sender
     /// sends before it is read.
     stream_window: usize,
+    /// The connection it came on, if known.
+    connection: Option<std::net::SocketAddr>,
     part: Part,
     org: Org,
     wait: Wait,
@@ -1181,16 +1317,22 @@ where
                         let (part, org, wait) = (this.part, this.org, this.wait);
                         // What is read already is passed on when it is let
                         // in; the sender can send up to its window more.
-                        let buffered = this
-                            .pending
-                            .len()
-                            .saturating_add(this.stream_window)
-                            .min(length.saturating_add(PREFIX));
+                        let sending = Sending {
+                            bytes: this
+                                .pending
+                                .len()
+                                .saturating_add(this.stream_window)
+                                .min(length.saturating_add(PREFIX)),
+                            connection: this.connection,
+                            connection_limit: this
+                                .stream_window
+                                .saturating_mul((CONNECTION_WINDOWS as usize).saturating_sub(2)),
+                        };
                         this.phase = Phase::Reserving {
                             length,
                             waiting: Box::pin(async move {
                                 budget
-                                    .reserve_holding_back(part, org, bytes, wait, buffered)
+                                    .reserve_holding_back(part, org, bytes, wait, sending)
                                     .await
                             }),
                         };

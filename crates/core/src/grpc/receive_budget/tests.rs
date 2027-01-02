@@ -8,6 +8,7 @@ fn budget(general: usize, answers: usize, relays: usize) -> Arc<ReceiveBudget> {
         general,
         answers,
         relays,
+        held_back: (general + answers + relays) / 4,
     })
 }
 
@@ -331,6 +332,7 @@ fn gated_within(
         budget: Arc::clone(b),
         max_message,
         stream_window: STREAM_WINDOW_BYTES as usize,
+        connection: None,
         part: Part::General,
         org: org(1),
         wait: Wait::Call,
@@ -461,8 +463,8 @@ async fn a_message_that_finds_no_room_in_time_is_refused_as_busy() {
 fn parts_are_split_from_the_total() {
     let sizes = Sizes::of_total(1000);
     assert_eq!(
-        (sizes.general, sizes.answers, sizes.relays),
-        (600, 250, 150)
+        (sizes.general, sizes.answers, sizes.relays, sizes.held_back),
+        (480, 200, 120, 200)
     );
     assert_eq!(
         part_of("/orcher.v1.ExecutionService/CompleteTaskExecution", false),
@@ -631,14 +633,21 @@ async fn what_waiting_messages_hold_back_is_counted_and_bounded() {
     let wait = |o: u128, buffered: usize, how: Wait| {
         let b = Arc::clone(&b);
         tokio::spawn(async move {
-            b.reserve_holding_back(Part::General, org(o), 2 * MIB, how, buffered)
-                .await
+            b.reserve_holding_back(
+                Part::General,
+                org(o),
+                2 * MIB,
+                how,
+                Sending::bytes(buffered),
+            )
+            .await
         })
     };
     // The first waiter of an organization holds back its window, counted.
     let first = wait(1, 768 * 1024, Wait::Call);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(b.held(Part::General, org(1)).1, 768 * 1024);
+    assert_eq!(b.held_back(Part::General, org(1)), 768 * 1024);
+    assert_eq!(b.held(Part::General, org(1)).1, 0);
     // One more would take it past an eighth of the part: refused at once.
     let second = wait(1, 768 * 1024, Wait::Call);
     let refused = tokio::time::timeout(Duration::from_millis(200), second)
@@ -649,7 +658,7 @@ async fn what_waiting_messages_hold_back_is_counted_and_bounded() {
     // A stream's next message always waits.
     let stream = wait(1, 768 * 1024, Wait::Stream);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(b.held(Part::General, org(1)).1, 2 * 768 * 1024);
+    assert_eq!(b.held_back(Part::General, org(1)), 2 * 768 * 1024);
     drop(full);
     for task in [first, stream] {
         let got = tokio::time::timeout(Duration::from_secs(1), task)
@@ -662,6 +671,7 @@ async fn what_waiting_messages_hold_back_is_counted_and_bounded() {
     }
     // Once let in, what was held back is the message's own room.
     assert_eq!(b.held(Part::General, None).0, 0);
+    assert_eq!(b.held_back(Part::General, org(1)), 0);
 }
 
 async fn waiter(
@@ -744,4 +754,109 @@ async fn one_organizations_tiny_messages_fill_no_more_than_its_half_for_the_othe
     assert!(other.is_some());
     drop((open, other));
     assert_eq!(b.held(Part::General, None).0, 0);
+}
+
+#[tokio::test]
+async fn what_a_waiter_holds_back_never_keeps_it_out() {
+    // A message a little under half its part, waiting for the part.
+    let b = budget(100 * MIB, MIB, MIB);
+    let other = now(&b, Part::General, org(2), 95 * MIB)
+        .await
+        .expect("room");
+    let task = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move {
+            b.reserve_holding_back(
+                Part::General,
+                org(1),
+                49 * MIB,
+                Wait::Call,
+                Sending::bytes(MIB),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.held_back(Part::General, org(1)), MIB);
+    drop(other);
+    let got = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("let in once the part is free")
+        .unwrap()
+        .expect("not refused");
+    assert_eq!(got.bytes(), 49 * MIB);
+}
+
+#[tokio::test]
+async fn sessions_waiting_together_are_let_in_as_their_part_empties() {
+    // Answers otherwise empty, the general part full: what many sessions'
+    // next messages hold back does not keep them out of the answers' part.
+    let b = budget(4 * MIB, 10 * MIB, MIB);
+    let _general = now(&b, Part::General, org(9), 4 * MIB).await.expect("room");
+    let mut sessions = Vec::new();
+    for _ in 0..130 {
+        let b = Arc::clone(&b);
+        sessions.push(tokio::spawn(async move {
+            b.reserve_holding_back(
+                Part::Answers,
+                org(1),
+                2 * MIB,
+                Wait::Stream,
+                Sending::bytes(MIB),
+            )
+            .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let done = sessions.iter().filter(|s| s.is_finished()).count();
+    // Its half of the answers' part: two at a time.
+    assert_eq!(done, 2, "let in at once");
+    for s in sessions {
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), s)
+                .await
+                .expect("every session's message gets in in turn")
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(b.held_back(Part::Answers, org(1)), 0);
+}
+
+#[tokio::test]
+async fn one_connections_waiting_calls_hold_back_no_more_than_its_window_allows() {
+    let b = budget(64 * MIB, MIB, MIB);
+    let _full = now(&b, Part::General, org(9), 64 * MIB)
+        .await
+        .expect("room");
+    let on = |port: u16| Sending {
+        bytes: MIB,
+        connection: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+        connection_limit: 2 * MIB,
+    };
+    let wait = |sending: Sending| {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move {
+            b.reserve_holding_back(Part::General, org(1), 2 * MIB, Wait::Call, sending)
+                .await
+        })
+    };
+    let (a1, a2) = (wait(on(1)), wait(on(1)));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // A third on the same connection would fill its window: refused at once.
+    let a3 = tokio::time::timeout(Duration::from_millis(200), wait(on(1)))
+        .await
+        .expect("at once")
+        .unwrap();
+    assert_eq!(a3.err(), Some(Refused::TooManyWaiting));
+    // Another connection's still waits.
+    let other = wait(on(2));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!other.is_finished());
+    assert_eq!(b.held_back(Part::General, org(1)), 3 * MIB);
+    for t in [a1, a2, other] {
+        t.abort();
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.held_back(Part::General, org(1)), 0);
 }
