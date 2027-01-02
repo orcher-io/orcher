@@ -396,8 +396,13 @@ fn payload_has_nul(payload: &[u8]) -> bool {
 /// Whether a payload the engine keeps as a value, JSON or else its text
 /// ([`result_value`](crate::workflows::journal::result_value)), holds a NUL
 /// there: as JSON, or as a raw NUL byte in bytes that are not JSON.
+///
+/// Read without building the value, as the payload can be megabytes: JSON
+/// never holds a raw NUL byte, so bytes with one are not JSON and keep it in
+/// their text; JSON holds a NUL only as `\u0000`, which
+/// [`json_holds_nul`](storable::json_holds_nul) looks for first.
 pub fn value_has_nul(payload: &[u8]) -> bool {
-    storable::holds_nul(&crate::workflows::journal::result_value(payload))
+    payload.contains(&0) || storable::json_holds_nul(payload)
 }
 
 /// Whether a header name holds a NUL. Header values are kept as bytes.
@@ -554,6 +559,38 @@ fn unstorable_in(command: &Command) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The NUL check reads the bytes without building the value, and finds
+    /// exactly what a look in the value finds.
+    #[test]
+    fn a_nul_is_found_in_a_value_as_in_the_bytes() {
+        let by_value = |p: &[u8]| storable::holds_nul(&crate::workflows::journal::result_value(p));
+        let cases: &[&[u8]] = &[
+            b"",
+            b"{}",
+            br#""plain""#,
+            br#"{"x":"a\u0000b"}"#,
+            br#"{"x":"a\\u0000b"}"#,
+            br#"{"k\u0000":1}"#,
+            br#"["\u0000"]"#,
+            b"not json",
+            br"not json \u0000",
+            b"a\0b",
+            b"{\"x\":\"a\0b\"}",
+            b"\xff\xfe\0",
+            b"\xff\xfe",
+            br#"{"x":"\u0000"#,
+            br#""\ud800\u0000""#,
+        ];
+        for case in cases {
+            assert_eq!(
+                value_has_nul(case),
+                by_value(case),
+                "{:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
+    }
 
     #[test]
     fn every_string_of_a_completion_is_made_storable() {

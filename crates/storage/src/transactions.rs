@@ -41,7 +41,8 @@ pub const RELEASE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::fro
 
 /// `options`, checking a connection that comes back to the pool, at most once
 /// each [`RELEASE_CHECK_INTERVAL`], and closing it instead of handing it out
-/// again if it is still inside a transaction.
+/// again if it is still inside a transaction. Each connection given back also
+/// lets go of buffer space a large statement made it take.
 ///
 /// sqlx ends a transaction whose caller goes away, so this should never
 /// find one. Checking every release costs a round trip each time; a sample
@@ -67,6 +68,12 @@ pub fn check_released_connections_every(
     let interval = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
     options.after_release(move |conn, _meta| {
         let last = Arc::clone(&last);
+        // A statement that carried a large value grew the connection's
+        // buffers to its size, and the connection would keep them as long
+        // as it lives: every pooled connection holding the largest value it
+        // ever carried. Given back, it keeps no more than the default;
+        // a no-op for one that never grew.
+        sqlx::Connection::shrink_buffers(conn);
         Box::pin(async move {
             let now = u64::try_from(origin.elapsed().as_nanos())
                 .unwrap_or(u64::MAX)

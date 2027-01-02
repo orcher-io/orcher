@@ -23,6 +23,12 @@ use super::execution::CompletionOutcome;
 /// The most completions one transaction applies; more wait for the next.
 const MAX_BATCH: usize = 64;
 
+/// The most result bytes one transaction applies, past its first
+/// completion: a batch holds every result it applies, and each again in the
+/// statements that store it, until it commits. A single completion larger
+/// than this is applied on its own.
+const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
 /// One task's completion, as `CompleteTaskExecution` reported it.
 pub(crate) struct TaskCompletion {
     pub task_execution_id: uuid::Uuid,
@@ -142,9 +148,25 @@ async fn lead_batches(
             leadership.done = true;
             return;
         }
-        let take = queue.len().min(MAX_BATCH);
+        let take = batch_len(queue.iter().map(|(completion, _)| completion.result.len()));
         batch = queue.drain(..take).collect();
     }
+}
+
+/// How many of the queued completions, whose result sizes are `sizes` in
+/// order, the next batch takes: at most [`MAX_BATCH`], and no more than
+/// [`MAX_BATCH_BYTES`] of results, though always the first.
+fn batch_len(sizes: impl Iterator<Item = usize>) -> usize {
+    let mut bytes = 0usize;
+    let mut take = 0;
+    for size in sizes.take(MAX_BATCH) {
+        bytes = bytes.saturating_add(size);
+        if take > 0 && bytes > MAX_BATCH_BYTES {
+            break;
+        }
+        take += 1;
+    }
+    take
 }
 
 /// Apply `batch` in one transaction and answer each completion in it. Should
@@ -423,6 +445,13 @@ async fn apply_one(
     // 4. The step's result, as its workflow reads it, with the rest, unless
     //    the step has settled already.
     let step_value = crate::workflows::journal::result_value(result);
+    // What a later report of the task in this batch is answered with: the
+    // step's result as the journal will hold it.
+    let recorded = match step_result {
+        Some(settled) => serde_json::to_vec(&settled).unwrap_or_default(),
+        None if step_settled => Vec::new(),
+        None => serde_json::to_vec(&step_value).unwrap_or_default(),
+    };
     if !step_settled {
         appends.entries.push(
             crate::workflows::journal::SettledStep {
@@ -430,7 +459,8 @@ async fn apply_one(
                 step_type: ExecutionStepType::Task,
                 status: ExecutionLogStatus::Completed,
                 execution_attempt: *execution_attempt,
-                result: Some(step_value.clone()),
+                // Moved, not copied: a result can be megabytes.
+                result: Some(step_value),
                 error_message: None,
                 error_details: None,
                 completed_at: Some(now),
@@ -439,13 +469,6 @@ async fn apply_one(
             .journal_entry(workflow_id, execution_id),
         );
     }
-    // What a later report of the task in this batch is answered with: the
-    // step's result as the journal will hold it.
-    let recorded = match step_result {
-        Some(settled) => serde_json::to_vec(&settled).unwrap_or_default(),
-        None if step_settled => Vec::new(),
-        None => serde_json::to_vec(&step_value).unwrap_or_default(),
-    };
     appends
         .completed
         .insert(task_id.clone(), (recorded, *execution_attempt));
@@ -457,6 +480,17 @@ async fn apply_one(
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_batch_is_bounded_by_result_bytes_as_well_as_count() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(batch_len(std::iter::repeat_n(10, 100)), MAX_BATCH);
+        assert_eq!(batch_len(std::iter::repeat_n(4 * MIB, 10)), 4);
+        // One result over the bound still goes, alone.
+        assert_eq!(batch_len([40 * MIB, 1].into_iter()), 1);
+        assert_eq!(batch_len([MIB, 40 * MIB].into_iter()), 1);
+        assert_eq!(batch_len(std::iter::empty()), 0);
+    }
 
     async fn pool() -> sqlx::PgPool {
         let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
