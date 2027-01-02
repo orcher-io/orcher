@@ -1128,7 +1128,11 @@ impl WorkerSession for WorkerSessionService {
             session_metrics::record_session_ended(SessionEnd::Refused);
             return Err(refused);
         }
-        let (metadata, extensions, inbound) = request.into_parts();
+        let (metadata, mut extensions, inbound) = request.into_parts();
+        // Its place on the connection is the session's own, let go when the
+        // session ends: not kept by what outlives it with its caller, as
+        // ending its actor registration after the grace does.
+        let place = extensions.remove::<crate::grpc::receive_budget::SessionOnConnection>();
         let caller = Caller {
             metadata,
             extensions,
@@ -1143,7 +1147,10 @@ impl WorkerSession for WorkerSessionService {
         )
         .await
         .inspect_err(|_| session_metrics::record_session_ended(SessionEnd::Refused))?;
-        tokio::spawn(session.run());
+        tokio::spawn(async move {
+            session.run().await;
+            drop(place);
+        });
         Ok(Response::new(Box::pin(receiver_stream(rx))))
     }
 }

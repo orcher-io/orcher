@@ -3345,3 +3345,58 @@ async fn the_tasks_of_a_session_whose_message_waits_for_room_are_kept_alive() {
     .await
     .expect("given back");
 }
+
+/// Sessions cut off on one connection, as a proxy's are, give their places
+/// on it back as they end, not once what they held is let go after the
+/// disconnect grace: a worker opening its session again there is let in.
+#[tokio::test]
+async fn a_cut_sessions_place_on_its_connection_is_free_before_the_grace_ends() {
+    use crate::grpc::receive_budget::{ReceiveBudget, Sizes, MAX_SESSIONS_PER_CONNECTION};
+    let fake = Arc::new(Fake::default());
+    let client = serve_gated(
+        Arc::clone(&fake),
+        ReceiveBudget::new(Sizes::of_total(1 << 30)),
+    )
+    .await;
+    let try_open = || {
+        let mut client = client.clone();
+        async move {
+            let (send, rx) = mpsc::channel(16);
+            send.send(WorkerMessage {
+                request_id: 0,
+                message: Some(worker_message::Message::Hello(with_actors())),
+            })
+            .await
+            .unwrap();
+            client
+                .open(receiver_stream(rx))
+                .await
+                .map(|stream| (send, stream.into_inner()))
+                .map_err(|status| status.code())
+        }
+    };
+    let mut workers = Vec::new();
+    for _ in 0..MAX_SESSIONS_PER_CONNECTION {
+        workers.push(open_on(client.clone(), with_actors()).await.0);
+    }
+    assert_eq!(
+        try_open().await.err(),
+        Some(tonic::Code::ResourceExhausted),
+        "one more than the connection carries"
+    );
+    let cut = Instant::now();
+    drop(workers);
+    let mut opened = None;
+    while cut.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(session) = try_open().await {
+            opened = Some(session);
+            break;
+        }
+    }
+    assert!(opened.is_some(), "a place was free within a second");
+    assert!(
+        fake.handlers_ended.lock().unwrap().is_empty(),
+        "before the grace ended"
+    );
+}
