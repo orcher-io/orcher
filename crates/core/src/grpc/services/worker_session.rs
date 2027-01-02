@@ -341,6 +341,20 @@ impl Caller {
         Request::from_parts(self.metadata.clone(), self.extensions.clone(), message)
     }
 
+    /// The caller, for the requests made from one of its messages: holding
+    /// the room that message's bytes take in the receive budget, for the
+    /// handler to keep while it keeps them.
+    fn holding(&self, received: crate::grpc::receive_budget::Received) -> Self {
+        let mut extensions = self.extensions.clone();
+        extensions.insert(crate::grpc::receive_budget::ReceivedBytes::holding(
+            received,
+        ));
+        Self {
+            metadata: self.metadata.clone(),
+            extensions,
+        }
+    }
+
     fn organization_id(&self) -> Option<Uuid> {
         crate::grpc::tenant::organization_from_metadata(&self.metadata)
     }
@@ -399,6 +413,11 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         caller: &Caller,
         message: worker_message::Message,
     ) -> Result<Option<session_reply::Answer>, Status>;
+
+    /// Count the running tasks of `tokens` as heard from, as their
+    /// heartbeats would: while the session's next message, with the
+    /// heartbeats behind it, waits for room in the receive budget.
+    async fn keep_tasks_alive(&self, _caller: &Caller, _tokens: Vec<Vec<u8>>) {}
 
     /// Register the worker's actor handlers, if it declared any.
     async fn register_handlers(
@@ -615,6 +634,12 @@ impl Delivery for Engine {
             .await?
             .into_inner()
             .operations)
+    }
+
+    async fn keep_tasks_alive(&self, caller: &Caller, tokens: Vec<Vec<u8>>) {
+        self.execution
+            .keep_tasks_alive(caller.request(tokens))
+            .await;
     }
 
     async fn handle(
@@ -1081,6 +1106,11 @@ impl WorkerSessionService {
 
 type Outbound = Pin<Box<dyn Stream<Item = Result<EngineMessage, Status>> + Send + 'static>>;
 
+/// How often the tasks a session holds are counted as heard from while its
+/// next message waits for room in the receive budget: well within the
+/// shortest heartbeat timeout a task can have.
+const KEEP_ALIVE_WHILE_WAITING: Duration = Duration::from_secs(1);
+
 #[async_trait]
 impl WorkerSession for WorkerSessionService {
     async fn open(
@@ -1092,7 +1122,17 @@ impl WorkerSession for WorkerSessionService {
                 "this engine is shutting down: open the session through another",
             ));
         }
-        let (metadata, extensions, inbound) = request.into_parts();
+        // A connection carries only so many sessions: past that, the
+        // worker polls for its work instead.
+        if let Some(refused) = crate::grpc::receive_budget::session_refused(request.extensions()) {
+            session_metrics::record_session_ended(SessionEnd::Refused);
+            return Err(refused);
+        }
+        let (metadata, mut extensions, inbound) = request.into_parts();
+        // Its place on the connection is the session's own, let go when the
+        // session ends: not kept by what outlives it with its caller, as
+        // ending its actor registration after the grace does.
+        let place = extensions.remove::<crate::grpc::receive_budget::SessionOnConnection>();
         let caller = Caller {
             metadata,
             extensions,
@@ -1107,7 +1147,10 @@ impl WorkerSession for WorkerSessionService {
         )
         .await
         .inspect_err(|_| session_metrics::record_session_ended(SessionEnd::Refused))?;
-        tokio::spawn(session.run());
+        tokio::spawn(async move {
+            session.run().await;
+            drop(place);
+        });
         Ok(Response::new(Box::pin(receiver_stream(rx))))
     }
 }
@@ -2215,6 +2258,11 @@ struct Session<S> {
     revoked: Option<watch::Receiver<u64>>,
     /// Moved on when revocations may have been missed.
     everyone: Option<watch::Receiver<u64>>,
+    /// Whether the worker's next message waits for room in the receive
+    /// budget; `None` where no budget counts the stream.
+    room_waiting: Option<watch::Receiver<bool>>,
+    /// The running tasks being counted as heard from meanwhile.
+    keeping_alive: JoinSet<()>,
 }
 
 /// What a credential check gives: who the credential is, and the
@@ -2461,6 +2509,7 @@ where
             })
             .into_iter()
             .collect();
+        let room_waiting = crate::grpc::receive_budget::waiting(&shared.caller.extensions);
         Ok(Self {
             shared,
             inbound,
@@ -2484,6 +2533,8 @@ where
             refusal_rechecked: false,
             revoked: signal.as_ref().map(|s| s.revoked.clone()),
             everyone: signal.map(|s| s.everyone),
+            room_waiting,
+            keeping_alive: JoinSet::new(),
         })
     }
 
@@ -2505,6 +2556,11 @@ where
         let mut actor_heartbeat = tokio::time::interval(self.shared.settings.actor_heartbeat);
         actor_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         actor_heartbeat.reset();
+        // While the next message waits for room, the tasks the session holds
+        // are counted as heard from each tick: their own heartbeats wait
+        // behind it.
+        let mut keep_alive = tokio::time::interval(KEEP_ALIVE_WHILE_WAITING);
+        keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Stopping before the session was open: told at once.
         let stopping = *self.engine_stop.borrow_and_update();
         if let Some(close_by) = stopping {
@@ -2643,9 +2699,31 @@ where
                         }
                     }
                 }
+                _ = keep_alive.tick(), if self.waiting_for_room() => {
+                    self.keep_tasks_alive();
+                }
+                // The loop goes round when the next message starts or stops
+                // waiting, so that the tick above is heard while it does.
+                changed = async {
+                    match self.room_waiting.as_mut() {
+                        Some(waiting) => waiting.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        self.room_waiting = None;
+                    } else if self.waiting_for_room() {
+                        keep_alive.reset_immediately();
+                    }
+                }
                 message = self.inbound.next(), if self.takes_more() => match message {
                     Some(Ok(message)) => {
-                        if let Err(status) = self.receive(message).await {
+                        // The room the message's bytes take, taken before the
+                        // next is read, for whatever handles it to keep.
+                        let received = crate::grpc::receive_budget::take_received(
+                            &self.shared.caller.extensions,
+                        );
+                        if let Err(status) = self.receive(message, received).await {
                             break Some(status);
                         }
                     }
@@ -2686,6 +2764,8 @@ where
         // Nothing more is asked for the worker, even while the status waits
         // for a worker that may not be reading.
         self.serving.abort_all();
+        // Its tasks are no longer counted as heard from: the stream is over.
+        self.keeping_alive.abort_all();
         if let Some(checking) = self.credential.as_mut().and_then(|c| c.checking.take()) {
             checking.abort();
         }
@@ -2810,8 +2890,45 @@ where
             && self.answering.load(std::sync::atomic::Ordering::Relaxed) < MAX_ANSWER_BYTES
     }
 
+    /// Whether the worker's next message waits for room in the receive
+    /// budget now.
+    fn waiting_for_room(&self) -> bool {
+        self.room_waiting.as_ref().is_some_and(|w| *w.borrow())
+    }
+
+    /// Count the running tasks the session holds as heard from, unless that
+    /// is already under way.
+    fn keep_tasks_alive(&mut self) {
+        while self.keeping_alive.try_join_next().is_some() {}
+        if !self.keeping_alive.is_empty() {
+            return;
+        }
+        let tokens: Vec<Vec<u8>> = self
+            .shared
+            .running_tasks
+            .lock()
+            .expect("running tasks lock")
+            .keys()
+            .cloned()
+            .collect();
+        if tokens.is_empty() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        self.keeping_alive.spawn(async move {
+            shared
+                .delivery
+                .keep_tasks_alive(&shared.caller, tokens)
+                .await;
+        });
+    }
+
     /// Handle one message from the worker. An error ends the session.
-    async fn receive(&mut self, message: WorkerMessage) -> Result<(), Status> {
+    async fn receive(
+        &mut self,
+        message: WorkerMessage,
+        received: crate::grpc::receive_budget::Received,
+    ) -> Result<(), Status> {
         use worker_message::Message as M;
         let request_id = message.request_id;
         let Some(message) = message.message else {
@@ -2926,10 +3043,11 @@ where
                 let scheduled = self.credit_for_scheduled_tasks(&mut message);
                 let shared = Arc::clone(&self.shared);
                 let answering = Answering::new(&self.answering, message.encoded_len());
+                let caller = shared.caller.holding(received);
                 self.replies.spawn(async move {
                     let _answering = answering;
                     let answer = match fill_from_session(&shared.hello, &mut message) {
-                        Ok(()) => shared.delivery.handle(&shared.caller, message).await,
+                        Ok(()) => shared.delivery.handle(&caller, message).await,
                         Err(status) => Err(status),
                     };
                     let answer = match scheduled {

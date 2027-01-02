@@ -2018,6 +2018,45 @@ impl TaskExecutionRepository {
         Ok(recorded)
     }
 
+    /// Count the running attempts `ids` as heard from now, as a heartbeat
+    /// does, leaving their details as they are: for tasks whose own
+    /// heartbeats wait behind a message that waits for room in the receive
+    /// budget. Answers how many it counted.
+    pub async fn keep_alive(&self, ids: &[TaskExecutionId]) -> OrcherResult<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<Uuid> = ids.iter().map(|id| id.as_uuid()).collect();
+        let now = Timestamptz::now();
+        let mut counted = 0;
+        let mut failed = None;
+        // Every database, whichever fails: one database down must not let
+        // the tasks on the others time out.
+        for pool in self.scan_pools() {
+            match sqlx::query(
+                "UPDATE task_executions
+                 SET last_heartbeat_at = $2, updated_at = $2
+                 WHERE id = ANY($1) AND (status = 'started') IS TRUE",
+            )
+            .bind(&ids)
+            .bind(now)
+            .execute(pool)
+            .await
+            {
+                Ok(done) => counted += done.rows_affected(),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(OrcherError::internal(format!(
+                "Failed to keep tasks alive on every database ({counted} kept): {e}"
+            ))),
+            None => Ok(counted),
+        }
+    }
+
     // ========== QUERY OPERATIONS ==========
 
     /// Find task execution by ID
@@ -2073,10 +2112,49 @@ impl TaskExecutionRepository {
         &self,
         task_tokens: &[(String, String)],
     ) -> OrcherResult<Vec<TaskExecution>> {
+        let (found, failed) = self.find_by_task_tokens_routed(task_tokens, false).await?;
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(found),
+        }
+    }
+
+    /// [`find_by_task_tokens_of`](Self::find_by_task_tokens_of), going on
+    /// past a database that fails: the tasks found on the others, and the
+    /// first failure, if any.
+    pub async fn find_reachable_by_task_tokens_of(
+        &self,
+        task_tokens: &[(String, String)],
+    ) -> (Vec<TaskExecution>, Option<OrcherError>) {
+        match self.find_by_task_tokens_routed(task_tokens, true).await {
+            Ok(found) => found,
+            Err(e) => (Vec::new(), Some(e)),
+        }
+    }
+
+    async fn find_by_task_tokens_routed(
+        &self,
+        task_tokens: &[(String, String)],
+        keep_going: bool,
+    ) -> OrcherResult<(Vec<TaskExecution>, Option<OrcherError>)> {
+        let mut failed: Option<OrcherError> = None;
+        let mut fail = |e: OrcherError| -> OrcherResult<()> {
+            if !keep_going {
+                return Err(e);
+            }
+            failed.get_or_insert(e);
+            Ok(())
+        };
         let pools = self.scan_pools();
         if pools.len() <= 1 {
             let raw: Vec<String> = task_tokens.iter().map(|(raw, _)| raw.clone()).collect();
-            return self.find_by_task_tokens(&raw).await;
+            return match self.find_by_task_tokens(&raw).await {
+                Ok(found) => Ok((found, None)),
+                Err(e) => {
+                    fail(e)?;
+                    Ok((Vec::new(), failed))
+                }
+            };
         }
         // Each database's tokens, in the order the databases are listed.
         let mut routed: Vec<Vec<String>> = vec![Vec::new(); pools.len()];
@@ -2089,7 +2167,10 @@ impl TaskExecutionRepository {
         let mut found = Vec::new();
         for (pool, tokens) in pools.iter().zip(&routed) {
             if !tokens.is_empty() {
-                found.extend(self.find_by_task_tokens_on(pool, tokens).await?);
+                match self.find_by_task_tokens_on(pool, tokens).await {
+                    Ok(tasks) => found.extend(tasks),
+                    Err(e) => fail(e)?,
+                }
             }
         }
         let missing: Vec<String> = task_tokens
@@ -2110,11 +2191,14 @@ impl TaskExecutionRepository {
                     .cloned()
                     .collect();
                 if !elsewhere.is_empty() {
-                    found.extend(self.find_by_task_tokens_on(pool, &elsewhere).await?);
+                    match self.find_by_task_tokens_on(pool, &elsewhere).await {
+                        Ok(tasks) => found.extend(tasks),
+                        Err(e) => fail(e)?,
+                    }
                 }
             }
         }
-        Ok(found)
+        Ok((found, failed))
     }
 
     async fn find_by_task_tokens_on(

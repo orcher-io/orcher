@@ -70,6 +70,10 @@ pub fn configure_routes() -> Router<AppState> {
         .merge(release_routes())
         .merge(batch_operation_routes())
         .merge(api_key_routes())
+        // Inside authentication, whose organization it counts by.
+        .layer(middleware::from_fn(
+            crate::middleware::receive_budget::hold_to_receive_budget,
+        ))
         .layer(middleware::from_fn(auth::require_authentication));
 
     // Combine public and protected routes

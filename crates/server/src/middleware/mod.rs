@@ -6,6 +6,8 @@
 //! directly via `tower-http` layers in `server.rs`.
 
 pub mod auth;
+/// REST requests counted against the engine's receive budget.
+pub mod receive_budget;
 pub mod request_origin;
 pub mod versioning;
 

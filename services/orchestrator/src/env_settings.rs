@@ -41,6 +41,8 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("ORCHER_FORWARD_TIMEOUT_MS", Kind::AtLeast(1)),
     ("ORCHER_FULL_LOOK_EVERY_MS", Kind::AtLeast(0)),
     ("ORCHER_GRPC_MAX_MESSAGE_BYTES", Kind::AtLeast(1)),
+    ("ORCHER_GRPC_STREAM_WINDOW_BYTES", Kind::AtLeast32(1)),
+    ("ORCHER_INBOUND_MEMORY_BYTES", Kind::AtLeast(1)),
     ("ORCHER_JOURNAL_HOLDER_HOLD_MS", Kind::AtLeast(0)),
     ("ORCHER_JOURNAL_MAX_BYTES", Kind::AtLeast(1)),
     ("ORCHER_MATCHING_ENABLED", Kind::Flag),
@@ -200,6 +202,16 @@ mod tests {
         assert!(found
             .iter()
             .any(|p| p.starts_with("ORCHER_SHUTDOWN_DRAIN_SECS=\"-1\" takes a whole number")));
+    }
+
+    #[test]
+    fn a_memory_budget_is_a_number_of_bytes() {
+        for wrong in ["1Gi", "0", "lots"] {
+            let found = problems(lookup(&[("ORCHER_INBOUND_MEMORY_BYTES", wrong)]));
+            assert_eq!(found.len(), 1, "{wrong}: {found:?}");
+        }
+        let right = [("ORCHER_INBOUND_MEMORY_BYTES", "1073741824")];
+        assert!(problems(lookup(&right)).is_empty());
     }
 
     #[test]

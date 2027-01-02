@@ -165,8 +165,26 @@ impl GrpcServerManager {
         let max_streams = self.config.max_concurrent_streams;
 
         // Build base server configuration with auth layer applied to all services
+        // The receive budget holds a message back, unread, until there is
+        // room for it; what its sender sent meanwhile stays in the
+        // connection's window. With hyper's default, one connection window
+        // the size of one stream's, a single message held back would stall
+        // every other call on its connection, the ones let in included. So
+        // the connection's window is several streams' (CONNECTION_WINDOWS),
+        // and the budget refuses at once a call that would hold back more
+        // of it than two windows below that: no larger, as a body can
+        // arrive before its key is checked.
+        let stream_window = crate::env_settings::number::<u32>("ORCHER_GRPC_STREAM_WINDOW_BYTES")
+            .filter(|n| *n > 0)
+            .unwrap_or(orcher_core::grpc::receive_budget::STREAM_WINDOW_BYTES);
+        // HTTP/2 allows a window of at most 2^31 - 1.
+        let connection_window = stream_window
+            .saturating_mul(orcher_core::grpc::receive_budget::CONNECTION_WINDOWS)
+            .min((1 << 31) - 1);
         let mut builder = Server::builder()
             .max_concurrent_streams(Some(max_streams))
+            .initial_stream_window_size(Some(stream_window))
+            .initial_connection_window_size(Some(connection_window))
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(70)))
             .http2_max_pending_accept_reset_streams(Some(200));
@@ -203,7 +221,30 @@ impl GrpcServerManager {
                 connections.clone(),
             ))
             .layer(database_down)
-            .layer(self.auth_layer);
+            .layer(self.auth_layer)
+            // Inside authentication: it counts by the organization found
+            // there. The in-process server the REST API calls has none, as
+            // the REST API counts its requests itself.
+            .layer(
+                orcher_core::grpc::receive_budget::ReceiveBudgetLayer::new(
+                    std::sync::Arc::clone(
+                        orcher_core::grpc::receive_budget::ReceiveBudget::shared(),
+                    ),
+                    self.max_message_bytes,
+                )
+                .with_stream_window(stream_window),
+            );
+        {
+            let sizes = orcher_core::grpc::receive_budget::ReceiveBudget::shared().sizes();
+            info!(
+                total_bytes = sizes.total(),
+                general_bytes = sizes.general,
+                answers_bytes = sizes.answers,
+                relays_bytes = sizes.relays,
+                held_back_bytes = sizes.held_back,
+                "Incoming messages are held to a memory budget"
+            );
+        }
 
         // Build routes dynamically via RoutesBuilder — avoids combinatorial
         // match explosion as more services are added.

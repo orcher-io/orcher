@@ -411,8 +411,68 @@ const STEP_LOG_BATCH: usize = 256;
 const STEP_LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 /// Rows queued for the writer, at most; past it a row is written on its own.
 const STEP_LOG_QUEUE: usize = 16_384;
+/// Bytes of values a writer's statement carries, at most: one statement of
+/// 256 large results would grow its connection's buffers, and the copies
+/// made to send it, to several times their sum.
+const STEP_LOG_BATCH_BYTES: usize = 16 << 20;
+/// Bytes of values queued for the writer, at most; past it a row is written
+/// on its own. A queued row is acknowledged, so its values are held where
+/// nothing that bounds the engine's memory by what it receives sees them:
+/// a row written on its own keeps its completion's caller waiting, and the
+/// room its message took, until it is written.
+const STEP_LOG_QUEUE_BYTES: usize = 32 << 20;
 
-static STEP_LOG_WRITER: std::sync::OnceLock<tokio::sync::mpsc::Sender<ExecutionLogEntry>> =
+/// Bytes of values queued for the writer now.
+static STEP_LOG_QUEUED_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// About the bytes a JSON value holds: its text, and a little for each part.
+fn json_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    const PART: usize = 16;
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => PART,
+        Value::String(s) => PART + s.len(),
+        Value::Array(items) => PART + items.iter().map(json_bytes).sum::<usize>(),
+        Value::Object(fields) => {
+            PART + fields
+                .iter()
+                .map(|(k, v)| PART + k.len() + json_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+impl ExecutionLogEntry {
+    /// About the bytes its values hold.
+    fn value_bytes(&self) -> usize {
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let json = |v: &Option<serde_json::Value>| v.as_ref().map_or(0, json_bytes);
+        self.step_name.len()
+            + json(&self.input)
+            + json(&self.result)
+            + text(&self.error_message)
+            + json(&self.error_details)
+            + text(&self.last_error)
+    }
+}
+
+/// Room for `bytes` more in the writer's queue, taken; false if there is none.
+fn take_queue_room(bytes: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    let before = STEP_LOG_QUEUED_BYTES.fetch_add(bytes, Ordering::AcqRel);
+    if before.saturating_add(bytes) <= STEP_LOG_QUEUE_BYTES {
+        return true;
+    }
+    STEP_LOG_QUEUED_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+    false
+}
+
+fn give_back_queue_room(bytes: usize) {
+    STEP_LOG_QUEUED_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+}
+
+static STEP_LOG_WRITER: std::sync::OnceLock<tokio::sync::mpsc::Sender<(ExecutionLogEntry, usize)>> =
     std::sync::OnceLock::new();
 
 /// Start this process's step-log writer: completed steps' rows handed to
@@ -437,15 +497,32 @@ pub fn init_step_log_writer(pool: PgPool) {
 
 async fn write_step_logs(
     repo: PostgresExecutionLogRepository,
-    mut rx: tokio::sync::mpsc::Receiver<ExecutionLogEntry>,
+    mut rx: tokio::sync::mpsc::Receiver<(ExecutionLogEntry, usize)>,
 ) {
     let mut batch = Vec::with_capacity(STEP_LOG_BATCH);
-    while let Some(first) = rx.recv().await {
-        batch.push(first);
+    // A row taken that did not fit the last batch: the next one's first.
+    let mut next: Option<(ExecutionLogEntry, usize)> = None;
+    loop {
+        let first = match next.take() {
+            Some(first) => first,
+            None => match rx.recv().await {
+                Some(first) => first,
+                None => break,
+            },
+        };
+        let mut bytes = first.1;
+        batch.push(first.0);
         let deadline = tokio::time::Instant::now() + STEP_LOG_WAIT;
-        while batch.len() < STEP_LOG_BATCH {
+        while batch.len() < STEP_LOG_BATCH && bytes < STEP_LOG_BATCH_BYTES {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(entry)) => batch.push(entry),
+                Ok(Some((entry, size))) if bytes + size > STEP_LOG_BATCH_BYTES => {
+                    next = Some((entry, size));
+                    break;
+                }
+                Ok(Some((entry, size))) => {
+                    bytes += size;
+                    batch.push(entry);
+                }
                 Ok(None) | Err(_) => break,
             }
         }
@@ -468,19 +545,24 @@ async fn write_step_logs(
             }
         }
         batch.clear();
+        give_back_queue_room(bytes);
     }
 }
 
 #[async_trait]
 impl ExecutionLogRepository for PostgresExecutionLogRepository {
     async fn store_completed_soon(&self, entry: ExecutionLogEntry) -> StorageResult<()> {
+        let bytes = entry.value_bytes();
         let entry = match STEP_LOG_WRITER.get() {
-            Some(writer) => match writer.try_send(entry) {
+            Some(writer) if take_queue_room(bytes) => match writer.try_send((entry, bytes)) {
                 Ok(()) => return Ok(()),
-                Err(tokio::sync::mpsc::error::TrySendError::Full(entry))
-                | Err(tokio::sync::mpsc::error::TrySendError::Closed(entry)) => entry,
+                Err(tokio::sync::mpsc::error::TrySendError::Full((entry, _)))
+                | Err(tokio::sync::mpsc::error::TrySendError::Closed((entry, _))) => {
+                    give_back_queue_room(bytes);
+                    entry
+                }
             },
-            None => entry,
+            _ => entry,
         };
         self.store_entry(&entry).await
     }
@@ -916,6 +998,31 @@ impl ExecutionLogRepository for PostgresExecutionLogRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rows_values_are_counted_by_the_text_they_hold() {
+        let big = "x".repeat(4 << 20);
+        let entry = ExecutionLogEntry {
+            step_name: "step".into(),
+            result: Some(serde_json::json!({ "out": big, "n": [1, 2] })),
+            ..Default::default()
+        };
+        let bytes = entry.value_bytes();
+        assert!(bytes >= 4 << 20, "{bytes}");
+        assert!(bytes < (4 << 20) + 1024, "{bytes}");
+        assert!(ExecutionLogEntry::default().value_bytes() < 64);
+    }
+
+    #[test]
+    fn the_writers_queue_takes_rows_up_to_its_bytes() {
+        // The only test of this process's queue: others would race with it.
+        assert!(take_queue_room(STEP_LOG_QUEUE_BYTES - 10));
+        assert!(!take_queue_room(11));
+        assert!(take_queue_room(10));
+        give_back_queue_room(STEP_LOG_QUEUE_BYTES);
+        assert!(take_queue_room(STEP_LOG_QUEUE_BYTES));
+        give_back_queue_room(STEP_LOG_QUEUE_BYTES);
+    }
 
     #[test]
     fn test_execution_log_status_display() {
