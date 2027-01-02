@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.9.0](https://github.com/orcher-io/orcher/compare/v0.8.1...v0.9.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **workflows:** start a workflow id only once unless the start allows a rerun ([#431](https://github.com/orcher-io/orcher/issues/431))
+
+### Features
+
+* **actors:** count each worker's waits by the heartbeat interval it names ([#422](https://github.com/orcher-io/orcher/issues/422)) ([609198a](https://github.com/orcher-io/orcher/commit/609198a6b667bb644e7b22f91c5e1f2b9bd3152b))
+* **workers:** serve the worker stream by default ([#414](https://github.com/orcher-io/orcher/issues/414)) ([0c1103f](https://github.com/orcher-io/orcher/commit/0c1103fcf332da2037d62e8892fcb984801aed6a))
+* **workflows:** answer an update asked again under its id from the run's journal ([#421](https://github.com/orcher-io/orcher/issues/421)) ([41f0b3d](https://github.com/orcher-io/orcher/commit/41f0b3d704cccca5a21eaf4173973ca3319f7475))
+* **workflows:** answer DescribeTaskQueue from the poller records ([#437](https://github.com/orcher-io/orcher/issues/437)) ([f92fc83](https://github.com/orcher-io/orcher/commit/f92fc836786a607128946eaf861bb6ab107dc65b))
+
+
+### Bug Fixes
+
+* **actors:** move a killed worker's actor operations on sooner ([#434](https://github.com/orcher-io/orcher/issues/434)) ([53f0717](https://github.com/orcher-io/orcher/commit/53f071747b6bd890dd8c84d961fdce6f42e78fcf))
+* **actors:** sweep instance records no live worker holds ([#420](https://github.com/orcher-io/orcher/issues/420)) ([3dec48e](https://github.com/orcher-io/orcher/commit/3dec48ec8548936b2805a5fe9f3f3c711b290920))
+* **actors:** take back an operation whose call ends before it is queued ([#418](https://github.com/orcher-io/orcher/issues/418)) ([9f59f4e](https://github.com/orcher-io/orcher/commit/9f59f4ee5d7fa7807e6a71824257a30896dad50c))
+* **auth:** fetch the identity provider's keys with no lock held ([#417](https://github.com/orcher-io/orcher/issues/417)) ([afd8885](https://github.com/orcher-io/orcher/commit/afd888534e06feadad1c6bfcd8d81dde77583f4d))
+* **cluster:** answer a lost database connection UNAVAILABLE before the database is found down ([#415](https://github.com/orcher-io/orcher/issues/415)) ([463f66a](https://github.com/orcher-io/orcher/commit/463f66a936908ccddb2f5afb73125abc96b20846))
+* **dispatch:** give tasks handed back to a worker that names no process to the claim's process ([#425](https://github.com/orcher-io/orcher/issues/425)) ([3eade12](https://github.com/orcher-io/orcher/commit/3eade1288f6f0b92793a59808d2380cd56cc52c3))
+* **orchestrator:** refuse a clustered start without an id, and report config errors without their text ([#419](https://github.com/orcher-io/orcher/issues/419)) ([d5dd440](https://github.com/orcher-io/orcher/commit/d5dd440232f25b2cbbfabdc3dffcc05349889c35))
+* **sessions:** check a session's credential while it is open, and bound what it holds ([#412](https://github.com/orcher-io/orcher/issues/412)) ([cfeb436](https://github.com/orcher-io/orcher/commit/cfeb4363a5d0ca7ff4f958051618ae3e74189954))
+* **sessions:** hand a revoked or gone worker's work on after the disconnect grace ([#429](https://github.com/orcher-io/orcher/issues/429)) ([7fd2251](https://github.com/orcher-io/orcher/commit/7fd2251fe333c7c2a84d6611526c3304fa582491))
+* **sessions:** keep a dropped session's actor registration for the disconnect grace ([#436](https://github.com/orcher-io/orcher/issues/436)) ([8b8b5a6](https://github.com/orcher-io/orcher/commit/8b8b5a67969b6f7418416af9f8c811f0c49ed3e9))
+* **tasks:** hand a retry out when its backoff ends ([#424](https://github.com/orcher-io/orcher/issues/424)) ([bc25131](https://github.com/orcher-io/orcher/commit/bc25131c5bfca3edff27a9fa2f4827819c8ce2cd))
+* **workers:** fail a run or task once when its data holds a NUL character ([#430](https://github.com/orcher-io/orcher/issues/430)) ([351b708](https://github.com/orcher-io/orcher/commit/351b7088d8c417878a96fa025dfa40c152e43358))
+* **workers:** keep a worker still connected to another engine from being taken for gone ([#432](https://github.com/orcher-io/orcher/issues/432)) ([6bc6032](https://github.com/orcher-io/orcher/commit/6bc6032e4e0274c3f96cf3df20c708dec70402c3))
+* **workflows:** start a workflow id only once unless the start allows a rerun ([#431](https://github.com/orcher-io/orcher/issues/431)) ([d53e708](https://github.com/orcher-io/orcher/commit/d53e708b4d9d11a1ff0073464364148857a0b425))
+
+
+### Performance
+
+* **actors:** take actor operations in turns between organizations ([#427](https://github.com/orcher-io/orcher/issues/427)) ([4232aee](https://github.com/orcher-io/orcher/commit/4232aeedfff5edc240f7a2456cb933e75c88801c))
+* **dispatch:** a new run marks its own database instead of waking every poll ([#423](https://github.com/orcher-io/orcher/issues/423)) ([27fb232](https://github.com/orcher-io/orcher/commit/27fb2329e7b2cab8613c1bd31ff74cb048a5d10f))
+* **fairness:** take turns between organizations before priority ([#428](https://github.com/orcher-io/orcher/issues/428)) ([0e6a9ee](https://github.com/orcher-io/orcher/commit/0e6a9eecc75c51cc8e8cc9d2151ce688f83e4584))
+* **tasks:** hand out due retries in turns by organization, queue and task ([#433](https://github.com/orcher-io/orcher/issues/433)) ([fd401f0](https://github.com/orcher-io/orcher/commit/fd401f036e5b7c768954b26f1c3b3e69c6762601))
+* **tasks:** take the retry sweep in turns between organizations ([#435](https://github.com/orcher-io/orcher/issues/435)) ([4897004](https://github.com/orcher-io/orcher/commit/4897004a3a6c9397fa095985748028476c2bb6c6))
+* **tasks:** time a task out at its deadline, not at the next sweep ([#426](https://github.com/orcher-io/orcher/issues/426)) ([cf3d3e8](https://github.com/orcher-io/orcher/commit/cf3d3e8901fc351410a5dd297d924ac35f53555a))
+
 ## [0.8.1](https://github.com/orcher-io/orcher/compare/v0.8.0...v0.8.1) (2026-12-31)
 
 

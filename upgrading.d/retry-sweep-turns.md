@@ -1,1 +1,0 @@
-- Migration V139 builds an index on scheduled task retries, by organization and due time, without blocking writes. The once-a-second retry sweep now takes turns between organizations and reads at most its budget of each one's retries.

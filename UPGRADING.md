@@ -8,6 +8,139 @@ A change adds its note as a file of its own in [`upgrading.d/`](upgrading.d/),
 which says how. The release pull request moves those notes here, under its
 version.
 
+## 0.9.0
+
+- A worker session that serves actor operations now counts as a sighting of
+  its worker process for as long as it is open, as a poll does. Before, a
+  process serving only actors was never recorded as seen, so it was marked
+  released a lapse after it connected and could not resume its session
+  after a short disconnect.
+- With several engines (actor operations in the database), each engine now
+  records which actor workers poll over a connection open to it (migration
+  V142, tables `actor_taker_connections` and `actor_connection_recorders`),
+  and writes them all again every two seconds. When a polling actor
+  worker's connections to an engine close, that engine fails the
+  operations it took for the worker before then once the worker has been
+  disconnected for its heartbeat interval and 3 seconds more (13 seconds by
+  default) without a heartbeat, unless another live engine records a
+  connection from it. Before, it waited until the worker had been silent
+  for 25 seconds, and the callers of a killed worker's operations waited up
+  to about a minute. While any live engine does not record connections (one
+  from before V142), every engine waits the 25 seconds, as before. One
+  engine alone, with the operations in memory, is unchanged.
+- An actor worker may now name how often it heartbeats when it registers
+  (`RegisterHandlersRequest.heartbeat_interval`, protos 0.44). A named
+  interval is kept within 1 to 60 seconds. A worker whose connections to
+  the engine closed is taken for gone once it has been silent for two of
+  its intervals and 5 seconds more: 25 seconds for the default 10, as
+  before, 7 seconds for a worker heartbeating every second. The other waits
+  on its heartbeats (still healthy, gone with its connections open,
+  forgotten) grow with an interval longer than 10 seconds and never get
+  shorter than before. Workers that name none are counted as before.
+  Migration V136 adds the column that keeps the interval; while engines from
+  before it still run, those count every worker as before.
+- An actor worker that serves every organization now takes operations in turns between the organizations that have some waiting, so one organization's backlog no longer goes ahead of all the others. One claim in ten still takes the oldest operation, whatever its organization. Workers that serve one organization are unchanged. Migration V137 adds an index on `actor_ready_operations`. It is quick to build, because the table holds only operations waiting for a worker.
+- **A clustered engine needs an id of its own.** With
+  `ORCHER_CLUSTER_ENABLED=true`, an engine that has no `ORCHER_NODE_ID`, no
+  advertise address (`ORCHER_ADVERTISE_ADDR` or `cluster.advertise_address`)
+  and a wildcard or loopback gRPC bind address (such as `0.0.0.0:50051` or
+  the default `127.0.0.1:50051`) now refuses to start, and says which
+  setting to give. Before, such an engine took its bind address as its id,
+  which is the same on every engine, so engines took each other's shards and
+  claims. Set `ORCHER_NODE_ID` to a name unique to each engine, as the Helm
+  chart and the Kubernetes manifests already do. An engine bound to a
+  specific address keeps that address as its id. One with only an advertise
+  address now takes that address as its id, where before it took the bind
+  address.
+- A config file that cannot be read is now reported by line, column and
+  setting, with what was expected, but without the text of the line or its
+  value, which can hold a password.
+- A call that fails on its connection to a database is now answered UNAVAILABLE, which means the call may be tried again, also in the second before the engine's health check finds that database down. It used to be answered INTERNAL until then. Such a call may already have taken effect, so give a start its own workflow ID before retrying it.
+- When more task retries kept by an engine are due than it hands out at once, they now go in turns: organizations take turns, then the queues of each organization. In a queue, a task whose last attempt was handed out less than a second ago waits until the retries that waited for their backoff have gone. So tasks that retry with no interval slow down only each other, and only when the engine is busy with retries: each of them is held back for at most about a second. When an engine keeps as many retries as it can (10,000), it makes room for a new one by letting go of the latest retry of the organization that keeps the most; a retry let go is still handed out by the once-a-second sweep.
+- A workflow completion whose data holds a NUL character (`\u0000`) where
+  the engine keeps it as text or JSON now fails the run once, for good,
+  with failure type `PayloadNotStorable` and a message that names the
+  field: an id or name (of a task, timer, child workflow, step, patch,
+  query, rate-limit or fairness key, or a task header), a JSON result or
+  input, a task's input, or a step result. A task result that holds one
+  fails the task the same way, and `CompleteTaskExecution` answers
+  `INVALID_ARGUMENT`. The data is never changed to fit. Event payloads,
+  header values and query arguments are kept as bytes, and are applied
+  as before. A NUL character in failure messages, stack traces, labels and
+  identities is stored as U+FFFD.
+- **Priority now orders work within an organization, and no longer across organizations.** When workers that serve every organization have runs, tasks or actor operations from several organizations waiting, the organizations take turns, and a higher priority no longer puts one organization's work ahead of another's. The same holds for fairness weights. Within each organization, its higher-priority work still goes first, and its fairness keys still share its turns by their weights. Installs with one organization, and workers that serve one organization, see no difference. One claim in ten still takes the oldest work, whatever its organization or priority. Migration V138 adds two indexes, on `workflow_executions` and `matching_partitions`, built without blocking writes.
+- A task retry is now handed to a worker when its backoff ends. It used to wait for the next once-a-second sweep, so retries came up to a second late: with a 1 s interval and a coefficient of 1, attempts were about 2 s apart.
+- A retry policy with no interval, or a very short one, used to be held to about one attempt a second by that sweep. It now retries as fast as it asks, so give such tasks an interval or a limit on attempts.
+- Migration V139 builds an index on scheduled task retries, by organization and due time, without blocking writes. The once-a-second retry sweep now takes turns between organizations and reads at most its budget of each one's retries.
+- When a worker's stream session ends because its key was revoked or expired, and the worker has no other connection or poll open on that engine, the tasks and workflow steps it held are now handed to other workers after the disconnect grace (`disconnect_grace_ms`, 2 s by default). They used to wait for the worker to be judged gone (15 s by default) or for their own timeouts. A worker that reconnects with a valid key within the grace keeps its work.
+- When a worker session's stream is dropped, rather than ended by the
+  worker, the engine or a revoked key, its actor handler registration is
+  now kept for the disconnect grace (2 seconds by default), as what its
+  process holds already is, and ended after it. Before, it was ended at
+  once, so until the worker was back calls to its actors found no handler,
+  and the operations it was running could be taken for lost. A worker that
+  comes back registers again as before; ending the old registration after
+  the grace leaves the new one alone.
+- **A task's start-to-close timeout now ends the attempt when it runs out,
+  not up to 10 seconds later.** The engine used to find a task past its
+  start-to-close timeout only at the timeout watcher's next check (every
+  5 seconds by default) and after a 5-second grace, so an attempt that
+  finished a few seconds after its timeout often still counted. Now an
+  attempt started by an engine of this release is timed out within moments
+  of its timeout and, under its retry policy, run again. Give each task a
+  start-to-close timeout with room above its longest expected run. Heartbeat
+  timeouts keep the grace.
+- **An update asked again under its id is answered as the first time.** A
+  client that names its update's id (`update_id`) and asks again under it
+  now gets the answer the run journaled for that id, even once the run has
+  ended, instead of the update running again. One that a worker has been
+  sent and has not answered yet waits for that answer. A run continued as
+  new still answers the updates its earlier run answered, for 10 minutes
+  after it continued. Only an id the run does not know runs as a new
+  update. Migration V135 adds the index that finds an answer by its id,
+  built without blocking writes to the journal; run `orcher-migrate` first.
+  Engines of the release before this one run such an update again, so
+  during a rolling upgrade a repeat answered by an older engine can still
+  run twice.
+- Each engine now records which worker processes have a connection open to
+  it (migration V140, table `worker_connections`), and removes the record
+  when the last one closes. It writes them all again on every refresh. When
+  a worker's connections to one engine close, that engine releases what the
+  worker held only if no other running engine records a connection from it.
+  Before, it went by when other engines had last written that they saw the
+  worker, which they do only every refresh, so a worker still connected to
+  another engine, as when a load balancer recycles one of its connections,
+  could have its work released and run again. An engine counts as running
+  while its heartbeat in `cluster_members` is no older than the heartbeat
+  timeout. An engine clears its own records when it starts, and removes
+  those of engines without a heartbeat for 10 minutes. Engines from before
+  V140 ignore the table; while they still run beside newer ones, a worker's
+  connections to them are not recorded and it is judged by sightings alone,
+  as before.
+- **Worker sessions: credential checks and limits.** On engines that serve
+  worker sessions (`ORCHER_WORKER_SESSIONS_ENABLED`), an open session checks
+  its credential every 30 seconds, and at the credential's expiry. A
+  credential that is revoked or has expired ends the session with
+  `UNAUTHENTICATED`. One whose organization, namespace, task queues or scopes
+  changed ends it with `PERMISSION_DENIED`. The worker then opens it again, as
+  after any other ended session. With a refused credential it gets no work, by
+  session or by polling, until it has a valid one. A check the engine can't
+  make, for example while the key store is down, keeps the session open until
+  the credential's expiry, if it has one. A session takes work from at most
+  256 task queues, with names of at most 1,024 bytes. It keeps at most 100,000
+  runs a worker says it holds, and reads no more of a worker's messages while
+  it is answering 1,024 of them or holds 128 MiB of them. A worker that serves
+  more than 256 task queues polls instead; other workers built with Orcher's
+  SDKs need no change.
+- **The worker stream is served by default.** Engines now answer `WorkerSession.Open`, so SDKs that prefer the stream use it without any engine setting. Polling is served as before, and workers that poll keep working unchanged. To keep the stream off, set `ORCHER_WORKER_SESSIONS_ENABLED=false`, `enabled = false` under `[worker_sessions]`, or `engine.workerSessions: false` in the Helm chart. Workers that ask for the stream then poll instead. A worker that was answered UNIMPLEMENTED, such as by an older engine during a rolling upgrade, polls and asks for the stream again later (the SDKs ask every 5 minutes), so nothing needs restarting.
+- **A proxy or load balancer in front of the engine must let the worker stream stay open.** The stream is one long-lived gRPC call per worker process. A proxy with a maximum stream duration or a short idle timeout cuts it, and workers then reconnect or poll. Raise those limits for `orcher.v1.WorkerSession`, or set `engine.workerSessions: false` until you can.
+- **A workflow start that names no id reuse policy now starts each workflow id only once.** An unset `workflow_id_reuse_policy` (`WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED`) now means `REJECT_DUPLICATE`; before, it meant `ALLOW_DUPLICATE`. Starting an id that an earlier run carried, however that run closed, is refused with `ALREADY_EXISTS`, and the answer names the earlier run in its `x-orcher-workflow-id` and `x-orcher-execution-id` metadata, so a caller can go on with it. To allow a rerun, set the policy: `ALLOW_DUPLICATE_FAILED_ONLY` starts again only after a run that did not complete, and `ALLOW_DUPLICATE` after any closed run. The REST start (`POST /api/v1/workflows/execute`) takes the same choice as `workflowIdReusePolicy`.
+  - Callers that start the same id again on purpose, for example a nightly job with a fixed id, must now set `ALLOW_DUPLICATE`.
+  - An event sent with a start still starts a new run when the id's last run has closed.
+  - Schedules, child workflows, retries, resets and fresh restarts are not affected.
+  - An id is remembered while its run is kept: once retention removes the run, the id can start again.
+  - Java SDK 0.2.0 and older send `ALLOW_DUPLICATE` themselves, so their starts still rerun a closed id unless the program sets another policy.
+
 ## 0.8.1
 
 - **Runs held for a saved completion no longer slow every claim.** A run
