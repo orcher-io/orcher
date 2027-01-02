@@ -564,8 +564,7 @@ mod tests {
     /// exactly what a look in the value finds.
     #[test]
     fn a_nul_is_found_in_a_value_as_in_the_bytes() {
-        let by_value =
-            |p: &[u8]| storable::holds_nul(&crate::workflows::journal::result_value(p));
+        let by_value = |p: &[u8]| storable::holds_nul(&crate::workflows::journal::result_value(p));
         let cases: &[&[u8]] = &[
             b"",
             b"{}",
