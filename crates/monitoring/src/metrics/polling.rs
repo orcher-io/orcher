@@ -61,6 +61,12 @@ pub async fn over_stream<F: Future>(f: F) -> F::Output {
     TRANSPORT.scope(Transport::Stream, f).await
 }
 
+/// Run `f` with the transport `transport`: for work a request goes on with
+/// on a task of its own, which would otherwise be labelled a poll's.
+pub async fn over<F: Future>(transport: Transport, f: F) -> F::Output {
+    TRANSPORT.scope(transport, f).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollOutcome {
     Success,

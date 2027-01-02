@@ -1371,6 +1371,13 @@ fn relay_request<T>(
     let mark = MetadataValue::try_from(this_node.as_str())
         .unwrap_or_else(|_| MetadataValue::from_static("1"));
     outgoing.insert(FORWARDED_BY_HEADER, mark);
+    // A worker session's claim is labelled as the stream's on the owner too.
+    if let Some(transport) = crate::grpc::relayed_transport::header_value() {
+        outgoing.insert(
+            crate::grpc::relayed_transport::TRANSPORT_HEADER,
+            MetadataValue::from_static(transport),
+        );
+    }
     request.set_timeout(timeout);
     request
 }

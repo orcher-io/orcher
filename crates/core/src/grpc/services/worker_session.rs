@@ -2929,7 +2929,11 @@ where
                 self.replies.spawn(async move {
                     let _answering = answering;
                     let answer = match fill_from_session(&shared.hello, &mut message) {
-                        Ok(()) => shared.delivery.handle(&shared.caller, message).await,
+                        // A completion can hand out work with its answer, as
+                        // an eager task: that is the stream's too.
+                        Ok(()) => {
+                            over_stream(shared.delivery.handle(&shared.caller, message)).await
+                        }
                         Err(status) => Err(status),
                     };
                     let answer = match scheduled {

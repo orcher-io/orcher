@@ -191,7 +191,8 @@ impl GrpcServerManager {
             let builder = Server::builder()
                 .max_concurrent_streams(Some(max_streams))
                 .layer(database_down.clone())
-                .layer(self.auth_layer.clone());
+                .layer(self.auth_layer.clone())
+                .layer(orcher_core::grpc::relayed_transport::RelayedTransportLayer);
             (builder, incoming)
         });
         // Every call is counted on its connection, so a connection left
@@ -203,7 +204,9 @@ impl GrpcServerManager {
                 connections.clone(),
             ))
             .layer(database_down)
-            .layer(self.auth_layer);
+            .layer(self.auth_layer)
+            // After authentication, nearest the services.
+            .layer(orcher_core::grpc::relayed_transport::RelayedTransportLayer);
 
         // Build routes dynamically via RoutesBuilder — avoids combinatorial
         // match explosion as more services are added.

@@ -33,6 +33,7 @@ pub mod outbound;
 /// Relaying a request to the cluster node that owns its workflow.
 pub mod forward;
 pub mod loopback;
+pub mod relayed_transport;
 
 pub mod payload_limits;
 
