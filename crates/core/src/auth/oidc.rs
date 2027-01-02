@@ -193,6 +193,11 @@ pub struct OidcAuthenticator {
     refresh: Mutex<()>,
     /// Told when a held key is withdrawn or changed.
     withdrawn: std::sync::OnceLock<KeysWithdrawn>,
+    /// Set when a token was refused for a key the provider withdrew, or for
+    /// naming none: the background refresh then fetches again as soon as
+    /// [`MIN_REFETCH`] allows, not at the keys' age, in case the answer
+    /// that withdrew it was wrong (a lagging replica, a stale cache).
+    asked_again: std::sync::atomic::AtomicBool,
 }
 
 impl OidcAuthenticator {
@@ -208,6 +213,7 @@ impl OidcAuthenticator {
             keys: RwLock::new(Keys::default()),
             refresh: Mutex::new(()),
             withdrawn: std::sync::OnceLock::new(),
+            asked_again: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -247,7 +253,11 @@ impl OidcAuthenticator {
     /// attempts after one that failed.
     async fn refresh_in(&self) -> Duration {
         let keys = self.keys.read().await;
+        let asked_again = self.asked_again.load(std::sync::atomic::Ordering::SeqCst);
         let due = match (keys.failed, keys.fetched_at, keys.attempted_at) {
+            (false, Some(at), Some(attempted)) if asked_again => {
+                (at + keys.max_age * 3 / 4).min(attempted + MIN_REFETCH)
+            }
             (false, Some(at), _) => at + keys.max_age * 3 / 4,
             (_, _, None) => return Duration::ZERO,
             (_, held, Some(at)) => {
@@ -279,6 +289,9 @@ impl OidcAuthenticator {
             // Until it succeeds: a fetch whose caller hung up ends here.
             keys.failed = true;
         }
+        // This fetch answers the tokens refused until now.
+        self.asked_again
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let fetched = self.fetch_keys().await;
         let withdrawn = {
             let mut keys = self.keys.write().await;
@@ -441,10 +454,13 @@ impl OidcAuthenticator {
     /// fetch can bring: a key id the provider withdrew, or no key id while
     /// the last fetch worked and the provider does not publish exactly one
     /// key.
+    ///
+    /// Such a refusal makes the next background fetch due as soon as
+    /// [`MIN_REFETCH`] allows; the caller does not wait for it.
     async fn known_refusal(&self, kid: Option<&str>) -> Option<AuthError> {
         let keys = self.keys.read().await;
         let set = keys.set.as_ref()?;
-        match kid {
+        let refusal = match kid {
             Some(kid) if keys.withdrawn.contains(kid) => Some(AuthError::Unauthenticated(
                 "token signed with a key the identity provider withdrew".into(),
             )),
@@ -452,7 +468,12 @@ impl OidcAuthenticator {
                 "token names no key, and the identity provider publishes other than one".into(),
             )),
             _ => None,
+        };
+        if refusal.is_some() {
+            self.asked_again
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        refusal
     }
 
     /// Whether a fetch that worked ended after `arrived`: one this token
@@ -1402,6 +1423,55 @@ mod tests {
         provider.keys.write().await.fetched_at =
             Instant::now().checked_sub(Duration::from_secs(451));
         until(2).await;
+        refreshing.abort();
+    }
+
+    /// A wrong answer that withdrew a key is put right soon: a token refused
+    /// for it makes the background refresh fetch again after MIN_REFETCH,
+    /// not at the keys' age, and the token then works.
+    #[tokio::test]
+    async fn a_key_withdrawn_by_one_wrong_answer_is_trusted_again_soon() {
+        let (issuer, published, asked) = changing_provider("max-age=600").await;
+        let provider = Arc::new(trusting(&issuer));
+        let token = signed(serde_json::json!({"iss": issuer}));
+        assert!(provider
+            .authenticate(Credential::Bearer(&token))
+            .await
+            .is_ok());
+        *published.lock().unwrap() = serde_json::json!({"keys": []});
+        assert!(provider.refresh_for(None).await);
+        *published.lock().unwrap() = test_key_set();
+        assert!(matches!(
+            provider.authenticate(Credential::Bearer(&token)).await,
+            Err(AuthError::Unauthenticated(_))
+        ));
+        let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+        provider.keys.write().await.attempted_at =
+            Instant::now().checked_sub(Duration::from_secs(31));
+        let refreshing = OidcAuthenticator::spawn_refresh(&provider);
+        for _ in 0..100 {
+            if asked.load(std::sync::atomic::Ordering::SeqCst) > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            asked.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "not fetched again before the keys' age"
+        );
+        let mut works = false;
+        for _ in 0..50 {
+            if provider
+                .authenticate(Credential::Bearer(&token))
+                .await
+                .is_ok()
+            {
+                works = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(works, "the key is not trusted again");
         refreshing.abort();
     }
 }
