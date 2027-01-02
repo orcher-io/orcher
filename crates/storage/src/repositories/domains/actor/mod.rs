@@ -34,12 +34,16 @@
 //! let stats = repo.get_instance_stats("ShoppingCart", "user-123").await?;
 //! ```
 
+pub mod call_keys;
 pub mod handlers;
 pub mod holders;
 pub mod ready;
 pub mod repository;
 pub mod streams;
 
+pub use call_keys::{
+    ActorCallKeyRepository, CallKey, CallKeyRow, CallKeyState, Claimed, StoredAnswer,
+};
 pub use handlers::{ActorHandlerRepository, Declaration, HandlerRow};
 pub use holders::{is_superseded, HeldStateWrites, WriteFor};
 pub use ready::{

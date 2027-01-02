@@ -656,6 +656,10 @@ pub mod sql {
         /// V142 — which engine each polling actor worker is connected to.
         pub const V142_ACTOR_TAKER_CONNECTIONS: &str =
             include_str!("sql/postgres/V142__actor_taker_connections.sql");
+
+        /// V143 — actor calls made with an idempotency key, and their answers.
+        pub const V143_ACTOR_CALL_KEYS: &str =
+            include_str!("sql/postgres/V143__actor_call_keys.sql");
     }
 }
 

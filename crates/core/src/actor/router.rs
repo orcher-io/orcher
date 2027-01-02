@@ -37,6 +37,9 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::actor::call_keys::KeyedCall;
+use orcher_storage::repositories::domains::actor::StoredAnswer;
+
 /// How long the dispatcher waits for a polled operation to be completed by a
 /// worker before failing it and unblocking the key. Without this backstop, a
 /// worker that polls an operation and then dies would wedge its actor key
@@ -107,21 +110,124 @@ struct PendingOperation {
 /// Where an operation's answer goes, with the operation's place in its
 /// organization's allowance: the place is given back when this is dropped,
 /// which is when the answer is sent or nobody can send it any more.
+///
+/// A call made with an idempotency key has its record ended with the
+/// answer: kept with it, recorded as unknown, or let go if the call never
+/// ran. Dropped unanswered, the record is let go if the call was never
+/// offered to workers, and ended as unknown if it was.
 #[derive(Debug)]
 struct Responder {
     tx: oneshot::Sender<OrcherResult<Vec<u8>>>,
     _place: Place,
+    keyed: Option<KeyedCall>,
 }
 
 impl Responder {
-    fn send(self, answer: OrcherResult<Vec<u8>>) -> Result<(), OrcherResult<Vec<u8>>> {
-        self.tx.send(answer)
+    /// Answer with the operation's own outcome, a worker's result or its
+    /// handler's error, which a repeat of a keyed call gets too. Whether
+    /// the caller still waited.
+    async fn answer(self, answer: OrcherResult<Vec<u8>>) -> bool {
+        self.end(Ending::Answered, Some(answer)).await
+    }
+
+    /// Answer a call that never reached a worker: a repeat runs it.
+    async fn not_run(self, answer: OrcherResult<Vec<u8>>) -> bool {
+        self.end(Ending::NotRun, Some(answer)).await
+    }
+
+    /// Answer a call that may have run, in part or whole, and whose answer
+    /// is lost: a repeat of a keyed call is refused.
+    async fn unknown(self, answer: OrcherResult<Vec<u8>>) -> bool {
+        self.end(Ending::Unknown, Some(answer)).await
+    }
+
+    /// End the call as `ending`, its record first, then answering its
+    /// caller with `answer`, if any. Done on a task of its own, which only
+    /// is waited for here: whoever waits for this (a worker's completion, a
+    /// caller giving up) may stop waiting at any moment, and the record
+    /// and the answer must not be lost with it. Whether the caller still
+    /// waited.
+    async fn end(mut self, ending: Ending, answer: Option<OrcherResult<Vec<u8>>>) -> bool {
+        let Some(keyed) = self.keyed.take() else {
+            return match answer {
+                Some(answer) => self.tx.send(answer).is_ok(),
+                None => false,
+            };
+        };
+        let ended = tokio::spawn(async move {
+            match (ending, &answer) {
+                (Ending::Answered, Some(outcome)) => keyed.answered(stored_answer(outcome)).await,
+                (Ending::NotRun, _) => keyed.not_run().await,
+                _ => keyed.unknown().await,
+            }
+            match answer {
+                Some(answer) => self.tx.send(answer).is_ok(),
+                None => false,
+            }
+        });
+        ended.await.unwrap_or(false)
+    }
+
+    /// The call is about to be offered to workers: from now on it may run.
+    fn offered(&mut self) {
+        if let Some(keyed) = &mut self.keyed {
+            keyed.offered();
+        }
+    }
+
+    /// The call never ran, and its caller no longer waits: a repeat runs
+    /// it.
+    async fn not_run_unanswered(self) {
+        self.end(Ending::NotRun, None).await;
+    }
+
+    /// Answer a call withdrawn from the workers, which never ran if
+    /// `withdrawn`, and may have otherwise.
+    async fn withdrawn(self, withdrawn: bool, answer: OrcherResult<Vec<u8>>) -> bool {
+        if withdrawn {
+            self.not_run(answer).await
+        } else {
+            self.unknown(answer).await
+        }
     }
 
     fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
 }
+
+/// How a call whose [`Responder`] answers it ended.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    /// With its own outcome.
+    Answered,
+    /// Without running.
+    NotRun,
+    /// Perhaps having run, with its answer lost.
+    Unknown,
+}
+
+/// `answer` as the response a caller gets for it, and a repeat of a keyed
+/// call with it: see the actor service's `invoke_operation`.
+fn stored_answer(answer: &OrcherResult<Vec<u8>>) -> StoredAnswer {
+    match answer {
+        Ok(result) => StoredAnswer {
+            status: ExecutionStatus::Success as i32,
+            result: result.clone(),
+            error_message: String::new(),
+            error_code: String::new(),
+        },
+        Err(e) => StoredAnswer {
+            status: ExecutionStatus::Error as i32,
+            result: Vec::new(),
+            error_message: e.to_string(),
+            error_code: EXECUTION_ERROR.to_string(),
+        },
+    }
+}
+
+/// The code of a response whose operation's handler failed.
+pub const EXECUTION_ERROR: &str = "EXECUTION_ERROR";
 
 /// Completed operation result
 pub struct OperationResult {
@@ -313,6 +419,7 @@ const STOPPING_ENGINE: &str = "stopping engine";
 /// Refuse a namespace, actor name, key or operation name longer than
 /// [`MAX_NAME_BYTES`]: each is kept in memory, and the key in a queue's map,
 /// for as long as the operation lives.
+/// One with a NUL character is refused too.
 pub fn check_names(
     namespace: &str,
     actor_name: &str,
@@ -330,6 +437,14 @@ pub fn check_names(
                 field: field.to_string(),
                 message: format!("is {} bytes; at most {MAX_NAME_BYTES}", value.len()),
                 rule: Some("max_length".to_string()),
+            });
+        }
+        // Kept in text columns, which hold no NUL.
+        if value.contains('\0') {
+            return Err(orcher_common::error::OrcherError::Validation {
+                field: field.to_string(),
+                message: "may not contain a NUL character".to_string(),
+                rule: Some("no_nul".to_string()),
             });
         }
     }
@@ -581,6 +696,13 @@ impl ActorRouter {
         format!("{organization}{namespace}{actor_name}:{key}")
     }
 
+    /// A new operation's id, as [`invoke_operation_for`] would choose it.
+    ///
+    /// [`invoke_operation_for`]: Self::invoke_operation_for
+    pub fn new_operation_id(&self) -> String {
+        self.ready.new_operation_id()
+    }
+
     /// Invoke an operation (called by client via InvokeOperation RPC)
     ///
     /// Queues the operation under fair readers–writer scheduling for its key.
@@ -606,6 +728,7 @@ impl ActorRouter {
             execution_id,
             metadata,
             0,
+            None,
         )
         .await
     }
@@ -627,6 +750,7 @@ impl ActorRouter {
         execution_id: String,
         metadata: HashMap<String, String>,
         priority: u32,
+        keyed: Option<KeyedCall>,
     ) -> OrcherResult<(String, oneshot::Receiver<OrcherResult<Vec<u8>>>)> {
         debug!(
             "Invoking operation: actor={}, key={}, operation={}, mode={:?}, execution_id={}",
@@ -644,9 +768,17 @@ impl ActorRouter {
                 &[namespace, &actor_name, &key, &operation],
             ),
         )?;
-        let operation_id = self.ready.new_operation_id();
+        // A keyed call was recorded under its operation id before it came.
+        let operation_id = match &keyed {
+            Some(keyed) => keyed.operation_id().to_string(),
+            None => self.ready.new_operation_id(),
+        };
         let (tx, response_rx) = oneshot::channel();
-        let response_tx = Responder { tx, _place: place };
+        let response_tx = Responder {
+            tx,
+            _place: place,
+            keyed,
+        };
 
         let pending_op = PendingOperation {
             operation_id: operation_id.clone(),
@@ -925,7 +1057,7 @@ impl ActorRouter {
             )))
         };
 
-        if entry.response_tx.send(send_result).is_err() {
+        if !entry.response_tx.answer(send_result).await {
             warn!(
                 "Failed to send operation result, client may have disconnected: operation_id={}",
                 operation_id
@@ -1396,7 +1528,9 @@ impl ActorRouter {
         // began to stop: it never ran, and its caller may call again.
         if self.is_stopping() {
             undispatched.remove();
-            let _ = response_tx.send(Err(engine_stopped(&operation_id)));
+            let _ = response_tx
+                .not_run(Err(engine_stopped(&operation_id)))
+                .await;
             return futures::future::Either::Left(std::future::ready(()));
         }
 
@@ -1419,6 +1553,9 @@ impl ActorRouter {
             self.by_execution
                 .insert(execution_id.clone(), operation_id.clone());
         }
+        // From here the call may run: dropped unanswered, it may have.
+        let mut response_tx = response_tx;
+        response_tx.offered();
         self.pending_results.insert(
             operation_id.clone(),
             PendingEntry {
@@ -1454,9 +1591,12 @@ impl ActorRouter {
                 "Failed to offer operation to workers: operation_id={}, actor_key={}, error={}",
                 operation_id, actor_key, e
             );
+            // It may have been stored all the same: it never runs only if
+            // it can be withdrawn.
+            let withdrawn = self.ready.withdraw(&operation_id).await;
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 entry.gate.end().await;
-                let _ = entry.response_tx.send(Err(e));
+                let _ = entry.response_tx.withdrawn(withdrawn, Err(e)).await;
             }
         }
 
@@ -1487,7 +1627,7 @@ impl ActorRouter {
                 // The worker never completed the operation (e.g. it died
                 // after polling). Fail the client and unblock the key.
                 // A worker may not have taken it at all; none is to now.
-                ready.withdraw(&operation_id).await;
+                let withdrawn = ready.withdraw(&operation_id).await;
                 let gate = pending_results
                     .get(&operation_id)
                     .map(|entry| entry.gate.clone());
@@ -1499,13 +1639,16 @@ impl ActorRouter {
                         "Operation timed out awaiting completion: operation_id={}, actor_key={}, timeout={:?}",
                         operation_id, actor_key, completion_timeout
                     );
-                    let _ =
-                        entry
-                            .response_tx
-                            .send(Err(orcher_common::error::OrcherError::timeout(
+                    let _ = entry
+                        .response_tx
+                        .withdrawn(
+                            withdrawn,
+                            Err(orcher_common::error::OrcherError::timeout(
                                 format!("actor operation {}", operation_id),
                                 completion_timeout,
-                            )));
+                            )),
+                        )
+                        .await;
                 }
             }
 
@@ -1543,9 +1686,10 @@ impl ActorRouter {
         if let Some(gate) = gate {
             gate.end().await;
         }
-        if self.pending_results.remove(operation_id).is_none() {
+        let Some((_, entry)) = self.pending_results.remove(operation_id) else {
             return GivenUp::Ended;
-        }
+        };
+        entry.response_tx.not_run_unanswered().await;
         debug!(
             operation_id,
             "Actor operation withdrawn before a worker took it: its caller no longer waits"
@@ -1585,10 +1729,11 @@ impl ActorRouter {
                 );
                 let _ = entry
                     .response_tx
-                    .send(Err(orcher_common::error::OrcherError::internal(format!(
+                    .unknown(Err(orcher_common::error::OrcherError::internal(format!(
                         "actor operation {operation_id} was lost: the engine or worker it was \
                          handed to is gone; call again"
-                    ))));
+                    ))))
+                    .await;
             }
         }
         failed
@@ -1641,7 +1786,7 @@ impl ActorRouter {
             .collect();
         let mut failed = 0;
         for operation_id in left {
-            self.ready.withdraw(&operation_id).await;
+            let withdrawn = self.ready.withdraw(&operation_id).await;
             let gate = self
                 .pending_results
                 .get(&operation_id)
@@ -1651,7 +1796,12 @@ impl ActorRouter {
             }
             if let Some((_, entry)) = self.pending_results.remove(&operation_id) {
                 failed += 1;
-                let _ = entry.response_tx.send(Err(engine_stopped(&operation_id)));
+                // Taken by a worker, or about to be, unless it could be
+                // withdrawn: then it never ran.
+                let _ = entry
+                    .response_tx
+                    .withdrawn(withdrawn, Err(engine_stopped(&operation_id)))
+                    .await;
             }
         }
         failed
@@ -2627,6 +2777,7 @@ mod tests {
                 Uuid::new_v4().to_string(),
                 HashMap::new(),
                 0,
+                None,
             )
             .await
     }

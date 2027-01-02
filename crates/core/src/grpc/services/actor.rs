@@ -64,6 +64,46 @@ pub struct ActorServiceImpl {
     /// The instances' streams. Absent, a stream read is refused as
     /// unimplemented.
     streams: Option<Arc<crate::actor::ActorStreams>>,
+
+    /// Where calls made with an idempotency key are recorded. Absent, the
+    /// key is not read, as before V143.
+    call_keys: Option<Arc<crate::actor::CallKeys>>,
+}
+
+/// What a call with an idempotency key does: runs, as the first with it,
+/// or is answered as the first was.
+enum First {
+    Runs(crate::actor::KeyedCall),
+    Answered(InvokeOperationResponse),
+}
+
+/// How many times a call claims its idempotency key again, after the call
+/// that had it let it go without running.
+const KEY_CLAIMS: usize = 3;
+
+/// How much longer than the first call can run a repeat that set no
+/// timeout waits for it.
+const KEY_WAIT_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The metadata on a refusal that says why, for SDKs to tell it apart.
+pub const REFUSED_MARKER: &str = "x-orcher-refused";
+
+/// [`REFUSED_MARKER`]'s value when an idempotency key was used before for
+/// another operation or payload on the same instance.
+pub const KEY_REUSED: &str = "idempotency-key-reused";
+
+/// [`REFUSED_MARKER`]'s value when the call that first had the idempotency
+/// key was lost, with its engine or worker, and may have run in part.
+pub const OUTCOME_UNKNOWN: &str = "outcome-unknown";
+
+/// A refusal with `code` and `message`, marked with `why`.
+fn refused(code: tonic::Code, message: &str, why: &'static str) -> Status {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert(
+        REFUSED_MARKER,
+        tonic::metadata::MetadataValue::from_static(why),
+    );
+    Status::with_metadata(code, message, metadata)
 }
 
 impl ActorServiceImpl {
@@ -154,6 +194,96 @@ impl ActorServiceImpl {
         }
     }
 
+    /// Claim `key` for the call `operation_id`, or, if a call that asked
+    /// for the same has it, wait for that one, for as long as this caller
+    /// waits, and answer with its answer.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    async fn first_with_key(
+        &self,
+        call_keys: &Arc<crate::actor::CallKeys>,
+        key: orcher_storage::repositories::domains::actor::CallKey,
+        hash: &[u8],
+        operation_id: &str,
+        execution_id: &str,
+        wait: Option<std::time::Duration>,
+        start_time: std::time::Instant,
+        caller: Option<uuid::Uuid>,
+        bytes: usize,
+    ) -> Result<First, Status> {
+        use crate::actor::call_keys::{Claim, Waited};
+        // A call that let the key go is claimed again, a few times at most.
+        for _ in 0..KEY_CLAIMS {
+            let claimed = call_keys
+                .claim(key.clone(), hash, operation_id, execution_id)
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "Could not record an actor call's idempotency key");
+                    Status::unavailable("could not record the call's idempotency key; retry")
+                })?;
+            let row =
+                match claimed {
+                    Claim::New(call) => return Ok(First::Runs(call)),
+                    Claim::Different => return Err(refused(
+                        tonic::Code::InvalidArgument,
+                        "this idempotency key was used for another operation or payload on this \
+                         actor instance",
+                        KEY_REUSED,
+                    )),
+                    Claim::Same(row) => row,
+                };
+            // A repeat waiting for the first holds a place in its
+            // organization's allowance, as the call itself would.
+            let _place = self
+                .router
+                .allowance()
+                .take(caller, bytes)
+                .map_err(|e| over_allowance(&e))?;
+            // As long as this caller waits; with no timeout of its own, as
+            // long as the first call can run.
+            let left = wait
+                .unwrap_or_else(|| self.router.completion_timeout() + KEY_WAIT_SLACK)
+                .saturating_sub(start_time.elapsed());
+            match call_keys.wait(&key, row, left).await {
+                Waited::Answered(answer, first_execution_id) => {
+                    return Ok(First::Answered(InvokeOperationResponse {
+                        result: answer.result,
+                        status: answer.status,
+                        error_message: answer.error_message,
+                        error_code: answer.error_code,
+                        execution_id: first_execution_id,
+                        duration_ms: start_time.elapsed().as_millis() as u64,
+                    }))
+                }
+                Waited::Unknown => {
+                    return Err(refused(
+                        tonic::Code::FailedPrecondition,
+                        "the call first made with this idempotency key was lost with the engine \
+                         or worker running it, and may have run in part: it is not run again",
+                        OUTCOME_UNKNOWN,
+                    ))
+                }
+                Waited::TimedOut => {
+                    return Ok(First::Answered(InvokeOperationResponse {
+                        result: Vec::new(),
+                        status: ExecutionStatus::Timeout as i32,
+                        error_message: format!(
+                            "no answer within {} ms; the call first made with this idempotency \
+                             key still runs",
+                            start_time.elapsed().as_millis()
+                        ),
+                        error_code: "TIMEOUT".to_string(),
+                        execution_id: execution_id.to_string(),
+                        duration_ms: start_time.elapsed().as_millis() as u64,
+                    }))
+                }
+                Waited::Released => continue,
+            }
+        }
+        Err(Status::unavailable(
+            "the call's idempotency key changed hands while it was claimed; retry",
+        ))
+    }
+
     /// Create a new actor service implementation
     pub fn new(
         router: Arc<ActorRouter>,
@@ -167,7 +297,15 @@ impl ActorServiceImpl {
             registry,
             owner_forwarder: None,
             streams: None,
+            call_keys: None,
         }
+    }
+
+    /// Run calls made with an idempotency key once, recording them in
+    /// `call_keys`.
+    pub fn with_call_keys(mut self, call_keys: Arc<crate::actor::CallKeys>) -> Self {
+        self.call_keys = Some(call_keys);
+        self
     }
 
     /// Serve reads of the instances' streams from `streams`.
@@ -1029,6 +1167,43 @@ impl ActorService for ActorServiceImpl {
             }));
         };
 
+        // A call with an idempotency key runs once: a repeat waits for the
+        // first, and gets its answer.
+        let mut keyed = None;
+        if !req.idempotency_key.is_empty() {
+            if let Some(refusal) = crate::actor::call_keys::key_refusal(&req.idempotency_key) {
+                return Err(Status::invalid_argument(refusal));
+            }
+            if let Some(call_keys) = &self.call_keys {
+                let key = orcher_storage::repositories::domains::actor::CallKey {
+                    organization_id: caller,
+                    namespace: namespace.clone(),
+                    actor_name: req.actor_name.clone(),
+                    instance_key: req.key.clone(),
+                    idempotency_key: req.idempotency_key.clone(),
+                };
+                let hash = crate::actor::call_keys::request_hash(&req.operation, &req.payload);
+                let operation_id = self.router.new_operation_id();
+                match self
+                    .first_with_key(
+                        call_keys,
+                        key,
+                        &hash,
+                        &operation_id,
+                        &execution_id,
+                        wait,
+                        start_time,
+                        caller,
+                        invoke_bytes(&req, &namespace),
+                    )
+                    .await?
+                {
+                    First::Runs(call) => keyed = Some(call),
+                    First::Answered(response) => return Ok(Response::new(response)),
+                }
+            }
+        }
+
         // Invoke operation (queues it for polling)
         match self
             .router
@@ -1043,6 +1218,7 @@ impl ActorService for ActorServiceImpl {
                 execution_id.clone(),
                 req.metadata,
                 req.priority,
+                keyed,
             )
             .await
         {
@@ -1153,7 +1329,7 @@ impl ActorService for ActorServiceImpl {
                             result: Vec::new(),
                             status: ExecutionStatus::Error as i32,
                             error_message: e.to_string(),
-                            error_code: "EXECUTION_ERROR".to_string(),
+                            error_code: crate::actor::router::EXECUTION_ERROR.to_string(),
                             execution_id,
                             duration_ms,
                         }))
