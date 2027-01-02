@@ -59,12 +59,104 @@ async fn a_message_larger_than_the_part_goes_alone() {
 }
 
 #[tokio::test]
-async fn small_messages_are_counted_but_never_wait() {
+async fn tiny_messages_are_counted_but_never_wait() {
     let b = budget(MIB, MIB, MIB);
     let _full = now(&b, Part::General, org(1), MIB).await.expect("room");
-    let small = now(&b, Part::General, org(1), SMALL).await.expect("small");
-    assert_eq!(b.held(Part::General, org(1)).1, MIB + SMALL);
+    let tiny = TINY * MEMORY_PER_BYTE;
+    let small = now(&b, Part::General, org(1), tiny).await.expect("tiny");
+    assert_eq!(b.held(Part::General, org(1)).1, MIB + tiny);
     drop(small);
+}
+
+#[tokio::test]
+async fn small_messages_skip_the_wait_only_within_their_organizations_half() {
+    let b = budget(2 * MIB, MIB, MIB);
+    let small = SMALL * MEMORY_PER_BYTE;
+    let mut held = Vec::new();
+    // Let in without asking while the organization is within its half...
+    while b.held(Part::General, org(1)).1 + small <= MIB {
+        held.push(now(&b, Part::General, org(1), small).await.expect("small"));
+    }
+    assert_eq!(b.waiting(Part::General), 0);
+    // ...and past it they ask like any other, and wait.
+    assert!(now(&b, Part::General, org(1), small).await.is_none());
+    assert!(b.held(Part::General, org(1)).1 <= MIB);
+    // Another organization's larger message still gets in.
+    let other = now(&b, Part::General, org(2), MIB).await.expect("room");
+    // A tiny one of the first always does.
+    let tiny = now(&b, Part::General, org(1), TINY * MEMORY_PER_BYTE).await;
+    assert!(tiny.is_some());
+    drop((held, other, tiny));
+    assert_eq!(b.held(Part::General, None).0, 0);
+}
+
+#[tokio::test]
+async fn one_that_must_go_alone_is_not_kept_out_by_messages_that_never_waited() {
+    let b = budget(4 * MIB, MIB, MIB);
+    let tiny = TINY * MEMORY_PER_BYTE;
+    // Open polls of its own organization and of another.
+    let _own = now(&b, Part::Relays, org(1), tiny).await.expect("tiny");
+    let _other = now(&b, Part::Relays, org(2), tiny).await.expect("tiny");
+    let alone = now(&b, Part::Relays, org(1), 8 * MIB).await;
+    assert!(alone.is_some(), "let in beside messages that never waited");
+}
+
+#[tokio::test]
+async fn one_that_must_go_alone_is_not_passed_for_ever() {
+    let b = budget(4 * MIB, MIB, MIB);
+    let holding = now(&b, Part::General, org(2), MIB).await.expect("room");
+    let alone = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move {
+            b.reserve(Part::General, org(1), 8 * MIB, Wait::Stream)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.waiting(Part::General), 1);
+    // Later ones that would fit wait behind it, or it would never be alone.
+    assert!(now(&b, Part::General, org(3), MIB).await.is_none());
+    drop(holding);
+    let alone = tokio::time::timeout(Duration::from_secs(1), alone)
+        .await
+        .expect("let in once alone")
+        .unwrap()
+        .unwrap();
+    drop(alone);
+    assert!(now(&b, Part::General, org(3), MIB).await.is_some());
+}
+
+#[tokio::test]
+async fn a_waiter_that_hangs_up_leaves_the_queue() {
+    let b = budget(4 * MIB, MIB, MIB);
+    let full = now(&b, Part::General, org(9), 4 * MIB).await.expect("room");
+    let mut gone = Vec::new();
+    for _ in 0..MAX_WAITING {
+        let b = Arc::clone(&b);
+        gone.push(tokio::spawn(async move {
+            b.reserve(Part::General, org(1), 2 * MIB, Wait::Call).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.waiting(Part::General), MAX_WAITING);
+    for task in &gone {
+        task.abort();
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.waiting(Part::General), 0);
+    // The organization's next call waits, and gets in once there is room.
+    let next = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.reserve(Part::General, org(1), 2 * MIB, Wait::Call).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(full);
+    let got = tokio::time::timeout(Duration::from_secs(1), next)
+        .await
+        .expect("let in")
+        .unwrap()
+        .expect("not refused");
+    assert_eq!(got.bytes(), 2 * MIB);
 }
 
 #[tokio::test]
@@ -221,6 +313,15 @@ fn gated(
     frames: Vec<Vec<u8>>,
     end: bool,
 ) -> (GatedBody<Frames>, ReceivedBytes) {
+    gated_within(b, frames, end, usize::MAX)
+}
+
+fn gated_within(
+    b: &Arc<ReceiveBudget>,
+    frames: Vec<Vec<u8>>,
+    end: bool,
+    max_message: usize,
+) -> (GatedBody<Frames>, ReceivedBytes) {
     let received = ReceivedBytes::default();
     let body = GatedBody {
         body: Frames {
@@ -228,6 +329,7 @@ fn gated(
             end,
         },
         budget: Arc::clone(b),
+        max_message,
         part: Part::General,
         org: org(1),
         wait: Wait::Call,
@@ -287,6 +389,63 @@ async fn a_prefix_with_nothing_behind_it_is_given_back_in_time() {
     assert_eq!(b.held(Part::General, None).0, 0);
 }
 
+#[tokio::test]
+async fn a_message_over_the_limit_is_passed_on_holding_nothing() {
+    let b = budget(4 * MIB, MIB, MIB);
+    let _full = now(&b, Part::General, org(2), 4 * MIB).await.expect("room");
+    let m = message(2 * MIB);
+    let (mut body, received) = gated_within(&b, vec![m.clone()], true, MIB);
+    // Passed on at once, for the service to refuse by its length: not
+    // held back as busy.
+    let out = tokio::time::timeout(Duration::from_secs(1), read_all(&mut body))
+        .await
+        .expect("not held back")
+        .unwrap();
+    assert_eq!(out, m);
+    assert_eq!(received.take().bytes(), 0);
+    assert_eq!(b.waiting(Part::General), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_body_that_stops_arriving_is_given_back_in_time() {
+    let b = budget(100 * MIB, MIB, MIB);
+    let received = ReceivedBytes::default();
+    let declared = 4 * MIB;
+    received.push(
+        b.reserve(
+            Part::General,
+            org(1),
+            declared * MEMORY_PER_BYTE,
+            Wait::Call,
+        )
+        .await
+        .unwrap(),
+    );
+    let mut body = ReservingBody::new(
+        Frames {
+            frames: [Bytes::from(vec![1u8; 1024])].into(),
+            end: false,
+        },
+        Arc::clone(&b),
+        org(1),
+        received.clone(),
+        declared,
+    );
+    let started = tokio::time::Instant::now();
+    let error = loop {
+        match std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+        {
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => break e.to_string(),
+            None => panic!("the body never ends"),
+        }
+    };
+    assert!(error.contains("did not arrive"), "{error}");
+    let allowed = BODY_GRACE + Duration::from_secs_f64(declared as f64 / BODY_RATE as f64);
+    assert!(started.elapsed() >= allowed, "{:?}", started.elapsed());
+    assert_eq!(b.held(Part::General, None).0, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_message_that_finds_no_room_in_time_is_refused_as_busy() {
     let b = budget(4 * MIB, MIB, MIB);
@@ -313,8 +472,14 @@ fn parts_are_split_from_the_total() {
         part_of("/orcher.v1.ActorService/InvokeOperation", false),
         Part::General
     );
+    // An answer relayed to the engine that waits for it is an answer: the
+    // relayed calls waiting for it hold the relays' part.
     assert_eq!(
-        part_of("/orcher.v1.ExecutionService/CompleteTaskExecution", true),
+        part_of("/orcher.v1.ActorService/CompleteActorOperation", true),
+        Part::Answers
+    );
+    assert_eq!(
+        part_of("/orcher.v1.ActorService/InvokeOperation", true),
         Part::Relays
     );
 }
@@ -374,7 +539,7 @@ async fn a_caller_that_hangs_up_frees_nothing_until_the_bytes_are_gone() {
             Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::empty_body()))
         }
     });
-    let mut service = ReceiveBudgetLayer::new(Arc::clone(&b)).layer(inner);
+    let mut service = ReceiveBudgetLayer::new(Arc::clone(&b), usize::MAX).layer(inner);
     let body = Frames {
         frames: [Bytes::from(message(MIB))].into(),
         end: true,
@@ -414,7 +579,7 @@ async fn a_caller_that_sets_the_relay_header_itself_gets_half_the_relay_part() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         Ok(http::Response::new(tonic::body::empty_body()))
     });
-    let mut service = ReceiveBudgetLayer::new(Arc::clone(&b)).layer(inner);
+    let mut service = ReceiveBudgetLayer::new(Arc::clone(&b), usize::MAX).layer(inner);
     let request = || {
         let mut request = http::Request::builder()
             .uri("/orcher.v1.ActorService/InvokeOperation")

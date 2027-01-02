@@ -5,6 +5,12 @@ use crate::health::HealthManager;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
+/// The flow-control window of each gRPC stream unless
+/// `ORCHER_GRPC_STREAM_WINDOW_BYTES` says otherwise: HTTP/2's own default.
+/// A larger one sends a large message faster over a long round trip, and
+/// lets each message held back for room buffer more.
+const STREAM_WINDOW_BYTES: u32 = 64 * 1024;
+
 use orcher_core::grpc::auth_layer::AuthLayer;
 use orcher_core::grpc::services::execution::ExecutionService;
 use orcher_core::grpc::services::namespace::NamespaceServiceImpl;
@@ -165,8 +171,25 @@ impl GrpcServerManager {
         let max_streams = self.config.max_concurrent_streams;
 
         // Build base server configuration with auth layer applied to all services
+        // The receive budget holds a message back, unread, until there is
+        // room for it; what its sender sent meanwhile stays in the
+        // connection's window. With hyper's default, one connection window
+        // the size of one stream's, a single message held back would stall
+        // every other call on its connection, the ones let in included. So
+        // the connection's window has room for every stream's: what the
+        // streams held back can buffer is a stream window each, and at most
+        // MAX_WAITING calls of an organization wait in a part.
+        let stream_window = crate::env_settings::number::<u32>("ORCHER_GRPC_STREAM_WINDOW_BYTES")
+            .filter(|n| *n > 0)
+            .unwrap_or(STREAM_WINDOW_BYTES);
+        // HTTP/2 allows a window of at most 2^31 - 1.
+        let connection_window = stream_window
+            .saturating_mul(max_streams.max(1))
+            .min((1 << 31) - 1);
         let mut builder = Server::builder()
             .max_concurrent_streams(Some(max_streams))
+            .initial_stream_window_size(Some(stream_window))
+            .initial_connection_window_size(Some(connection_window))
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(70)))
             .http2_max_pending_accept_reset_streams(Some(200));
@@ -209,6 +232,7 @@ impl GrpcServerManager {
             // the REST API counts its requests itself.
             .layer(orcher_core::grpc::receive_budget::ReceiveBudgetLayer::new(
                 std::sync::Arc::clone(orcher_core::grpc::receive_budget::ReceiveBudget::shared()),
+                self.max_message_bytes,
             ));
         {
             let sizes = orcher_core::grpc::receive_budget::ReceiveBudget::shared().sizes();

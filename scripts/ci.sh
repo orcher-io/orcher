@@ -226,6 +226,7 @@ GUARDS=(
   "Sessions — the tasks a worker process was handed before its session opened are read for it to hand back|--test tasks_started_by_instance -- --include-ignored --test-threads=1"
   "Sessions — the activations a resuming worker does not hold are handed out again, and only those|--test activations_unheld_by_instance -- --include-ignored --test-threads=1"
   "Sessions — a resuming worker session is told whether its process's claims outlived the session|--test worker_session_resume -- --include-ignored --test-threads=1"
+  "Sessions — a waiting session's tasks are kept alive on every database that answers|--test keep_alive_every_database -- --include-ignored --test-threads=1"
   "Sharding — engines sharing a database split its sweeps by shard|--test sweeps_by_shard -- --include-ignored --test-threads=1"
   "Tasks — a header a workflow sets on a task reaches its worker|--test task_headers -- --include-ignored --test-threads=1"
   "Tasks — a retry policy is evaluated and a retry scheduled as it says|--test task_retry_policy_tests -- --include-ignored --test-threads=1"

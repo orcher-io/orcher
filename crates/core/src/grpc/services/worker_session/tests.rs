@@ -3242,7 +3242,10 @@ async fn serve_gated(
         tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .layer(crate::grpc::receive_budget::ReceiveBudgetLayer::new(budget))
+            .layer(crate::grpc::receive_budget::ReceiveBudgetLayer::new(
+                budget,
+                usize::MAX,
+            ))
             .add_service(WorkerSessionService::with_delivery(fake, settings).into_server())
             .serve_with_incoming(incoming),
     );

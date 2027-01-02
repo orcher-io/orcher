@@ -26,9 +26,25 @@ pub async fn hold_to_receive_budget(request: Request, next: Next) -> Response {
     let declared = request
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
+        // One too long to read is over every limit.
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(usize::MAX)
+        })
         .unwrap_or(0);
+    // A length no request may have is refused before it holds any room:
+    // reserved, it would keep every other request out until its sender hung
+    // up, and its body would be refused at the limit anyway.
+    let limit = orcher_core::grpc::payload_limits::max_message_bytes_from_env();
+    if declared > limit {
+        return (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the request body is {declared} bytes, over the limit of {limit} bytes"),
+        )
+            .into_response();
+    }
     let received = ReceivedBytes::default();
     if declared > 0 {
         match shared
@@ -57,4 +73,46 @@ pub async fn hold_to_receive_budget(request: Request, next: Next) -> Response {
     let response = next.run(Request::from_parts(parts, body)).await;
     drop(received);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{header, Method, StatusCode};
+    use tower::ServiceExt as _;
+
+    /// A request declaring more than any may have is refused at once,
+    /// holding no room: held, it would keep every other request out until
+    /// its sender hung up.
+    #[tokio::test]
+    async fn a_length_over_the_limit_is_refused_before_it_holds_room() {
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/workflows",
+                axum::routing::post(|_: axum::body::Bytes| async { "ok" }),
+            )
+            .layer(axum::middleware::from_fn(hold_to_receive_budget));
+        let limit = orcher_core::grpc::payload_limits::max_message_bytes_from_env();
+        for declared in [
+            (limit + 1).to_string(),
+            (100u64 << 30).to_string(),
+            "99999999999999999999999".to_string(),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/workflows")
+                .header(header::CONTENT_LENGTH, declared.as_str())
+                .body(Body::empty())
+                .unwrap();
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                app.clone().oneshot(request),
+            )
+            .await
+            .expect("answered at once")
+            .unwrap();
+            assert_eq!(answer.status(), StatusCode::PAYLOAD_TOO_LARGE, "{declared}");
+            assert_eq!(ReceiveBudget::shared().held(Part::General, None).0, 0);
+        }
+    }
 }

@@ -7851,13 +7851,15 @@ impl ExecutionService {
             .iter()
             .map(|token| (token.raw.clone(), token.workflow_id.clone()))
             .collect();
-        let Ok(tasks) = self
+        // Those on every database that answers: one down must not let the
+        // tasks on the others time out.
+        let (tasks, failed) = self
             .task_execution_repository
-            .find_by_task_tokens_of(&raw)
-            .await
-        else {
-            return;
-        };
+            .find_reachable_by_task_tokens_of(&raw)
+            .await;
+        if let Some(e) = failed {
+            warn!(error = %e, "Could not find every task of a waiting session to keep alive");
+        }
         let ids: Vec<_> = decoded
             .iter()
             .filter_map(|token| {

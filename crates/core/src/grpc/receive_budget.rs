@@ -12,7 +12,9 @@
 //! names its length, reserves [`MEMORY_PER_BYTE`] times that from the budget
 //! in one piece, and only then reads the message. Reserving in one piece
 //! means two half-read messages never each hold part of the room the other
-//! needs. Messages of at most [`SMALL`] bytes are counted, but never wait.
+//! needs. Messages of at most [`TINY`] bytes are counted but never wait, and
+//! those of at most [`SMALL`] do not wait behind larger ones while their
+//! organization is within its half and the part has room.
 //!
 //! The budget has three [`Part`]s, each with its own waiters, so that what
 //! one kind of call holds can never keep out what it waits for:
@@ -22,6 +24,8 @@
 //!   and every message of a worker session. A call waiting for an answer
 //!   never holds this part. Answers use [`Part::General`] too when it has
 //!   room.
+//!   An answer another engine relays here counts here too: relayed calls
+//!   wait for such answers.
 //! - [`Part::Relays`]: calls another engine relays here. Two engines each
 //!   holding their general part while waiting for the other's relay would
 //!   otherwise wait for good.
@@ -29,9 +33,12 @@
 //!
 //! One organization holds at most half of each part, and the waiters of a
 //! part are served by organization in turn, each organization's in the order
-//! they came. A message larger than its organization's half, or than the
-//! whole part, goes in alone, when its organization holds nothing there
-//! and the part has room or nothing.
+//! they came. A message larger than half the part goes in alone: once no
+//! other message that had to ask for room is held there, of its
+//! organization or, if it does not fit beside them, of the part. While the
+//! oldest waiter of a part is kept out only by the part's size, no later one
+//! is let in there. A message longer than the services accept holds nothing:
+//! it is passed on for them to refuse.
 //!
 //! A call's reservation lasts as long as its bytes are held: the layer keeps
 //! it until the handler has answered, and a handler that hands the bytes on
@@ -47,6 +54,9 @@
 //! at [`BODY_RATE`], counting only the time spent waiting for its sender, or
 //! the call fails and its reservation is freed: a prefix with nothing behind
 //! it holds nothing for long.
+//!
+//! Waiting for room ends as the caller hangs up: its place in the queue goes
+//! with it.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -69,9 +79,15 @@ use uuid::Uuid;
 /// two; rounded up.
 pub const MEMORY_PER_BYTE: usize = 7;
 
-/// Messages up to this long are counted but never wait: heartbeats, polls
-/// and most answers. Each can take a part past its size by this much.
+/// Messages up to this long are counted, and let in without waiting behind
+/// larger ones while their organization holds less than its half and the
+/// part has room: most answers and queries.
 pub const SMALL: usize = 64 * 1024;
+
+/// Messages up to this long are counted but never wait: polls, heartbeats,
+/// a session's acknowledgements. Each can take a part past its size by this
+/// much, and none counts against a message that must go in alone.
+pub const TINY: usize = 4 * 1024;
 
 /// The longest a call waits for room before it is refused.
 pub const CALL_WAIT: Duration = Duration::from_secs(10);
@@ -156,12 +172,16 @@ const ANSWER_METHODS: &[&str] = &[
     SESSION_METHOD,
 ];
 
-/// The part a call to `method` is counted in: relayed if `relayed`.
+/// The part a call to `method` is counted in: an answer in
+/// [`Part::Answers`] whether it was relayed or not, another call another
+/// engine relays (`relayed`) in [`Part::Relays`]. Relayed calls are held
+/// there while they wait for their answers, so an answer relayed to the
+/// engine that waits for it must never need their room.
 pub fn part_of(method: &str, relayed: bool) -> Part {
-    if relayed {
-        Part::Relays
-    } else if ANSWER_METHODS.contains(&method) {
+    if ANSWER_METHODS.contains(&method) {
         Part::Answers
+    } else if relayed {
+        Part::Relays
     } else {
         Part::General
     }
@@ -288,8 +308,14 @@ pub struct ReceiveBudget {
 
 #[derive(Debug, Default)]
 struct State {
+    /// Every message's room, by part and by organization.
     held: [usize; 3],
     by_org: HashMap<(Part, Org), usize>,
+    /// Of those, the room of messages that had to ask for it: not the ones
+    /// let in without waiting, which never keep out one that must go in
+    /// alone.
+    asked: [usize; 3],
+    asked_by_org: HashMap<(Part, Org), usize>,
     queues: [Queue; 3],
     next_waiter: u64,
 }
@@ -370,24 +396,20 @@ impl ReceiveBudget {
         bytes: usize,
         wait: Wait,
     ) -> Result<Reservation, Refused> {
-        let (id, granted) = {
+        let org = organization_id;
+        let mut granted = {
             let mut state = self.lock();
-            let queued = state.queues[part.index()]
-                .waiting
-                .get(&organization_id)
-                .is_some_and(|w| !w.is_empty());
-            if bytes <= SMALL * MEMORY_PER_BYTE {
-                return Ok(self.take(&mut state, part, organization_id, bytes));
-            }
-            // In the order they came, within an organization.
-            if !queued {
-                if let Some(into) = self.room(&state, part, organization_id, bytes) {
-                    return Ok(self.take(&mut state, into, organization_id, bytes));
-                }
+            if bytes <= TINY * MEMORY_PER_BYTE
+                || (bytes <= SMALL * MEMORY_PER_BYTE && self.within(&state, part, org, bytes))
+            {
+                return Ok(self.take(&mut state, part, org, bytes, false));
             }
             let queue = &mut state.queues[part.index()];
-            let waiting = queue.waiting.entry(organization_id).or_default();
+            let waiting = queue.waiting.entry(org).or_default();
             if wait == Wait::Call && waiting.len() >= MAX_WAITING {
+                if waiting.is_empty() {
+                    queue.waiting.remove(&org);
+                }
                 return Err(Refused::TooManyWaiting);
             }
             let (tx, rx) = oneshot::channel();
@@ -395,38 +417,46 @@ impl ReceiveBudget {
             state.next_waiter += 1;
             let id = state.next_waiter;
             let queue = &mut state.queues[part.index()];
-            queue
-                .waiting
-                .entry(organization_id)
-                .or_default()
-                .push_back(Waiter {
-                    id,
-                    bytes,
-                    granted: tx,
-                });
+            queue.waiting.entry(org).or_default().push_back(Waiter {
+                id,
+                bytes,
+                granted: tx,
+            });
             if first {
-                queue.turns.push_back(organization_id);
+                queue.turns.push_back(org);
             }
-            (id, rx)
+            // Taken out of the queue however this ends, the caller hanging
+            // up included: one left there would keep those behind it out.
+            Queued {
+                budget: Arc::clone(self),
+                part,
+                org,
+                id,
+                rx,
+            }
         };
+        // Every message that asks goes through the queue, so none passes a
+        // waiter that came before it: let in now if it is first and fits.
+        self.grant();
+        if let Ok(reservation) = granted.rx.try_recv() {
+            return Ok(reservation);
+        }
         metrics::counter!("orcher_inbound_waits_total", "part" => part.as_str()).increment(1);
-        let mut granted = granted;
         let outcome = match wait {
-            Wait::Stream => (&mut granted).await.ok(),
-            Wait::Call => match tokio::time::timeout(CALL_WAIT, &mut granted).await {
+            Wait::Stream => (&mut granted.rx).await.ok(),
+            Wait::Call => match tokio::time::timeout(CALL_WAIT, &mut granted.rx).await {
                 Ok(outcome) => outcome.ok(),
                 // Room may have been granted just as the time ran out: taken
                 // then, rather than lost in the channel.
                 Err(_) => {
-                    granted.close();
-                    granted.try_recv().ok()
+                    granted.rx.close();
+                    granted.rx.try_recv().ok()
                 }
             },
         };
         match outcome {
             Some(reservation) => Ok(reservation),
             None => {
-                self.forget(part, organization_id, id);
                 metrics::counter!("orcher_inbound_refused_total", "part" => part.as_str())
                     .increment(1);
                 Err(Refused::Waited)
@@ -434,21 +464,42 @@ impl ReceiveBudget {
         }
     }
 
+    /// Whether `bytes` more keep `org` within its half of `part` and the
+    /// part within its size, counting every message.
+    fn within(&self, state: &State, part: Part, org: Org, bytes: usize) -> bool {
+        let size = self.sizes.of(part);
+        let of_org = state.by_org.get(&(part, org)).copied().unwrap_or(0);
+        of_org.saturating_add(bytes) <= size / 2
+            && state.held[part.index()].saturating_add(bytes) <= size
+    }
+
+    /// Whether `bytes` of `org` fit in `part`: (by the organization's half,
+    /// by the part's size). A message larger than half the part, which can
+    /// never fit beside much, fits both once no other message that asked
+    /// for room is there (of its organization, of the part): it goes in
+    /// alone, beside only those let in without asking.
+    fn fits(&self, state: &State, part: Part, org: Org, bytes: usize) -> (bool, bool) {
+        let size = self.sizes.of(part);
+        let i = part.index();
+        let large = bytes > size / 2;
+        let of_org = state.by_org.get(&(part, org)).copied().unwrap_or(0);
+        let asked_of_org = state.asked_by_org.get(&(part, org)).copied().unwrap_or(0);
+        let org_ok = of_org.saturating_add(bytes) <= size / 2 || (large && asked_of_org == 0);
+        let part_ok = state.held[i].saturating_add(bytes) <= size || (large && state.asked[i] == 0);
+        (org_ok, part_ok)
+    }
+
     /// The part `bytes` of `organization_id` fit in now, asked for `part`:
     /// that part, or for answers the general part.
     fn room(&self, state: &State, part: Part, org: Org, bytes: usize) -> Option<Part> {
-        let fits = |p: Part| {
-            let size = self.sizes.of(p);
-            let held = state.held[p.index()];
-            let of_org = state.by_org.get(&(p, org)).copied().unwrap_or(0);
-            let org_ok = of_org == 0 || of_org.saturating_add(bytes) <= size / 2;
-            let part_ok = held == 0 || held.saturating_add(bytes) <= size;
+        let fit = |p: Part| {
+            let (org_ok, part_ok) = self.fits(state, p, org, bytes);
             org_ok && part_ok
         };
-        if fits(part) {
+        if fit(part) {
             Some(part)
         } else if part == Part::Answers
-            && fits(Part::General)
+            && fit(Part::General)
             && state.queues[Part::General.index()].turns.is_empty()
         {
             Some(Part::General)
@@ -457,22 +508,35 @@ impl ReceiveBudget {
         }
     }
 
+    fn count(state: &mut State, part: Part, org: Org, bytes: usize, asked: bool) {
+        let i = part.index();
+        state.held[i] = state.held[i].saturating_add(bytes);
+        let of_org = state.by_org.entry((part, org)).or_default();
+        *of_org = of_org.saturating_add(bytes);
+        if asked {
+            state.asked[i] = state.asked[i].saturating_add(bytes);
+            let of_org = state.asked_by_org.entry((part, org)).or_default();
+            *of_org = of_org.saturating_add(bytes);
+        }
+        metrics::gauge!("orcher_inbound_memory_bytes", "part" => part.as_str())
+            .set(state.held[i] as f64);
+    }
+
     fn take(
         self: &Arc<Self>,
         state: &mut State,
         part: Part,
         org: Org,
         bytes: usize,
+        asked: bool,
     ) -> Reservation {
-        state.held[part.index()] = state.held[part.index()].saturating_add(bytes);
-        *state.by_org.entry((part, org)).or_default() += bytes;
-        metrics::gauge!("orcher_inbound_memory_bytes", "part" => part.as_str())
-            .set(state.held[part.index()] as f64);
+        Self::count(state, part, org, bytes, asked);
         Reservation {
             budget: Some(Arc::clone(self)),
             part,
             org,
             bytes,
+            asked,
         }
     }
 
@@ -492,21 +556,46 @@ impl ReceiveBudget {
         self.grant();
     }
 
-    fn give_back(self: &Arc<Self>, part: Part, org: Org, bytes: usize) {
+    fn give_back(self: &Arc<Self>, part: Part, org: Org, bytes: usize, asked: bool) {
         {
             let mut state = self.lock();
-            let held = &mut state.held[part.index()];
-            *held = held.saturating_sub(bytes);
-            let now = *held;
-            if let Some(of_org) = state.by_org.get_mut(&(part, org)) {
-                *of_org = of_org.saturating_sub(bytes);
-                if *of_org == 0 {
-                    state.by_org.remove(&(part, org));
+            let i = part.index();
+            state.held[i] = state.held[i].saturating_sub(bytes);
+            let now = state.held[i];
+            let less = |map: &mut HashMap<(Part, Org), usize>| {
+                if let Some(of_org) = map.get_mut(&(part, org)) {
+                    *of_org = of_org.saturating_sub(bytes);
+                    if *of_org == 0 {
+                        map.remove(&(part, org));
+                    }
                 }
+            };
+            less(&mut state.by_org);
+            if asked {
+                state.asked[i] = state.asked[i].saturating_sub(bytes);
+                less(&mut state.asked_by_org);
             }
             metrics::gauge!("orcher_inbound_memory_bytes", "part" => part.as_str()).set(now as f64);
         }
         self.grant();
+    }
+
+    /// The oldest waiter of `part`, if the part's size is all that keeps it
+    /// out: while it waits, no later one is let in there, or later ones
+    /// could keep a message that must go in alone out for good.
+    fn held_up_by_part(&self, state: &State, part: Part) -> Option<u64> {
+        let queue = &state.queues[part.index()];
+        let (org, waiter) = queue
+            .waiting
+            .iter()
+            .filter_map(|(org, w)| w.front().map(|w| (*org, w)))
+            .filter(|(_, w)| !w.granted.is_closed())
+            .min_by_key(|(_, w)| w.id)?;
+        if self.room(state, part, org, waiter.bytes).is_some() {
+            return None;
+        }
+        let (org_ok, _) = self.fits(state, part, org, waiter.bytes);
+        org_ok.then_some(waiter.id)
     }
 
     /// Let in the waiters there is room for now: in each part, each
@@ -518,6 +607,7 @@ impl ReceiveBudget {
             for part in Part::ALL {
                 let mut passed = 0;
                 while passed < state.queues[part.index()].turns.len() {
+                    let held_up = self.held_up_by_part(&state, part);
                     let Some(org) = state.queues[part.index()].turns.pop_front() else {
                         break;
                     };
@@ -527,11 +617,15 @@ impl ReceiveBudget {
                     while waiting.front().is_some_and(|w| w.granted.is_closed()) {
                         waiting.pop_front();
                     }
-                    let Some(bytes) = waiting.front().map(|w| w.bytes) else {
+                    let Some((id, bytes)) = waiting.front().map(|w| (w.id, w.bytes)) else {
                         queue.waiting.remove(&org);
                         continue;
                     };
-                    match self.room(&state, part, org, bytes) {
+                    let room = match held_up {
+                        Some(oldest) if oldest != id => None,
+                        _ => self.room(&state, part, org, bytes),
+                    };
+                    match room {
                         Some(into) => {
                             let queue = &mut state.queues[part.index()];
                             let waiter = queue
@@ -544,9 +638,7 @@ impl ReceiveBudget {
                             } else {
                                 queue.waiting.remove(&org);
                             }
-                            state.held[into.index()] =
-                                state.held[into.index()].saturating_add(bytes);
-                            *state.by_org.entry((into, org)).or_default() += bytes;
+                            Self::count(&mut state, into, org, bytes, true);
                             granted.push((waiter, into, org));
                             passed = 0;
                         }
@@ -566,8 +658,26 @@ impl ReceiveBudget {
                 part,
                 org,
                 bytes: waiter.bytes,
+                asked: true,
             });
         }
+    }
+}
+
+/// A waiter's place in its queue, taken out when dropped.
+struct Queued {
+    budget: Arc<ReceiveBudget>,
+    part: Part,
+    org: Org,
+    id: u64,
+    rx: oneshot::Receiver<Reservation>,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        // Room granted and not taken is given back as the channel drops.
+        self.rx.close();
+        self.budget.forget(self.part, self.org, self.id);
     }
 }
 
@@ -579,6 +689,8 @@ pub struct Reservation {
     part: Part,
     org: Org,
     bytes: usize,
+    /// Whether it had to ask for its room.
+    asked: bool,
 }
 
 impl Reservation {
@@ -597,7 +709,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(budget) = self.budget.take() {
             if self.bytes > 0 {
-                budget.give_back(self.part, self.org, self.bytes);
+                budget.give_back(self.part, self.org, self.bytes, self.asked);
             }
         }
     }
@@ -700,12 +812,19 @@ pub fn waiting(extensions: &tonic::Extensions) -> Option<watch::Receiver<bool>> 
 #[derive(Debug, Clone)]
 pub struct ReceiveBudgetLayer {
     budget: Arc<ReceiveBudget>,
+    max_message: usize,
 }
 
 impl ReceiveBudgetLayer {
-    /// Count messages against `budget`.
-    pub fn new(budget: Arc<ReceiveBudget>) -> Self {
-        Self { budget }
+    /// Count messages against `budget`, for services that accept messages
+    /// of at most `max_message_bytes`. A longer one reserves nothing: it is
+    /// passed on for the service to refuse as too large, which a sender
+    /// does not retry, rather than refused as busy, which it would.
+    pub fn new(budget: Arc<ReceiveBudget>, max_message_bytes: usize) -> Self {
+        Self {
+            budget,
+            max_message: max_message_bytes,
+        }
     }
 }
 
@@ -716,6 +835,7 @@ impl<S> Layer<S> for ReceiveBudgetLayer {
         ReceiveBudgetService {
             inner,
             budget: Arc::clone(&self.budget),
+            max_message: self.max_message,
         }
     }
 }
@@ -725,6 +845,7 @@ impl<S> Layer<S> for ReceiveBudgetLayer {
 pub struct ReceiveBudgetService<S> {
     inner: S,
     budget: Arc<ReceiveBudget>,
+    max_message: usize,
 }
 
 impl<S, B, ResBody> Service<http::Request<B>> for ReceiveBudgetService<S>
@@ -764,6 +885,7 @@ where
         let body = GatedBody {
             body,
             budget: Arc::clone(&self.budget),
+            max_message: self.max_message,
             part,
             org,
             wait,
@@ -809,6 +931,7 @@ enum Phase {
 pub struct GatedBody<B> {
     body: B,
     budget: Arc<ReceiveBudget>,
+    max_message: usize,
     part: Part,
     org: Org,
     wait: Wait,
@@ -881,6 +1004,17 @@ where
                             this.pending[3],
                             this.pending[4],
                         ]) as usize;
+                        if length > this.max_message {
+                            // Passed on as it is: the service refuses it by
+                            // its length, before reading it.
+                            this.phase = Phase::Passing {
+                                left: length.saturating_add(PREFIX),
+                                allowed: BODY_GRACE,
+                                stalled: None,
+                                stalled_since: None,
+                            };
+                            continue;
+                        }
                         let bytes = length
                             .saturating_add(PREFIX)
                             .saturating_mul(MEMORY_PER_BYTE);
@@ -1028,6 +1162,12 @@ pub struct ReservingBody<B> {
     waiting: Option<(Reserving, usize)>,
     /// A frame read but not passed on until there is room for it.
     held: Option<http_body::Frame<Bytes>>,
+    /// The time spent waiting for the sender so far, and since when it has
+    /// been waited for now, with the moment that wait runs out: as for a
+    /// gRPC message, the body must arrive within [`BODY_GRACE`] plus the
+    /// bytes there is room for at [`BODY_RATE`].
+    stalled_for: Duration,
+    stalled: Option<(tokio::time::Instant, Pin<Box<tokio::time::Sleep>>)>,
 }
 
 impl<B> ReservingBody<B> {
@@ -1049,7 +1189,13 @@ impl<B> ReservingBody<B> {
             reserved,
             waiting: None,
             held: None,
+            stalled_for: Duration::ZERO,
+            stalled: None,
         }
+    }
+
+    fn allowed(&self) -> Duration {
+        BODY_GRACE + Duration::from_secs_f64(self.reserved as f64 / BODY_RATE as f64)
     }
 
     fn start_reserving(&mut self, bytes: usize) {
@@ -1103,11 +1249,37 @@ where
                 this.read += len;
                 return Poll::Ready(Some(Ok(frame)));
             }
-            match Pin::new(&mut this.body).poll_frame(cx) {
+            let polled = Pin::new(&mut this.body).poll_frame(cx);
+            if polled.is_ready() {
+                // The sender moved: the time it took counts.
+                if let Some((since, _)) = this.stalled.take() {
+                    this.stalled_for += since.elapsed();
+                }
+            }
+            match polled {
                 Poll::Ready(Some(Ok(frame))) => this.held = Some(frame),
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
                 Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if this.stalled.is_none() {
+                        let left = this.allowed().saturating_sub(this.stalled_for);
+                        this.stalled = Some((
+                            tokio::time::Instant::now(),
+                            Box::pin(tokio::time::sleep(left)),
+                        ));
+                    }
+                    if let Some((_, sleep)) = this.stalled.as_mut() {
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            // What it reserved is given back now.
+                            drop(this.received.take());
+                            let status = tonic::Status::resource_exhausted(
+                                "the request body did not arrive in the time its length allows",
+                            );
+                            return Poll::Ready(Some(Err(Box::new(status))));
+                        }
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }
