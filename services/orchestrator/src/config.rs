@@ -58,6 +58,11 @@ pub struct OrchestratorConfig {
 /// always served.
 const RETIRED_SECTIONS: &[&str] = &["orchestrator", "health"];
 
+/// The least `security.oidc.stale_keys_secs`: above the longest time between
+/// two fetches of the provider's keys (three quarters of 15 minutes), with
+/// room for one that fails.
+const MIN_STALE_KEYS_SECS: u64 = 900;
+
 /// How long actor stream chunks are kept. An actor instance never ends, so
 /// its streams are trimmed instead: a chunk older than `keep_for_secs`
 /// goes, and a stream keeps at most its last `keep_chunks` chunks.
@@ -1426,6 +1431,13 @@ impl OrchestratorConfig {
                 !oidc.audience.is_empty(),
                 "security.oidc.audience must name this engine at the provider"
             );
+            anyhow::ensure!(
+                oidc.stale_keys_secs >= MIN_STALE_KEYS_SECS,
+                "security.oidc.stale_keys_secs is {}; at least {MIN_STALE_KEYS_SECS}: the \
+                 provider's keys are fetched again up to 15 minutes after the last fetch, and \
+                 below that they would be too old to use between two fetches that work",
+                oidc.stale_keys_secs
+            );
         }
         if matches!(
             self.security.auth_mode,
@@ -2352,9 +2364,17 @@ mod section_defaults {
 
         config.security.oidc = Some(OidcConfig {
             issuer: "idp.example.com".into(),
-            ..provider
+            ..provider.clone()
         });
         assert!(config.validate().is_err());
+
+        // Keys that would go stale between two fetches that work.
+        config.security.oidc = Some(OidcConfig {
+            stale_keys_secs: 899,
+            ..provider
+        });
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("stale_keys_secs"), "{error}");
     }
 
     #[test]

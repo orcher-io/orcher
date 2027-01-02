@@ -119,6 +119,9 @@ struct Keys {
     /// Whether refreshing has been failing since it last worked: warned of
     /// once, and once more when it works again.
     failing: bool,
+    /// Key ids the provider published once and no longer does: a token
+    /// naming one is refused at once, not told to try again.
+    withdrawn: std::collections::HashSet<String>,
 }
 
 impl Default for Keys {
@@ -130,6 +133,7 @@ impl Default for Keys {
             fetched_at: None,
             max_age: DEFAULT_KEYS_AGE,
             failing: false,
+            withdrawn: std::collections::HashSet::new(),
         }
     }
 }
@@ -161,6 +165,10 @@ fn withdraws_a_key(old: &JwkSet, new: &JwkSet) -> bool {
             .unwrap_or(true)
     })
 }
+
+/// The most withdrawn key ids remembered: beyond it, no more are added,
+/// and their tokens wait for the next fetch as any unknown key's do.
+const MAX_WITHDRAWN_KEY_IDS: usize = 1_000;
 
 /// Called when the provider has withdrawn or changed a key this engine held:
 /// callers identified with it are to be forgotten, and open sessions are to
@@ -294,6 +302,27 @@ impl OidcAuthenticator {
                         .set
                         .as_ref()
                         .is_some_and(|held| withdraws_a_key(held, &set));
+                    // Key ids dropped now are refused from now on, unless
+                    // published again.
+                    let published: std::collections::HashSet<String> = set
+                        .keys
+                        .iter()
+                        .filter_map(|jwk| jwk.common.key_id.clone())
+                        .collect();
+                    let dropped: Vec<String> = keys
+                        .set
+                        .iter()
+                        .flat_map(|held| held.keys.iter())
+                        .filter_map(|jwk| jwk.common.key_id.clone())
+                        .filter(|kid| !published.contains(kid))
+                        .collect();
+                    keys.withdrawn.retain(|kid| !published.contains(kid));
+                    for kid in dropped {
+                        if keys.withdrawn.len() >= MAX_WITHDRAWN_KEY_IDS {
+                            break;
+                        }
+                        keys.withdrawn.insert(kid);
+                    }
                     // The whole set, as the provider publishes it now.
                     keys.set = Some(set);
                     keys.failed = false;
@@ -392,6 +421,9 @@ impl OidcAuthenticator {
         if let Some(key) = self.held_key(kid).await? {
             return Ok(key);
         }
+        if let Some(refusal) = self.known_refusal(kid).await {
+            return Err(refusal);
+        }
         let arrived = Instant::now();
         let fetched = self.refresh_for(Some(kid)).await || self.fetched_since(arrived).await;
         if let Some(key) = self.held_key(kid).await? {
@@ -403,6 +435,24 @@ impl OidcAuthenticator {
         Err(AuthError::Unauthenticated(
             "token signed with an unknown key".into(),
         ))
+    }
+
+    /// The refusal for a token whose key is not held and that no later
+    /// fetch can bring: a key id the provider withdrew, or no key id while
+    /// the last fetch worked and the provider does not publish exactly one
+    /// key.
+    async fn known_refusal(&self, kid: Option<&str>) -> Option<AuthError> {
+        let keys = self.keys.read().await;
+        let set = keys.set.as_ref()?;
+        match kid {
+            Some(kid) if keys.withdrawn.contains(kid) => Some(AuthError::Unauthenticated(
+                "token signed with a key the identity provider withdrew".into(),
+            )),
+            None if !keys.failed && set.keys.len() != 1 => Some(AuthError::Unauthenticated(
+                "token names no key, and the identity provider publishes other than one".into(),
+            )),
+            _ => None,
+        }
     }
 
     /// Whether a fetch that worked ended after `arrived`: one this token
@@ -1210,14 +1260,66 @@ mod tests {
         assert!(provider.refresh_for(None).await);
         assert!(!cached.remembers(&token).await, "still remembered");
         assert!(session.everyone.has_changed().unwrap(), "sessions not told");
-        assert!(cached
-            .authenticate(Credential::Bearer(&token))
-            .await
-            .is_err());
+        // Refused at once, not told to try again: an open session's check
+        // ends it.
+        assert!(matches!(
+            cached.authenticate(Credential::Bearer(&token)).await,
+            Err(AuthError::Unauthenticated(_))
+        ));
+    }
+
+    /// Every token of a withdrawn key, as every open session checks it, is
+    /// refused at once after the fetch that dropped the key, and stays
+    /// refused; a key published again is trusted again.
+    #[tokio::test]
+    async fn every_token_of_a_withdrawn_key_is_refused_at_once() {
+        let (issuer, published, _) = changing_provider("max-age=600").await;
+        let provider = Arc::new(trusting(&issuer));
+        let tokens: Vec<String> = (0..5)
+            .map(|n| signed(serde_json::json!({"iss": issuer, "sub": format!("u{n}")})))
+            .collect();
+        for token in &tokens {
+            assert!(provider
+                .authenticate(Credential::Bearer(token))
+                .await
+                .is_ok());
+        }
+        *published.lock().unwrap() = serde_json::json!({"keys": []});
+        assert!(provider.refresh_for(None).await);
+        for round in 0..3 {
+            for token in &tokens {
+                assert!(
+                    matches!(
+                        provider.authenticate(Credential::Bearer(token)).await,
+                        Err(AuthError::Unauthenticated(_))
+                    ),
+                    "round {round}"
+                );
+            }
+            provider.keys.write().await.attempted_at =
+                Instant::now().checked_sub(Duration::from_secs(31));
+        }
+        *published.lock().unwrap() = test_key_set();
+        assert!(provider.refresh_for(None).await);
         assert!(provider
-            .authenticate(Credential::Bearer(&token))
+            .authenticate(Credential::Bearer(&tokens[0]))
             .await
-            .is_err());
+            .is_ok());
+    }
+
+    /// A token with no key id is refused at once when the provider
+    /// publishes other than exactly one key: no later key can be its own.
+    #[tokio::test]
+    async fn a_token_without_a_key_id_is_refused_when_keys_are_several() {
+        let held = holding_the_test_key().await;
+        let token = shaped_token(
+            serde_json::json!({"alg": "EdDSA"}),
+            serde_json::json!({"sub": "x"}),
+        );
+        assert!(matches!(
+            held.authenticate(Credential::Bearer(&token)).await,
+            Err(AuthError::Unauthenticated(_))
+        ));
     }
 
     /// The same key id with new material counts as a withdrawn key.
